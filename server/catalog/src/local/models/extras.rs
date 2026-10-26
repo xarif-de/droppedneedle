@@ -185,7 +185,7 @@ pub struct SuggestionTrack {
     /// True when the owning album has a folder image or an embedded picture.
     pub cover_available: bool,
     /// The owning album's `art_missing`: true when the server knows its
-    /// cover routes answer 404. False means ask.
+    /// cover routes answer "no art". False means ask.
     pub art_missing: bool,
     /// Container or codec label.
     pub format: String,
@@ -212,7 +212,7 @@ pub enum SuggestionReason {
 }
 
 /// A library track with why it was suggested and whether its album's
-/// cover routes answer 404.
+/// cover routes answer "no art".
 impl From<(TrackRecord, SuggestionReason, bool)> for SuggestionTrack {
     fn from((track, reason, art_missing): (TrackRecord, SuggestionReason, bool)) -> Self {
         Self {
