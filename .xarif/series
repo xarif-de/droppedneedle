@@ -4,7 +4,5 @@
 # A PR topic is ported onto upstream main for its PR by hand (the PR branch has another base): never `pr.sh push` it over the PR head.
 # pr-after: meant for upstream, held back until that day — measured in production first, and upstream may solve it meanwhile.
 metabrainz-rates base=29b4113715aabcd0203926fdbeb9b454fac2fe5e pr=local
-metabrainz-shared-budget base=b4517e4880d02d4ce29c36e208f1e7ca8b402ba1 pr=metabrainz-shared-budget
-no-404-for-missing-art-and-unserved-subsonic base=b4517e4880d02d4ce29c36e208f1e7ca8b402ba1 pr=local
-appearance-spec-waits-for-import base=29b4113715aabcd0203926fdbeb9b454fac2fe5e pr=appearance-spec-waits-for-import
-ci-package-mirror base=2b0e19975a05d999f60c3518705d1cbee541b514 pr=local
+no-404-for-missing-art-and-unserved-subsonic base=9be625dd37aa3e15aa644ff99ce54478e68c02ae pr=local
+ci-package-mirror base=9be625dd37aa3e15aa644ff99ce54478e68c02ae pr=local
