@@ -14,7 +14,7 @@ fork drops it again.
 | Where | What |
 |---|---|
 | [git.xarif.de/docker/droppedneedle](https://git.xarif.de/docker/droppedneedle) | working repository (default branch `xarif`; the build from before the fork: tag `pre-fork/main`) |
-| `registry.gitlab.com/xarif/docker/droppedneedle:<tag>` | container image (linux/amd64), deployed by kubernetes/droppedneedle |
+| `registry.gitlab.com/xarif/images/droppedneedle:<tag>` | container image (linux/amd64), deployed by kubernetes/droppedneedle |
 
 ## Branches and tags
 
