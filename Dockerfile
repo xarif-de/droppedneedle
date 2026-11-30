@@ -16,6 +16,10 @@ ARG SCCACHE=off
 FROM node:26.14.0-bookworm-slim AS frontend
 
 WORKDIR /app/frontend
+# xarif CI passes the artifact cache's npm registry; unset, npm and pnpm use npmjs.
+ARG NPM_CONFIG_REGISTRY
+# ...and the same registry for corepack, which downloads pnpm itself.
+ARG COREPACK_NPM_REGISTRY
 
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
@@ -69,6 +73,13 @@ RUN case "$(uname -m)" in \
 WORKDIR /app
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install && cargo --version
+
+# xarif CI passes the artifact cache's crates registry; cargo reads source
+# replacement only from a config file. Unset, cargo uses crates.io.
+ARG XARIF_CARGO_REGISTRY
+RUN if [ -n "${XARIF_CARGO_REGISTRY:-}" ]; then mkdir -p "$CARGO_HOME" && \
+      printf '[source.crates-io]\nreplace-with = "xarif"\n[source.xarif]\nregistry = "%s"\n' \
+        "$XARIF_CARGO_REGISTRY" >> "$CARGO_HOME/config.toml"; fi
 
 RUN cargo install cargo-chef --version 0.1.78 --locked
 
@@ -165,6 +176,12 @@ FROM debian:bookworm-slim AS ffmpeg
 ARG FFMPEG_VERSION=9.0.2
 ARG FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 
+# xarif CI passes the artifact cache's Debian mirror; unset, apt uses deb.debian.org.
+# Build stage only (not shipped), so the rewritten sources may stay.
+ARG XARIF_DEBIAN_MIRROR
+RUN if [ -n "${XARIF_DEBIAN_MIRROR:-}" ]; then for f in /etc/apt/sources.list.d/*.sources /etc/apt/sources.list; do \
+      if [ -f "$f" ]; then sed -i -e "s#https*://deb.debian.org/debian-security#$XARIF_DEBIAN_MIRROR/security#" \
+        -e "s#https*://deb.debian.org/debian#$XARIF_DEBIAN_MIRROR#" "$f"; fi; done; fi
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential ca-certificates curl libmp3lame-dev libopus-dev nasm pkg-config xz-utils \
     && rm -rf /var/lib/apt/lists/*
@@ -234,10 +251,18 @@ WORKDIR /app
 # python3 runs Python plugins; build with --build-arg PLUGIN_PYTHON=0 for
 # an image without it (plugins that ship their own program still run).
 ARG PLUGIN_PYTHON=1
-RUN apt-get update \
+# xarif CI passes the artifact cache's Debian mirror; the sources are restored in the
+# same RUN, so no layer of the shipped image names it. Unset: deb.debian.org as before.
+ARG XARIF_DEBIAN_MIRROR
+RUN if [ -n "${XARIF_DEBIAN_MIRROR:-}" ]; then cp -a /etc/apt /tmp/apt.orig && \
+      for f in /etc/apt/sources.list.d/*.sources /etc/apt/sources.list; do if [ -f "$f" ]; then sed -i \
+        -e "s#https*://deb.debian.org/debian-security#$XARIF_DEBIAN_MIRROR/security#" \
+        -e "s#https*://deb.debian.org/debian#$XARIF_DEBIAN_MIRROR#" "$f"; fi; done; fi; \
+    apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libmp3lame0 libopus0 tini tzdata \
     && if [ "$PLUGIN_PYTHON" = "1" ]; then apt-get install -y --no-install-recommends python3; fi \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && if [ -n "${XARIF_DEBIAN_MIRROR:-}" ]; then rm -rf /etc/apt && mv /tmp/apt.orig /etc/apt; fi
 
 # Bake the user at the entrypoint's default PUID/PGID (1000) so the common
 # deployment needs no runtime usermod/groupmod remap. The home is /nonexistent,
