@@ -1,4 +1,4 @@
-//! Spotify playlist import: the owner-only playlist listing and the
+//! Spotify playlist import: the playlist listing and the
 //! populate worker the `spotify:import` job runs.
 //!
 //! Imported playlists persist through the collections playlist store (see
@@ -7,15 +7,22 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use super::LIKED_SONGS_REF;
 use super::error::ImportsError;
-use super::models::{SpotifyAuthUrlResponse, SpotifyPlaylistItem, SpotifyPlaylistListResponse};
-use super::spotify_albums::{AlbumResolver, SpotifyAlbum};
+use super::models::{
+    LikedSongsAccess, SpotifyAuthUrlResponse, SpotifyLikedSongs, SpotifyPlaylistItem,
+    SpotifyPlaylistListResponse,
+};
+use super::spotify_albums::{AlbumResolver, SpotifyAlbum, clean_isrc};
 use super::spotify_client::{
     SpotifyClient, SpotifyError, TokenRefresher, best_image_url, playlist_track_count,
 };
 use super::spotify_oauth::SpotifyConnection;
 use super::spotify_store::{CollectionsPlaylistBridge, SqliteSpotifyLinks};
 use crate::settings::{ConfigSpotifySettings, settings_failed};
+use crate::spotify_sync::store::SyncStore;
+use droppedneedle_catalog::collections::models::SourceAlbumKind;
+use droppedneedle_catalog::collections::store::playlists::SourceAlbum;
 use droppedneedle_kernel::runtime_config::ConfigError;
 use droppedneedle_providers::RequestPriority;
 use droppedneedle_providers::spotify::models::{EntryTrack, PlaylistInfo};
@@ -41,6 +48,74 @@ pub struct ImportedTrack {
     pub duration: Option<i64>,
     /// MB cover URL when resolved, else the Spotify image pick.
     pub cover_url: Option<String>,
+    /// Spotify's track id.
+    pub song_id: String,
+    /// The track's ISRC, uppercased, when Spotify gives a well-formed one.
+    pub isrc: Option<String>,
+    /// What Spotify says about the track's album.
+    pub album: SourceAlbum,
+}
+
+impl ImportedTrack {
+    /// One Spotify track as a playlist row, with the release group found
+    /// for its album when one was.
+    pub fn from_spotify(track: &EntryTrack, group: Option<String>) -> Self {
+        let album = track.album.as_ref();
+        let cover_url = match &group {
+            Some(group) => Some(format!("/api/v3/covers/release-group/{group}?size=250")),
+            None => best_image_url(album.and_then(|album| album.images.as_deref()), 250),
+        };
+        Self {
+            track_name: track.name.clone(),
+            artist_name: joined_artists(track),
+            album_name: album
+                .and_then(|album| album.name.clone())
+                .unwrap_or_default(),
+            album_id: group.unwrap_or_default(),
+            source_type: String::new(),
+            track_number: track.track_number,
+            disc_number: track.disc_number,
+            duration: track.duration_ms.map(|ms| ms / 1000),
+            cover_url,
+            song_id: track.id.clone().unwrap_or_default(),
+            isrc: track
+                .external_ids
+                .as_ref()
+                .and_then(|ids| ids.isrc.as_deref())
+                .and_then(clean_isrc),
+            album: source_album(track),
+        }
+    }
+}
+
+/// What Spotify says about a track's album: its id, title, first artist
+/// (else the track's), type and track count.
+pub fn source_album(track: &EntryTrack) -> SourceAlbum {
+    let album = track.album.as_ref();
+    SourceAlbum {
+        source_id: album
+            .and_then(|album| album.id.clone())
+            .filter(|id| (1..=64).contains(&id.len())),
+        title: album
+            .and_then(|album| album.name.clone())
+            .unwrap_or_default(),
+        artist: album
+            .and_then(|album| {
+                album
+                    .artists
+                    .iter()
+                    .filter_map(|artist| artist.name.as_deref())
+                    .find(|name| !name.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| first_artist(track)),
+        kind: album
+            .and_then(|album| album.album_type.as_deref())
+            .and_then(|kind| SourceAlbumKind::parse(&kind.to_ascii_lowercase())),
+        tracks: album
+            .and_then(|album| album.total_tracks)
+            .filter(|count| *count >= 1),
+    }
 }
 
 /// What a Spotify import step fails with.
@@ -67,6 +142,7 @@ pub struct SpotifyImportService {
     connections: Arc<SqliteSpotifyLinks>,
     playlists: Arc<CollectionsPlaylistBridge>,
     resolver: Arc<AlbumResolver>,
+    syncs: SyncStore,
 }
 
 /// Cover outcome the populate degrades on, never fails on.
@@ -86,13 +162,15 @@ impl SpotifyImportService {
         self.connections.clock().now_ms()
     }
 
-    /// Wire the service from its parts.
+    /// Wire the service from its parts. `syncs` is read before an import
+    /// writes: a synced playlist's songs are the sync's to keep.
     pub fn new(
         client: SpotifyClient,
         settings: Arc<ConfigSpotifySettings>,
         connections: Arc<SqliteSpotifyLinks>,
         playlists: Arc<CollectionsPlaylistBridge>,
         resolver: Arc<AlbumResolver>,
+        syncs: SyncStore,
     ) -> Self {
         Self {
             client,
@@ -100,6 +178,7 @@ impl SpotifyImportService {
             connections,
             playlists,
             resolver,
+            syncs,
         }
     }
 
@@ -155,14 +234,16 @@ impl SpotifyImportService {
         ))
     }
 
-    /// Owned playlists annotated with the imported mapping. Only playlists
-    /// whose owner id matches the caller's Spotify id are listed; the id is
-    /// fetched from `/me` when the link row does not carry it yet.
+    /// The playlists the caller owns, and collaborative ones, each annotated
+    /// with the imported mapping. Other followed playlists are left out:
+    /// Spotify gives their songs only to their owner and collaborators. The id
+    /// is fetched from `/me` when the link row does not carry it yet.
     pub async fn list_playlists(
         &self,
         user_id: &str,
     ) -> Result<SpotifyPlaylistListResponse, ImportFailure> {
         let stored = self.link(user_id).await?;
+        let liked_access = LikedSongsAccess::of(&stored);
         let mut spotify_user_id = stored.spotify_user_id.clone();
         // The listing answers a person waiting on the page.
         let refresher = self.refresher(user_id, stored, RequestPriority::UserInitiated)?;
@@ -170,6 +251,19 @@ impl SpotifyImportService {
             spotify_user_id = self.client.current_user(&refresher).await?.id;
         }
         let listed = self.client.user_playlists(&refresher).await?;
+        // One song is enough for the count.
+        let liked_count = match liked_access {
+            LikedSongsAccess::Ready => {
+                match self.client.saved_tracks_page(&refresher, 0, 1).await {
+                    Ok(page) => page.total,
+                    Err(error) => {
+                        tracing::warn!(?error, "spotify liked songs count unavailable");
+                        None
+                    }
+                }
+            }
+            LikedSongsAccess::NeedsReconnect => None,
+        };
 
         let mut imported: HashMap<String, String> = HashMap::new();
         let refs = self
@@ -183,20 +277,30 @@ impl SpotifyImportService {
             }
         }
 
+        let liked_songs = SpotifyLikedSongs {
+            access: liked_access,
+            track_count: liked_count,
+            imported_playlist_id: imported.get(LIKED_SONGS_REF).cloned(),
+            synced: false,
+        };
         let playlists = listed
             .into_iter()
-            .filter(|playlist| playlist.owner.id == spotify_user_id)
+            .filter(|playlist| playlist.owner.id == spotify_user_id || playlist.collaborative)
             .map(|playlist| SpotifyPlaylistItem {
                 track_count: playlist_track_count(&playlist),
                 cover_url: best_image_url(playlist.images.as_deref(), 250),
                 imported_playlist_id: imported.get(&playlist.id).cloned(),
+                synced: false,
                 owner: playlist.owner.display_name.unwrap_or_default(),
                 description: playlist.description.unwrap_or_default(),
                 name: playlist.name,
                 id: playlist.id,
             })
             .collect();
-        Ok(SpotifyPlaylistListResponse { playlists })
+        Ok(SpotifyPlaylistListResponse {
+            playlists,
+            liked_songs,
+        })
     }
 
     /// Ensure the internal record for one Spotify playlist: the
@@ -230,13 +334,24 @@ impl SpotifyImportService {
 
     /// Populate one playlist: fetch metadata + tracks, resolve MBIDs,
     /// replace the track rows wholesale, then persist the cover
-    /// best-effort. Returns the tracks written.
+    /// best-effort. Liked Songs ([`LIKED_SONGS_REF`]) reads every page of
+    /// the user's liked songs, newest first, and has no cover. Returns the
+    /// tracks written.
+    ///
+    /// A playlist whose sync was turned on after this import was queued is
+    /// left to the sync: the replace would wipe what the sync recorded, so
+    /// its pass is queued instead and nothing is written, the cover
+    /// included. That is checked first, to spare the reads, and again
+    /// right before the replace, which closes the window.
     pub async fn populate_playlist(
         &self,
         user_id: &str,
         spotify_playlist_id: &str,
         playlist_id: &str,
     ) -> Result<usize, ImportFailure> {
+        if self.left_to_sync(playlist_id).await? {
+            return Ok(0);
+        }
         // The import runs as a queued job after the route has answered, so
         // it waits its turn on the rate row instead of failing when Spotify
         // asks for a pause.
@@ -245,52 +360,55 @@ impl SpotifyImportService {
             self.link(user_id).await?,
             RequestPriority::BackgroundSync,
         )?;
-        let (info, tracks) = tokio::join!(
-            self.client.playlist(&refresher, spotify_playlist_id),
-            self.client.playlist_tracks(&refresher, spotify_playlist_id)
-        );
-        let info = info?;
-        let tracks = tracks?;
+        let (info, tracks) = if spotify_playlist_id == LIKED_SONGS_REF {
+            (None, self.client.saved_tracks(&refresher).await?)
+        } else {
+            let (info, tracks) = tokio::join!(
+                self.client.playlist(&refresher, spotify_playlist_id),
+                self.client.playlist_tracks(&refresher, spotify_playlist_id)
+            );
+            (Some(info?), tracks?)
+        };
 
         let album_mbid = self.resolve_albums(&tracks).await;
 
         let rows: Vec<ImportedTrack> = tracks
             .iter()
             .map(|track| {
-                let album = track.album.as_ref();
-                let mbid = album
+                let group = track
+                    .album
+                    .as_ref()
                     .and_then(|album| album.id.as_deref())
                     .and_then(|id| album_mbid.get(id).cloned());
-                let cover_url = match &mbid {
-                    Some(mbid) => Some(format!("/api/v3/covers/release-group/{mbid}?size=250")),
-                    None => best_image_url(album.and_then(|album| album.images.as_deref()), 250),
-                };
-                ImportedTrack {
-                    track_name: track.name.clone(),
-                    artist_name: joined_artists(track),
-                    album_name: album
-                        .and_then(|album| album.name.clone())
-                        .unwrap_or_default(),
-                    album_id: mbid.unwrap_or_default(),
-                    source_type: String::new(),
-                    track_number: track.track_number,
-                    disc_number: track.disc_number,
-                    duration: track.duration_ms.map(|ms| ms / 1000),
-                    cover_url,
-                }
+                ImportedTrack::from_spotify(track, group)
             })
             .collect();
         let written = rows.len();
+        if self.left_to_sync(playlist_id).await? {
+            return Ok(0);
+        }
         self.playlists
             .replace_tracks(user_id, playlist_id, &rows)
             .await?;
-        if let CoverOutcome::Skipped(reason) = self
-            .persist_cover(user_id, spotify_playlist_id, playlist_id, &info)
-            .await
+        if let Some(info) = &info
+            && let CoverOutcome::Skipped(reason) = self
+                .persist_cover(user_id, spotify_playlist_id, playlist_id, info)
+                .await
         {
             tracing::debug!(%reason, "spotify playlist imported without a cover");
         }
         Ok(written)
+    }
+
+    /// Whether the playlist's sync is on, queueing its pass when it is.
+    async fn left_to_sync(&self, playlist_id: &str) -> Result<bool, SpotifyError> {
+        self.syncs.wake(playlist_id).await.map_err(|error| {
+            if error.is_busy() {
+                SpotifyError::Busy
+            } else {
+                SpotifyError::Store(error.to_string())
+            }
+        })
     }
 
     /// The release group of each Spotify album on the playlist, keyed by
@@ -313,8 +431,16 @@ impl SpotifyImportService {
                         album_id.to_owned(),
                         SpotifyAlbum {
                             title: album.name.clone().unwrap_or_default(),
-                            artist: first_artist(track),
+                            artist: album
+                                .artists
+                                .iter()
+                                .filter_map(|artist| artist.name.as_deref())
+                                .find(|name| !name.is_empty())
+                                .map_or_else(|| first_artist(track), str::to_owned),
+                            kind: album.album_type.clone(),
+                            total_tracks: album.total_tracks,
                             isrcs: BTreeSet::new(),
+                            songs: BTreeSet::new(),
                         },
                     ));
                     albums.len() - 1
@@ -327,10 +453,17 @@ impl SpotifyImportService {
             {
                 albums[at].1.add_isrc(isrc);
             }
+            if !track.name.trim().is_empty() {
+                albums[at].1.songs.insert(track.name.clone());
+            }
         }
         let mut resolved = HashMap::new();
         for (index, (album_id, album)) in albums.iter().enumerate() {
-            match self.resolver.resolve(album).await {
+            match self
+                .resolver
+                .resolve_for(Some(album_id), album, RequestPriority::BackgroundSync)
+                .await
+            {
                 Ok(Some(group)) => {
                     resolved.insert(album_id.clone(), group);
                 }

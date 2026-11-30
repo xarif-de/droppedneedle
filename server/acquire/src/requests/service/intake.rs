@@ -19,8 +19,11 @@ use crate::requests::models::{
     TrackIntake, TrackIntakeResponse, WaitingReason,
 };
 use crate::requests::quota::QuotaLedger;
+use crate::requests::sqlite::read;
 use droppedneedle_auth::Principal;
+use droppedneedle_catalog::discover::record::MadeFrom;
 use droppedneedle_kernel::events::{AutoDownloadEnqueued, UserNotice};
+use droppedneedle_library::identity::reads::recording_held;
 
 /// Batch row cap.
 const BATCH_MAX_ITEMS: usize = 500;
@@ -492,7 +495,13 @@ impl RequestsService {
             && (existing.status.is_active() || existing.status == RequestStatus::Cancelling)
         {
             return self
-                .attach_album(principal, &existing, follow, asked.as_deref())
+                .attach_album(
+                    principal,
+                    &existing,
+                    follow,
+                    asked.as_deref(),
+                    body.made_from,
+                )
                 .await;
         }
 
@@ -522,14 +531,20 @@ impl RequestsService {
         };
         let outcome = self
             .store
-            .begin(record, principal.user_id(), gate, follow.clone())
+            .begin(
+                record,
+                principal.user_id(),
+                gate,
+                follow.clone(),
+                body.made_from,
+            )
             .await?
             .map_err(|refusal| QuotaLedger::refusal(&refusal))?;
         match outcome {
             BeginOutcome::Existing(winner)
                 if winner.status.is_active() || winner.status == RequestStatus::Cancelling =>
             {
-                self.attach_album(principal, &winner, follow, asked.as_deref())
+                self.attach_album(principal, &winner, follow, asked.as_deref(), body.made_from)
                     .await
             }
             BeginOutcome::Existing(_) => Ok(IntakeResponse {
@@ -563,6 +578,26 @@ impl RequestsService {
         &self,
         principal: &Principal,
         body: &TrackIntake,
+    ) -> Result<TrackIntakeResponse, RequestsError> {
+        self.intake_track(principal, body, false).await
+    }
+
+    /// Ask for one exact recording under a standing grant (a synced
+    /// playlist's approved requests): no per-request approval wait, quotas
+    /// and storage still apply.
+    pub async fn request_track_granted(
+        &self,
+        principal: &Principal,
+        body: &TrackIntake,
+    ) -> Result<TrackIntakeResponse, RequestsError> {
+        self.intake_track(principal, body, true).await
+    }
+
+    async fn intake_track(
+        &self,
+        principal: &Principal,
+        body: &TrackIntake,
+        granted: bool,
     ) -> Result<TrackIntakeResponse, RequestsError> {
         let role = principal.role();
         let mbid = validate_mbid(&body.recording_mbid)?;
@@ -600,13 +635,16 @@ impl RequestsService {
                 .await?;
             return Ok(track_duplicate(&existing));
         }
+        if self.library_holds(&mbid).await? {
+            return Err(RequestsError::AlreadyInLibrary);
+        }
 
         let gate = self.quota.request_gate(principal.user_id(), role, 1)?;
         self.quota
             .check_storage_admission(principal.user_id(), role, DispatchOrigin::User)
             .await?;
 
-        let needs_approval = !auto_approves(role);
+        let needs_approval = !granted && !auto_approves(role);
         let record = RequestRecord {
             artist_name,
             album_title,
@@ -626,7 +664,7 @@ impl RequestsService {
         };
         let outcome = self
             .store
-            .begin(record, principal.user_id(), gate, None)
+            .begin(record, principal.user_id(), gate, None, None)
             .await?
             .map_err(|refusal| QuotaLedger::refusal(&refusal))?;
         match outcome {
@@ -664,6 +702,19 @@ impl RequestsService {
                 })
             }
         }
+    }
+
+    /// Whether the library holds the recording `mbid` on proof, as the
+    /// identity rules read it: a guessed match never refuses an ask. A read
+    /// that fails is never taken as no.
+    pub(super) async fn library_holds(&self, mbid: &str) -> Result<bool, RequestsError> {
+        let recording = mbid.to_owned();
+        read(
+            &self.library,
+            "acquire.requests.recording_held",
+            move |conn| recording_held(conn, &recording),
+        )
+        .await
     }
 
     /// Ask for a batch of albums: raw dupes and
@@ -742,7 +793,14 @@ impl RequestsService {
         if new_items.is_empty() {
             for (mbid, _) in &existing_items {
                 self.store
-                    .attach_following(mbid, user_id, Some(name.clone()), now, follow_for(mbid))
+                    .attach_following(
+                        mbid,
+                        user_id,
+                        Some(name.clone()),
+                        now,
+                        follow_for(mbid),
+                        None,
+                    )
                     .await?;
             }
             let joined: Vec<String> = existing_items
@@ -818,7 +876,7 @@ impl RequestsService {
         }
         let outcomes = self
             .store
-            .begin_following(records, user_id, gate)
+            .begin_following(records, user_id, gate, None)
             .await?
             .map_err(|refusal| QuotaLedger::refusal(&refusal))?;
         let mut created = Vec::new();
@@ -848,7 +906,14 @@ impl RequestsService {
             .chain(existing_items.iter().map(|(mbid, _)| mbid))
         {
             self.store
-                .attach_following(mbid, user_id, Some(name.clone()), now, follow_for(mbid))
+                .attach_following(
+                    mbid,
+                    user_id,
+                    Some(name.clone()),
+                    now,
+                    follow_for(mbid),
+                    None,
+                )
                 .await?;
         }
         let joined: Vec<String> = raced
@@ -1032,6 +1097,7 @@ impl RequestsService {
         existing: &RequestRecord,
         follow: Option<FollowAsk>,
         asked: Option<&str>,
+        made_from: Option<MadeFrom>,
     ) -> Result<IntakeResponse, RequestsError> {
         self.store
             .attach_following(
@@ -1040,6 +1106,7 @@ impl RequestsService {
                 Some(principal.username_display().to_owned()),
                 self.now_epoch(),
                 follow,
+                made_from,
             )
             .await?;
         let switch = self.edition_switch(principal, existing, asked).await?;

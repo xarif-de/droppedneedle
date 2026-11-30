@@ -24,7 +24,7 @@ use droppedneedle_acquire::db::AcquireDb;
 use droppedneedle_acquire::downloads::journal::Journal;
 use droppedneedle_acquire::downloads::worker::WorkerSettings;
 use droppedneedle_acquire::follows::Follows;
-use droppedneedle_acquire::imports::jobs::ImportState;
+use droppedneedle_acquire::imports::jobs::{ImportFailureReason, ImportState};
 use droppedneedle_acquire::probes::{LiveProbes, ProbeCache, refresh_probes};
 use droppedneedle_acquire::readiness::SourceReadiness;
 use droppedneedle_acquire::settings::{ConfigLidarrSettings, ConfigSpotifySettings};
@@ -48,8 +48,9 @@ use droppedneedle_providers::images::check_spotify_cover_url;
 use droppedneedle_providers::spotify::TokenGrant;
 use droppedneedle_providers::{ProviderEndpoints, Providers, RequestPriority, ReqwestWire};
 use droppedneedle_testkit::imports::{
-    LIDARR_KEY, LIDARR_MBID_ALL, LIDARR_MBID_NONE, MockRecorder, SPOTIFY_PLAYLIST_NO_TRACK_ID,
-    SPOTIFY_TOKEN, serve_lidarr, serve_spotify,
+    LIDARR_KEY, LIDARR_MBID_ALL, LIDARR_MBID_NONE, MockRecorder, SPOTIFY_LIKED_DEFAULT,
+    SPOTIFY_PLAYLIST_NO_TRACK_ID, SPOTIFY_PLAYLIST_NOT_JOINED, SPOTIFY_TOKEN, serve_lidarr,
+    serve_spotify,
 };
 use droppedneedle_testkit::musicbrainz::MockMusicBrainz;
 use droppedneedle_testkit::slskd::{MOCK_API_KEY, MockSlskd};
@@ -58,7 +59,7 @@ use imports::jobs::{SPEC, SpotifyImportJobs, SpotifyImports};
 use imports::lidarr::LidarrClient;
 use imports::models::{LidarrConnectionSettings, SpotifySettings};
 use imports::spotify::{ImportedTrack, SpotifyImportService};
-use imports::spotify_albums::AlbumResolver;
+use imports::spotify_albums::{AlbumResolver, FileAlbum, FileSong, FoundAlbum, SpotifyAlbum};
 use imports::spotify_client::SpotifyClient;
 use imports::spotify_oauth::{PendingAuth, SPOTIFY_CALLBACK_PATH, SpotifyConnection};
 use imports::spotify_store::{CollectionsPlaylistBridge, SqliteSpotifyLinks, SqliteSpotifyStates};
@@ -76,10 +77,6 @@ impl droppedneedle_kernel::ids::IdGenerator for FixedIdGenerator {
     fn new_id(&self) -> String {
         FIXED_ID.to_owned()
     }
-}
-
-fn http_client() -> reqwest::Client {
-    reqwest::Client::new()
 }
 
 /// The shared providers over the real wire, with Spotify at the given
@@ -142,7 +139,6 @@ fn rig_with(
     plugins: Option<Arc<PluginHost>>,
     job_settings: Option<Arc<droppedneedle_kernel::runtime_config::ConfigStore>>,
 ) -> Rig {
-    let http = http_client();
     let platform = &auth.platform;
     let db = AcquireDb::new(platform.db.clone(), platform.clock.clone());
     let playlists = PlaylistStore::new(CollectionsDb::new(
@@ -161,6 +157,12 @@ fn rig_with(
     let providers = providers_at(platform, api_base, accounts_base, cover_cdn);
     let resolver = Arc::new(AlbumResolver::new(&providers, platform.settings.live()));
     let spotify_client = SpotifyClient::new(&providers);
+    let queue = JobQueue::new(platform.db.clone(), platform.clock.clone());
+    let syncs = droppedneedle_acquire::spotify_sync::store::SyncStore::new(
+        platform.db.clone(),
+        platform.clock.clone(),
+        queue.clone(),
+    );
     let service = Arc::new(SpotifyImportService::new(
         spotify_client.clone(),
         job_settings.map_or_else(
@@ -170,9 +172,9 @@ fn rig_with(
         spotify_links.clone(),
         spotify_playlists.clone(),
         resolver.clone(),
+        syncs.clone(),
     ));
     let import_jobs = SpotifyImportJobs::new(service, platform.events.clone());
-    let queue = JobQueue::new(platform.db.clone(), platform.clock.clone());
     let spotify_imports = SpotifyImports::new(platform.db.clone(), queue.clone());
     let journal = Arc::new(Journal::new(db, quiet_ticks()));
     let plugins = plugins.unwrap_or_else(|| {
@@ -182,7 +184,6 @@ fn rig_with(
         )
     });
     let clients = Arc::new(LiveClients::new(
-        platform.http.shared().clone(),
         platform.http.no_redirect().clone(),
         platform.http.same_host_redirects().clone(),
         droppedneedle_providers::Providers::closed().newznab,
@@ -195,12 +196,18 @@ fn rig_with(
             crate::common::bundles::offline_catalog(&platform.db, auth.deps.clone()),
         )),
         plugins.clone(),
+        droppedneedle_acquire::test_support::deemix_wiring(
+            &platform.settings,
+            platform.clock.clone(),
+            &droppedneedle_providers::Providers::closed(),
+        )
+        .expect("deemix wiring"),
     ));
     let probe_cache = Arc::new(ProbeCache::new(clients.clone()));
     let probes = Arc::new(LiveProbes::new(probe_cache.clone()));
     let worker_settings = Arc::new(WorkerSettings::new(&platform.settings, clients.clone()));
     let deps = ImportsDeps {
-        lidarr: LidarrClient::new(http),
+        lidarr: LidarrClient::new(platform.http.same_host_redirects().clone()),
         lidarr_settings,
         follows,
         spotify: spotify_client,
@@ -210,6 +217,7 @@ fn rig_with(
         spotify_playlists,
         resolver,
         spotify_imports,
+        syncs,
         probes: Arc::new(LiveProbes::bundle(&probes)),
         ids: Arc::new(FixedIdGenerator),
         base_path: String::new(),
@@ -399,13 +407,75 @@ async fn lidarr_transport_errors_never_carry_the_url() {
     drop(listener);
     let base = format!("http://127.0.0.1:{port}/{MARKER}");
 
-    let err = LidarrClient::new(http_client())
+    let http = droppedneedle_kernel::http_client::HttpClientFactory::new().expect("http");
+    let err = LidarrClient::new(http.same_host_redirects().clone())
         .system_status(&base, "key")
         .await
         .expect_err("refused");
     let shown = format!("{err:?}");
     assert!(shown.contains("Unavailable"), "{shown}");
     assert!(!shown.contains(MARKER), "{shown}");
+}
+
+/// Lidarr's key stays on Lidarr's host: a redirect to another host or port
+/// is not followed and the Test names it. A base where Lidarr's API isn't
+/// says so on Test, and the candidate list answers that sentence as a 409,
+/// not a 502.
+#[tokio::test]
+async fn lidarr_keeps_its_key_on_its_host_and_says_what_failed() {
+    let (auth, admin_id, _) = seed_rig().await;
+    let (server, recorder) = serve_lidarr().await.expect("mock serves");
+    let (elsewhere, elsewhere_calls) = serve_lidarr().await.expect("mock serves");
+    let bundle = rig_for(&auth, "http://127.0.0.1:1", "http://127.0.0.1:1", None);
+    let test = |url: String| {
+        post_json(
+            authed_app(bundle.deps.clone(), &admin_id, Role::Admin),
+            "/api/v3/acquire/lidarr-import/test",
+            json!({"url": url, "api_key": LIDARR_KEY}),
+        )
+    };
+    let port = reqwest::Url::parse(&server.base_url)
+        .expect("base parses")
+        .port()
+        .expect("port");
+    // The same server under another host name, and another server.
+    for target in [
+        format!("http://localhost:{port}/api/v1/system/status"),
+        format!("{}/api/v1/system/status", elsewhere.base_url),
+    ] {
+        recorder.lidarr_statuses().redirect_next(&target);
+        let (status, body) = test(server.base_url.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{target}: {body}");
+        assert_eq!(body["valid"], false, "{target}: {body}");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("redirect"), "{target}: {message}");
+    }
+    assert!(
+        recorder.snapshot().lidarr_keys.is_empty(),
+        "the key never reached the mock under another name"
+    );
+    assert_eq!(
+        elsewhere_calls.lidarr_statuses().requests(),
+        0,
+        "no request followed a redirect to another port"
+    );
+
+    const NOT_THERE: &str = "Lidarr's API isn't at that address. Check the URL and any URL Base.";
+    let wrong = format!("{}/wrong", server.base_url);
+    let (status, body) = test(wrong.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["valid"], false, "{body}");
+    assert_eq!(body["message"], NOT_THERE, "{body}");
+
+    seed_lidarr(&auth, &wrong).await;
+    let (status, body) = get_json(
+        authed_app(bundle.deps.clone(), &admin_id, Role::Admin),
+        "/api/v3/acquire/lidarr-import/artists",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "LIDARR_MISCONFIGURED", "{body}");
+    assert_eq!(body["error"]["message"], NOT_THERE, "{body}");
 }
 
 /// One mock Lidarr: an admin's import follows once and a re-import never
@@ -952,6 +1022,310 @@ async fn spotify_callback_rejects_error_and_replayed_state() {
     );
 }
 
+/// An album MusicBrainz knows is proven by a recording search for its
+/// ISRCs, with no title search: a soundtrack credited to Various Artists
+/// is found. A same-named album and single go to the kind Spotify names,
+/// then its track count, and stay unresolved when it names neither (#779).
+#[tokio::test]
+async fn spotify_albums_are_proven_by_their_isrcs() {
+    const SOUNDTRACK: &str = "5907a1b0-0000-4000-8000-000000000f01";
+    const ALBUM: &str = "5907a1b0-0000-4000-8000-000000000f03";
+    const SINGLE: &str = "5907a1b0-0000-4000-8000-000000000f04";
+    let auth = AuthRig::new("imports-isrc").await;
+    let _musicbrainz = serve_musicbrainz(&auth).await;
+    let closed = "http://127.0.0.1:9";
+    let providers = providers_at(&auth.platform, closed, closed, None);
+    let resolver = AlbumResolver::new(&providers, auth.platform.settings.live());
+    let resolve =
+        |title: &str, artist: &str, isrc: &str, kind: Option<&str>, tracks: Option<u32>| {
+            let mut album = SpotifyAlbum {
+                title: title.to_owned(),
+                artist: artist.to_owned(),
+                kind: kind.map(str::to_owned),
+                total_tracks: tracks,
+                isrcs: std::collections::BTreeSet::new(),
+                songs: std::collections::BTreeSet::new(),
+            };
+            album.add_isrc(isrc);
+            let resolver = resolver.clone();
+            async move {
+                resolver
+                    .resolve(&album, RequestPriority::BackgroundSync)
+                    .await
+                    .expect("musicbrainz answers")
+            }
+        };
+
+    let soundtrack = resolve(
+        "Night Signals: Music From the Film (Original Soundtrack)",
+        "Various Artists",
+        "QZAAA2600001",
+        Some("compilation"),
+        Some(12),
+    )
+    .await;
+    assert_eq!(soundtrack.as_deref(), Some(SOUNDTRACK));
+    for (kind, tracks, group) in [
+        (Some("single"), Some(1), Some(SINGLE)),
+        (Some("album"), Some(10), Some(ALBUM)),
+        (None, Some(1), Some(SINGLE)),
+        (None, None, None),
+    ] {
+        let found = resolve(
+            "Glass Bloom",
+            "Aurora Current",
+            "QZAAA2600002",
+            kind,
+            tracks,
+        )
+        .await;
+        assert_eq!(found.as_deref(), group, "{kind:?} with {tracks:?} tracks");
+    }
+}
+
+/// An album whose ISRCs MusicBrainz doesn't know is proven by its listing
+/// when its release lists no ISRCs at all: the album's title and artist,
+/// Spotify's track count and type, and every song on the playlist on it.
+/// A release listing other ISRCs, a different count or a missing song
+/// leaves it unresolved (#779).
+#[tokio::test]
+async fn spotify_albums_without_isrcs_in_musicbrainz_are_proven_by_their_listing() {
+    const HARBOR: &str = "5907a1b0-0000-4000-8000-000000000f05";
+    let auth = AuthRig::new("imports-listing").await;
+    let _musicbrainz = serve_musicbrainz(&auth).await;
+    let closed = "http://127.0.0.1:9";
+    let providers = providers_at(&auth.platform, closed, closed, None);
+    let resolver = AlbumResolver::new(&providers, auth.platform.settings.live());
+    let resolve = |title: &str, tracks: u32, songs: &[&str]| {
+        let mut album = SpotifyAlbum {
+            title: title.to_owned(),
+            artist: "Aurora Current".to_owned(),
+            kind: Some("album".to_owned()),
+            total_tracks: Some(tracks),
+            isrcs: std::collections::BTreeSet::new(),
+            songs: songs.iter().map(|song| (*song).to_owned()).collect(),
+        };
+        album.add_isrc("QZAAA2600003");
+        let resolver = resolver.clone();
+        async move {
+            resolver
+                .resolve(&album, RequestPriority::BackgroundSync)
+                .await
+                .expect("musicbrainz answers")
+        }
+    };
+
+    let found = resolve("Quiet Harbor", 3, &["Low Tide", "Lantern Light - Acoustic"]).await;
+    assert_eq!(found.as_deref(), Some(HARBOR));
+    for (title, tracks, songs, why) in [
+        ("Quiet Harbor", 4, &["Low Tide"][..], "another track count"),
+        (
+            "Quiet Harbor",
+            3,
+            &["Low Tide", "Second Wind"][..],
+            "a song not on it",
+        ),
+        (
+            "Ember Line",
+            2,
+            &["Cinders"][..],
+            "a release listing other ISRCs",
+        ),
+    ] {
+        assert_eq!(resolve(title, tracks, songs).await, None, "{why}");
+    }
+}
+
+/// The resolver of playlist file albums, over the MusicBrainz mock.
+async fn file_album_resolver(tag: &str) -> (AuthRig, MockMusicBrainz, AlbumResolver) {
+    let auth = AuthRig::new(tag).await;
+    let musicbrainz = serve_musicbrainz(&auth).await;
+    let closed = "http://127.0.0.1:9";
+    let providers = providers_at(&auth.platform, closed, closed, None);
+    let resolver = AlbumResolver::new(&providers, auth.platform.settings.live());
+    (auth, musicbrainz, resolver)
+}
+
+/// A file album of `title` by `artist` holding `songs`, each with the
+/// ISRC given beside it.
+fn file_album(title: &str, artist: &str, songs: &[(&str, Option<&str>)]) -> FileAlbum {
+    FileAlbum {
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        songs: songs
+            .iter()
+            .map(|(song, isrc)| FileSong {
+                title: (*song).to_owned(),
+                isrc: isrc.map(str::to_owned),
+            })
+            .collect(),
+    }
+}
+
+/// A playlist file's album is the group of a release under its title that
+/// carries a recording with an ISRC the file gives, with nothing to break
+/// a tie: a same-named album and single both carrying it leave it unknown.
+/// An ISRC that proves no group, MusicBrainz knowing it only under another
+/// title or not at all, falls back to the listing, where a recording
+/// MusicBrainz lists under another ISRC does not count.
+#[tokio::test]
+async fn file_album_proof_by_isrc() {
+    const SOUNDTRACK: &str = "5907a1b0-0000-4000-8000-000000000f01";
+    let (_auth, _musicbrainz, resolver) = file_album_resolver("file-album-isrc").await;
+    for (title, isrc, group) in [
+        (
+            "Night Signals: Music From the Film",
+            "QZAAA2600001",
+            Some(SOUNDTRACK),
+        ),
+        ("Glass Bloom", "QZAAA2600002", None),
+        ("Another Night", "QZAAA2600001", None),
+    ] {
+        let album = file_album(title, "Aurora Current", &[("Signal Fire", Some(isrc))]);
+        let found = resolver
+            .resolve_file_album(&album)
+            .await
+            .expect("musicbrainz answers");
+        assert_eq!(
+            found.as_ref().map(|found| found.group.as_str()),
+            group,
+            "{title} by {isrc}"
+        );
+    }
+    for (song, isrc, group, why) in [
+        (
+            "Paper Lanterns",
+            "QZBBB2600001",
+            Some("5907a1b0-0000-4000-8000-000000001001"),
+            "an ISRC MusicBrainz lacks falls back to the listing",
+        ),
+        (
+            "Salt Road",
+            "QZBBB2600002",
+            None,
+            "a recording listed under another ISRC does not count",
+        ),
+    ] {
+        let album = file_album("Harbour Lights", "Willow Fen", &[(song, Some(isrc))]);
+        let found = resolver
+            .resolve_file_album(&album)
+            .await
+            .expect("musicbrainz answers");
+        assert_eq!(found.map(|found| found.group).as_deref(), group, "{why}");
+    }
+}
+
+/// One listing case: the album's title, its artist, its songs, the group
+/// it proves (none for nothing found) and what the case shows.
+type ListingCase<'a> = (&'a str, &'a str, &'a [&'a str], Option<String>, &'a str);
+
+/// With no ISRC a playlist file's album is the one release group where a
+/// recording of each song, credited to the album's artist by exact name,
+/// sits on an official release of two or more tracks under the album's
+/// title. A same-named EP ties, a one-track single, a bootleg, a credit
+/// that only contains the artist's name, two compilations of one title and
+/// a search counting more than it shows find nothing. A soundtrack is
+/// found through the recording's credit, and a song only on the deluxe
+/// edition still proves the album's group.
+#[tokio::test]
+async fn file_album_proof_by_listing() {
+    let group = |n: u64| format!("5907a1b0-0000-4000-8000-{n:012}");
+    let (_auth, _musicbrainz, resolver) = file_album_resolver("file-album-listing").await;
+    let cases: [ListingCase; 9] = [
+        (
+            "Harbour Lights",
+            "Willow Fen",
+            &["Paper Lanterns"],
+            Some(group(1001)),
+            "one song on one album",
+        ),
+        (
+            "Copper Sky",
+            "Willow Fen",
+            &["Tin Roof"],
+            None,
+            "a same-named EP",
+        ),
+        (
+            "Lone Star",
+            "Willow Fen",
+            &["Lone Star"],
+            None,
+            "only a single",
+        ),
+        (
+            "Harbour Lights",
+            "Fen",
+            &["Paper Lanterns"],
+            None,
+            "part of a name",
+        ),
+        (
+            "Midnight Run (Original Soundtrack)",
+            "Willow Fen",
+            &["Night Drive"],
+            Some(group(1005)),
+            "a soundtrack",
+        ),
+        (
+            "Greatest Hits",
+            "Willow Fen",
+            &["Bright Days"],
+            None,
+            "two compilations",
+        ),
+        (
+            "Deep Water",
+            "Willow Fen, Guest Singer",
+            &["Copper Wire", "Iron Gate"],
+            Some(group(1008)),
+            "two songs, one on the deluxe edition",
+        ),
+        (
+            "Everyday",
+            "Willow Fen",
+            &["Common Song"],
+            None,
+            "a search over its limit",
+        ),
+        (
+            "Live at the Mill",
+            "Willow Fen",
+            &["Ghost Light"],
+            None,
+            "a bootleg",
+        ),
+    ];
+    for (title, artist, songs, want, why) in cases {
+        let songs: Vec<(&str, Option<&str>)> = songs.iter().map(|song| (*song, None)).collect();
+        let found = resolver
+            .resolve_file_album(&file_album(title, artist, &songs))
+            .await
+            .expect("musicbrainz answers");
+        assert_eq!(found.map(|found| found.group), want, "{why}");
+    }
+    let found = resolver
+        .resolve_file_album(&file_album(
+            "Deep Water",
+            "Willow Fen",
+            &[("Copper Wire", None), ("Iron Gate", None)],
+        ))
+        .await
+        .expect("musicbrainz answers");
+    assert_eq!(
+        found,
+        Some(FoundAlbum {
+            group: group(1008),
+            recordings: [
+                ("copper wire".to_owned(), group(1106)),
+                ("iron gate".to_owned(), group(1107)),
+            ]
+            .into(),
+        }),
+        "each song gets the one recording of its title on the group"
+    );
+}
+
 /// An import answers at once, then fills the playlist from the `/items`
 /// listing (never the legacy `/tracks`), and a name alone never resolves
 /// an album.
@@ -1008,6 +1382,26 @@ async fn spotify_import_populates_tracks_from_items() {
     assert_eq!(rows[1].album_id, None);
     assert_eq!(rows[1].duration, Some(201.0));
 
+    // Each row is kept as the Spotify song it is, with what Spotify says
+    // about its album, and carries the song's ISRC.
+    let songs = |playlist_id: &str| {
+        bundle.db.column::<String>(
+            "SELECT s.source_song_id || '|' || e.track_name || '|' || e.isrc || '|' \
+             || COALESCE(s.album_source_id, '') || '|' || s.album_title || '|' \
+             || s.album_artist || '|' || COALESCE(s.album_kind, '') || '|' \
+             || COALESCE(s.album_tracks, '') \
+             FROM catalog_playlist_source_songs s \
+             JOIN catalog_playlist_tracks e ON e.id = s.entry_id \
+             WHERE s.playlist_id = ?1 ORDER BY e.position",
+            [playlist_id],
+        )
+    };
+    let kept = [
+        "sp-track-1|Midnight Drive|USRC17607839|sp-album-1|Neon Meridian|Aurora Current|album|10",
+        "sp-track-2|Glass Tides|USRC17607840|sp-album-2|Glass Tides|Boreal Static||",
+    ];
+    assert_eq!(songs(&playlist_id), kept);
+
     // The cover persisted best-effort.
     let cover = bundle
         .playlists
@@ -1033,6 +1427,15 @@ async fn spotify_import_populates_tracks_from_items() {
             .await
             .len(),
         2
+    );
+    assert_eq!(songs(&playlist_id), kept, "the songs follow the new rows");
+    assert_eq!(
+        bundle.db.one::<i64>(
+            "SELECT COUNT(*) FROM catalog_playlist_source_songs WHERE playlist_id = ?1",
+            [&playlist_id],
+        ),
+        2,
+        "a repeat import replaces the songs it kept"
     );
 
     // Playlists now carry the imported mapping.
@@ -1259,7 +1662,9 @@ async fn spotify_failed_reimport_keeps_the_old_tracks() {
 
 /// A playlist entry whose track comes without its id is an answer the
 /// import does not understand: the import fails and writes no rows, never
-/// a playlist that quietly lost the track.
+/// a playlist that quietly lost the track. A playlist Spotify refuses
+/// (403), as it does one the user follows but has not joined, fails with
+/// its own reason, not as Spotify out of reach.
 #[tokio::test]
 async fn spotify_track_without_id_fails_the_import() {
     let (auth, admin_id, user_id) = seed_rig().await;
@@ -1292,8 +1697,159 @@ async fn spotify_track_without_id_fails_the_import() {
             .await
             .is_empty()
     );
+
+    let (status, _) = post_json(
+        authed_app(bundle.deps.clone(), &user_id, Role::User),
+        &format!("/api/v3/acquire/spotify/playlists/{SPOTIFY_PLAYLIST_NOT_JOINED}/import"),
+        json!({"name": "Joined Later"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        poll_job_done(&bundle, &user_id, SPOTIFY_PLAYLIST_NOT_JOINED).await,
+        ImportState::Error {
+            reason: ImportFailureReason::Forbidden
+        }
+    );
 }
 
+/// A link made with the scopes asked for reads Liked Songs: the listing
+/// counts them, and their import fills a "Liked Songs" playlist newest
+/// first from both of Spotify's pages, keeping each song. A link made
+/// before Liked Songs could be read is told to reconnect and its import is
+/// refused, and the playlist import never takes Liked Songs' reserved ref.
+#[tokio::test]
+async fn spotify_liked_songs_import_needs_the_scope_and_reads_every_page() {
+    let (auth, admin_id, user_id) = seed_rig().await;
+    let (api, accounts, covers, recorder) = serve_spotify().await.expect("mock serves");
+    let bundle = rig_for(
+        &auth,
+        &api.base_url,
+        &accounts.base_url,
+        Some(&covers.base_url),
+    );
+    seed_spotify_app(bundle.deps.clone(), &admin_id).await;
+    link_spotify(bundle.deps.clone(), &recorder, &user_id).await;
+    let app = || authed_app(bundle.deps.clone(), &user_id, Role::User);
+
+    let (status, body) = get_json(app(), "/api/v3/acquire/spotify/link").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["linked"], true);
+    assert_eq!(body["liked_songs"], "ready", "{body}");
+    let (status, body) = get_json(app(), "/api/v3/acquire/spotify/playlists").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["liked_songs"]["access"], "ready");
+    assert_eq!(body["liked_songs"]["track_count"], SPOTIFY_LIKED_DEFAULT);
+
+    let (status, body) = post_json(
+        app(),
+        "/api/v3/acquire/spotify/liked-songs/import",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let playlist_id = body["playlist_id"]
+        .as_str()
+        .expect("playlist id")
+        .to_owned();
+    assert_eq!(
+        poll_job_done(&bundle, &user_id, "liked").await,
+        ImportState::Done
+    );
+    let rows = playlist_rows(&bundle.playlists, &user_id, &playlist_id).await;
+    assert_eq!(rows.len(), SPOTIFY_LIKED_DEFAULT, "both pages land");
+    assert_eq!(rows[0].track_name, "Liked 0", "newest first");
+    assert_eq!(
+        bundle.db.one::<i64>(
+            "SELECT COUNT(*) FROM catalog_playlist_source_songs WHERE playlist_id = ?1",
+            [&playlist_id],
+        ),
+        i64::try_from(SPOTIFY_LIKED_DEFAULT).unwrap(),
+    );
+    assert_eq!(
+        bundle.db.one::<String>(
+            "SELECT name || '|' || source_ref FROM catalog_playlists WHERE id = ?1",
+            [&playlist_id],
+        ),
+        "Liked Songs|spotify:liked"
+    );
+    let (status, body) = get_json(app(), "/api/v3/acquire/spotify/playlists").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["liked_songs"]["imported_playlist_id"], playlist_id);
+
+    let (status, _) = post_json(
+        app(),
+        "/api/v3/acquire/spotify/playlists/liked/import",
+        json!({"name": "Sneaky"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the reserved ref is not a playlist"
+    );
+
+    let mut old = linked(&bundle.spotify_links, &user_id).await;
+    old.scopes = String::new();
+    bundle
+        .spotify_links
+        .upsert(&user_id, &old)
+        .await
+        .expect("store writes");
+    let (status, body) = get_json(app(), "/api/v3/acquire/spotify/link").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["liked_songs"], "needs_reconnect", "{body}");
+    let (status, body) = post_json(
+        app(),
+        "/api/v3/acquire/spotify/liked-songs/import",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "SPOTIFY_RECONNECT_NEEDED");
+}
+
+/// Only a refresh token Spotify no longer honours (`invalid_grant`) reads
+/// as no link. Spotify refusing the app itself (`invalid_client`, a wrong
+/// app id or secret) reads as Spotify out of reach, so no user is told to
+/// connect again.
+#[tokio::test]
+async fn only_a_refused_grant_reads_as_not_linked() {
+    let (auth, admin_id, user_id) = seed_rig().await;
+    let (api, accounts, covers, recorder) = serve_spotify().await.expect("mock serves");
+    let bundle = rig_for(
+        &auth,
+        &api.base_url,
+        &accounts.base_url,
+        Some(&covers.base_url),
+    );
+    seed_spotify_app(bundle.deps.clone(), &admin_id).await;
+    link_spotify(bundle.deps.clone(), &recorder, &user_id).await;
+    let mut link = linked(&bundle.spotify_links, &user_id).await;
+    link.expires_at_unix = 1;
+    bundle
+        .spotify_links
+        .upsert(&user_id, &link)
+        .await
+        .expect("store writes");
+    let listing = || {
+        get_json(
+            authed_app(bundle.deps.clone(), &user_id, Role::User),
+            "/api/v3/acquire/spotify/playlists",
+        )
+    };
+
+    for status in [400, 401] {
+        recorder.refuse_refresh(status, "invalid_client");
+        let (answer, body) = listing().await;
+        assert_eq!(answer, StatusCode::BAD_GATEWAY, "{status}: {body}");
+    }
+
+    recorder.refuse_refresh(400, "invalid_grant");
+    let (status, body) = listing().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "IMPORT_NOT_CONFIGURED");
+}
 /// One user's stored link, which must exist.
 async fn linked(links: &SqliteSpotifyLinks, user_id: &str) -> SpotifyConnection {
     links
@@ -1301,6 +1857,38 @@ async fn linked(links: &SqliteSpotifyLinks, user_id: &str) -> SpotifyConnection 
         .await
         .expect("store reads")
         .expect("link row")
+}
+
+/// The listing holds the playlists the user owns and the collaborative one
+/// they joined, each once, across Spotify's two pages. A followed playlist
+/// that is not collaborative stays out.
+#[tokio::test]
+async fn spotify_listing_keeps_owned_and_collaborative_playlists_once() {
+    let (auth, admin_id, user_id) = seed_rig().await;
+    let (api, accounts, covers, recorder) = serve_spotify().await.expect("mock serves");
+    let bundle = rig_for(
+        &auth,
+        &api.base_url,
+        &accounts.base_url,
+        Some(&covers.base_url),
+    );
+    seed_spotify_app(bundle.deps.clone(), &admin_id).await;
+    link_spotify(bundle.deps.clone(), &recorder, &user_id).await;
+
+    let (status, body) = get_json(
+        authed_app(bundle.deps, &user_id, Role::User),
+        "/api/v3/acquire/spotify/playlists",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "listing");
+    let mut ids: Vec<&str> = body["playlists"]
+        .as_array()
+        .expect("a playlist list")
+        .iter()
+        .map(|playlist| playlist["id"].as_str().expect("an id"))
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["sp-joined", "sp-playlist-1", "sp-playlist-2"]);
 }
 
 /// A stored link's lifecycle: an expired token refreshes on the next call
@@ -1336,7 +1924,7 @@ async fn spotify_link_refreshes_and_disconnects() {
     assert_eq!(status, StatusCode::OK, "refresh");
     assert_eq!(
         body["playlists"].as_array().map(Vec::len),
-        Some(2),
+        Some(3),
         "refresh"
     );
     let refreshed = linked(&bundle.spotify_links, &user_id).await;
@@ -1415,6 +2003,7 @@ async fn spotify_sqlite_stores_persist_and_expire() {
         expires_at_unix: 1_900_000_000,
         username: "Una".to_owned(),
         spotify_user_id: "una-sp".to_owned(),
+        scopes: droppedneedle_providers::spotify::SCOPES.to_owned(),
     };
     links.upsert("u1", &link).await.expect("store writes");
     assert_eq!(
@@ -1464,6 +2053,9 @@ async fn spotify_sqlite_stores_persist_and_expire() {
         disc_number: Some(1),
         duration: Some(183),
         cover_url: None,
+        song_id: "sp-track-1".to_owned(),
+        isrc: None,
+        album: Default::default(),
     };
     db.write("test.owned_album", |tx| {
         tx.execute_batch(&format!(
@@ -1745,6 +2337,7 @@ fn import_secrets_never_logged() {
         expires_at_unix: 1,
         username: "u".to_owned(),
         spotify_user_id: "s".to_owned(),
+        scopes: String::new(),
     };
     let debug = format!("{connection:?}");
     assert!(!debug.contains("SUPERSECRET"), "{debug}");
@@ -1753,6 +2346,7 @@ fn import_secrets_never_logged() {
         access_token: "ACCESS-SUPERSECRET".to_owned(),
         refresh_token: Some("REFRESH-SUPERSECRET".to_owned()),
         expires_in_secs: 3600,
+        scope: None,
     };
     let debug = format!("{grant:?}");
     assert!(!debug.contains("SUPERSECRET"), "{debug}");

@@ -33,26 +33,28 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 
 use super::error::ImportsError;
-use super::health::HealthProbes;
+use super::health::{DeemixStatusResponse, HealthProbes};
 use super::jobs::SpotifyImports;
 use super::lidarr::{
-    LIDARR_NOT_CONNECTED, LidarrClient, LidarrError, LidarrImportService, ServiceError,
-    normalize_lidarr_url,
+    LIDARR_NOT_CONNECTED, LidarrClient, LidarrImportService, ServiceError, normalize_lidarr_url,
 };
 use super::models::{
     LidarrArtistListResponse, LidarrConnectionSettings, LidarrImportRequest, LidarrImportResponse,
-    LidarrTestResponse, SlskdStatusResponse, SpotifyAuthUrlResponse, SpotifyImportRequest,
-    SpotifyImportResponse, SpotifyPlaylistListResponse, SpotifyRedirectUri, SpotifySettings,
-    UsenetStatusResponse,
+    LidarrTestResponse, LikedSongsAccess, SlskdStatusResponse, SpotifyAuthUrlResponse,
+    SpotifyImportRequest, SpotifyImportResponse, SpotifyLink, SpotifyPlaylistListResponse,
+    SpotifyRedirectUri, SpotifySettings, UsenetStatusResponse,
 };
 use super::spotify::{ImportFailure, SpotifyImportService};
 use super::spotify_albums::AlbumResolver;
 use super::spotify_client::{SpotifyClient, SpotifyError, now_unix_secs};
 use super::spotify_oauth::{PendingAuth, SPOTIFY_CALLBACK_PATH, SpotifyConnection, redirect_uri};
 use super::spotify_store::{CollectionsPlaylistBridge, SqliteSpotifyLinks, SqliteSpotifyStates};
+use super::{LIKED_SONGS_NAME, LIKED_SONGS_REF};
+use crate::client_error::ClientError;
 use crate::follows::Follows;
 use crate::requests::error::RequestsError;
 use crate::settings::{ConfigLidarrSettings, ConfigSpotifySettings, settings_failed};
+use crate::spotify_sync::store::SyncStore;
 
 /// Every dependency the imports routes need, injected by constructor.
 #[derive(Clone)]
@@ -77,6 +79,9 @@ pub struct ImportsDeps {
     pub resolver: Arc<AlbumResolver>,
     /// Queues Spotify imports on the jobs table and reads their state.
     pub spotify_imports: SpotifyImports,
+    /// The sync rows: an import of a synced playlist queues its sync pass
+    /// instead, and a reconnect wakes the syncs a missing link held.
+    pub syncs: SyncStore,
     /// Probes behind the download client status reads.
     pub probes: Arc<HealthProbes>,
     /// Fresh ids, the OAuth state fallback when the OS RNG fails.
@@ -105,6 +110,7 @@ impl ImportsDeps {
             self.spotify_links.clone(),
             self.spotify_playlists.clone(),
             self.resolver.clone(),
+            self.syncs.clone(),
         )
     }
 }
@@ -124,10 +130,13 @@ pub fn routes() -> Routes<ImportsDeps> {
         .public(routes!(spotify_callback))
         .user(routes!(list_spotify_playlists))
         .user(routes!(import_spotify_playlist))
+        .user(routes!(import_liked_songs))
+        .user(routes!(get_spotify_link))
         .user(routes!(disconnect_spotify))
         .user(routes!(get_slskd_status))
         .admin(routes!(get_sabnzbd_status))
         .admin(routes!(get_nzbget_status))
+        .admin(routes!(get_deemix_status))
 }
 
 /// Map a Lidarr service failure to the wire. Upstream detail reaches the
@@ -138,11 +147,19 @@ fn lidarr_failed(error: ServiceError) -> ImportsError {
         ServiceError::NotConnected => ImportsError::NotConfigured {
             message: LIDARR_NOT_CONNECTED.to_owned(),
         },
-        ServiceError::Lidarr(LidarrError::Auth) => ImportsError::AuthFailed {
-            cause: "Lidarr rejected the stored API key".to_owned(),
-        },
-        ServiceError::Lidarr(LidarrError::Unavailable(detail)) => ImportsError::Unavailable {
-            cause: format!("lidarr import failed: {detail}"),
+        ServiceError::Lidarr(
+            error @ (ClientError::Auth { .. }
+            | ClientError::NotFound { .. }
+            | ClientError::BadRequest { .. }
+            | ClientError::Redirected { .. }),
+        ) => {
+            tracing::warn!(%error, "lidarr import refused");
+            ImportsError::LidarrMisconfigured {
+                message: lidarr_message(&error),
+            }
+        }
+        ServiceError::Lidarr(error) => ImportsError::Unavailable {
+            cause: format!("lidarr import failed: {error}"),
         },
         ServiceError::Follows(RequestsError::Busy { operation }) => ImportsError::Busy {
             cause: format!("lidarr import follows: {operation}"),
@@ -150,6 +167,30 @@ fn lidarr_failed(error: ServiceError) -> ImportsError {
         ServiceError::Follows(cause) => ImportsError::internal(&format_args!(
             "lidarr import follow write failed: {cause:?}"
         )),
+    }
+}
+
+/// What a person reads when a Lidarr call failed: one fixed sentence per
+/// kind of failure, never the URL, the key or Lidarr's own words.
+fn lidarr_message(error: &ClientError) -> String {
+    match error {
+        ClientError::Auth { .. } => "Lidarr rejected the API key. Check Settings -> General -> Security -> API Key in Lidarr.".to_owned(),
+        ClientError::NotFound { .. } => {
+            "Lidarr's API isn't at that address. Check the URL and any URL Base.".to_owned()
+        }
+        ClientError::BadRequest { .. } => {
+            "Lidarr refused the request. Check that the URL points at Lidarr.".to_owned()
+        }
+        ClientError::Redirected { .. } => error.to_string(),
+        ClientError::RateLimited { .. } => {
+            "Lidarr is limiting requests. Try again in a minute.".to_owned()
+        }
+        ClientError::Decode { .. } => {
+            "That address didn't answer as Lidarr does. Check the URL and any URL Base.".to_owned()
+        }
+        ClientError::Unavailable { .. } => {
+            "Couldn't reach Lidarr. Check the URL and that Lidarr is running.".to_owned()
+        }
     }
 }
 
@@ -198,22 +239,21 @@ pub async fn test_lidarr(
     }
     let url = normalize_lidarr_url(&body.url);
     let verdict = match deps.lidarr.system_status(&url, &api_key).await {
-        Err(LidarrError::Auth) => Json(LidarrTestResponse {
-            valid: false,
-            version: None,
-            message: "Lidarr rejected the API key. Check Settings -> General -> Security -> API Key in Lidarr.".to_owned(),
-        }),
-        Err(LidarrError::Unavailable(detail)) => {
-            tracing::warn!(%detail, "lidarr test probe failed");
+        Err(error) => {
+            tracing::warn!(%error, "lidarr test probe failed");
             Json(LidarrTestResponse {
                 valid: false,
                 version: None,
-                message: "Couldn't reach Lidarr. Check the URL and that Lidarr is running.".to_owned(),
+                message: lidarr_message(&error),
             })
         }
         Ok(status) => Json(LidarrTestResponse {
             valid: true,
-            version: if status.version.is_empty() { None } else { Some(status.version.clone()) },
+            version: if status.version.is_empty() {
+                None
+            } else {
+                Some(status.version.clone())
+            },
             message: if status.version.is_empty() {
                 "Connected".to_owned()
             } else {
@@ -226,7 +266,10 @@ pub async fn test_lidarr(
 
 /// Monitored Lidarr artists annotated for the caller.
 #[utoipa::path(get, tag = "imports", path = "/api/v3/acquire/lidarr-import/artists",
-    responses((status = 200, description = "Import candidates", body = LidarrArtistListResponse)))]
+    responses(
+        (status = 200, description = "Import candidates", body = LidarrArtistListResponse),
+        (status = 409, description = "Lidarr refused the key or the request, or is not at that address (LIDARR_MISCONFIGURED)"),
+    ))]
 pub async fn list_lidarr_artists(
     State(deps): State<ImportsDeps>,
     admin: Admin,
@@ -242,7 +285,10 @@ pub async fn list_lidarr_artists(
 /// Import selected Lidarr artists into the caller's follows.
 #[utoipa::path(post, tag = "imports", path = "/api/v3/acquire/lidarr-import/import",
     request_body = LidarrImportRequest,
-    responses((status = 200, description = "Import summary", body = LidarrImportResponse)))]
+    responses(
+        (status = 200, description = "Import summary", body = LidarrImportResponse),
+        (status = 409, description = "Lidarr refused the key or the request, or is not at that address (LIDARR_MISCONFIGURED)"),
+    ))]
 pub async fn import_lidarr(
     State(deps): State<ImportsDeps>,
     admin: Admin,
@@ -436,16 +482,26 @@ async fn finish_spotify_link(deps: &ImportsDeps, query: SpotifyCallbackQuery) ->
         Some(me) => (me.display_name.unwrap_or_else(|| me.id.clone()), me.id),
         None => ("Spotify".to_owned(), String::new()),
     };
+    // Spotify gives every scope asked for or none, so a code grant that
+    // names none was granted the list asked for.
     let link = SpotifyConnection {
         access_token: grant.access_token,
         refresh_token: grant.refresh_token.unwrap_or_default(),
         expires_at_unix: now_unix_secs(deps.spotify_links.clock().as_ref()) + grant.expires_in_secs,
         username,
         spotify_user_id,
+        scopes: grant
+            .scope
+            .unwrap_or_else(|| droppedneedle_providers::spotify::SCOPES.to_owned()),
     };
     if let Err(cause) = deps.spotify_links.upsert(&pending.user_id, &link).await {
         tracing::error!(%cause, "spotify link write failed");
         return Redirect::temporary(&profile("/profile?spotify=error")).into_response();
+    }
+    // Best effort: a sync held for want of a link runs at its next due
+    // check anyway.
+    if let Err(error) = deps.syncs.wake_unlinked(&pending.user_id).await {
+        tracing::warn!(%error, "spotify syncs not woken after a reconnect");
     }
     Redirect::temporary(&profile("/profile?spotify=connected")).into_response()
 }
@@ -483,7 +539,7 @@ pub async fn list_spotify_playlists(
     State(deps): State<ImportsDeps>,
     User(principal): User,
 ) -> Result<Json<SpotifyPlaylistListResponse>, ApiError> {
-    let playlists = deps
+    let mut playlists = deps
         .spotify_service()
         .list_playlists(principal.user_id())
         .await
@@ -491,6 +547,15 @@ pub async fn list_spotify_playlists(
             ImportFailure::Settings(error) => settings_failed(error),
             ImportFailure::Spotify(error) => spotify_failed(error),
         })?;
+    let synced = deps
+        .syncs
+        .synced_sources(principal.user_id())
+        .await
+        .map_err(|error| ImportsError::internal(&error))?;
+    for playlist in &mut playlists.playlists {
+        playlist.synced = synced.contains(&format!("spotify:{}", playlist.id));
+    }
+    playlists.liked_songs.synced = synced.contains(&format!("spotify:{LIKED_SONGS_REF}"));
     Ok(Json(playlists))
 }
 
@@ -503,6 +568,12 @@ fn spotify_failed(error: SpotifyError) -> ImportsError {
         },
         SpotifyError::Unavailable(detail) => ImportsError::Unavailable {
             cause: format!("spotify playlist list failed: {detail}"),
+        },
+        SpotifyError::Forbidden => ImportsError::Unavailable {
+            cause: "spotify refused the read (403)".to_owned(),
+        },
+        SpotifyError::NotFound => ImportsError::Unavailable {
+            cause: "spotify has no such playlist (404)".to_owned(),
         },
         SpotifyError::RateLimited { retry_after } => ImportsError::SpotifyPaced { retry_after },
         SpotifyError::Store(cause) => ImportsError::internal(&cause),
@@ -541,7 +612,7 @@ pub async fn import_spotify_playlist(
     Path(id): Path<String>,
     ValidJson(body): ValidJson<SpotifyImportRequest>,
 ) -> Result<Json<SpotifyImportResponse>, ApiError> {
-    if id.trim().is_empty() || id.chars().count() > MAX_SPOTIFY_ID {
+    if id.trim().is_empty() || id.chars().count() > MAX_SPOTIFY_ID || id == LIKED_SONGS_REF {
         return Err(ImportsError::InvalidInput {
             message: "Spotify playlist id is not valid".to_owned(),
         }
@@ -555,11 +626,86 @@ pub async fn import_spotify_playlist(
         .ensure_playlist_record(principal.user_id(), &id, &body.name)
         .await
         .map_err(spotify_failed)?;
+    // A synced playlist is never replaced: importing it again queues its
+    // sync pass, which adds what is new.
+    if deps.syncs.wake(&playlist_id).await.map_err(job_failed)? {
+        return Ok(Json(SpotifyImportResponse { playlist_id }));
+    }
     deps.spotify_imports
         .start(principal.user_id(), &id, &playlist_id)
         .await
         .map_err(job_failed)?;
     Ok(Json(SpotifyImportResponse { playlist_id }))
+}
+
+/// Import the caller's Liked Songs as a playlist named "Liked Songs":
+/// ensure the record, queue the import unless one is queued or running,
+/// and answer the id at once. A link made before Liked Songs could be read
+/// is refused until the caller reconnects.
+#[utoipa::path(post, tag = "imports", path = "/api/v3/acquire/spotify/liked-songs/import",
+    responses(
+        (status = 200, description = "Import acknowledgement", body = SpotifyImportResponse),
+        (status = 400, description = "Spotify is not linked (IMPORT_NOT_CONFIGURED)"),
+        (status = 401, description = "Not authenticated"),
+        (status = 409, description = "The link cannot read Liked Songs (SPOTIFY_RECONNECT_NEEDED)"),
+    ))]
+pub async fn import_liked_songs(
+    State(deps): State<ImportsDeps>,
+    User(principal): User,
+) -> Result<Json<SpotifyImportResponse>, ApiError> {
+    deps.spotify_settings.get_raw().map_err(settings_failed)?;
+    let link = deps
+        .spotify_links
+        .get(principal.user_id())
+        .await
+        .map_err(spotify_failed)?
+        .ok_or_else(|| spotify_failed(SpotifyError::NotLinked))?;
+    if !link.reads_liked_songs() {
+        return Err(ImportsError::ReconnectNeeded.into());
+    }
+    let playlist_id = deps
+        .spotify_service()
+        .ensure_playlist_record(principal.user_id(), LIKED_SONGS_REF, LIKED_SONGS_NAME)
+        .await
+        .map_err(spotify_failed)?;
+    if deps.syncs.wake(&playlist_id).await.map_err(job_failed)? {
+        return Ok(Json(SpotifyImportResponse { playlist_id }));
+    }
+    deps.spotify_imports
+        .start(principal.user_id(), LIKED_SONGS_REF, &playlist_id)
+        .await
+        .map_err(job_failed)?;
+    Ok(Json(SpotifyImportResponse { playlist_id }))
+}
+
+/// The caller's own Spotify link: whether there is one, and whether it may
+/// read Liked Songs. Asks Spotify nothing.
+#[utoipa::path(get, tag = "imports", path = "/api/v3/acquire/spotify/link",
+    responses(
+        (status = 200, description = "The caller's link", body = SpotifyLink),
+        (status = 401, description = "Not authenticated"),
+    ))]
+pub async fn get_spotify_link(
+    State(deps): State<ImportsDeps>,
+    User(principal): User,
+) -> Result<Json<SpotifyLink>, ApiError> {
+    let link = deps
+        .spotify_links
+        .get(principal.user_id())
+        .await
+        .map_err(spotify_failed)?;
+    Ok(Json(match link {
+        Some(link) => SpotifyLink {
+            linked: true,
+            liked_songs: Some(LikedSongsAccess::of(&link)),
+            username: Some(link.username),
+        },
+        None => SpotifyLink {
+            linked: false,
+            username: None,
+            liked_songs: None,
+        },
+    }))
 }
 
 /// Live slskd client status (any signed-in user may read it).
@@ -590,6 +736,16 @@ pub async fn get_nzbget_status(
     _admin: Admin,
 ) -> Json<UsenetStatusResponse> {
     Json(super::health::usenet_status(deps.probes.nzbget.as_ref()))
+}
+
+/// Deemix's status from the last check of the saved config (admin only).
+#[utoipa::path(get, tag = "imports", path = "/api/v3/acquire/deemix/status",
+    responses((status = 200, description = "Deemix status", body = DeemixStatusResponse)))]
+pub async fn get_deemix_status(
+    State(deps): State<ImportsDeps>,
+    _admin: Admin,
+) -> Json<DeemixStatusResponse> {
+    Json(deps.probes.deemix.status())
 }
 
 /// Fresh OAuth state token: 32 random bytes, base64url, unpadded.

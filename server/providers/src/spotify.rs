@@ -10,19 +10,24 @@
 //! `spotify/models.rs`; the playlist covers come through
 //! [`ImageClient::spotify_cover`](crate::images::ImageClient::spotify_cover).
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::RequestPriority;
+use crate::cache::CacheKey;
 use crate::client::{decode, parse_base, unusable_base};
 use crate::error::ProviderError;
-use crate::executor::{Backoff, Executor, Request, Spec, Url, standard_classify};
+use crate::executor::{Answer, Backoff, Executor, Request, Spec, Url, standard_classify};
 
 pub mod models;
 
-use models::{EntryPage, PlaylistInfo, PlaylistPage, Profile, TokenAnswer};
+use models::{
+    EntryPage, EntryTrack, PlaylistInfo, PlaylistPage, PlaylistVersion, Profile, SavedTrackPage,
+    TokenAnswer, TokenRefusal,
+};
 
 /// The provider name errors carry, and its rate row.
 pub const SOURCE: &str = "spotify";
@@ -30,8 +35,12 @@ pub const SOURCE: &str = "spotify";
 pub const API_BASE: &str = "https://api.spotify.com/v1";
 /// Spotify accounts origin: the authorize page and the token grants.
 pub const ACCOUNTS_BASE: &str = "https://accounts.spotify.com";
-/// OAuth scopes the import asks for.
-pub const SCOPES: &str = "playlist-read-private playlist-read-collaborative user-read-private";
+/// OAuth scopes the import asks for. `user-library-read` reads Liked
+/// Songs.
+pub const SCOPES: &str =
+    "playlist-read-private playlist-read-collaborative user-read-private user-library-read";
+/// The scope that reads Liked Songs.
+pub const LIKED_SONGS_SCOPE: &str = "user-library-read";
 /// Largest Web API or accounts answer read.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Playlists read per page of the caller's list (Spotify's maximum).
@@ -64,6 +73,46 @@ pub static SPEC: Spec = Spec {
     classify: standard_classify,
 };
 
+/// The accounts host's token grants: as [`SPEC`], on the same row, with the
+/// refusals read by [`accounts_classify`].
+pub static ACCOUNTS_SPEC: Spec = Spec {
+    source: SOURCE,
+    health_key: SOURCE,
+    timeout: Duration::from_secs(15),
+    max_body: MAX_BODY_BYTES,
+    retry_after_default: Backoff::Exponential {
+        base: Duration::from_secs(2),
+        max: Duration::from_secs(60),
+    },
+    retry_after_cap: Duration::from_secs(3600),
+    classify: accounts_classify,
+};
+
+/// The token grant's refusals (RFC 6749 section 5.2). A grant Spotify no
+/// longer honours (`invalid_grant`: a refresh token revoked, or the app's
+/// access removed) is [`ProviderError::Unauthorized`]. Any other refusal,
+/// such as `invalid_client` for a wrong app id or secret, is
+/// [`ProviderError::BadRequest`], a 401 included: the RFC answers a client
+/// that failed Basic authentication with one, and it says nothing about
+/// the user's grant.
+fn accounts_classify(answer: &Answer<'_>) -> Result<(), ProviderError> {
+    let reply = answer.reply;
+    let status = reply.status();
+    if !matches!(status, 400 | 401) {
+        return standard_classify(answer);
+    }
+    let refusal = serde_json::from_slice::<TokenRefusal>(reply.bytes()).ok();
+    Err(match refusal {
+        Some(refusal) if refusal.error == "invalid_grant" => {
+            ProviderError::Unauthorized { provider: SOURCE }
+        }
+        _ => ProviderError::BadRequest {
+            provider: SOURCE,
+            status,
+        },
+    })
+}
+
 /// A token grant from the accounts host. Debug is hand-written: the tokens
 /// never appear in debug output.
 #[derive(Clone, PartialEq)]
@@ -74,6 +123,8 @@ pub struct TokenGrant {
     pub refresh_token: Option<String>,
     /// Lifetime in seconds (default 3600).
     pub expires_in_secs: i64,
+    /// The scopes granted, space separated, when the grant names them.
+    pub scope: Option<String>,
 }
 
 impl std::fmt::Debug for TokenGrant {
@@ -85,6 +136,7 @@ impl std::fmt::Debug for TokenGrant {
                 &self.refresh_token.as_ref().map(|_| "<redacted>"),
             )
             .field("expires_in_secs", &self.expires_in_secs)
+            .field("scope", &self.scope)
             .finish()
     }
 }
@@ -95,27 +147,57 @@ impl From<TokenAnswer> for TokenGrant {
             access_token: answer.access_token,
             refresh_token: answer.refresh_token,
             expires_in_secs: answer.expires_in.unwrap_or(3600),
+            scope: answer.scope,
         }
     }
 }
 
+/// How long before its expiry an app token is replaced.
+const APP_TOKEN_MARGIN: Duration = Duration::from_secs(60);
+
+/// The app token reads reuse until it nears its expiry, for one app.
+struct AppToken {
+    /// The client id and a tag of the secret it was granted for.
+    app: String,
+    access_token: String,
+    replace_at: tokio::time::Instant,
+}
+
 /// The Spotify client. Built once with the providers; cheap to clone.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SpotifyClient {
     executor: Executor,
+    accounts: Executor,
     api_base: Option<Url>,
     accounts_base: Option<Url>,
+    app_token: Arc<Mutex<Option<AppToken>>>,
+}
+
+impl std::fmt::Debug for SpotifyClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpotifyClient")
+            .field("api_base", &self.api_base)
+            .field("accounts_base", &self.accounts_base)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SpotifyClient {
-    /// Calls through `executor` to the Web API at `api_base` and the
-    /// accounts host at `accounts_base`.
+    /// Calls through `executor` to the Web API at `api_base`, and through
+    /// `accounts` to the accounts host at `accounts_base`.
     #[must_use]
-    pub fn new(executor: Executor, api_base: &str, accounts_base: &str) -> Self {
+    pub fn new(
+        executor: Executor,
+        accounts: Executor,
+        api_base: &str,
+        accounts_base: &str,
+    ) -> Self {
         Self {
             executor,
+            accounts,
             api_base: parse_base(api_base, SOURCE),
             accounts_base: parse_base(accounts_base, SOURCE),
+            app_token: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -174,7 +256,8 @@ impl SpotifyClient {
     ///
     /// # Errors
     ///
-    /// As [`SpotifyClient::exchange_code`].
+    /// As [`SpotifyClient::exchange_code`]; a refresh token Spotify no
+    /// longer honours is [`ProviderError::Unauthorized`].
     pub async fn refresh(
         &self,
         client_id: &str,
@@ -192,6 +275,74 @@ impl SpotifyClient {
             priority,
         )
         .await
+    }
+
+    /// An access token for the app itself (the client credentials grant),
+    /// for reads that need no user. One is reused until a minute before it
+    /// expires, or until the app's id or secret changes.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpotifyClient::exchange_code`].
+    pub async fn app_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        priority: RequestPriority,
+    ) -> Result<String, ProviderError> {
+        let app = format!("{client_id}:{}", CacheKey::secret_tag(client_secret));
+        if let Some(token) = self.held_app_token().as_ref()
+            && token.app == app
+            && token.replace_at > tokio::time::Instant::now()
+        {
+            return Ok(token.access_token.clone());
+        }
+        let grant = self
+            .token(
+                client_id,
+                client_secret,
+                &[("grant_type", "client_credentials")],
+                priority,
+            )
+            .await?;
+        let lifetime = Duration::from_secs(u64::try_from(grant.expires_in_secs).unwrap_or(0));
+        *self.held_app_token() = Some(AppToken {
+            app,
+            access_token: grant.access_token.clone(),
+            replace_at: tokio::time::Instant::now() + lifetime.saturating_sub(APP_TOKEN_MARGIN),
+        });
+        Ok(grant.access_token)
+    }
+
+    /// One track (`GET /tracks/{id}`) read with the app's own token
+    /// ([`SpotifyClient::app_token`]). A token Spotify refuses is dropped,
+    /// so the next read asks for a new one.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpotifyClient::track`].
+    pub async fn app_track(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        track_id: &str,
+        priority: RequestPriority,
+    ) -> Result<EntryTrack, ProviderError> {
+        let token = self.app_token(client_id, client_secret, priority).await?;
+        let read = self.track(&token, track_id, priority).await;
+        if matches!(read, Err(ProviderError::Unauthorized { .. })) {
+            let mut held = self.held_app_token();
+            if held.as_ref().is_some_and(|held| held.access_token == token) {
+                *held = None;
+            }
+        }
+        read
+    }
+
+    fn held_app_token(&self) -> std::sync::MutexGuard<'_, Option<AppToken>> {
+        self.app_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// One Basic-auth grant on the accounts host.
@@ -215,7 +366,7 @@ impl SpotifyClient {
         let request = Request::post_form(base, &["api", "token"], form)
             .map_err(|_| unusable_base(SOURCE))?
             .header("authorization", format!("Basic {credentials}"));
-        let reply = self.executor.send(request, priority).await?;
+        let reply = self.accounts.send(request, priority).await?;
         let answer: TokenAnswer = decode(&reply)?;
         Ok(TokenGrant::from(answer))
     }
@@ -276,6 +427,68 @@ impl SpotifyClient {
         .await
     }
 
+    /// A playlist's version (`GET /playlists/{id}?fields=snapshot_id`),
+    /// which changes when its songs do. Snapshot check from Meliadolin's
+    /// PR 832.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpotifyClient::me`].
+    pub async fn playlist_version(
+        &self,
+        access_token: &str,
+        playlist_id: &str,
+        priority: RequestPriority,
+    ) -> Result<PlaylistVersion, ProviderError> {
+        self.get(
+            access_token,
+            &["playlists", playlist_id],
+            &[("fields", "snapshot_id")],
+            priority,
+        )
+        .await
+    }
+
+    /// One page of the caller's Liked Songs (`GET /me/tracks`), from
+    /// `offset`, `limit` (1 to 50) at a time. Needs the
+    /// [`LIKED_SONGS_SCOPE`]; without it Spotify answers 403.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpotifyClient::me`].
+    pub async fn saved_tracks_page(
+        &self,
+        access_token: &str,
+        offset: i64,
+        limit: i64,
+        priority: RequestPriority,
+    ) -> Result<SavedTrackPage, ProviderError> {
+        let (limit, offset) = (limit.clamp(1, 50).to_string(), offset.to_string());
+        self.get(
+            access_token,
+            &["me", "tracks"],
+            &[("limit", &limit), ("offset", &offset)],
+            priority,
+        )
+        .await
+    }
+
+    /// One track (`GET /tracks/{id}`), readable with an app token.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpotifyClient::me`]; an id Spotify does not hold is
+    /// [`ProviderError::NotFound`].
+    pub async fn track(
+        &self,
+        access_token: &str,
+        track_id: &str,
+        priority: RequestPriority,
+    ) -> Result<EntryTrack, ProviderError> {
+        self.get(access_token, &["tracks", track_id], &[], priority)
+            .await
+    }
+
     /// One page of a playlist's entries (`GET /playlists/{id}/items`), from
     /// `offset`, [`ITEMS_PAGE`] at a time. The older `/tracks` endpoint is
     /// deprecated and 403s for development-mode apps after the March 2026
@@ -319,5 +532,74 @@ impl SpotifyClient {
             .header("authorization", format!("Bearer {access_token}"));
         let reply = self.executor.send(request, priority).await?;
         decode(&reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::executor::Method;
+    use crate::test_support::{Scripted, ScriptedWire};
+    use crate::{ProviderEndpoints, ProviderError, Providers, RequestPriority};
+
+    /// A token Spotify refuses (a rotated secret, a revoked app) is not
+    /// used again: the next read asks for a new one.
+    #[tokio::test]
+    async fn a_refused_app_token_is_not_used_again() {
+        let wire = Arc::new(ScriptedWire::new());
+        for token in ["first", "second"] {
+            wire.on(
+                Method::Post,
+                "http://fake/accounts/api/token",
+                Scripted::Answer {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: format!(r#"{{"access_token":"{token}","expires_in":3600}}"#).into_bytes(),
+                },
+            );
+        }
+        let track = "http://fake/api/tracks/1a2B3c4D5e6F7g8H9i0JkL";
+        wire.answer(track, 401, &[], r#"{"error":{"status":401}}"#);
+        wire.answer(
+            track,
+            200,
+            &[],
+            r#"{"id":"1a2B3c4D5e6F7g8H9i0JkL","name":"Opener"}"#,
+        );
+        let providers = Providers::unpaced_at(
+            wire.clone(),
+            ProviderEndpoints {
+                spotify_api: "http://fake/api".to_owned(),
+                spotify_accounts: "http://fake/accounts".to_owned(),
+                ..ProviderEndpoints::closed()
+            },
+        );
+        let read = || {
+            providers.spotify.app_track(
+                "client",
+                "secret",
+                "1a2B3c4D5e6F7g8H9i0JkL",
+                RequestPriority::UserInitiated,
+            )
+        };
+
+        assert!(matches!(
+            read().await,
+            Err(ProviderError::Unauthorized { .. })
+        ));
+        assert_eq!(read().await.expect("read with a new token").name, "Opener");
+        let bearers: Vec<String> = wire
+            .sent()
+            .into_iter()
+            .filter(|sent| sent.url.as_str() == track)
+            .filter_map(|sent| {
+                sent.headers
+                    .into_iter()
+                    .find(|(name, _)| name == "authorization")
+                    .map(|(_, value)| value)
+            })
+            .collect();
+        assert_eq!(bearers, ["Bearer first", "Bearer second"]);
     }
 }

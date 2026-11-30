@@ -30,6 +30,25 @@ pub struct TokenAnswer {
     /// Lifetime in seconds.
     #[serde(default)]
     pub expires_in: Option<i64>,
+    /// The scopes granted, space separated. Spotify's authorization code
+    /// and refreshing tokens guides show it on both answers (read
+    /// 2026-11-23; to be checked live). A grant without it keeps the
+    /// scopes stored before.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// A refused token grant, `POST /api/token` answered 400: the OAuth error
+/// code of RFC 6749 section 5.2 (`invalid_grant`, `invalid_client` and the
+/// rest). Its `error_description` is free text and is not read.
+///
+/// The shape is the RFC's, which Spotify's authorization guides follow
+/// (read 2026-11-23); no live refusal is on record, as one needs a real
+/// app and grant.
+#[derive(Debug, Deserialize)]
+pub struct TokenRefusal {
+    /// The error code.
+    pub error: String,
 }
 
 /// The current user, `GET /me`.
@@ -71,6 +90,12 @@ pub struct SimplifiedPlaylist {
     pub images: Option<Vec<Image>>,
     /// Who owns it.
     pub owner: Owner,
+    /// `true` when the owner lets other users modify it. Read from Spotify's
+    /// Web API reference (SimplifiedPlaylistObject) on 2026-11-23. Absent
+    /// reads as `false`, so a followed playlist stays hidden unless Spotify
+    /// says it is collaborative.
+    #[serde(default)]
+    pub collaborative: bool,
     /// Track count on the current shape (`{"href", "total"}`).
     #[serde(default)]
     pub items: Option<TrackCount>,
@@ -127,6 +152,50 @@ pub struct PlaylistInfo {
     pub images: Option<Vec<Image>>,
 }
 
+/// A playlist's version, `GET /playlists/{id}?fields=snapshot_id`. The
+/// filter answers only the fields named, so no id comes with it. Read from
+/// Spotify's Get Playlist reference on 2026-11-23 ("the version identifier
+/// for the current playlist"); to be checked live. A missing version reads
+/// as a change, so the songs are read.
+///
+/// Checked against the Spotify mock's `spotify_playlist`.
+#[derive(Debug, Deserialize)]
+pub struct PlaylistVersion {
+    /// Spotify's version of the playlist.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+}
+
+/// One page of the caller's Liked Songs, `GET /me/tracks`. Read from
+/// Spotify's Get User's Saved Tracks reference on 2026-11-23 (`items` of
+/// `{added_at, track}`, `next`, `total`; the order is not stated there,
+/// newest first as the app shows it); to be checked live. A page without
+/// its `items` fails, as a playlist page does.
+///
+/// Checked against the Spotify mock's `spotify_saved_tracks`.
+#[derive(Debug, Deserialize)]
+pub struct SavedTrackPage {
+    /// The songs on this page.
+    pub items: Vec<SavedTrack>,
+    /// Address of the next page; null on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Liked Songs across every page.
+    #[serde(default)]
+    pub total: Option<i64>,
+}
+
+/// One liked song.
+#[derive(Debug, Deserialize)]
+pub struct SavedTrack {
+    /// When it was liked, ISO 8601.
+    #[serde(default)]
+    pub added_at: Option<String>,
+    /// The track. Its `id` key is required, as on a playlist entry.
+    #[serde(default)]
+    pub track: Option<EntryTrack>,
+}
+
 /// One page of a playlist's entries, `GET /playlists/{id}/items`.
 ///
 /// Checked against the Spotify mock's `spotify_items`.
@@ -154,7 +223,10 @@ pub struct PlaylistEntry {
     pub item: Option<EntryTrack>,
 }
 
-/// The track (or episode) of one entry.
+/// The track (or episode) of one entry, and one track by id
+/// (`GET /tracks/{id}`). The single-track read was checked live with an app
+/// token on 2026-11-19: name, artists, `duration_ms` and
+/// `external_ids.isrc` came back.
 #[derive(Debug, Deserialize)]
 pub struct EntryTrack {
     /// Spotify track id. The key is required; a local file sends null.
@@ -206,6 +278,18 @@ pub struct AlbumRef {
     /// Cover images.
     #[serde(default)]
     pub images: Option<Vec<Image>>,
+    /// The album's own artists: "Various Artists" for a compilation.
+    /// It, `album_type` and `total_tracks` come with each track's album
+    /// (verified with a development-mode app's token on `/v1/search`
+    /// tracks, 2026-11-19).
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
+    /// `album`, `single` or `compilation`.
+    #[serde(default)]
+    pub album_type: Option<String>,
+    /// Tracks on the album.
+    #[serde(default)]
+    pub total_tracks: Option<u32>,
 }
 
 /// A track's outside ids.

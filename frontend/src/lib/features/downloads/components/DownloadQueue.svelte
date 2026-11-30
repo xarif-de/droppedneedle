@@ -8,11 +8,11 @@
 		createStopAllRetriesMutation
 	} from '$lib/features/downloads/queries/DownloadMutations.svelte';
 	import { getDownloadsQuery } from '$lib/features/downloads/queries/DownloadQueries.svelte';
+	import { getHeldEntriesQuery } from '$lib/features/downloads/queries/HeldQueries.svelte';
 	import {
-		getHeldEntriesQuery,
-		createRecheckAllHeldMutation
-	} from '$lib/features/downloads/queries/HeldQueries.svelte';
-	import { getQuarantineQuery } from '$lib/features/downloads/queries/QuarantineQueries.svelte';
+		createClearQuarantineMutation,
+		getQuarantineQuery
+	} from '$lib/features/downloads/queries/QuarantineQueries.svelte';
 	import {
 		bucketSections,
 		collapseRetryChains,
@@ -21,9 +21,10 @@
 	} from '$lib/features/downloads/queries/downloadStatus';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import Button from '$lib/ui/Button.svelte';
+	import ConfirmDialog from '$lib/ui/ConfirmDialog.svelte';
 
 	import DownloadItem from './DownloadItem.svelte';
-	import HeldEntryCard from './HeldEntryCard.svelte';
+	import HeldSection from './HeldSection.svelte';
 	import NowPressingHero from './NowPressingHero.svelte';
 	import QuarantinePanel from './QuarantinePanel.svelte';
 	import QueueSectionHead from './QueueSectionHead.svelte';
@@ -57,16 +58,11 @@
 				?.source_task_id ?? null
 		);
 	}
-	const recheckEntryIds = $derived(
-		held
-			.filter((entry) => entry.files.some((file) => file.actions.includes('recheck')))
-			.map((entry) => entry.id)
-	);
 
 	const clear = createClearFinishedMutation();
 	const stopAll = createStopAllRetriesMutation();
 	const retryAll = createRetryAllFailedMutation();
-	const recheckAll = createRecheckAllHeldMutation();
+	const clearQuarantine = createClearQuarantineMutation();
 
 	// collapse auto-retry chains so each album is one row (latest attempt), then group into
 	// the dashboard's stacked sections
@@ -114,6 +110,7 @@
 
 	let historyOpen = $state(false);
 	let quarantineOpen = $state(false);
+	let clearQuarantineOpen = $state(false);
 </script>
 
 <div class="space-y-9">
@@ -139,9 +136,10 @@
 			<p class="dl-pulse">
 				{#each pulse as p, i (p.label)}
 					{#if i > 0}<span class="dl-pulse__dot" aria-hidden="true">·</span>{/if}
-					<span class="dl-pulse__part" data-tone={p.tone}
-						><span class="dl-pulse__n">{p.n}</span> {p.label}</span
-					>
+					<span class="dl-pulse__part" data-tone={p.tone}>
+						<span class="dl-pulse__n">{p.n}</span>
+						{p.label}
+					</span>
 				{/each}
 			</p>
 		{/if}
@@ -206,29 +204,7 @@
 
 		<!-- HELD: files waiting for a decision -->
 		{#if held.length > 0}
-			<section>
-				<QueueSectionHead title="To decide" aside="files kept" count={held.length}>
-					{#snippet actions()}
-						{#if recheckEntryIds.length > 0}
-							<Button
-								variant="outline"
-								size="sm"
-								icon={RotateCcw}
-								loading={recheckAll.isPending}
-								onclick={() => recheckAll.mutate(recheckEntryIds)}
-								title="Ask AcoustID again. Files it now confirms are imported"
-							>
-								{recheckAll.isPending ? 'Checking...' : 'Re-check all'}
-							</Button>
-						{/if}
-					{/snippet}
-				</QueueSectionHead>
-				<div class="space-y-3">
-					{#each held as entry (entry.id)}
-						<HeldEntryCard {entry} retryTaskId={verdictTaskOf(entry)} />
-					{/each}
-				</div>
-			</section>
+			<HeldSection entries={held} retryTaskOf={verdictTaskOf} />
 		{/if}
 
 		<!-- CUEING UP -->
@@ -299,7 +275,22 @@
 							count={quarantineCount}
 							open={quarantineOpen}
 							ontoggle={() => (quarantineOpen = !quarantineOpen)}
-						/>
+						>
+							{#snippet actions()}
+								{#if quarantineOpen}
+									<Button
+										variant="ghost"
+										size="sm"
+										icon={Trash2}
+										onclick={() => (clearQuarantineOpen = true)}
+										disabled={clearQuarantine.isPending}
+										title="Remove every entry so blocked sources can be tried again"
+									>
+										Clear all
+									</Button>
+								{/if}
+							{/snippet}
+						</QueueSectionHead>
 						{#if quarantineOpen}<QuarantinePanel />{/if}
 					</section>
 				{/if}
@@ -307,6 +298,17 @@
 		{/if}
 	{/if}
 </div>
+
+<ConfirmDialog
+	bind:open={clearQuarantineOpen}
+	title="Clear the quarantine?"
+	message="Every blocked source can be picked again."
+	confirmLabel="Clear all"
+	tone="danger"
+	paper
+	pending={clearQuarantine.isPending}
+	onconfirm={() => clearQuarantine.mutateAsync()}
+/>
 
 <style>
 	.dl-pulse {

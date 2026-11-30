@@ -29,6 +29,7 @@ use super::duplicates::Duplicates;
 use super::identify::service::{IdentifyDeps, IdentifyService};
 use super::identify::sqlite::SqliteIdentifyStore;
 use super::import::Imports;
+use super::loudness::Loudness;
 use super::management::enrich::EnrichmentPort;
 use super::management::service::Management;
 use super::management::settings::service::LibraryManagementService;
@@ -44,6 +45,7 @@ use super::scan::watcher::{DirtyScopes, WatcherState, WorkWakeups};
 use super::scans::Scans;
 use super::service::{Identification, ServiceError};
 use super::settings::LibrarySettings;
+use super::sound::SoundAnalysis;
 use crate::jobs::service::Operations;
 use crate::publish::session::{PublishCell, Publishing};
 use crate::removal::Mutations;
@@ -254,7 +256,7 @@ impl LibraryCore {
             registry,
             root_dirs,
             dirty: DirtyScopes::new(),
-            wakeups: WorkWakeups::new(),
+            wakeups: WorkWakeups::from_shared(platform.db.topic_wakeups()),
             placement: publish.placement(),
             publish: Arc::new(std::sync::Mutex::new(publish)),
             held_bundles: crate::publish::session::HeldBundles::new(platform.db.clone()),
@@ -302,6 +304,7 @@ impl LibraryCore {
     /// stat per folder.
     pub fn sweep_soon(&self) {
         self.wakeups.notify(super::jobs::SWEEP_WAKEUP);
+        self.wakeups.notify(super::loudness::WAKEUP);
         self.wakeups.notify("scan");
     }
 
@@ -429,6 +432,10 @@ pub struct LibrarySetup {
     pub publishing: Publishing,
     /// Finished downloads brought into the library.
     pub imports: Imports,
+    /// Each track's measured loudness, and the loop's passes.
+    pub loudness: Loudness,
+    /// Each track's sound, the loop's passes and its status.
+    pub sound: SoundAnalysis,
 }
 
 impl LibrarySetup {
@@ -508,6 +515,7 @@ impl LibrarySetup {
         let io = BlockingPool::new(IO_WORKERS);
         let cpu = BlockingPool::new(cpu_workers());
         let wakeups = core.wakeups.clone();
+        let scan_changed = wakeups.clone();
         let coordinator = Arc::new(ScanCoordinator::new(
             scan_store.clone(),
             io.clone(),
@@ -524,6 +532,7 @@ impl LibrarySetup {
                     && event.event == "scan.transition"
                     && event.changed
                 {
+                    scan_changed.notify(super::loudness::WAKEUP);
                     scan_completed();
                 }
             })),
@@ -598,6 +607,20 @@ impl LibrarySetup {
             releases,
             fingerprints,
         };
+        let loudness = Loudness::new(
+            db.clone(),
+            core.clone(),
+            coordinator.clone(),
+            platform.clock.clone(),
+        );
+        let sound = SoundAnalysis::new(
+            db.clone(),
+            core.clone(),
+            coordinator.clone(),
+            loudness.clone(),
+            settings.sound.clone(),
+            platform.clock.clone(),
+        );
         Ok(Self {
             ids: platform.ids.clone(),
             management_settings: Arc::new(LibraryManagementService::new(platform.settings.clone())),
@@ -630,6 +653,8 @@ impl LibrarySetup {
             identification,
             publishing,
             imports,
+            loudness,
+            sound,
         })
     }
 }
@@ -653,6 +678,8 @@ pub struct LibraryServices {
     pub management: Management,
     pub mutations: Mutations,
     pub contrib: Arc<ContributionService>,
+    pub loudness: Loudness,
+    pub sound: SoundAnalysis,
 }
 
 impl LibraryServices {
@@ -676,6 +703,8 @@ impl LibraryServices {
             management: Management::new(setup),
             mutations: Mutations::new(setup),
             contrib: setup.contrib.clone(),
+            loudness: setup.loudness.clone(),
+            sound: setup.sound.clone(),
             scans: setup.scans.clone(),
             activity: setup.activity.clone(),
             identification: setup.identification.clone(),
@@ -760,4 +789,6 @@ substate!(
     management: Management,
     mutations: Mutations,
     contrib: Arc<ContributionService>,
+    loudness: Loudness,
+    sound: SoundAnalysis,
 );

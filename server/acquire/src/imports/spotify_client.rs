@@ -9,6 +9,7 @@
 //! alias with `is_local` skips, and the cover fetch that never fails an
 //! import.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -67,6 +68,11 @@ pub enum SpotifyError {
     /// Upstream or network failure, or an answer that does not decode. The
     /// detail reaches the log only.
     Unavailable(String),
+    /// Spotify refused the read (403): a permission the link was not
+    /// granted, or a playlist the user no longer owns or joined.
+    Forbidden,
+    /// Spotify has no such playlist (404).
+    NotFound,
     /// Spotify asked us to slow down.
     RateLimited {
         /// Whole seconds Spotify asked for, when it said.
@@ -84,6 +90,8 @@ fn unavailable(what: &str, error: &ProviderError) -> SpotifyError {
         ProviderError::RateLimited { .. } => SpotifyError::RateLimited {
             retry_after: error.retry_after_secs(),
         },
+        ProviderError::Forbidden { .. } => SpotifyError::Forbidden,
+        ProviderError::NotFound { .. } => SpotifyError::NotFound,
         _ => SpotifyError::Unavailable(format!("{what}: {error}")),
     }
 }
@@ -159,10 +167,24 @@ impl SpotifyClient {
         if refresh_token.is_empty() {
             return Err(SpotifyError::NotLinked);
         }
+        // Only a grant Spotify no longer honours (`invalid_grant`) means the
+        // user's link is gone. Any other refusal is the app's: a wrong id
+        // or secret, or a request Spotify will not take. No user can fix
+        // that by connecting again, so it reads as Spotify out of reach.
         self.api
             .refresh(client_id, client_secret, refresh_token, priority)
             .await
-            .map_err(|error| unavailable("token refresh", &error))
+            .map_err(|error| match error {
+                ProviderError::Unauthorized { .. } => SpotifyError::NotLinked,
+                ProviderError::BadRequest { status, .. } => {
+                    tracing::warn!(
+                        status,
+                        "Spotify refused the app's credentials or token request; check the Spotify app settings"
+                    );
+                    SpotifyError::Unavailable(format!("token refresh refused ({status})"))
+                }
+                error => unavailable("token refresh", &error),
+            })
     }
 
     /// One call with the refresher's token: refresh-then-once on a 401.
@@ -220,28 +242,56 @@ impl SpotifyClient {
         }
     }
 
-    /// Every owned-or-followed playlist, page by page.
+    /// Every playlist the caller owns or follows, page by page. A list that
+    /// moved while it was read (its total changed, or the pages ran out
+    /// before it) is read once more and the second read kept, so a
+    /// playlist pushed back past a page break is not missed. Spotify can
+    /// still list one playlist on two pages, so each id is kept once, at
+    /// its first place.
     pub async fn user_playlists(
         &self,
         refresher: &TokenRefresher<'_>,
     ) -> Result<Vec<SimplifiedPlaylist>, SpotifyError> {
+        let (mut playlists, moved) = self.playlist_pages(refresher).await?;
+        if moved {
+            playlists = self.playlist_pages(refresher).await?.0;
+        }
+        let mut seen = HashSet::new();
+        playlists.retain(|playlist| seen.insert(playlist.id.clone()));
+        Ok(playlists)
+    }
+
+    /// One read of every page of the caller's playlists, and whether the
+    /// list moved while it was read.
+    async fn playlist_pages(
+        &self,
+        refresher: &TokenRefresher<'_>,
+    ) -> Result<(Vec<SimplifiedPlaylist>, bool), SpotifyError> {
         let priority = refresher.priority;
         let mut playlists = Vec::new();
         let mut offset: i64 = 0;
+        let mut total: Option<i64> = None;
+        let mut moved = false;
         loop {
             let page = self
                 .authed(refresher, "/me/playlists", |token| async move {
                     self.api.playlists_page(&token, offset, priority).await
                 })
                 .await?;
+            moved |= total.is_some_and(|total| total != page.total);
+            total = Some(page.total);
             let page_len = page.items.len();
             playlists.extend(page.items);
-            if playlists.len() as i64 >= page.total || page_len == 0 {
+            if playlists.len() as i64 >= page.total {
+                break;
+            }
+            if page_len == 0 {
+                moved = true;
                 break;
             }
             offset += spotify::PLAYLISTS_PAGE;
         }
-        Ok(playlists)
+        Ok((playlists, moved))
     }
 
     /// Playlist metadata.
@@ -255,6 +305,75 @@ impl SpotifyClient {
             self.api.playlist(&token, playlist_id, priority).await
         })
         .await
+    }
+
+    /// A playlist's version, `None` when Spotify sends none.
+    pub async fn playlist_snapshot(
+        &self,
+        refresher: &TokenRefresher<'_>,
+        playlist_id: &str,
+    ) -> Result<Option<String>, SpotifyError> {
+        let priority = refresher.priority;
+        let version = self
+            .authed(refresher, "playlist version", |token| async move {
+                self.api
+                    .playlist_version(&token, playlist_id, priority)
+                    .await
+            })
+            .await?;
+        Ok(version
+            .snapshot_id
+            .filter(|snapshot| (1..=128).contains(&snapshot.len())))
+    }
+
+    /// One page of Liked Songs from `offset`, newest first, with the same
+    /// skips as a playlist's entries.
+    pub async fn saved_tracks_page(
+        &self,
+        refresher: &TokenRefresher<'_>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<SavedPage, SpotifyError> {
+        let priority = refresher.priority;
+        let page = self
+            .authed(refresher, "liked songs", |token| async move {
+                self.api
+                    .saved_tracks_page(&token, offset, limit, priority)
+                    .await
+            })
+            .await?;
+        let read = page.items.len();
+        let tracks = page
+            .items
+            .into_iter()
+            .filter_map(|saved| saved.track)
+            .filter(importable)
+            .collect();
+        Ok(SavedPage {
+            tracks,
+            more: read > 0 && page.next.is_some(),
+            total: page.total,
+        })
+    }
+
+    /// Every Liked Song, newest first, page by page.
+    pub async fn saved_tracks(
+        &self,
+        refresher: &TokenRefresher<'_>,
+    ) -> Result<Vec<EntryTrack>, SpotifyError> {
+        let mut tracks = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .saved_tracks_page(refresher, offset, LIKED_PAGE)
+                .await?;
+            tracks.extend(page.tracks);
+            if !page.more {
+                break;
+            }
+            offset += LIKED_PAGE;
+        }
+        Ok(tracks)
     }
 
     /// Playlist tracks, page by page. Each entry carries the track under
@@ -284,13 +403,9 @@ impl SpotifyClient {
                 let Some(track) = entry.track.or(entry.item) else {
                     continue;
                 };
-                if track.id.as_deref().unwrap_or("").is_empty() {
-                    continue;
+                if importable(&track) {
+                    tracks.push(track);
                 }
-                if track.kind.as_deref().unwrap_or("track") != "track" {
-                    continue;
-                }
-                tracks.push(track);
             }
             if page_len == 0 || page.next.is_none() {
                 break;
@@ -314,6 +429,28 @@ impl SpotifyClient {
             .await
             .map_err(|error| unavailable("cover fetch", &error))
     }
+}
+
+/// Liked Songs read per page (Spotify's maximum).
+pub const LIKED_PAGE: i64 = 50;
+
+/// One page of Liked Songs.
+#[derive(Debug)]
+pub struct SavedPage {
+    /// Its songs, newest first.
+    pub tracks: Vec<EntryTrack>,
+    /// Another page follows.
+    pub more: bool,
+    /// Liked Songs across every page, when Spotify says.
+    pub total: Option<i64>,
+}
+
+/// Whether a track can be imported: a track (not an episode) with an id.
+/// Spotify's ids are 22 characters; one past 64 is not a track id a later
+/// read can name again.
+fn importable(track: &EntryTrack) -> bool {
+    (1..=64).contains(&track.id.as_deref().unwrap_or("").len())
+        && track.kind.as_deref().unwrap_or("track") == "track"
 }
 
 /// Refreshing token holder behind the authed calls, at the priority of the
@@ -388,6 +525,7 @@ impl<'a> TokenRefresher<'a> {
                 + grant.expires_in_secs,
             username: connection.username,
             spotify_user_id: connection.spotify_user_id,
+            scopes: grant.scope.unwrap_or(connection.scopes),
         };
         let kept = self
             .connections

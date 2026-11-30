@@ -9,6 +9,16 @@ import { authStore } from '$lib/stores/authStore.svelte';
 import { type HistoryParams } from './historyQuery';
 import { RequestQueryKeyFactory } from './RequestQueryKeyFactory';
 import { STALE_LIVE } from '$lib/queries/staleTime';
+import { PlaylistSyncApprovalsQueryKeyFactory } from '$lib/queries/featureKeys';
+
+// Synced playlists of plain users asking an admin to approve their
+// requests, and the approvals that stand.
+export const getPlaylistSyncApprovalsQuery = (getEnabled: Getter<boolean>) =>
+	createQuery(() => ({
+		queryKey: PlaylistSyncApprovalsQueryKeyFactory.list(),
+		queryFn: ({ signal }) => api.v3.GET(v3('/api/v3/requests/playlist-sync-approvals'), { signal }),
+		enabled: getEnabled()
+	}));
 
 // Live progress list: `downloads.changed` refreshes it as download states move;
 // the interval is a safety net for a missed event and for changes no download
@@ -52,6 +62,14 @@ export const getApprovalsQuery = (getEnabled: Getter<boolean> = () => true) =>
 	createQuery(() => ({
 		queryKey: RequestQueryKeyFactory.approvals(authStore.user?.id),
 		queryFn: ({ signal }) => api.v3.GET(v3('/api/v3/requests/approvals'), { signal }),
+		enabled: getEnabled() && !!authStore.user?.id
+	}));
+
+// One card a plain user's playlist press, its albums decided together.
+export const getApprovalBatchesQuery = (getEnabled: Getter<boolean> = () => true) =>
+	createQuery(() => ({
+		queryKey: RequestQueryKeyFactory.approvalBatches(authStore.user?.id),
+		queryFn: ({ signal }) => api.v3.GET(v3('/api/v3/requests/approvals/batches'), { signal }),
 		enabled: getEnabled() && !!authStore.user?.id
 	}));
 
