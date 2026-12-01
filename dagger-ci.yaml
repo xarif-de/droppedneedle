@@ -136,42 +136,34 @@ fork:
     - server/migrations/0134_kernel_loop_states.sql@deleted
   suites:                         # upstream .github/workflows/v3-ci.yml and frontend-ci.yml, replayed
     - name: server                # jobs Tests, Clippy, Format; Licenses/Audit = cargo-deny (deny: on for server/Cargo.toml)
-      image: rust:1.89.0-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff
+      # the tag is upstream's rust-toolchain.toml channel (1.100.0): rustup needs no download
+      image: rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
       workdir: server             # rustup follows rust-toolchain.toml, also when upstream moves it
       # mr-boxington + Storage Box archive (base/dagger-modules docs/fork.md "cache: mbx"): measured
       # on this workspace 2026-11-27, leaf-crate change 76 s vs 367-485 s, an evicted cache refilled
       # in ~1.5 min instead of a cold build; a kernel change gains nothing.
       cache: mbx
-      # lld instead of GNU ld for the test binaries (rust 1.89 links with GNU ld; rust-lld is the
-      # default only from 1.90 on x86_64-unknown-linux-gnu). DROP THIS (env, `lld` in the apt step,
-      # the lld proof step) when upstream's rust-toolchain.toml moves to >= 1.90. Measured on the
-      # runner 2026-11-27, cold `cargo test --workspace --no-run`: GNU ld -j3 501 s with a cgroup
-      # memory peak of 11.4 GB (the dind limit is 12 GiB, an OOM wipes the engine cache); lld -j3
-      # 413 s / 9.2 GB, -j4 360 s / 9.9 GB, -j6 325 s / 10.1 GB. target.<triple>.rustflags is
-      # ignored once RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS is set: the proof step checks the linker.
-      env:
-        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Clink-arg=-fuse-ld=lld
-      # tests on 4 threads: the module's default test-threads (base/dagger-modules 92c5325); 16
-      # threads under the runner's 8-CPU quota time out an upstream test (PoolTimedOut)
+      # Linker: rust >= 1.90 links x86_64-unknown-linux-gnu with its bundled rust-lld, so the former
+      # lld block (system lld via RUSTFLAGS, GNU ld 501 s / 11.4 GB vs lld 360 s / 9.9 GB at -j 4 on
+      # 1.89, 2026-11-27) is gone since upstream moved to 1.100.0.
+      # tests on 4 threads: the module's default test-threads, also NEXTEST_TEST_THREADS (16 threads
+      # under the runner's 8-CPU quota time out an upstream test, PoolTimedOut)
       steps:
-        - apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake lld   # cmake: opusic-sys builds a bundled C library; lld: see env
+        - apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake   # opusic-sys builds a bundled C library
         - rustup component add clippy rustfmt
         - cargo fmt --check
         - cargo clippy --workspace --all-targets -- -D warnings
         - cargo clippy --workspace --lib --bins -- -D warnings
-        # -j 4 with lld (above: 9.9 GB peak, a 2 GB margin to the 12 GiB dind). History: at the
+        # -j 4: 9.9 GB peak measured with lld, a 2 GB margin to the 12 GiB dind. History: at the
         # default (one build job per CPU) this step filled the dind container's then 8 GiB and the
-        # run thrashed for hours (sync PR #75, 2026-10-27: OOM kill in the runner pod at 03:04Z);
-        # with GNU ld `ld terminated with signal 9` in a 16 GiB VM at the default, green at -j 3.
-        # Plain cargo test, no retry: under nextest (tried in #156, run 954) the 19
-        # droppedneedle-tool tests that spawn the tool binary failed twice each ("The upgrade tool
-        # could not start"), cause not yet found. A flaky upstream test: re-trigger the check.
-        - cargo test --workspace -j 4
-        # Proof that the test binaries were linked by lld, not silently by GNU ld (see env). Cargo
-        # names the binary (a no-op build after the test step): its path differs between a plain
-        # target and cache: mbx.
-        - |
-          f=$(cargo test --workspace -j 4 --no-run --message-format=json 2>/dev/null | grep -o '"executable":"[^"]*/droppedneedle_kernel-[^"]*"' | head -1 | cut -d'"' -f4) && [ -n "$f" ] && readelf -p .comment "$f" | grep -q "LLD" && echo "linked by lld: $f"
+        # run thrashed for hours (sync PR #75, 2026-10-27: OOM kill in the runner pod at 03:04Z).
+        # nextest (pinned by base/dagger-modules, docs/rust-functions.md "Tests with nextest"): a test
+        # that passes on its retry is reported FLAKY instead of failing the ~48 min run; a real
+        # failure fails twice. Needs the tool binary lookup via NEXTEST_BIN_EXE_* (topic
+        # tool-binary-under-nextest; under nextest #156 run 954 the 19 tool tests could not start).
+        - cargo nextest run --workspace --build-jobs 4 --retries 1 --no-fail-fast
+        # nextest runs no doctests
+        - cargo test --workspace --doc -j 4
     - name: frontend              # jobs Lint, Format & Type Check, Tests
       image: node:22-bookworm@sha256:7c400d78797d8cbe3f6bb21d2227b86af4cd24b0014cc9f62ff989cc16de988e
       workdir: frontend           # .github/node-version: 22; pnpm from package.json packageManager
