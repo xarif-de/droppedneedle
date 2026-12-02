@@ -487,17 +487,9 @@ async fn what_deemix_or_the_settings_must_fix_waits() {
     use std::os::unix::fs::PermissionsExt as _;
     let mode = |bits| std::fs::Permissions::from_mode(bits);
     std::fs::set_permissions(&*rig.mount, mode(0o555)).expect("mount read-only");
-    // root writes through a read-only mode (a CI container), so the check
-    // only applies where the mode binds.
-    let probe = rig.mount.join(".write-probe");
-    if std::fs::write(&probe, b"").is_ok() {
-        std::fs::remove_file(&probe).expect("probe removed");
-        std::fs::set_permissions(&*rig.mount, mode(0o755)).expect("mount writable");
-    } else {
-        let text = unavailable(rig.enqueue("t1").await);
-        std::fs::set_permissions(&*rig.mount, mode(0o755)).expect("mount writable");
-        assert!(text.contains("missing or not writable"), "{text}");
-    }
+    let text = unavailable(rig.enqueue("t1").await);
+    std::fs::set_permissions(&*rig.mount, mode(0o755)).expect("mount writable");
+    assert!(text.contains("missing or not writable"), "{text}");
     std::fs::remove_dir(&*rig.mount).expect("mount removed");
     let text = unavailable(rig.enqueue("t1").await);
     assert!(text.contains("missing or not writable"), "{text}");
