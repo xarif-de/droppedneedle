@@ -161,7 +161,17 @@ fork:
         # that passes on its retry is reported FLAKY instead of failing the ~48 min run; a real
         # failure fails twice. Needs the tool binary lookup via NEXTEST_BIN_EXE_* (topic
         # tool-binary-under-nextest; under nextest #156 run 954 the 19 tool tests could not start).
-        - cargo nextest run --workspace --build-jobs 4 --retries 1 --no-fail-fast
+        # INTERIM, remove with the suite's `user:` (base/dagger-modules, runner f925709c, planned
+        # 2026-12-02): the suite runs as root, which ignores directory modes, so the 4 tests new in
+        # v3.3.0 that chmod a folder 0o555/0o000 and expect a permission error fail twice (sync PR
+        # #162, run 995). Upstream's CI runs them as a normal user. Same cause as the topic
+        # deemix-mount-check-skips-for-root, which `user:` makes droppable too.
+        - >-
+          cargo nextest run --workspace --build-jobs 4 --retries 1 --no-fail-fast
+          -E 'not (test(=acquire_sources::slskd_discard_fails_closed_without_clearing_history_on_mount_faults)
+          | test(=acquire_sources::usenet_discard_fails_closed_without_clearing_history_on_faults)
+          | test(=landing::confine::tests::remove_beneath_if_size_missing_vs_missing_root_and_permission_error)
+          | test(=slskd::locate::tests::locate_for_removal_prevents_cross_folder_flat_and_peer_false_matches))'
         # nextest runs no doctests
         - cargo test --workspace --doc -j 4
     - name: frontend              # jobs Lint, Format & Type Check, Tests
