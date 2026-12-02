@@ -10,7 +10,9 @@
 		Check,
 		Clock,
 		Disc3,
+		FolderCog,
 		FolderSync,
+		FolderTree,
 		Play,
 		Plus,
 		Radio,
@@ -64,7 +66,19 @@
 		/** The current edition's tracks a file sits on, out of all of them, once its plan is read. */
 		editionCounts?: { kept: number; total: number } | null;
 		releaseGroupMbid?: string;
+		/** Local id of the active copy, used for per-copy rescan and organization actions. */
+		localAlbumId?: string;
 		localCopies?: AlbumView[];
+		/** True when the open local copy has zero files, even when `localCopies` is filtered empty. */
+		noLocalFiles?: boolean;
+		/** Offered to admins in the `...` menu on an empty, forgettable local copy. */
+		onforget?: () => void;
+		/** Offered to admins in the `...` menu when a live local copy is open. */
+		onorganize?: (action: 'split' | 'merge' | 'move' | 'reset') => void;
+		/** Offered to admins in the `...` menu and Edition sheet to organize files & tags. */
+		onmanagefiles?: (albumId?: string) => void;
+		/** Fired when an immediate join in the edition sheet switches to a surviving copy. */
+		oncopychange?: (survivorAlbumId: string) => void;
 		/** The edition a request gets, for a curator on an album the library does not hold. */
 		editionPick?: EditionRequestPick | null;
 		downloadAllowed?: boolean;
@@ -111,7 +125,13 @@
 		libraryBelowCutoff = false,
 		editionCounts = null,
 		releaseGroupMbid = '',
+		localAlbumId = '',
 		localCopies = [],
+		noLocalFiles = false,
+		onforget,
+		onorganize,
+		onmanagefiles,
+		oncopychange,
 		editionPick = null,
 		downloadAllowed = true,
 		rating = 0,
@@ -161,7 +181,7 @@
 
 	async function handleRescan() {
 		try {
-			await rescan.mutateAsync(releaseGroupMbid);
+			await rescan.mutateAsync(localAlbumId || releaseGroupMbid);
 			toastStore.show({ message: 'Rescan started.', type: 'success' });
 		} catch (e) {
 			toastStore.show({
@@ -253,6 +273,37 @@
 				disabled: rescan.isPending,
 				onclick: () => void handleRescan()
 			});
+			if (onmanagefiles) {
+				items.push({
+					label: 'Organize this album...',
+					icon: FolderCog,
+					onclick: () => onmanagefiles()
+				});
+			}
+			if (onorganize) {
+				items.push(
+					{
+						label: 'Merge with another album...',
+						icon: FolderTree,
+						onclick: () => onorganize('merge')
+					},
+					{
+						label: 'Split album...',
+						icon: FolderTree,
+						onclick: () => onorganize('split')
+					},
+					{
+						label: 'Move tracks...',
+						icon: FolderTree,
+						onclick: () => onorganize('move')
+					},
+					{
+						label: 'Reset manual grouping...',
+						icon: FolderTree,
+						onclick: () => onorganize('reset')
+					}
+				);
+			}
 		}
 		if (libraryInLibrary && authStore.isTrusted && libraryBelowCutoff && downloadClientConfigured) {
 			items.push({
@@ -264,6 +315,14 @@
 		}
 		if (canRemove) {
 			items.push({ label: 'Remove', icon: Trash2, className: 'text-error', onclick: ondelete });
+		}
+		if (onforget) {
+			items.push({
+				label: 'Forget album...',
+				icon: Trash2,
+				className: 'text-error',
+				onclick: onforget
+			});
 		}
 		return items;
 	});
@@ -324,7 +383,7 @@
 	{/snippet}
 
 	{#snippet details()}
-		{#if localCopies.length > 0 && localCopies.every((copy) => copy.track_count === 0)}
+		{#if noLocalFiles || (localCopies.length > 0 && localCopies.every((copy) => copy.track_count === 0))}
 			<NoFilesBadge />
 		{/if}
 		{#if showPlate}
@@ -332,6 +391,9 @@
 				copies={localCopies}
 				groupMbid={releaseGroupMbid || album.musicbrainz_id}
 				request={editionPick ?? undefined}
+				{oncopychange}
+				onmerge={onorganize && localCopies.length > 1 ? () => onorganize('merge') : undefined}
+				onorganizefiles={onmanagefiles ? (targetId) => onmanagefiles(targetId) : undefined}
 			/>
 		{/if}
 		{#if unlinkedCopies.length > 0}
