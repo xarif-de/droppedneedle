@@ -177,7 +177,9 @@ fork:
       steps:
         - corepack enable && corepack install
         - pnpm install --frozen-lockfile
-        - pnpm run lint
+        # eslint runs type-aware rules (eslint.config.js projectService), 664 s single-threaded in
+        # sync PR #165; --concurrency (ESLint >= 9.34) lints in worker threads, no cache involved
+        - pnpm run lint --concurrency=4
         - pnpm run format:check
         - pnpm run check
         # --retry.count=1: a test that fails and then passes is reported as flaky, not red. A flaky
