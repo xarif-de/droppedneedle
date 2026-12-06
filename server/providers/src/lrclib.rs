@@ -160,7 +160,7 @@ pub fn signature_matches(left: &str, right: &str) -> bool {
 
 /// SHA-256 hex of the raw body, the provider revision.
 pub fn provider_revision(body: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(body))
+    hex::encode(Sha256::digest(body))
 }
 
 /// Normalize one exact-lookup answer: decode it, enforce the completeness
@@ -314,8 +314,8 @@ fn capped(text: &str, chars: usize) -> String {
 }
 
 /// How a lyricsfile is read: one document, shallow, no aliases or anchors,
-/// a node and scalar budget, no includes, duplicate keys refused, and no
-/// source snippet in errors.
+/// a node and scalar budget, no includes, duplicate keys refused, strict
+/// indentation, and no source snippet in errors.
 fn lyricsfile_options() -> serde_saphyr::Options {
     serde_saphyr::options! {
         budget: serde_saphyr::budget! {
@@ -328,6 +328,7 @@ fn lyricsfile_options() -> serde_saphyr::Options {
             max_inclusion_depth: 0,
         },
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        strict_indentation: true,
         with_snippet: false,
     }
 }

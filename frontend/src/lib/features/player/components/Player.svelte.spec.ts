@@ -1,11 +1,20 @@
+import '../../../../app.css';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
+
+// Keep album covers on their initial source: these specs have no image server.
+vi.mock('$lib/media/lazyImage', () => ({
+	lazyImage: () => ({ destroy() {} }),
+	resetLazyImage: () => {}
+}));
 
 import { launchRadio } from '$lib/features/player/playback/launchRadio';
 import type { QueueItem } from '$lib/features/player/playback/types';
 import { playerStore } from '$lib/features/player/state/player.svelte';
 import { toAuthUser } from '$lib/features/auth/queries/types';
 import { authStore } from '$lib/stores/authStore.svelte';
+import { HomeQueryKeyFactory } from '$lib/queries/featureKeys';
+import { queryClient, setQueryDataWithPersister } from '$lib/queries/QueryClient';
 import { fakeApi, type FakeApi } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
 import { dragSeekBar, expectSeekNear, playSeekableTrack, seekBar } from '$lib/test/seekBar';
@@ -15,7 +24,8 @@ describe("the player bar's seek bar", () => {
 	beforeEach(async () => {
 		await playSeekableTrack();
 		fakeApi({
-			'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' }
+			'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' },
+			'GET /api/v3/me/section-prefs': { pages: {} }
 		});
 	});
 
@@ -44,6 +54,49 @@ describe("the player bar's seek bar", () => {
 	});
 });
 
+describe("the player bar's Repeat", () => {
+	beforeEach(async () => {
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-1',
+				display_name: 'Ada',
+				role: 'user',
+				email: null,
+				avatar_url: null,
+				username: 'ada',
+				username_display: 'Ada'
+			})
+		);
+		await playSeekableTrack();
+		fakeApi({
+			'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' },
+			'GET /api/v3/me/section-prefs': { pages: {} },
+			'GET /api/v3/library/tracks': { total: 0, next: null, items: [] },
+			'POST /api/v3/ratings/lookup': { albums: {}, artists: {}, tracks: {} }
+		});
+	});
+
+	afterEach(() => {
+		playerStore.stop();
+		for (let i = 0; i < 3 && playerStore.repeatMode !== 'off'; i++) playerStore.cycleRepeat();
+		authStore.clear();
+		vi.restoreAllMocks();
+	});
+
+	it('cycles off, the queue and this track', async () => {
+		await renderWithQuery(Player, {});
+		await page.getByRole('button', { name: 'Repeat: off' }).click();
+		await expect
+			.element(page.getByRole('button', { name: 'Repeat: queue' }))
+			.toHaveAttribute('aria-pressed', 'true');
+		await page.getByRole('button', { name: 'Repeat: queue' }).click();
+		await page.getByRole('button', { name: 'Repeat: this track' }).click();
+		await expect
+			.element(page.getByRole('button', { name: 'Repeat: off' }))
+			.toHaveAttribute('aria-pressed', 'false');
+	});
+});
+
 describe('a station in the player bar', () => {
 	const GROUP = '11111111-2222-4333-8444-555555555555';
 	const owned = (n: number) => ({
@@ -68,6 +121,7 @@ describe('a station in the player bar', () => {
 		await playSeekableTrack();
 		api = fakeApi({
 			'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' },
+			'GET /api/v3/me/section-prefs': { pages: {} },
 			'GET /api/v3/library/tracks/{id}/loudness': {},
 			'GET /api/v3/library/tracks': { total: 0, next: null, items: [] },
 			'POST /api/v3/ratings/lookup': { albums: {}, artists: {}, tracks: {} },
@@ -87,6 +141,11 @@ describe('a station in the player bar', () => {
 		playerStore.stop();
 		authStore.clear();
 		vi.restoreAllMocks();
+	});
+
+	it('greys Repeat while the station plays', async () => {
+		await renderWithQuery(Player, {});
+		await expect.element(page.getByRole('button', { name: 'Repeat: off' })).toBeDisabled();
 	});
 
 	it('says why the track is on and steers by it', async () => {
@@ -221,5 +280,196 @@ describe('a station in the player bar', () => {
 			.element(page.getByRole('button', { name: 'More like this' }))
 			.not.toBeInTheDocument();
 		await expect.element(page.getByRole('button', { name: 'Not this' })).not.toBeInTheDocument();
+	});
+
+	it('perches the station tab on the top-left edge without changing the 88px bar height or clipping track marks', async () => {
+		const prevWidth = window.innerWidth;
+		const prevHeight = window.innerHeight;
+		await page.viewport(1280, 800);
+		try {
+			await renderWithQuery(Player, {});
+			await expect.element(page.getByText('Found by sound')).toBeVisible();
+			const heart = page.getByRole('button', { name: 'Add to favourites' }).first();
+			const stars = page.getByRole('group', { name: /Song 1/i });
+			await expect.element(heart).toBeVisible();
+			await expect.element(stars).toBeVisible();
+
+			const barEl = document.querySelector<HTMLElement>('.dn-player');
+			const stationEl = document.querySelector<HTMLElement>('.dn-player__station');
+			const tabsEl = document.querySelector<HTMLElement>('.dn-player__tabs');
+			expect(barEl).not.toBeNull();
+			expect(stationEl).not.toBeNull();
+			expect(tabsEl).not.toBeNull();
+
+			for (const width of [1280, 768]) {
+				await page.viewport(width, 800);
+				await expect
+					.poll(() => {
+						const bar = barEl!.getBoundingClientRect();
+						const station = stationEl!.getBoundingClientRect();
+						const tabs = tabsEl!.getBoundingClientRect();
+						const heartRect = heart.element().getBoundingClientRect();
+						const starsOk =
+							width < 1024 ||
+							(stars.element().getBoundingClientRect().top >= bar.top &&
+								stars.element().getBoundingClientRect().bottom <= bar.bottom);
+						return (
+							Math.round(bar.height) === 88 &&
+							station.bottom <= bar.top + 1 &&
+							station.right < tabs.left &&
+							heartRect.top >= bar.top &&
+							heartRect.bottom <= bar.bottom &&
+							starsOk
+						);
+					})
+					.toBe(true);
+			}
+		} finally {
+			await page.viewport(prevWidth, prevHeight);
+		}
+	});
+});
+
+describe('local album artwork in the player bar', () => {
+	const LOCAL_ALBUM_ID = '0b6f5f7e-3f4c-4d3a-9d2e-6a1c8e5b7d10';
+	const RG_MBID = '8a7b6c5d-1234-4abc-9def-0123456789ab';
+
+	beforeEach(async () => {
+		await playSeekableTrack();
+		fakeApi({
+			'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' },
+			'GET /api/v3/me/section-prefs': { pages: {} },
+			'GET /api/v3/library/tracks/{id}/loudness': {},
+			'GET /api/v3/library/tracks': { total: 0, next: null, items: [] },
+			'POST /api/v3/ratings/lookup': { albums: {}, artists: {}, tracks: {} }
+		});
+	});
+
+	afterEach(() => {
+		playerStore.stop();
+		vi.restoreAllMocks();
+	});
+
+	it('uses coverUrl for a local track with a UUID albumId and draws only the placeholder when art is missing', async () => {
+		const cases: [string, string | null][] = [
+			['Own Art', `/api/v3/library/albums/${LOCAL_ALBUM_ID}/artwork?size=250`],
+			['Linked Art', `/api/v3/covers/release-group/${RG_MBID}?size=250`],
+			['Missing Art', null]
+		];
+
+		for (const [albumName, coverUrl] of cases) {
+			playerStore.playQueue([
+				{
+					trackSourceId: 't-local',
+					trackName: 'Local Song',
+					artistName: 'Local Artist',
+					trackNumber: 1,
+					albumId: LOCAL_ALBUM_ID,
+					albumName,
+					coverUrl,
+					sourceType: 'local',
+					format: 'mp3',
+					duration: 200,
+					availableSources: ['local'],
+					sourceIds: { local: 't-local' }
+				}
+			]);
+			await expect.poll(() => playerStore.nowPlaying?.albumName).toBe(albumName);
+
+			const view = await renderWithQuery(Player, {});
+			const image = page.getByRole('img', { name: albumName });
+			if (coverUrl) {
+				await expect.element(image).toHaveAttribute('data-src', coverUrl);
+			} else {
+				await expect.element(page.getByTestId('cover-placeholder')).toBeInTheDocument();
+				await expect.element(image).not.toBeInTheDocument();
+			}
+			view.unmount();
+		}
+	});
+});
+
+describe('the player bar opens the Listening Room', () => {
+	const statusKey = HomeQueryKeyFactory.integrationStatus('user-1');
+	const routes = (localFilesShown: boolean) => ({
+		'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' },
+		'GET /api/v3/me/section-prefs': {
+			pages: {
+				sidebar: [
+					{
+						key: 'localfiles',
+						title: 'Local Files',
+						description: '',
+						available: true,
+						enabled: localFilesShown,
+						turned_off: false,
+						zone: 'Services'
+					}
+				]
+			}
+		},
+		'GET /api/v3/library/tracks': { total: 0, next: null, items: [] },
+		'POST /api/v3/ratings/lookup': { albums: {}, artists: {}, tracks: {} }
+	});
+
+	beforeEach(async () => {
+		authStore.setUser(
+			toAuthUser({
+				id: 'user-1',
+				display_name: 'Ada',
+				role: 'user',
+				email: null,
+				avatar_url: null,
+				username: 'ada',
+				username_display: 'Ada'
+			})
+		);
+		// after playSeekableTrack, which clears the app's query cache
+		await playSeekableTrack();
+		await setQueryDataWithPersister(statusKey, {
+			download_client: false,
+			jellyfin: false,
+			lastfm: false,
+			library: true,
+			listenbrainz: false,
+			localfiles: true,
+			navidrome: false,
+			plex: false,
+			youtube: false,
+			youtube_api: false
+		});
+	});
+
+	afterEach(() => {
+		playerStore.stop();
+		queryClient.removeQueries({ queryKey: statusKey });
+		authStore.clear();
+		vi.restoreAllMocks();
+	});
+
+	it('from the cover and the track title while Local Files is in the navigation', async () => {
+		fakeApi(routes(true));
+		await renderWithQuery(Player, {});
+		await expect
+			.element(page.getByRole('link', { name: 'Open the Listening Room', exact: true }))
+			.toHaveAttribute('href', '/library/local');
+		const title = page.getByRole('link', { name: 'Track', exact: true });
+		await expect.element(title).toHaveAttribute('href', '/library/local');
+		await expect.element(title).toHaveAttribute('title', 'Open the Listening Room');
+	});
+
+	it('not while Local Files is hidden', async () => {
+		fakeApi(routes(false));
+		await renderWithQuery(Player, {});
+		await expect.element(page.getByText('Track', { exact: true })).toBeVisible();
+		const toRoom = () =>
+			page
+				.getByRole('link')
+				.elements()
+				.filter(
+					(a) =>
+						new URL(a.getAttribute('href') ?? '', location.origin).pathname === '/library/local'
+				);
+		await expect.poll(() => toRoom().length).toBe(0);
 	});
 });

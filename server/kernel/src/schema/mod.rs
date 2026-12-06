@@ -75,6 +75,19 @@ pub static MIGRATIONS: &[Migration<'static>] = &[
     migration!(187, "0187_forget_empty_album_custom_editions.sql"),
     migration!(188, "0188_sidebar_expanded.sql"),
     migration!(189, "0189_metadata_snapshots_expiry_index.sql"),
+    migration!(190, "0190_lastfm_scrobbling_only.sql"),
+    migration!(191, "0191_media_scrobble_status.sql"),
+    migration!(192, "0192_api_keys.sql"),
+    migration!(193, "0193_library_publish_swaps_and_sidecars.sql"),
+    migration!(194, "0194_compat_shares.sql"),
+    migration!(195, "0195_needle_drop_list.sql"),
+    migration!(196, "0196_year_review_include_listens.sql"),
+    migration!(197, "0197_playlist_folders.sql"),
+    migration!(198, "0198_smart_playlists.sql"),
+    migration!(199, "0199_track_popularity_appearance.sql"),
+    migration!(200, "0200_play_history_user_artist.sql"),
+    migration!(201, "0201_multi_album_artist_ownership.sql"),
+    migration!(202, "0202_download_tasks_cleared_at.sql"),
 ];
 
 /// The stamp of a database made by the migration chain the baseline

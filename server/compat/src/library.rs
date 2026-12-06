@@ -21,8 +21,8 @@ use droppedneedle_catalog::collections::store::ratings::{ItemRating, RatedKind};
 use droppedneedle_catalog::collections::{CollectionsState, error::CollectionsError};
 use droppedneedle_catalog::local::edition_tracks::album_tracks;
 use droppedneedle_catalog::local::player::{
-    AlbumOrder, AlbumQuery, PlayStat, PlayedValues, PlayerAlbum, PlayerIds, PlayerTrack,
-    ShuffleSeeds, TrackOrder, TrackQuery,
+    AlbumArtistCredit, AlbumOrder, AlbumQuery, PlayStat, PlayedValues, PlayerAlbum, PlayerIds,
+    PlayerTrack, ShuffleSeeds, TrackOrder, TrackQuery,
 };
 use droppedneedle_catalog::local::store::LocalCatalog;
 use droppedneedle_catalog::local::stores::{
@@ -285,7 +285,7 @@ pub fn cover_version(
     let group = release_group.unwrap_or("-");
     let order = if local_first { "local" } else { "archive" };
     let digest = Sha256::digest(format!("{art}\0{group}\0{order}").as_bytes());
-    format!("{digest:x}")[..8].to_owned()
+    hex::encode(digest)[..8].to_owned()
 }
 
 /// Unix seconds as a whole number.
@@ -712,6 +712,14 @@ impl CompatLibrary {
         artist_ids: &[String],
     ) -> Result<PlayerIds, CompatError> {
         Ok(self.catalog.player_ids(album_ids, artist_ids).await?)
+    }
+
+    /// Live album-artist credits for `album_ids`, in position order per album.
+    pub async fn album_artist_credits(
+        &self,
+        album_ids: &[String],
+    ) -> Result<HashMap<String, Vec<AlbumArtistCredit>>, CompatError> {
+        Ok(self.catalog.album_artist_credits(album_ids).await?)
     }
 
     /// Album ids from the user's play history.

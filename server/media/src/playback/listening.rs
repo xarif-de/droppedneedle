@@ -23,10 +23,14 @@ use droppedneedle_auth::users::stores::{LastFmKeys, LastFmSwitch};
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::db::{Db, DbError, Lane};
 use droppedneedle_kernel::runtime_config::crypto::{Crypto, CryptoError};
-use droppedneedle_kernel::runtime_config::sections::ListenSource;
 use droppedneedle_providers::listenbrainz::ListenBrainzCredentials;
 use rusqlite::{Connection, OptionalExtension};
 
+use super::forwarding::{
+    ADDRESS_UNUSABLE, CREDENTIAL_REFUSED, DAILY_LIMIT, INSTANCE_KEY_REFUSED, POLICY_BLOCKED,
+    RATE_LIMITED, SERVICE_UNAVAILABLE, Service,
+};
+use super::models::{ScrobbleIssue, ScrobbleStatus, ServiceScrobbleStatus};
 use super::ports::{ScrobbleTargets, Visibility};
 use super::sql;
 
@@ -48,12 +52,12 @@ pub struct ScrobblePrefs {
     /// Navidrome owns external scrobbles: skip our forwarding for
     /// Navidrome-sourced plays (history still records).
     pub navidrome_handles_external_scrobbles: bool,
-    /// Where discovery reads the user's listening.
-    pub primary_music_source: ListenSource,
     /// Who sees what the user plays.
     pub now_playing_visibility: Visibility,
     /// Standing intent to auto-request the personal mix.
     pub auto_request_personal_mix: bool,
+    /// Opt-in to count imported ListenBrainz listens in Your year.
+    pub year_review_include_listens: bool,
 }
 
 /// The column defaults: what a user who saved nothing reads.
@@ -63,9 +67,9 @@ impl Default for ScrobblePrefs {
             scrobble_to_lastfm: false,
             scrobble_to_listenbrainz: false,
             navidrome_handles_external_scrobbles: true,
-            primary_music_source: ListenSource::default(),
             now_playing_visibility: Visibility::Full,
             auto_request_personal_mix: false,
+            year_review_include_listens: false,
         }
     }
 }
@@ -79,12 +83,12 @@ pub struct PrefsPatch {
     pub scrobble_to_listenbrainz: Option<bool>,
     /// New Navidrome delegation switch.
     pub navidrome_handles_external_scrobbles: Option<bool>,
-    /// New primary source.
-    pub primary_music_source: Option<ListenSource>,
     /// New presence visibility.
     pub now_playing_visibility: Option<Visibility>,
     /// New personal-mix auto-request intent.
     pub auto_request_personal_mix: Option<bool>,
+    /// New Your year ListenBrainz opt-in switch.
+    pub year_review_include_listens: Option<bool>,
 }
 
 impl PrefsPatch {
@@ -98,14 +102,14 @@ impl PrefsPatch {
         if let Some(value) = self.navidrome_handles_external_scrobbles {
             prefs.navidrome_handles_external_scrobbles = value;
         }
-        if let Some(value) = self.primary_music_source {
-            prefs.primary_music_source = value;
-        }
         if let Some(value) = self.now_playing_visibility {
             prefs.now_playing_visibility = value;
         }
         if let Some(value) = self.auto_request_personal_mix {
             prefs.auto_request_personal_mix = value;
+        }
+        if let Some(value) = self.year_review_include_listens {
+            prefs.year_review_include_listens = value;
         }
     }
 }
@@ -229,10 +233,10 @@ impl ListeningStore {
                         prefs.scrobble_to_lastfm,
                         prefs.scrobble_to_listenbrainz,
                         prefs.navidrome_handles_external_scrobbles,
-                        prefs.primary_music_source,
                         prefs.now_playing_visibility,
                         now,
                         prefs.auto_request_personal_mix,
+                        prefs.year_review_include_listens,
                     ],
                 )?;
                 Ok::<_, DbError>(())
@@ -348,6 +352,25 @@ impl ListeningStore {
     ) -> Result<(), LinkSaveError> {
         let sealed = seal_link(&self.crypto, username, token)?;
         self.links.save(user_id, LISTENBRAINZ, &sealed).await?;
+        let user = user_id.to_owned();
+        let now = self.clock.now_ms();
+        if let Err(error) = self
+            .db
+            .write(
+                Lane::Foreground,
+                "playback-scrobble-clear-error",
+                move |tx| {
+                    tx.execute(
+                        sql::CLEAR_SCROBBLE_ERROR.text(),
+                        rusqlite::params![user, Service::ListenBrainz, now],
+                    )?;
+                    Ok::<_, DbError>(())
+                },
+            )
+            .await
+        {
+            tracing::warn!(%error, user_id, "listenbrainz scrobble error not cleared on link");
+        }
         Ok(())
     }
 
@@ -390,7 +413,112 @@ impl ListeningStore {
 
     /// Remove one user's ListenBrainz link. False means there was none.
     pub async fn delete_listenbrainz(&self, user_id: &str) -> Result<bool, DbError> {
-        self.links.delete(user_id, LISTENBRAINZ).await
+        let deleted = self.links.delete(user_id, LISTENBRAINZ).await?;
+        if deleted {
+            let user = user_id.to_owned();
+            if let Err(error) = self
+                .db
+                .write(
+                    Lane::Foreground,
+                    "playback-scrobble-delete-status",
+                    move |tx| {
+                        tx.execute(
+                            sql::DELETE_SCROBBLE_STATUS.text(),
+                            rusqlite::params![user, Service::ListenBrainz],
+                        )?;
+                        Ok::<_, DbError>(())
+                    },
+                )
+                .await
+            {
+                tracing::warn!(%error, user_id, "listenbrainz scrobble status not cleared on unlink");
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Per-service scrobble forwarding health for `user_id`.
+    pub async fn scrobble_status(&self, user_id: &str) -> Result<ScrobbleStatus, DbError> {
+        let user = user_id.to_owned();
+        // The three reads share one snapshot so link timestamps, stored
+        // delivery state and live waiting counts agree.
+        let (connections, rows, waiting) = self
+            .db
+            .read("scrobble-status", move |conn| {
+                let connections = conn
+                    .prepare_cached(sql::CONNECTION_META.text())?
+                    .query_map([&user], sql::ConnectionMetaRow::read)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let rows = conn
+                    .prepare_cached(sql::SCROBBLE_STATUS_ROWS.text())?
+                    .query_map([&user], sql::ScrobbleStatusRow::read)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let waiting = conn
+                    .prepare_cached(sql::SCROBBLE_WAITING_COUNTS.text())?
+                    .query_map([&user], sql::WaitingCountRow::read)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, DbError>((connections, rows, waiting))
+            })
+            .await?;
+
+        Ok(ScrobbleStatus {
+            lastfm: self.service_status(Service::LastFm, &connections, &rows, &waiting),
+            listenbrainz: self.service_status(Service::ListenBrainz, &connections, &rows, &waiting),
+        })
+    }
+
+    fn service_status(
+        &self,
+        service: Service,
+        connections: &[sql::ConnectionMetaRow],
+        rows: &[sql::ScrobbleStatusRow],
+        waiting_counts: &[sql::WaitingCountRow],
+    ) -> ServiceScrobbleStatus {
+        let Some(conn) = connections.iter().find(|row| row.service == service) else {
+            return ServiceScrobbleStatus::default();
+        };
+        let linked = conn.enabled
+            && match service {
+                Service::LastFm => parse_lastfm(&conn.connection_data)
+                    .and_then(|link| link.session_key_encrypted)
+                    .is_some_and(|key| !key.is_empty()),
+                Service::ListenBrainz => {
+                    usable_token(open_link(&self.crypto, &conn.connection_data)).is_some()
+                }
+            };
+        if !linked {
+            return ServiceScrobbleStatus::default();
+        }
+        let waiting = waiting_counts
+            .iter()
+            .find(|row| row.kind == service.kind().name())
+            .map_or(0, |row| row.waiting);
+        let stored = rows.iter().find(|row| row.service == service);
+        let last_scrobbled_at = stored
+            .and_then(|row| row.last_scrobbled_at)
+            .filter(|at| at.0 >= conn.created_at.0)
+            .map(|at| at.0.div_euclid(1000));
+        let issue = stored.and_then(|row| {
+            let code = row.last_error_code.as_deref()?;
+            let error_at = row.last_error_at?;
+            if conn.updated_at.0 > error_at.0 || conn.created_at.0 > error_at.0 {
+                return None;
+            }
+            match code {
+                CREDENTIAL_REFUSED => Some(ScrobbleIssue::SessionDisconnected),
+                INSTANCE_KEY_REFUSED => (waiting > 0).then_some(ScrobbleIssue::ServerKeyRejected),
+                DAILY_LIMIT => (waiting > 0).then_some(ScrobbleIssue::DailyLimit),
+                RATE_LIMITED | SERVICE_UNAVAILABLE | POLICY_BLOCKED | ADDRESS_UNUSABLE => {
+                    (waiting > 0).then_some(ScrobbleIssue::Retrying)
+                }
+                _ => None,
+            }
+        });
+        ServiceScrobbleStatus {
+            last_scrobbled_at,
+            waiting,
+            issue,
+        }
     }
 
     /// The stored ListenBrainz document, or `None` after logging a failed
@@ -417,9 +545,9 @@ fn read_prefs(conn: &Connection, user_id: &str) -> Result<ScrobblePrefs, DbError
                 scrobble_to_lastfm: row.get::<_, i64>(0)? != 0,
                 scrobble_to_listenbrainz: row.get::<_, i64>(1)? != 0,
                 navidrome_handles_external_scrobbles: row.get::<_, i64>(2)? != 0,
-                primary_music_source: row.get(3)?,
-                now_playing_visibility: row.get(4)?,
-                auto_request_personal_mix: row.get::<_, i64>(5)? != 0,
+                now_playing_visibility: row.get(3)?,
+                auto_request_personal_mix: row.get::<_, i64>(4)? != 0,
+                year_review_include_listens: row.get::<_, i64>(5)? != 0,
             })
         })
         .optional()?;

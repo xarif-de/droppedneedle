@@ -37,7 +37,7 @@ use super::listening::{
 };
 use super::models::{
     LinkStatus, ListenBrainzConnectRequest, MixGrantState, ScrobblePreferences,
-    ScrobblePreferencesUpdate,
+    ScrobblePreferencesUpdate, ScrobbleStatus,
 };
 use super::presence::PresenceRegistry;
 use super::sqlite::off_worker;
@@ -163,13 +163,13 @@ async fn prefs_response(deps: &ListeningDeps, user_id: &str, role: Role) -> Scro
         scrobble_to_lastfm: prefs.scrobble_to_lastfm,
         scrobble_to_listenbrainz: prefs.scrobble_to_listenbrainz,
         navidrome_handles_external_scrobbles: prefs.navidrome_handles_external_scrobbles,
-        primary_music_source: prefs.primary_music_source,
         now_playing_visibility: prefs.now_playing_visibility,
         auto_request_personal_mix: prefs.auto_request_personal_mix,
         auto_request_state: deps
             .mix
             .state(user_id, role, prefs.auto_request_personal_mix)
             .await,
+        year_review_include_listens: prefs.year_review_include_listens,
     }
 }
 
@@ -221,9 +221,9 @@ pub async fn update_scrobble_preferences(
         scrobble_to_lastfm: body.scrobble_to_lastfm,
         scrobble_to_listenbrainz: body.scrobble_to_listenbrainz,
         navidrome_handles_external_scrobbles: body.navidrome_handles_external_scrobbles,
-        primary_music_source: body.primary_music_source,
         now_playing_visibility: body.now_playing_visibility,
         auto_request_personal_mix: body.auto_request_personal_mix,
+        year_review_include_listens: body.year_review_include_listens,
     };
     match update_prefs(&deps, user.user_id(), user.role(), &patch).await {
         Ok(_) => Ok(Json(
@@ -231,6 +231,29 @@ pub async fn update_scrobble_preferences(
         )),
         Err(error) => Err(store_error(error)),
     }
+}
+
+/// Read the caller's scrobble delivery health for Last.fm and ListenBrainz.
+#[utoipa::path(
+    get,
+    tag = "listening",
+    path = "/api/v3/me/scrobble-status",
+    responses(
+        (status = 200, description = "Scrobble delivery health", body = ScrobbleStatus),
+        (status = 401, description = "Not authenticated"),
+        (status = 503, description = "The server is busy; try again"),
+    )
+)]
+pub async fn get_scrobble_status(
+    State(deps): State<ListeningDeps>,
+    User(user): User,
+) -> Result<Json<ScrobbleStatus>, ApiError> {
+    let status = deps
+        .store
+        .scrobble_status(user.user_id())
+        .await
+        .map_err(store_error)?;
+    Ok(Json(status))
 }
 
 /// Link the caller's ListenBrainz account. The credential verifies first;
@@ -518,6 +541,7 @@ where
             get_scrobble_preferences,
             update_scrobble_preferences
         ))
+        .user(routes!(get_scrobble_status))
         .user(routes!(
             connect_listenbrainz_route,
             disconnect_listenbrainz_route

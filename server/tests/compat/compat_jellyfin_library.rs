@@ -1702,7 +1702,7 @@ async fn token_transports_and_the_older_item_address() {
 /// made elsewhere could be: the Jellyfin API finds a token by its hash.
 async fn retoken(rig: &CompatApp, secret: &str, token: &str) {
     use sha2::{Digest, Sha256};
-    let hash = |raw: &str| format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let hash = |raw: &str| hex::encode(Sha256::digest(raw.as_bytes()));
     let changed = rig
         .app
         .seed_with(
@@ -2331,5 +2331,351 @@ async fn finamps_library_download_gets_every_item() {
     let loose = json(&rig, &listed("Audio", "false"), &auth).await;
     assert_eq!(items(&loose).len(), 0);
     assert_eq!(loose["TotalRecordCount"], 0);
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_stream_honours_etag_if_match_and_if_range() {
+    use axum::body::Body;
+    use axum::http::{HeaderValue, Request, header};
+
+    let rig = CompatApp::transcoding("jf-audio-etag").await;
+    let auth = finamp(&rig.secret);
+    let one = track_id(&rig, &auth, "One").await;
+    let file = rig.file("one");
+    let direct_uri = format!("/jellyfin/Audio/{one}/stream?static=true");
+
+    let send_req = |req: Request<Body>| {
+        let app = &rig.app;
+        async move {
+            let response = app.request(req).await;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body reads")
+                .to_vec();
+            (status, headers, bytes)
+        }
+    };
+
+    // 1) Direct play returns a strong ETag.
+    let direct = get(&rig, &direct_uri, Some(&auth)).await;
+    assert_eq!(direct.status, StatusCode::OK);
+    assert_eq!(direct.body, file);
+    let etag = direct
+        .headers
+        .get(header::ETAG)
+        .expect("ETag present on Jellyfin direct stream")
+        .to_str()
+        .expect("ascii etag")
+        .to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+
+    // 2) Matching If-Match -> 200; mismatched -> 412; multi-header -> 200; non-ASCII -> 412.
+    let ok = raw(
+        &rig,
+        "GET",
+        &direct_uri,
+        vec![("if-match", &etag)],
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let bad = raw(
+        &rig,
+        "GET",
+        &direct_uri,
+        vec![("if-match", "\"stale\"")],
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::PRECONDITION_FAILED);
+
+    let multi = Request::builder()
+        .method("GET")
+        .uri(&direct_uri)
+        .header("host", "test.local")
+        .header(header::AUTHORIZATION, &auth)
+        .header(header::IF_MATCH, "\"other\"")
+        .header(header::IF_MATCH, &etag)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send_req(multi).await.0, StatusCode::OK);
+
+    let non_ascii = Request::builder()
+        .method("GET")
+        .uri(&direct_uri)
+        .header("host", "test.local")
+        .header(header::AUTHORIZATION, &auth)
+        .header(
+            header::IF_MATCH,
+            HeaderValue::from_bytes(b"\"\xff\"").unwrap(),
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send_req(non_ascii).await.0, StatusCode::PRECONDITION_FAILED);
+
+    // 3) Matching If-Range + Range -> 206; mismatched If-Range + Range -> 200 full body.
+    let ranged = raw(
+        &rig,
+        "GET",
+        &direct_uri,
+        vec![("range", "bytes=0-3"), ("if-range", &etag)],
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(ranged.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ranged.body, &file[..4]);
+
+    let fallback = raw(
+        &rig,
+        "GET",
+        &direct_uri,
+        vec![("range", "bytes=0-3"), ("if-range", "\"stale\"")],
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(fallback.status, StatusCode::OK);
+    assert_eq!(fallback.body, file);
+
+    // 4) Transcoded Jellyfin stream: If-Match: * -> 200; specific tag -> 412.
+    let transcode_uri =
+        format!("/jellyfin/Audio/{one}/stream.mp3?audioCodec=mp3&audioBitRate=128000");
+    let star = raw(
+        &rig,
+        "GET",
+        &transcode_uri,
+        vec![("if-match", "*")],
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(star.status, StatusCode::OK);
+    let tagged = raw(
+        &rig,
+        "GET",
+        &transcode_uri,
+        vec![("if-match", "\"any-tag\"")],
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(tagged.status, StatusCode::PRECONDITION_FAILED);
+
+    rig.stop().await;
+}
+
+/// Multi-album-artist ownership and credit arrays in Jellyfin:
+/// `/Artists/AlbumArtists` lists every credited album artist (not track-only
+/// guests) with accurate album/song counts and cumulative ticks, `/Items`
+/// honours `AlbumArtistIds` and excludes owned joint albums from
+/// `ContributingArtistIds`, `MusicAlbum` and `Audio` emit all album artists,
+/// retired albums stay excluded, and marking a co-album-artist played marks
+/// the joint album's tracks played.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_album_artist_ownership_and_credits_in_jellyfin() {
+    let rig = CompatApp::unscanned("jf-multi-album-artist").await;
+    rig.app
+        .seed(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES
+                 ('alan', 'Alan Menken', 'alan menken', 'person', 1000, 1000),
+                 ('howard', 'Howard Ashman', 'howard ashman', 'person', 1100, 1100),
+                 ('tim', 'Tim Rice', 'tim rice', 'person', 1200, 1200),
+                 ('robin', 'Robin Williams', 'robin williams', 'person', 1300, 1300);
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_name, album_artist_name_folded, album_artist_id, year,
+                 grouping_source, created_at, updated_at, retired_into_album_id) VALUES
+                 ('al-joint', 'r1', 'g-joint', 'Aladdin', 'aladdin',
+                  'Alan Menken, Howard Ashman & Tim Rice', 'alan menken, howard ashman & tim rice',
+                  'alan', 1992, 'automatic', 1000, 1000, NULL),
+                 ('al-retired', 'r1', 'g-ret', 'Retired Joint', 'retired joint',
+                  'Alan Menken, Howard Ashman & Tim Rice', 'alan menken, howard ashman & tim rice',
+                  'alan', 1992, 'automatic', 900, 900, 'al-joint');
+             INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) VALUES
+                 ('al-joint', 0, 'alan', 'main'),
+                 ('al-joint', 1, 'howard', 'main'),
+                 ('al-joint', 2, 'tim', 'main'),
+                 ('al-joint', 3, 'howard', 'main'),
+                 ('al-retired', 0, 'alan', 'main'),
+                 ('al-retired', 1, 'howard', 'main'),
+                 ('al-retired', 2, 'tim', 'main');
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash,
+                 file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name,
+                 artist_name_folded, album_title, album_title_folded, album_artist_name,
+                 album_artist_name_folded, disc_number, track_number, year, duration_seconds,
+                 file_format, availability, ingest_source, imported_at, membership_source) VALUES
+                 ('tj1', 'al-joint', 'r1', '/m/01.flac', '01.flac', 'hj1', 4000000, 1, 'sj1',
+                  'Friend Like Me', 'friend like me', 'Robin Williams', 'robin williams',
+                  'Aladdin', 'aladdin', 'Alan Menken, Howard Ashman & Tim Rice',
+                  'alan menken, howard ashman & tim rice', 1, 1, 1992, 120.0, 'flac', 'indexed',
+                  'scan', 1000, 'automatic'),
+                 ('tj2', 'al-joint', 'r1', '/m/02.flac', '02.flac', 'hj2', 4000000, 1, 'sj2',
+                  'A Whole New World', 'a whole new world', 'Alan Menken', 'alan menken',
+                  'Aladdin', 'aladdin', 'Alan Menken, Howard Ashman & Tim Rice',
+                  'alan menken, howard ashman & tim rice', 1, 2, 1992, 180.0, 'flac', 'indexed',
+                  'scan', 1100, 'automatic'),
+                 ('tr1', 'al-retired', 'r1', '/m/r1.flac', 'r1.flac', 'hr1', 3000000, 1, 'sr1',
+                  'Retired Track', 'retired track', 'Alan Menken', 'alan menken',
+                  'Retired Joint', 'retired joint', 'Alan Menken, Howard Ashman & Tim Rice',
+                  'alan menken, howard ashman & tim rice', 1, 1, 1992, 99.0, 'flac', 'indexed',
+                  'scan', 900, 'automatic');
+             INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) VALUES
+                 ('tj1', 0, 'robin', 'main'),
+                 ('tj1', 1, 'howard', 'main'),
+                 ('tj2', 0, 'alan', 'main'),
+                 ('tr1', 0, 'alan', 'main');",
+        )
+        .await;
+    rig.jellyfin_ids_caught_up().await;
+
+    let auth = finamp(&rig.secret);
+    let user = &rig.user_id;
+
+    // 1) /Artists/AlbumArtists lists Alan, Howard, Tim (not Robin) with exact counts and ticks.
+    let album_artists = json(&rig, "/jellyfin/Artists/AlbumArtists", &auth).await;
+    assert_eq!(album_artists["TotalRecordCount"], 3, "{album_artists}");
+    let aa_items = album_artists["Items"].as_array().expect("items");
+    let aa_names: Vec<&str> = aa_items
+        .iter()
+        .map(|item| item["Name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(aa_names, ["Alan Menken", "Howard Ashman", "Tim Rice"]);
+    let alan_id = aa_items[0]["Id"].as_str().expect("alan id").to_owned();
+    let howard_id = aa_items[1]["Id"].as_str().expect("howard id").to_owned();
+    let tim_id = aa_items[2]["Id"].as_str().expect("tim id").to_owned();
+    let robin_id = artist_id(&rig, &auth, "Robin Williams").await;
+
+    for (label, id) in [("alan", &alan_id), ("howard", &howard_id), ("tim", &tim_id)] {
+        let detail = json(&rig, &format!("/jellyfin/Users/{user}/Items/{id}"), &auth).await;
+        assert_eq!(detail["AlbumCount"], 1, "{label}: {detail}");
+        assert_eq!(detail["SongCount"], 2, "{label}: {detail}");
+        assert_eq!(
+            detail["CumulativeRunTimeTicks"], 3_000_000_000_i64,
+            "{label}: {detail}"
+        );
+    }
+
+    // 2) AlbumArtistIds returns Aladdin for Howard and Tim; ContributingArtistIds returns Aladdin
+    // for track-only guest Robin and NOT for co-album-artist Howard.
+    let mut aladdin_id = String::new();
+    for (label, id) in [("howard", &howard_id), ("tim", &tim_id)] {
+        let albums = json(
+            &rig,
+            &format!("/jellyfin/Items?IncludeItemTypes=MusicAlbum&AlbumArtistIds={id}"),
+            &auth,
+        )
+        .await;
+        assert_eq!(albums["TotalRecordCount"], 1, "{label}: {albums}");
+        assert_eq!(albums["Items"][0]["Name"], "Aladdin");
+        aladdin_id = albums["Items"][0]["Id"]
+            .as_str()
+            .expect("album id")
+            .to_owned();
+    }
+
+    let robin_contrib = json(
+        &rig,
+        &format!("/jellyfin/Items?IncludeItemTypes=MusicAlbum&ContributingArtistIds={robin_id}"),
+        &auth,
+    )
+    .await;
+    assert_eq!(robin_contrib["TotalRecordCount"], 1, "{robin_contrib}");
+    assert_eq!(robin_contrib["Items"][0]["Id"], aladdin_id);
+
+    let howard_contrib = json(
+        &rig,
+        &format!("/jellyfin/Items?IncludeItemTypes=MusicAlbum&ContributingArtistIds={howard_id}"),
+        &auth,
+    )
+    .await;
+    assert_eq!(
+        howard_contrib["TotalRecordCount"], 0,
+        "co-album-artist must not appear under ContributingArtistIds: {howard_contrib}"
+    );
+
+    // 3) Audio query with AlbumArtistIds returns both live tracks and excludes the retired album's track.
+    let howard_audio = json(
+        &rig,
+        &format!("/jellyfin/Items?IncludeItemTypes=Audio&AlbumArtistIds={howard_id}"),
+        &auth,
+    )
+    .await;
+    assert_eq!(howard_audio["TotalRecordCount"], 2, "{howard_audio}");
+    let track_items = howard_audio["Items"].as_array().expect("audio items");
+    assert_eq!(track_items.len(), 2);
+
+    let expected_pairs = json!([
+        {"Name": "Alan Menken", "Id": alan_id},
+        {"Name": "Howard Ashman", "Id": howard_id},
+        {"Name": "Tim Rice", "Id": tim_id},
+    ]);
+
+    // 4) MusicAlbum and Audio DTOs emit full AlbumArtist and all 3 AlbumArtists / ArtistItems / Artists.
+    let album_dto = json(
+        &rig,
+        &format!("/jellyfin/Users/{user}/Items/{aladdin_id}"),
+        &auth,
+    )
+    .await;
+    assert_eq!(
+        album_dto["AlbumArtist"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    assert_eq!(album_dto["AlbumArtists"], expected_pairs);
+    assert_eq!(album_dto["ArtistItems"], expected_pairs);
+    assert_eq!(
+        album_dto["Artists"],
+        json!(["Alan Menken", "Howard Ashman", "Tim Rice"])
+    );
+
+    let tj1_id = track_items
+        .iter()
+        .find(|item| item["Name"] == "Friend Like Me")
+        .expect("tj1")["Id"]
+        .as_str()
+        .expect("tj1 id")
+        .to_owned();
+    let tj2_id = track_items
+        .iter()
+        .find(|item| item["Name"] == "A Whole New World")
+        .expect("tj2")["Id"]
+        .as_str()
+        .expect("tj2 id")
+        .to_owned();
+    let audio_dto = json(
+        &rig,
+        &format!("/jellyfin/Users/{user}/Items/{tj1_id}"),
+        &auth,
+    )
+    .await;
+    assert_eq!(
+        audio_dto["AlbumArtist"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    assert_eq!(audio_dto["AlbumArtists"], expected_pairs);
+
+    // 5) Marking co-album-artist Howard played marks all tracks of Aladdin played.
+    let marked = send(
+        &rig,
+        "POST",
+        &format!("/jellyfin/Users/{user}/PlayedItems/{howard_id}"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(marked.status, StatusCode::OK, "mark co-album-artist played");
+    for tid in [&tj1_id, &tj2_id] {
+        let track = json(&rig, &format!("/jellyfin/Users/{user}/Items/{tid}"), &auth).await;
+        assert_eq!(
+            track["UserData"]["Played"], true,
+            "marking co-album-artist played must mark {tid} played: {track}"
+        );
+    }
+
     rig.stop().await;
 }

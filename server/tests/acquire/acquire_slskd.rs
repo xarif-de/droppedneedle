@@ -13,6 +13,7 @@ use droppedneedle_acquire::client_error::{ClientError, Service};
 use droppedneedle_acquire::slskd;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -994,6 +995,208 @@ async fn failover_walks_every_peer() {
     );
 }
 
+/// slskd answers an enqueue for an offline peer with 500 and "User <name>
+/// appears to be offline" while it is itself fine (#882). That peer is
+/// passed over for the next folder of the same search, with no new
+/// search. Only when every peer is offline does the task wait as for an
+/// outage, and never fail as having no source.
+#[tokio::test]
+async fn an_offline_peer_passes_to_the_next_folder() {
+    use droppedneedle_acquire::downloads::sources::SourceError;
+    use droppedneedle_acquire::sources::SlskdSource;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let repo = std::sync::Arc::new(repository(&mock));
+    mock.set_offline_peers(&["alice"]);
+    let err = repo
+        .enqueue(&[EnqueueFile {
+            username: "alice".to_owned(),
+            filename: "a.flac".to_owned(),
+            size: 10,
+        }])
+        .await
+        .expect_err("alice is offline");
+    assert!(matches!(err, ClientError::PeerOffline { .. }), "{err:?}");
+    mock.set_offline_peers(&[]);
+
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "U", "user").await.expect("user seeds");
+    let journal = std::sync::Arc::new(Journal::new(db, quiet_ticks()));
+    journal
+        .run("test.seed", |store| {
+            store.insert_task(
+                &NewTask {
+                    id: "t1".to_owned(),
+                    user_id: "u1".to_owned(),
+                    artist_name: "Massive Attack".to_owned(),
+                    album_title: "Blue Lines".to_owned(),
+                    release_group_mbid: "rg-1".to_owned(),
+                    origin: "user".to_owned(),
+                    retry_count: 0,
+                },
+                1.0,
+            )
+        })
+        .await
+        .expect("task seeds");
+    let source = SlskdSource::new(repo, journal.clone(), no_targets(&journal).await);
+    let best = source.enqueue("t1", 0).await.expect("enqueues").username;
+
+    mock.set_offline_peers(&[best.as_str()]);
+    let searches = mock.search_texts().len();
+    let next = source.enqueue("t1", 0).await.expect("takes the next peer");
+    assert_ne!(next.username, best, "the offline peer is passed over");
+    assert_eq!(
+        mock.search_texts().len(),
+        searches + 1,
+        "one search serves both peers"
+    );
+
+    // Charlie's 128 kbps MP3 is below the default band, so alice and bob
+    // are the only peers offered.
+    mock.set_offline_peers(&["alice", "bob"]);
+    let err = source
+        .enqueue("t1", 0)
+        .await
+        .expect_err("every peer is offline");
+    assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
+}
+
+/// A refill matched by file name (no tracklist) whose best peer is offline
+/// and whose next folder holds none of the missing tracks waits as for an
+/// outage. Answering "no source" would end the task while the offline peer
+/// still has the track.
+#[tokio::test]
+async fn a_refill_past_an_offline_peer_waits_rather_than_ends() {
+    use droppedneedle_acquire::downloads::landing_rows::{ImportDecisionRow, ImportOutcome};
+    use droppedneedle_acquire::downloads::sources::SourceError;
+    use droppedneedle_acquire::sources::SlskdSource;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    // Both folders are whole albums; only "best" holds track 2, and "zed"
+    // ranks after it on its queue.
+    let mut zed = album_peer("zed", "flac");
+    zed["queueLength"] = 5.into();
+    zed["files"][1]["filename"] = "@@music\\Artist\\Album\\03 Gamma.flac".into();
+    mock.script_responses(vec![album_peer("best", "flac"), zed]);
+    mock.set_offline_peers(&["best"]);
+
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "U", "user").await.expect("user seeds");
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    seed_album_task(&journal, "t1").await;
+    journal
+        .run("test.landing", |store| {
+            store.record_import_decision(&ImportDecisionRow {
+                task_id: "t1".to_owned(),
+                outcome: ImportOutcome::Partial,
+                files_imported: 1,
+                checks_json: "[]".to_owned(),
+                missing_positions: "[[1,2]]".to_owned(),
+                decided_at: 1_000.0,
+                ..Default::default()
+            })
+        })
+        .await
+        .expect("short landing records");
+    let source = SlskdSource::new(
+        Arc::new(repository(&mock)),
+        journal.clone(),
+        no_targets(&journal).await,
+    );
+
+    let err = source
+        .enqueue("t1", 0)
+        .await
+        .expect_err("the only peer with track 2 is offline");
+    assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
+}
+
+/// When every album rung finds nothing, the artist-only rungs ask slskd
+/// for at most 30 peers and 2,000 files and the album rungs for slskd's own
+/// limits, and every search is deleted once read, so none piles up in
+/// slskd's search database (#735).
+#[tokio::test]
+async fn artist_only_rungs_ask_for_less_and_every_search_is_deleted() {
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let repo = repository(&mock);
+    mock.script_responses(Vec::new());
+    mock.script_query("Cave", vec![album_peer("someone", "flac")]);
+    let found = repo
+        .search_album("Cave", "Some Album", None)
+        .await
+        .expect("search runs");
+    assert!(!found.is_empty(), "the artist-only rung answers");
+
+    let artist_only = slskd::artist_only_queries("Cave");
+    let texts = mock.search_texts();
+    assert_eq!(texts.last().map(String::as_str), Some("Cave"), "{texts:?}");
+    for (text, limits) in texts.iter().zip(mock.search_limits()) {
+        let expected = artist_only.contains(text).then_some((30, 2_000));
+        assert_eq!(limits, expected, "{text}");
+    }
+    assert_eq!(mock.deleted_searches(), texts.len(), "every search deleted");
+}
+
+/// An slskd whose searches never complete, counting the searches started
+/// and deleted.
+#[derive(Clone, Default)]
+struct OpenSearchHttp {
+    started: Arc<AtomicUsize>,
+    deleted: Arc<AtomicUsize>,
+}
+
+const OPEN_SEARCH: &[u8] = br#"{"id": "s1", "state": "InProgress", "isComplete": false}"#;
+
+impl SlskdHttp for OpenSearchHttp {
+    async fn get(&self, _: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+        Ok(HttpReply {
+            status: 200,
+            retry_after: None,
+            body: OPEN_SEARCH.to_vec(),
+        })
+    }
+    async fn post(&self, _: &[&str], _: Vec<u8>) -> Result<HttpReply, HttpFault> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Ok(HttpReply {
+            status: 200,
+            retry_after: None,
+            body: OPEN_SEARCH.to_vec(),
+        })
+    }
+    async fn delete(&self, _: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+        self.deleted.fetch_add(1, Ordering::SeqCst);
+        Ok(HttpReply {
+            status: 204,
+            retry_after: None,
+            body: Vec::new(),
+        })
+    }
+}
+
+/// A search slskd has not finished by the deadline is still gathering
+/// answers: it is left for slskd to finish, never deleted under it.
+#[tokio::test(start_paused = true)]
+async fn a_search_still_running_is_not_deleted() {
+    let http = OpenSearchHttp::default();
+    let repo = SlskdRepository::new(
+        SlskdClient::new(http.clone()),
+        "http://slskd.invalid",
+        MOCK_API_KEY,
+        std::env::temp_dir().join("slskd-unused-open-search"),
+        test_policy(),
+    );
+
+    let found = repo
+        .search_track("Cave", "Song", None)
+        .await
+        .expect("a search that runs out of time is not an error");
+
+    assert!(found.is_empty());
+    assert!(http.started.load(Ordering::SeqCst) > 0, "searches started");
+    assert_eq!(http.deleted.load(Ordering::SeqCst), 0, "none deleted");
+}
+
 // Quality policy at the pick, through the production client builder.
 
 /// A complete two-track album folder: FLAC or APE at 16-bit, or MP3 at 320 kbps.
@@ -1056,7 +1259,7 @@ async fn album_search_finds_the_same_title_with_different_punctuation() {
     let result = choose(&repository(&mock), &target, |_| true).await;
     let queries = mock.search_texts();
     let choice = result.unwrap_or_else(|reason| panic!("{reason:?}; queries: {queries:?}"));
-    assert_eq!(choice.pick.coverage, 2);
+    assert_eq!(choice[0].pick.coverage, 2);
     assert_eq!(
         queries,
         [
@@ -1249,4 +1452,219 @@ async fn soulseek_counts_only_readable_files_as_audio() {
     mock.script_responses(vec![album_peer("monkeys", "ape")]);
     let offered = source.search(&target).await.expect("search runs");
     assert!(offered.is_empty(), "an APE-only folder is never offered");
+}
+
+/// A slskd logged out of the Soulseek network answers, but every search
+/// finds nothing. That is slskd being away, not the music missing: a
+/// search that finds nothing answers unavailable, so the task waits
+/// instead of failing as "no source", and the status says why. Logged in,
+/// a search that finds nothing is just empty.
+#[tokio::test]
+async fn a_logged_out_slskd_is_away_not_empty() {
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let repo = repository(&mock);
+    mock.script_responses(Vec::new());
+    let found = repo
+        .search_album("Radiohead", "OK Computer", Some(1997))
+        .await
+        .expect("logged in, nothing found is an answer");
+    assert!(found.is_empty());
+    assert!(repo.health_check().await.ok);
+
+    mock.log_out(true);
+    let err = repo
+        .search_album("Radiohead", "OK Computer", Some(1997))
+        .await
+        .expect_err("logged out");
+    assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
+    let err = repo
+        .search_track("Radiohead", "Airbag", None)
+        .await
+        .expect_err("logged out");
+    assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
+    let health = repo.health_check().await;
+    assert!(!health.ok, "a logged-out slskd is not ready");
+    assert!(
+        health
+            .message
+            .contains("not logged in to the Soulseek network"),
+        "{}",
+        health.message
+    );
+}
+
+/// While its Soulseek server connection is down, slskd refuses searches
+/// and enqueues with 409 "must be connected and logged in", even while
+/// `/application` still says it is logged in. That is slskd being away:
+/// both answer unavailable, so the task waits instead of failing as "no
+/// source".
+#[tokio::test]
+async fn a_slskd_refusing_while_disconnected_is_away() {
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let repo = repository(&mock);
+    let files = [EnqueueFile {
+        username: "alice".to_owned(),
+        filename: "a.flac".to_owned(),
+        size: 10,
+    }];
+    for state in ["Disconnected", "Disconnecting", "Connected, LoggingIn"] {
+        mock.refuse_while(Some(state));
+        let err = repo
+            .search_album("Radiohead", "OK Computer", Some(1997))
+            .await
+            .expect_err("search refused");
+        assert!(
+            matches!(err, ClientError::Unavailable { .. }),
+            "{state}: {err:?}"
+        );
+        let err = repo.enqueue(&files).await.expect_err("enqueue refused");
+        assert!(
+            matches!(err, ClientError::Unavailable { .. }),
+            "{state}: {err:?}"
+        );
+    }
+    mock.refuse_while(None);
+    repo.enqueue(&files)
+        .await
+        .expect("connected again, it enqueues");
+}
+
+/// If `/api/v0/application` fails or omits `server` after an empty search,
+/// the search still answers empty instead of failing or looping in backoff.
+#[tokio::test]
+async fn empty_search_degrades_to_empty_when_application_check_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OverrideApplication {
+        inner: ReqwestSlskdHttp,
+        reply: HttpReply,
+        application_calls: Arc<AtomicUsize>,
+    }
+
+    impl SlskdHttp for OverrideApplication {
+        async fn get(&self, path: &[&str], query: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            if path == ["application"] {
+                self.application_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(self.reply.clone());
+            }
+            self.inner.get(path, query).await
+        }
+
+        async fn post(&self, path: &[&str], body: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            self.inner.post(path, body).await
+        }
+
+        async fn delete(
+            &self,
+            path: &[&str],
+            query: &[(&str, &str)],
+        ) -> Result<HttpReply, HttpFault> {
+            self.inner.delete(path, query).await
+        }
+    }
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    mock.script_responses(Vec::new());
+    let mount = std::env::temp_dir().join(format!("slskd-unused-{}", std::process::id()));
+
+    for (label, status, body) in [
+        ("404", 404, b"not found".as_slice()),
+        ("500", 500, b"internal error".as_slice()),
+        (
+            "missing server",
+            200,
+            br#"{"version": {"current": "0.25.1.0"}}"#.as_slice(),
+        ),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = OverrideApplication {
+            inner: ReqwestSlskdHttp::new(reqwest::Client::new(), &mock.base_url(), MOCK_API_KEY),
+            reply: HttpReply {
+                status,
+                retry_after: None,
+                body: body.to_vec(),
+            },
+            application_calls: calls.clone(),
+        };
+        let repo = SlskdRepository::new(
+            SlskdClient::new(transport),
+            &mock.base_url(),
+            MOCK_API_KEY,
+            mount.clone(),
+            test_policy(),
+        );
+        let found = repo
+            .search_album("Radiohead", "OK Computer", Some(1997))
+            .await
+            .unwrap_or_else(|err| panic!("{label}: expected Ok(empty), got {err:?}"));
+        assert!(found.is_empty(), "{label}: search should be empty");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "{label}: login check ran once"
+        );
+        if status == 200 {
+            assert!(repo.health_check().await.ok, "{label}: health stays ok");
+        }
+    }
+}
+
+/// A peer's answer can list every file twice. slskd refuses an enqueue
+/// that names a file twice (500 "Two or more files in request are
+/// duplicated"), and a task that read that as slskd being away kept
+/// picking the same copy. Each file goes once, whether the repeat came
+/// with the search or reaches the enqueue some other way.
+#[tokio::test]
+async fn a_file_a_peer_lists_twice_is_enqueued_once() {
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let repo = repository(&mock);
+    let twice = |filename: &str| EnqueueFile {
+        username: "alice".to_owned(),
+        filename: filename.to_owned(),
+        size: 10,
+    };
+    let handle = repo
+        .enqueue(&[twice("a.flac"), twice("b.flac"), twice("a.flac")])
+        .await
+        .expect("a repeated name is sent once");
+    assert_eq!(handle.filenames, ["a.flac", "b.flac"]);
+
+    let mut peer = album_peer("echo", "flac");
+    let files = peer["files"].as_array().cloned().expect("files");
+    peer["files"] = serde_json::Value::Array([files.clone(), files].concat());
+    mock.script_responses(vec![peer]);
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "U", "user").await.expect("user seeds");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let settings = droppedneedle_acquire::test_support::scratch_settings(&dir.join("settings"))
+        .expect("settings");
+    settings
+        .save_secret_blocking(SlskdConnection {
+            enabled: true,
+            url: mock.base_url(),
+            api_key: MOCK_API_KEY.into(),
+            ..SlskdConnection::default()
+        })
+        .expect("slskd connection saves");
+    settings
+        .save_blocking(one_tier_policy(
+            "lossless",
+            RecipeFormat::Flac,
+            RecipeQuality::Cd,
+        ))
+        .expect("a FLAC policy saves");
+    let journal = Arc::new(Journal::new(db.clone(), quiet_ticks()));
+    let (worker, _) = worker_over(
+        &db,
+        journal.clone(),
+        &settings,
+        dir.join("slskd"),
+        Arc::new(FixedAlbums::default()),
+        None,
+        droppedneedle_kernel::events::EventHub::new(),
+    )
+    .await;
+    seed_album_task(&journal, "task-twice").await;
+    worker.run_once(1).await;
+    assert_eq!(enqueued_peer(&journal, "task-twice").await, "echo");
 }

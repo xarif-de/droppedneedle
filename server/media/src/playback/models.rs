@@ -16,7 +16,6 @@ use utoipa::ToSchema;
 use super::events::{PlayEnd, PlayOrigin, PlaySource};
 use super::ports::Visibility;
 use crate::remotes::models::SourceName;
-use droppedneedle_kernel::runtime_config::sections::ListenSource;
 
 /// Default playback source: the local library.
 fn default_source() -> String {
@@ -375,9 +374,6 @@ pub struct ScrobblePreferences {
     /// Navidrome owns external forwarding for Navidrome plays.
     #[serde(default = "default_navidrome_delegation")]
     pub navidrome_handles_external_scrobbles: bool,
-    /// Where discovery reads the user's listening.
-    #[serde(default)]
-    pub primary_music_source: ListenSource,
     /// Who sees what the user plays.
     #[serde(default = "default_visibility")]
     pub now_playing_visibility: Visibility,
@@ -387,6 +383,9 @@ pub struct ScrobblePreferences {
     /// Standing-grant state for auto-request.
     #[serde(default = "default_mix_state")]
     pub auto_request_state: MixGrantState,
+    /// Opt-in to count imported ListenBrainz listens in Your year.
+    #[serde(default)]
+    pub year_review_include_listens: bool,
 }
 
 /// Where the user's personal-mix auto-request stands.
@@ -427,12 +426,12 @@ pub struct ScrobblePreferencesUpdate {
     pub scrobble_to_listenbrainz: Option<bool>,
     /// New Navidrome delegation switch.
     pub navidrome_handles_external_scrobbles: Option<bool>,
-    /// New primary source.
-    pub primary_music_source: Option<ListenSource>,
     /// New presence visibility.
     pub now_playing_visibility: Option<Visibility>,
     /// New personal-mix auto-request intent.
     pub auto_request_personal_mix: Option<bool>,
+    /// New Your year ListenBrainz opt-in switch.
+    pub year_review_include_listens: Option<bool>,
 }
 
 /// ListenBrainz connect request. The username is required: it drives every
@@ -454,4 +453,38 @@ pub struct ListenBrainzConnectRequest {
     /// Off by default so linking only scrobbles until the person opts in.
     #[serde(default)]
     pub import_history: bool,
+}
+
+/// Why a scrobble service needs attention or is waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrobbleIssue {
+    /// The service rejected the user's session or token; reconnecting fixes it.
+    SessionDisconnected,
+    /// Last.fm rejected the server's API key; plays wait for an admin to fix it.
+    ServerKeyRejected,
+    /// The user reached Last.fm's daily scrobble limit; plays wait.
+    DailyLimit,
+    /// The service is temporarily unavailable or rate-limiting; plays wait.
+    Retrying,
+}
+
+/// Scrobble forwarding health for one service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ServiceScrobbleStatus {
+    /// When the last scrobble landed on this service, unix seconds.
+    pub last_scrobbled_at: Option<i64>,
+    /// Plays waiting in the queue to be sent to this service.
+    pub waiting: i64,
+    /// Current delivery problem, if any.
+    pub issue: Option<ScrobbleIssue>,
+}
+
+/// Per-service scrobble forwarding health for the caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ScrobbleStatus {
+    /// Last.fm scrobble health.
+    pub lastfm: ServiceScrobbleStatus,
+    /// ListenBrainz scrobble health.
+    pub listenbrainz: ServiceScrobbleStatus,
 }

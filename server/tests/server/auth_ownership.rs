@@ -90,6 +90,7 @@ async fn trusted(app: &TestApp, admin: &Who, username: &str) -> Who {
 /// A resource one user owns, as the path-id rows name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owned {
+    SmartPlaylist,
     Playlist,
     PublicPlaylist,
     Batch,
@@ -111,6 +112,10 @@ enum Owned {
     /// A held entry of one of two trusted users, which only a curator may
     /// match to an album.
     HeldMatch,
+    /// A share link, which only its owner deletes through `/me/shares`.
+    Share,
+    /// A playlist folder, which only its owner sees or changes.
+    PlaylistFolder,
 }
 
 const ADMITTED: u16 = 0;
@@ -120,6 +125,34 @@ const ADMITTED: u16 = 0;
 /// resource, destructive operations come last, since the owner pass runs
 /// them in order on one resource.
 const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
+    (
+        Owned::SmartPlaylist,
+        "GET",
+        "/api/v3/smart-playlists/{playlist_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::SmartPlaylist,
+        "GET",
+        "/api/v3/smart-playlists/{playlist_id}/tracks",
+        404,
+        404,
+    ),
+    (
+        Owned::SmartPlaylist,
+        "PUT",
+        "/api/v3/smart-playlists/{playlist_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::SmartPlaylist,
+        "DELETE",
+        "/api/v3/smart-playlists/{playlist_id}",
+        404,
+        404,
+    ),
     // Playlists: opening a private one answers its stub to everyone else,
     // admins included, and every other route treats it as not there.
     (
@@ -245,6 +278,13 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         Owned::Playlist,
         "POST",
         "/api/v3/playlists/{playlist_id}/rotation/copy",
+        404,
+        404,
+    ),
+    (
+        Owned::Playlist,
+        "PUT",
+        "/api/v3/playlists/{playlist_id}/folder",
         404,
         404,
     ),
@@ -443,6 +483,28 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         404,
     ),
     (
+        Owned::Share,
+        "DELETE",
+        "/api/v3/me/shares/{share_id}",
+        404,
+        404,
+    ),
+    // Playlist folders: each person's own, unseen by everyone else.
+    (
+        Owned::PlaylistFolder,
+        "PATCH",
+        "/api/v3/playlist-folders/{folder_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::PlaylistFolder,
+        "DELETE",
+        "/api/v3/playlist-folders/{folder_id}",
+        404,
+        404,
+    ),
+    (
         Owned::Session,
         "DELETE",
         "/api/v3/auth/sessions/{id}",
@@ -589,20 +651,20 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         404,
         ADMITTED,
     ),
-    // Search jobs: the owner; an admin may only dismiss another user's.
+    // Search jobs: the owner, or an admin reviewing it for them.
     (
         Owned::SearchJob,
         "GET",
         "/api/v3/downloads/search/{job_id}",
         403,
-        403,
+        ADMITTED,
     ),
     (
         Owned::SearchJob,
         "POST",
         "/api/v3/downloads/search/{job_id}/pick",
         403,
-        403,
+        ADMITTED,
     ),
     (
         Owned::SearchJob,
@@ -616,7 +678,7 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         "POST",
         "/api/v3/downloads/search/{job_id}/cancel",
         403,
-        403,
+        ADMITTED,
     ),
     // An edition's tag write, between two trusted users: writer or admin.
     (
@@ -668,6 +730,7 @@ const CALLER_KEYED_OPERATIONS: &[(&str, &str)] = &[
 const BODY_ID_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/v3/requests/batches/cancel"),
     ("POST", "/api/v3/held/recheck"),
+    ("POST", "/api/v3/held/bulk"),
     ("POST", "/api/v3/discover/playlist-suggestions"),
 ];
 
@@ -1027,6 +1090,9 @@ fn track() -> Value {
 fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
     let id = |name: &str| ids.get(name).cloned().unwrap_or_default();
     match (method, template) {
+        ("PUT", "/api/v3/smart-playlists/{playlist_id}") => {
+            Some(json!({"name":"Changed", "min_rating": 3}))
+        }
         ("PUT", "/api/v3/playlists/{playlist_id}") => Some(json!({"name": "Renamed"})),
         ("POST", "/api/v3/playlists/{playlist_id}/cover") => {
             Some(json!({"content_type": "image/png", "image_base64": OTHER_PNG}))
@@ -1039,6 +1105,8 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
             Some(json!({"source_type": "local"}))
         }
         ("PUT", "/api/v3/playlists/{playlist_id}/members") => Some(json!({"user_ids": []})),
+        ("PUT", "/api/v3/playlists/{playlist_id}/folder") => Some(json!({"folder_id": null})),
+        ("PATCH", "/api/v3/playlist-folders/{folder_id}") => Some(json!({"name": "Renamed"})),
         ("PUT", "/api/v3/playlists/{playlist_id}/sync") => Some(json!({"enabled": true})),
         ("PUT", "/api/v3/playlists/{playlist_id}/rotation") => Some(json!({"pinned": true})),
         ("PATCH", "/api/v3/playlists/{playlist_id}/visibility") => {
@@ -1075,6 +1143,18 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
 async fn seed(app: &TestApp, kind: Owned, owner: &Who, n: u32) -> Ids {
     let mut ids = Ids::new();
     match kind {
+        Owned::SmartPlaylist => {
+            let (status, playlist) = call(
+                app,
+                owner,
+                "POST",
+                "/api/v3/smart-playlists",
+                Some(json!({"name":format!("Stars {n}"),"min_rating":5})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{playlist}");
+            ids.insert("playlist_id", playlist["id"].as_str().unwrap().to_owned());
+        }
         Owned::Playlist | Owned::PublicPlaylist => {
             let (status, playlist) = call(
                 app,
@@ -1144,6 +1224,37 @@ async fn seed(app: &TestApp, kind: Owned, owner: &Who, n: u32) -> Ids {
                 "batch_id",
                 batch["id"].as_str().expect("batch id").to_owned(),
             );
+        }
+        Owned::PlaylistFolder => {
+            let name = format!("Folder {n}");
+            let (status, made) = call(
+                app,
+                owner,
+                "POST",
+                "/api/v3/playlist-folders",
+                Some(json!({"name": name})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{made}");
+            let folder_id = made["folders"]
+                .as_array()
+                .expect("folders")
+                .iter()
+                .find(|folder| folder["name"] == json!(name))
+                .and_then(|folder| folder["id"].as_str())
+                .expect("folder id")
+                .to_owned();
+            ids.insert("folder_id", folder_id);
+        }
+        Owned::Share => {
+            let id = 5000 + n;
+            app.seed(format!(
+                "INSERT INTO compat_shares (id, user_id, description, created_at, expires_at) \
+                 VALUES ({id}, '{owner}', '', 0, 9999999999999)",
+                owner = owner.id
+            ))
+            .await;
+            ids.insert("share_id", id.to_string());
         }
         Owned::AppPassword => {
             let (status, made) = call(
@@ -1458,6 +1569,7 @@ async fn look(app: &TestApp, kind: Owned, owner: &Who, ids: &Ids) -> Value {
         body
     };
     match kind {
+        Owned::SmartPlaylist => read(fill("/api/v3/smart-playlists/{playlist_id}", ids)).await,
         Owned::Playlist | Owned::PublicPlaylist => {
             let playlist = read(fill("/api/v3/playlists/{playlist_id}", ids)).await;
             let (status, _, cover) = app
@@ -1478,6 +1590,8 @@ async fn look(app: &TestApp, kind: Owned, owner: &Who, ids: &Ids) -> Value {
         }
         Owned::Batch => read(fill("/api/v3/discover/batches/{batch_id}", ids)).await,
         Owned::AppPassword => read("/api/v3/me/app-passwords".to_owned()).await,
+        Owned::Share => read("/api/v3/me/shares".to_owned()).await["shares"].clone(),
+        Owned::PlaylistFolder => read("/api/v3/playlist-folders".to_owned()).await,
         Owned::Session => {
             let sessions = read("/api/v3/auth/sessions".to_owned()).await;
             json!(
@@ -1626,6 +1740,7 @@ async fn another_users_resources_stay_out_of_reach() {
     std::fs::create_dir_all(&music).expect("music folder");
     app.add_library_folder("music", &music).await;
     let families = [
+        Owned::SmartPlaylist,
         Owned::Playlist,
         Owned::PublicPlaylist,
         Owned::Batch,
@@ -1641,6 +1756,8 @@ async fn another_users_resources_stay_out_of_reach() {
         Owned::HeldMatch,
         Owned::SearchJob,
         Owned::TagWrite,
+        Owned::Share,
+        Owned::PlaylistFolder,
     ];
     let mut wrong = Vec::new();
     for (n, kind) in (0u32..).step_by(2).zip(families) {
@@ -2002,9 +2119,9 @@ async fn caller_keyed_state_stays_with_its_caller() {
          '{hidden_artist}', 'Artist', '[]', 1.0, 1.0); \
          INSERT INTO catalog_discover_candidate_paths (user_id, release_group_mbid_lower, \
          path_no, kind, source, artist_mbid, artist_name, artist_plays, artist_weight, \
-         artist_albums_owned, link_strength, link_rank, link_of, named_by_labs, \
-         named_by_lastfm) VALUES ('{id}', '{hidden_album}', 0, 'seed', 'listenbrainz_labs', \
-         '{seed_artist}', 'Seed', 3, 1.0, 0, 1.0, 1, 10, 1, 0); \
+         artist_albums_owned, link_strength, link_rank, link_of, named_by_labs) \
+         VALUES ('{id}', '{hidden_album}', 0, 'seed', 'listenbrainz_labs', \
+         '{seed_artist}', 'Seed', 3, 1.0, 0, 1.0, 1, 10, 1); \
          INSERT INTO catalog_discover_tunings (user_id, kind, target, target_name, \
          created_at) VALUES ('{id}', 'less_from_seed', '{seed_artist}', 'Seed', 1000)",
         id = ada.id
@@ -2338,6 +2455,30 @@ async fn caller_keyed_state_stays_with_its_caller() {
     ok(status, &body, "reads their listening history");
     assert_eq!(body["state"], "current", "A's import as it was: {body}");
 
+    // A's scrobble delivery health: B's and an admin's reads show none of it.
+    app.seed(format!(
+        "INSERT INTO user_connections (user_id, service, connection_data, enabled, created_at, \
+         updated_at) VALUES ('{id}', 'lastfm', '{{\"username\":\"ada\",\"session_key\":\"v3:tok\"}}', \
+         1, 1000, 1000); \
+         INSERT INTO media_scrobble_status (user_id, service, last_scrobbled_at, last_error_code, \
+         last_error_at, updated_at) VALUES ('{id}', 'lastfm', 2000, NULL, NULL, 2000)",
+        id = ada.id
+    ))
+    .await;
+    let scrobble_status = "/api/v3/me/scrobble-status";
+    for (who, what, last_at) in [
+        (&ada, "A", json!(2)),
+        (&bob, "B", Value::Null),
+        (&admin, "an admin", Value::Null),
+    ] {
+        let (status, body) = call(&app, who, "GET", scrobble_status, None).await;
+        ok(status, &body, "reads their scrobble status");
+        assert_eq!(
+            body["lastfm"]["last_scrobbled_at"], last_at,
+            "{what}: {body}"
+        );
+    }
+
     // Forgetting takes the caller's history only: B's forget and an
     // admin's leave A's pick and listens, and A's takes them.
     let forget = "/api/v3/discover/history";
@@ -2628,6 +2769,32 @@ async fn body_ids_never_reach_another_users_resources() {
         look(&app, Owned::Held, &ada, &ids).await,
         before,
         "B re-checked A's held file"
+    );
+
+    // Discarding held entries in bulk: B's call names A's entry and leaves
+    // it; A's own call discards it.
+    let bulk = Some(json!({"entry_ids": [entry_id], "action": "discard"}));
+    let (status, body) = call(&app, &bob, "POST", "/api/v3/held/bulk", bulk.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["results"][0]["done"].is_null(),
+        "B reached A's held entry: {body}"
+    );
+    assert_eq!(
+        look(&app, Owned::Held, &ada, &ids).await,
+        before,
+        "B discarded A's held entry"
+    );
+    let (status, body) = call(&app, &ada, "POST", "/api/v3/held/bulk", bulk).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["done"]["discarded"], json!(1), "{body}");
+    let too_many: Vec<i64> = (1..=26).collect();
+    let bulk = Some(json!({"entry_ids": too_many, "action": "import"}));
+    let (status, body) = call(&app, &ada, "POST", "/api/v3/held/bulk", bulk).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "more than 25 entries: {body}"
     );
 
     // Suggestions for a private playlist: only its owner, never an admin,

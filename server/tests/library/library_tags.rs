@@ -762,8 +762,9 @@ fn track_readers_refuse_a_linked_folder() {
 
 /// The reader says whether a file's artist names came from the list keys
 /// (ARTISTS, ALBUMARTISTS), the only names that line up with the
-/// MusicBrainz artist ids one for one. An ID3v2.3 file holds a list as one
-/// joined value, so two artists there do not line up.
+/// MusicBrainz artist ids one for one. An ID3v2.3 file with joined
+/// `ARTISTS` and matching distinct UUIDs aligns cleanly, while one without
+/// matching UUIDs stays unaligned.
 #[test]
 fn artist_lists_say_where_their_names_came_from() {
     let uuid = |id: &String| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok();
@@ -785,15 +786,63 @@ fn artist_lists_say_where_their_names_came_from() {
     assert!(!plain.artists_listed);
     assert!(!plain.album_artists_listed);
 
+    // `management_full_v23.mp3` stores Picard-style `; `-joined `Artists` and
+    // `MusicBrainz Artist Id` with 2 distinct valid UUIDs, so scan recovers
+    // them aligned.
     let (v23, _) = tags::read_tags(track_file(&fixture("management_full_v23.mp3"))).unwrap();
-    let aligned = v23.artists_listed
-        && v23.artists.len() == v23.musicbrainz_artist_ids.len()
-        && v23.musicbrainz_artist_ids.iter().all(uuid);
-    assert!(
-        !aligned,
-        "{:?} / {:?}",
-        v23.artists, v23.musicbrainz_artist_ids
+    assert!(v23.artists_listed);
+    assert_eq!(v23.artists.len(), 2, "{:?}", v23.artists);
+    assert_eq!(
+        v23.musicbrainz_artist_ids.len(),
+        2,
+        "{:?}",
+        v23.musicbrainz_artist_ids
     );
+    assert!(v23.musicbrainz_artist_ids.iter().all(uuid));
+    assert_eq!(
+        v23.musicbrainz_artist_id.as_deref(),
+        Some(v23.musicbrainz_artist_ids[0].as_str())
+    );
+
+    // Without matching UUIDs, or when a name itself holds `/` so segment counts
+    // disagree, a pure v2.3 list stays unsplit and unaligned.
+    let (_d1, no_mbids) = v23_file(
+        "tags-v23-unaligned-no-mbid",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TXXX", &latin1(&["ARTISTS", "Alpha/Beta"])),
+        ],
+    );
+    let (tag_no_mbids, _) = tags::read_tags(track_file(&no_mbids)).unwrap();
+    let aligned_no_mbids = tag_no_mbids.artists_listed
+        && tag_no_mbids.artists.len() == tag_no_mbids.musicbrainz_artist_ids.len()
+        && !tag_no_mbids.musicbrainz_artist_ids.is_empty()
+        && tag_no_mbids.musicbrainz_artist_ids.iter().all(uuid);
+    assert!(!aligned_no_mbids);
+    assert_eq!(tag_no_mbids.artists.len(), 1);
+    assert_eq!(tag_no_mbids.artists[0].name, "Alpha/Beta");
+
+    let (_d2, mismatched) = v23_file(
+        "tags-v23-unaligned-slash-name",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TXXX", &latin1(&["ARTISTS", "AC/DC/Guest"])),
+            (
+                "TXXX",
+                &latin1(&[
+                    "MusicBrainz Artist Id",
+                    "10000000-0000-4000-8000-000000000001/10000000-0000-4000-8000-000000000002",
+                ]),
+            ),
+        ],
+    );
+    let (tag_mismatched, _) = tags::read_tags(track_file(&mismatched)).unwrap();
+    let aligned_mismatched = tag_mismatched.artists_listed
+        && tag_mismatched.artists.len() == tag_mismatched.musicbrainz_artist_ids.len()
+        && tag_mismatched.musicbrainz_artist_ids.iter().all(uuid);
+    assert!(!aligned_mismatched);
+    assert_eq!(tag_mismatched.artists.len(), 1);
+    assert_eq!(tag_mismatched.artists[0].name, "AC/DC/Guest");
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,18 +1706,27 @@ fn save_pure_v23_stays_v23() {
 
     let report = tags::save_tags(&path, &[TagEdit::set_title("WRAP TITLE")]).unwrap();
     assert_eq!(report.id3_version.as_deref(), Some("2.3"));
-    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
-    assert_eq!(tag.title, "WRAP TITLE");
+    let (read_tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert_eq!(read_tag.title, "WRAP TITLE");
     let bytes = std::fs::read(&path).unwrap();
     let byte_report = inspect_id3_bytes(&bytes).unwrap();
     assert_eq!(byte_report.version_major, 3);
     assert!(byte_report.frame_ids.contains(&"TYER".to_owned()));
     assert_eq!(mp3_audio_tail(&bytes), audio);
 
-    // The full tag set keeps it a clean v2.3 tag: the date split over
+    // Single-valued Picard edits keep it a clean v2.3 tag: the date split over
     // TYER/TDAT, the original year in TORY, album artist sort in TSO2 and
-    // the other sort names in TXXX, multiple values joined with '/'.
-    let report = tags::save_tags(&path, &picard_edits()).unwrap();
+    // the other sort names in TXXX.
+    let single_valued: Vec<TagEdit> = picard_edits()
+        .into_iter()
+        .map(|mut edit| {
+            if edit.values.len() > 1 {
+                edit.values.truncate(1);
+            }
+            edit
+        })
+        .collect();
+    let report = tags::save_tags(&path, &single_valued).unwrap();
     assert_eq!(report.id3_version.as_deref(), Some("2.3"));
     let bytes = std::fs::read(&path).unwrap();
     let byte_report = inspect_id3_bytes(&bytes).unwrap();
@@ -1683,14 +1741,40 @@ fn save_pure_v23_stays_v23() {
         fields[&TagField::ArtistSort],
         vec!["Lanterns, The & Guest".to_owned()]
     );
-    // A later save keeps the clean v2.3 tag writable.
-    tags::save_tags(&path, &[TagEdit::set_title("Again")]).unwrap();
-    assert_eq!(
-        fields[&TagField::Artists],
-        vec!["The Lanterns/Guest".to_owned()]
-    );
+    assert_eq!(fields[&TagField::Artists], vec!["The Lanterns".to_owned()]);
     assert_eq!(fields[&TagField::TrackTotal], vec!["12".to_owned()]);
+    // A later single-valued save keeps the clean v2.3 tag writable as v2.3.
+    let again = tags::save_tags(&path, &[TagEdit::set_title("Again")]).unwrap();
+    assert_eq!(again.id3_version.as_deref(), Some("2.3"));
     assert_eq!(mp3_audio_tail(&bytes), audio);
+
+    // Full `picard_edits()` carries multi-valued `Artists`, `ReleaseType`,
+    // `Label`, and `MusicBrainzArtistId`, so it upgrades cleanly to ID3v2.4
+    // and keeps every value separate.
+    let upgraded_path = dir.join("pure_v23_upgraded.mp3");
+    std::fs::write(&upgraded_path, &tag).unwrap();
+    let report = tags::save_tags(&upgraded_path, &picard_edits()).unwrap();
+    assert_eq!(report.id3_version.as_deref(), Some("2.4"));
+    let upgraded_bytes = std::fs::read(&upgraded_path).unwrap();
+    assert_eq!(inspect_id3_bytes(&upgraded_bytes).unwrap().version_major, 4);
+    let upgraded_fields = tags::read_fields(track_file(&upgraded_path)).unwrap();
+    assert_eq!(
+        upgraded_fields[&TagField::Artists],
+        texts(&["The Lanterns", "Guest"])
+    );
+    assert_eq!(
+        upgraded_fields[&TagField::OriginalDate],
+        texts(&["2019-03-08"])
+    );
+    assert_eq!(
+        upgraded_fields[&TagField::ReleaseType],
+        texts(&["album", "compilation"])
+    );
+    assert_eq!(
+        upgraded_fields[&TagField::Label],
+        texts(&["Harbour Lights", "Night Bus"])
+    );
+    assert_eq!(mp3_audio_tail(&upgraded_bytes), audio);
 }
 
 // ---------------------------------------------------------------------------
@@ -2353,7 +2437,15 @@ fn native_items_scrub_and_restore() {
     )
     .unwrap();
     let held = read_document(track_file(&path)).unwrap().native;
-    assert_eq!(held.get("id3:COMM"), Some(&vec![comment.clone()]), "COMM");
+    assert_eq!(
+        held.get("id3:COMM:note"),
+        Some(&vec![comment.clone()]),
+        "COMM"
+    );
+    assert!(
+        !held.contains_key("id3:COMM"),
+        "described COMM uses id3:COMM:<desc>"
+    );
     assert_eq!(held.get("id3:PRIV"), Some(&vec![private.clone()]), "PRIV");
     assert_eq!(held.get("id3:WOAR"), Some(&vec![link.clone()]), "WOAR");
     tags::save_tags(
@@ -2367,7 +2459,11 @@ fn native_items_scrub_and_restore() {
     let scrubbed = read_document(track_file(&path)).unwrap().native;
     assert!(!scrubbed.contains_key("id3:PRIV"), "PRIV scrubbed");
     assert!(!scrubbed.contains_key("id3:WOAR"), "WOAR scrubbed");
-    assert_eq!(scrubbed.get("id3:COMM"), Some(&vec![comment]), "COMM kept");
+    assert_eq!(
+        scrubbed.get("id3:COMM:note"),
+        Some(&vec![comment]),
+        "COMM kept"
+    );
     tags::save_tags(
         &path,
         &[
@@ -3276,20 +3372,12 @@ fn credit_fields_land_in_their_homes() {
         );
     }
 
-    // ID3v2.3: lofty 0.25's v2.3 writer keeps `MVNM`, `MVIN`, `TCOP`,
-    // `TENC`, `TEXT`, `TPE3`, `TPE4` and `TCOM`, and the wrapper builds
-    // `IPLS` and `COMM` itself; the tag stays a clean v2.3 tag.
+    // Pure ID3v2.3 receiving multi-valued `AlbumArtists` and `Composer` upgrades
+    // to ID3v2.4 so every value stays separate, moving performers to `TMCL` and
+    // involved roles to `TIPL`.
     let (_scratch, path) = pure_v23_copy("tags-credits-v23");
     let check = |path: &Path| {
-        assert_eq!(id3_frames(path).0, 3, "v2.3");
-        let bytes = std::fs::read(path).unwrap();
-        assert_eq!(
-            mixed_v23_detail(&inspect_id3_bytes(&bytes).unwrap()),
-            None,
-            "v2.3"
-        );
-        // v2.3 holds one text value per frame: several are joined with '/'.
-        let joined = |field: TagField| vec![value_of(&edits, field).join("/")];
+        assert_eq!(id3_frames(path).0, 4, "v2.3 upgraded to v2.4");
         for (description, field) in [
             ("ALBUMARTISTS", TagField::AlbumArtists),
             ("WORK", TagField::Work),
@@ -3299,8 +3387,8 @@ fn credit_fields_land_in_their_homes() {
         ] {
             assert_eq!(
                 id3_txxx_values(path, description),
-                joined(field),
-                "v2.3: {description}"
+                value_of(&edits, field),
+                "v2.3 upgraded: {description}"
             );
         }
         for (id, field) in [
@@ -3312,16 +3400,27 @@ fn credit_fields_land_in_their_homes() {
             ("TCOP", TagField::Copyright),
             ("TENC", TagField::EncodedBy),
         ] {
-            assert_eq!(id3_text_values(path, id), joined(field), "v2.3: {id}");
+            assert_eq!(
+                id3_text_values(path, id),
+                value_of(&edits, field),
+                "v2.3 upgraded: {id}"
+            );
         }
-        assert_eq!(id3_text_values(path, "MVIN"), texts(&["2/4"]), "v2.3");
-        let mut ipls = performer_pairs();
-        ipls.extend([
-            pair("arranger", "Arlo Arranger"),
-            pair("producer", "Pia Producer"),
-            pair("producer", "Pete Producer"),
-        ]);
-        assert_eq!(id3_people(path, "IPLS"), ipls, "v2.3");
+        assert_eq!(
+            id3_text_values(path, "MVIN"),
+            texts(&["2/4"]),
+            "v2.3 upgraded"
+        );
+        assert_eq!(id3_people(path, "TMCL"), performer_pairs(), "v2.3 upgraded");
+        assert_eq!(
+            id3_people(path, "TIPL"),
+            vec![
+                pair("arranger", "Arlo Arranger"),
+                pair("producer", "Pia Producer"),
+                pair("producer", "Pete Producer"),
+            ],
+            "v2.3 upgraded"
+        );
         assert_eq!(
             id3_comments(path),
             vec![(
@@ -3329,20 +3428,18 @@ fn credit_fields_land_in_their_homes() {
                 String::new(),
                 "A comment, with ünïcode".to_owned()
             )],
-            "v2.3"
+            "v2.3 upgraded"
         );
     };
     credits_round_trip(&path, &edits, &check);
     let fields = tags::read_fields(track_file(&path)).unwrap();
-    for field in [
-        TagField::Performer,
-        TagField::Arranger,
-        TagField::Producer,
-        TagField::Comment,
-        TagField::MovementNumber,
-        TagField::MovementCount,
-    ] {
-        assert_eq!(fields[&field], value_of(&edits, field), "v2.3: {field:?}");
+    for edit in &edits {
+        assert_eq!(
+            fields.get(&edit.field),
+            Some(&edit.values),
+            "v2.3 upgraded: {:?}",
+            edit.field
+        );
     }
 
     // MP4, which has no home for performers or arrangers.
@@ -3474,27 +3571,29 @@ fn credit_fields_land_in_their_homes() {
     credits_round_trip(&mp3, &edits, &check);
     read_back(&mp3);
 
-    // ID3v2.3: the pairs in IPLS, and writer as one "/"-joined value.
+    // Pure ID3v2.3 receiving 2 `Writer` values upgrades to ID3v2.4 so both
+    // writers stay separate and pairs land in `TIPL`.
     let (_scratch, v23) = pure_v23_copy("other-roles-v23");
     let check = |path: &Path| {
-        assert_eq!(id3_frames(path).0, 3, "other roles v2.3");
+        assert_eq!(id3_frames(path).0, 4, "other roles v2.3 upgraded");
         assert_eq!(
-            id3_people(path, "IPLS"),
+            id3_people(path, "TIPL"),
             people(&role_of),
-            "other roles v2.3"
+            "other roles v2.3 upgraded"
         );
         assert_eq!(
             id3_txxx_values(path, "Writer"),
-            texts(&["Wanda Writer/Will Writer"]),
-            "other roles v2.3"
+            value_of(&edits, TagField::Writer),
+            "other roles v2.3 upgraded"
         );
         assert_eq!(
             id3_txxx_values(path, "DIRECTOR"),
             value_of(&edits, TagField::Director),
-            "other roles v2.3"
+            "other roles v2.3 upgraded"
         );
     };
     credits_round_trip(&v23, &edits, &check);
+    read_back(&v23);
 
     let (_scratch, m4a) = temp_copy("management_full.m4a", "other-roles-m4a");
     let check = |path: &Path| {
@@ -4518,21 +4617,16 @@ fn id3_frame_flags(path: &Path, id: &str) -> Option<[u8; 2]> {
 }
 
 /// What the writer would merge is refused by the pictures plan. Two frames
-/// it keeps only once (identical pictures, two play counters, two `UFID`s
-/// of one owner) are refused at preview in words, and a save leaves the
-/// file as it was. Two APICs differing only in text encoding, which the
-/// writer's single encoding would merge so an undo could never put both
-/// back, and two FLAC file icons, of which lofty's picture writer keeps
-/// one, are refused only when a save writes pictures; a save that leaves
-/// them alone keeps both.
+/// it keeps only once (two play counters, two `UFID`s of one owner) are
+/// refused at preview in words, and a save leaves the file as it was. Two
+/// byte-identical pictures lose nothing as one, so they save as one. Two
+/// APICs differing only in text encoding, which the writer's single
+/// encoding would merge so an undo could never put both back, and two FLAC
+/// file icons, of which lofty's picture writer keeps one, are refused only
+/// when a save writes pictures; a save that leaves them alone keeps both.
 #[test]
 fn kept_frame_refusals_by_pictures_plan() {
     let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
-        (
-            "APIC",
-            b"\0image/png\0\x03\0abc".to_vec(),
-            b"\0image/png\0\x03\0abc".to_vec(),
-        ),
         ("PCNT", vec![0, 0, 0, 1], vec![0, 0, 0, 2]),
         ("UFID", b"owner\0one".to_vec(), b"owner\0two".to_vec()),
     ];
@@ -4560,6 +4654,185 @@ fn kept_frame_refusals_by_pictures_plan() {
             .unwrap()
             .refusal
     };
+    let apic_count = |path: &Path| {
+        std::fs::read(path)
+            .unwrap()
+            .windows(4)
+            .filter(|window| window == b"APIC")
+            .count()
+    };
+
+    // Two byte-identical pictures save as one, the picture unchanged.
+    let picture = b"\0image/png\0\x03\0abc".to_vec();
+    let frames = vec![
+        ("TIT2", latin1(&["Probe"])),
+        ("APIC", picture.clone()),
+        ("APIC", picture.clone()),
+    ];
+    let (_dir, path) = raw_id3_mp3("identical-apic", 3, &frames);
+    assert_eq!(
+        refusal(&path, PicturesPlan::Untouched),
+        None,
+        "identical apic"
+    );
+    let before = tags::save::read_document(track_file(&path))
+        .unwrap()
+        .pictures;
+    tags::save_tags(&path, &[TagEdit::set_title("New")]).unwrap();
+    let after = tags::save::read_document(track_file(&path)).unwrap();
+    assert_eq!(after.values[&TagField::Title], vec!["New".to_owned()]);
+    assert_eq!(after.pictures, before, "identical apic");
+    assert_eq!(apic_count(&path), 1, "one picture frame kept");
+
+    // Interleaved duplicate pictures [A, B, A] keep the last copy of A so
+    // the saved order matches lofty's read order [B, A] and passes verify.
+    let pic_a = b"\0image/png\0\x03\0aaa".to_vec();
+    let pic_b = b"\0image/png\0\x04\0bbb".to_vec();
+    let frames = vec![
+        ("TIT2", latin1(&["Probe"])),
+        ("APIC", pic_a.clone()),
+        ("APIC", pic_b),
+        ("APIC", pic_a),
+    ];
+    let (_dir, path) = raw_id3_mp3("interleaved-apic", 3, &frames);
+    assert_eq!(
+        refusal(&path, PicturesPlan::Untouched),
+        None,
+        "interleaved apic"
+    );
+    tags::save::check_file_writable(track_file(&path), &[TagEdit::set_title("New")], None)
+        .expect("interleaved apic writable");
+    let before = tags::save::read_document(track_file(&path))
+        .unwrap()
+        .pictures;
+    assert_eq!(before.len(), 2, "interleaved apic reads two pictures");
+    assert_eq!(before[0].data, b"bbb");
+    assert_eq!(before[1].data, b"aaa");
+    tags::save_tags(&path, &[TagEdit::set_title("New")]).expect("interleaved apic saves cleanly");
+    let after = tags::save::read_document(track_file(&path)).unwrap();
+    assert_eq!(after.values[&TagField::Title], vec!["New".to_owned()]);
+    assert_eq!(after.pictures, before, "interleaved apic order preserved");
+    assert_eq!(apic_count(&path), 2, "two picture frames kept");
+
+    // Three identical pictures collapse cleanly to one.
+    let frames = vec![
+        ("TIT2", latin1(&["Probe"])),
+        ("APIC", picture.clone()),
+        ("APIC", picture.clone()),
+        ("APIC", picture.clone()),
+    ];
+    let (_dir, path) = raw_id3_mp3("triple-identical-apic", 3, &frames);
+    assert_eq!(
+        refusal(&path, PicturesPlan::Untouched),
+        None,
+        "triple identical apic"
+    );
+    let before = tags::save::read_document(track_file(&path))
+        .unwrap()
+        .pictures;
+    assert_eq!(before.len(), 1, "triple identical apic reads one picture");
+    tags::save_tags(&path, &[TagEdit::set_title("New")]).unwrap();
+    let after = tags::save::read_document(track_file(&path)).unwrap();
+    assert_eq!(after.pictures, before, "triple identical apic");
+    assert_eq!(apic_count(&path), 1, "one picture frame kept from three");
+
+    // Same-payload APIC frames with differing status flags refuse on both
+    // untouched and written picture plans, leaving the file untouched.
+    let flagged_frames = vec![
+        ("TIT2", latin1(&["Probe"]), [0, 0]),
+        ("APIC", picture.clone(), [0, 0]),
+        ("APIC", picture.clone(), [0x20, 0]),
+    ];
+    let (_dir, path) = raw_id3_mp3_flagged("flagged-apic", 3, &flagged_frames);
+    let message = refusal(&path, PicturesPlan::Untouched).unwrap();
+    assert!(message.contains("two APIC frames"), "{message}");
+    let message = refusal(&path, PicturesPlan::Written).unwrap();
+    assert!(message.contains("same picture twice"), "{message}");
+    let before_bytes = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        tags::save::check_file_writable(track_file(&path), &[TagEdit::set_title("New")], None),
+        Err(TagsError::SaveRefused { .. })
+    ));
+    assert!(matches!(
+        tags::save::check_file_writable(track_file(&path), &[], Some(&[])),
+        Err(TagsError::SaveRefused { .. })
+    ));
+    assert!(matches!(
+        tags::save_tags(&path, &[TagEdit::set_title("New")]),
+        Err(TagsError::SaveRefused { .. })
+    ));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before_bytes,
+        "flagged apic file untouched"
+    );
+
+    // Written picture plan + undo round-trip on two identical APIC frames.
+    let frames = vec![
+        ("TIT2", latin1(&["Probe"])),
+        ("APIC", picture.clone()),
+        ("APIC", picture.clone()),
+    ];
+    let (_dir, path) = raw_id3_mp3("identical-apic-written-undo", 3, &frames);
+    assert_eq!(
+        refusal(&path, PicturesPlan::Written),
+        None,
+        "identical apic written plan"
+    );
+    let before = tags::save::read_document(track_file(&path))
+        .unwrap()
+        .pictures;
+    assert_eq!(before.len(), 1, "two identical apics capture as one");
+    let replacement = tags::save::PictureSpec {
+        kind: 3,
+        mime: "image/png".to_owned(),
+        description: String::new(),
+        data: b"replacement".to_vec(),
+        info: None,
+    };
+    tags::save::save_tags_with_pictures(&path, &[], Some(std::slice::from_ref(&replacement)))
+        .expect("replace cover on identical apics");
+    let replaced = tags::save::read_document(track_file(&path))
+        .unwrap()
+        .pictures;
+    assert_eq!(replaced, vec![replacement]);
+    tags::save::save_tags_with_pictures(&path, &[], Some(&before))
+        .expect("undo restores captured picture cleanly");
+    let restored = tags::save::read_document(track_file(&path))
+        .unwrap()
+        .pictures;
+    assert_eq!(restored, before);
+    assert_eq!(apic_count(&path), 1, "one picture frame restored");
+
+    // Mixed ID3v2.3 -> v2.4 upgrade (TDRC + two identical APIC frames).
+    let frames = vec![
+        ("TIT2", latin1(&["Probe"])),
+        ("TDRC", latin1(&["2024"])),
+        ("APIC", picture.clone()),
+        ("APIC", picture),
+    ];
+    let (_dir, path) = raw_id3_mp3("mixed-v23-identical-apic", 3, &frames);
+    let kept = tags::save::tags_kept(track_file(&path), PicturesPlan::Untouched).unwrap();
+    assert_eq!(kept.refusal, None, "mixed v2.3 identical apic");
+    assert!(
+        !kept.upgrade_notes.is_empty(),
+        "mixed v2.3 reports upgrade note"
+    );
+    tags::save::check_file_writable(track_file(&path), &[TagEdit::set_title("New")], None)
+        .expect("mixed v2.3 identical apic writable");
+    let before = tags::save::read_document(track_file(&path))
+        .unwrap()
+        .pictures;
+    assert_eq!(before.len(), 1);
+    let report = tags::save_tags(&path, &[TagEdit::set_title("New")])
+        .expect("mixed v2.3 identical apic upgrades cleanly");
+    assert_eq!(report.id3_version.as_deref(), Some("2.4"));
+    let after = tags::save::read_document(track_file(&path)).unwrap();
+    assert_eq!(after.values[&TagField::Title], vec!["New".to_owned()]);
+    assert_eq!(after.values[&TagField::Date], vec!["2024".to_owned()]);
+    assert_eq!(after.pictures, before, "mixed v2.3 identical apic");
+    assert_eq!(std::fs::read(&path).unwrap()[3], 4, "upgraded to ID3v2.4");
+    assert_eq!(apic_count(&path), 1, "one picture frame after v2.4 upgrade");
 
     // APICs differing only in text encoding read as two equal pictures.
     let frames = vec![
@@ -4852,30 +5125,88 @@ fn scan_and_editor_agree_on_writable_fields() {
         ] {
             agree(label, format!("{scanned:?}"), format!("{:?}", first(field)));
         }
-        for (label, scanned, field) in [
-            ("genres", scan.genres.clone(), TagField::Genre),
+        // For ID3v2 MP3s, scan recovers `/` or `;`-joined `ARTISTS` /
+        // `ALBUMARTISTS` and their MBIDs when aligned to distinct 36-char
+        // UUIDs, while the editor keeps the literal raw frame string so
+        // Organize detects and heals it and Undo stays byte-faithful.
+        let split_id3_mbids_editor = |raw: Vec<String>| -> (Vec<String>, Option<char>) {
+            if format != AudioFormat::Mp3 || raw.len() != 1 {
+                return (raw, None);
+            }
+            let value = &raw[0];
+            let sep = match (value.contains('/'), value.contains(';')) {
+                (true, false) => '/',
+                (false, true) => ';',
+                _ => return (raw, None),
+            };
+            let parts: Vec<String> = value.split(sep).map(|p| p.trim().to_owned()).collect();
+            if parts.len() > 1
+                && parts
+                    .iter()
+                    .all(|p| p.len() == 36 && uuid::Uuid::parse_str(p).is_ok())
+            {
+                (parts, Some(sep))
+            } else {
+                (raw, None)
+            }
+        };
+        let split_id3_names_editor =
+            |raw: Vec<String>, ids: &[String], sep: Option<char>| -> Vec<String> {
+                let Some(sep) = sep else {
+                    return raw;
+                };
+                if raw.len() != 1 || ids.len() <= 1 {
+                    return raw;
+                }
+                let mut distinct = std::collections::HashSet::new();
+                if !ids
+                    .iter()
+                    .all(|id| distinct.insert(id.to_ascii_lowercase()))
+                {
+                    return raw;
+                }
+                let parts: Vec<String> = raw[0].split(sep).map(|p| p.trim().to_owned()).collect();
+                if parts.len() == ids.len() && parts.iter().all(|p| !p.is_empty()) {
+                    parts
+                } else {
+                    raw
+                }
+            };
+        let (ed_artist_ids, ed_artist_sep) =
+            split_id3_mbids_editor(all(TagField::MusicBrainzArtistId));
+        let (ed_album_artist_ids, ed_album_artist_sep) =
+            split_id3_mbids_editor(all(TagField::MusicBrainzAlbumArtistId));
+        let ed_artists =
+            split_id3_names_editor(all(TagField::Artists), &ed_artist_ids, ed_artist_sep);
+        let ed_album_artists = split_id3_names_editor(
+            all(TagField::AlbumArtists),
+            &ed_album_artist_ids,
+            ed_album_artist_sep,
+        );
+        for (label, scanned, edited) in [
+            ("genres", scan.genres.clone(), all(TagField::Genre)),
             (
                 "artist_ids",
                 scan.musicbrainz_artist_ids.clone(),
-                TagField::MusicBrainzArtistId,
+                ed_artist_ids,
             ),
             (
                 "album_artist_ids",
                 scan.musicbrainz_album_artist_ids.clone(),
-                TagField::MusicBrainzAlbumArtistId,
+                ed_album_artist_ids,
             ),
             (
                 "artists",
                 names(scan.artists_listed, &scan.artists),
-                TagField::Artists,
+                ed_artists,
             ),
             (
                 "album_artists",
                 names(scan.album_artists_listed, &scan.album_artists),
-                TagField::AlbumArtists,
+                ed_album_artists,
             ),
         ] {
-            agree(label, format!("{scanned:?}"), format!("{:?}", all(field)));
+            agree(label, format!("{scanned:?}"), format!("{edited:?}"));
         }
         agree(
             "compilation",
@@ -5354,4 +5685,1053 @@ fn flac_with_overrunning_id3v2_prefix_refuses_cleanly() {
             other => panic!("{label}: expected TagRead, got {other:?}"),
         }
     }
+}
+
+/// Exact-duplicate MP3 text (`TCON`, `TXXX`) and raw (`PRIV`) frames
+/// deduplicate losslessly and pass `AudioDigest` + `verify_id3`. Conflicting
+/// duplicate text frames remain refused when untouched, but succeed cleanly
+/// when the edit replaces that frame key.
+#[test]
+fn duplicate_mp3_frames_exact_dedup_and_conflicting_rules() {
+    use droppedneedle_library::management::reasons;
+    use droppedneedle_library::publish::staging;
+    use droppedneedle_library::publish::{PublishError, TagTarget, TagUpdates};
+
+    // 1. Exact-identical duplicate TCON, TXXX, and PRIV frames save cleanly.
+    let exact_frames = vec![
+        ("TIT2", latin1(&["Original"])),
+        ("TCON", latin1(&["Rock"])),
+        ("TCON", latin1(&["Rock"])),
+        ("TXXX", latin1(&["CUSTOM_TAG", "same-value"])),
+        ("TXXX", latin1(&["CUSTOM_TAG", "same-value"])),
+        ("PRIV", b"com.example\0payload-bytes".to_vec()),
+        ("PRIV", b"com.example\0payload-bytes".to_vec()),
+    ];
+    let (_dir1, exact_path) = raw_id3_mp3("dup-exact", 4, &exact_frames);
+    let edit_title = [TagEdit::set_title("Renamed")];
+    tags::save::check_file_writable(track_file(&exact_path), &edit_title, None)
+        .expect("exact duplicates pass check_file_writable");
+    tags::save_tags(&exact_path, &edit_title).expect("exact duplicates save cleanly");
+    let doc = tags::read_document(track_file(&exact_path)).expect("read after exact dedup");
+    assert_eq!(doc.values[&TagField::Title], vec!["Renamed".to_owned()]);
+    assert_eq!(doc.values[&TagField::Genre], vec!["Rock".to_owned()]);
+    assert_eq!(
+        doc.native.get("id3:TXXX:CUSTOM_TAG").map(Vec::as_slice),
+        Some(&["same-value".to_owned()][..])
+    );
+
+    // 2. Conflicting duplicate TCON frames:
+    //    - Untouched (editing only Title) MUST be refused at preview and apply,
+    //      and map to PublishError::TagRefused -> WRITE_FAILED (never FILE_CHANGED).
+    let conflict_frames = vec![
+        ("TIT2", latin1(&["Conflict"])),
+        ("TCON", latin1(&["Rock"])),
+        ("TCON", latin1(&["Pop"])),
+    ];
+    let (_dir2, conflict_path) = raw_id3_mp3("dup-conflict", 4, &conflict_frames);
+    let before_bytes = std::fs::read(&conflict_path).unwrap();
+    let check_err = tags::save::check_file_writable(track_file(&conflict_path), &edit_title, None)
+        .expect_err("unedited conflicting TCON refused at check_file_writable");
+    assert!(matches!(
+        check_err,
+        TagsError::SaveRefused {
+            refusal: Refusal::NoByteInventory { .. },
+            ..
+        }
+    ));
+    let save_err = tags::save_tags(&conflict_path, &edit_title)
+        .expect_err("unedited conflicting TCON refused at save");
+    assert!(matches!(
+        save_err,
+        TagsError::SaveRefused {
+            refusal: Refusal::NoByteInventory { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        std::fs::read(&conflict_path).unwrap(),
+        before_bytes,
+        "refused save leaves file untouched"
+    );
+
+    // Verify staging::stage_tags maps SaveRefused to PublishError::TagRefused
+    // and management::reasons::from_publish maps it to WRITE_FAILED (never FILE_CHANGED).
+    let mut updates = TagUpdates::new();
+    updates.insert(
+        TagTarget::Field(TagField::Title),
+        vec!["Renamed".to_owned()],
+    );
+    let pub_err = staging::stage_tags(&conflict_path, &updates, None)
+        .expect_err("stage_tags refuses unedited conflicting duplicate");
+    assert!(
+        matches!(pub_err, PublishError::TagRefused(_)),
+        "expected PublishError::TagRefused, got {pub_err:?}"
+    );
+    let reason = reasons::from_publish(&pub_err);
+    assert_eq!(reason.code, "WRITE_FAILED");
+    assert_ne!(reason.code, "FILE_CHANGED");
+
+    //    - Replacing the conflicting key itself (Genre -> Jazz) succeeds cleanly!
+    let edit_genre = [TagEdit::new(TagField::Genre, vec!["Jazz".to_owned()])];
+    tags::save::check_file_writable(track_file(&conflict_path), &edit_genre, None)
+        .expect("edited conflicting TCON passes check_file_writable");
+    tags::save_tags(&conflict_path, &edit_genre).expect("edited conflicting TCON saves cleanly");
+    let after_doc = tags::read_document(track_file(&conflict_path)).expect("read after replace");
+    assert_eq!(after_doc.values[&TagField::Genre], vec!["Jazz".to_owned()]);
+}
+
+/// Malformed odd-count `TIPL` does not poison `TMCL` performer edits and stays
+/// preserved verbatim; type-0/binary MP4 `----` freeforms stay preserved with
+/// their original data type and bytes; truncated audio bounds are rejected at
+/// preview by `check_file_writable` without writing any temp file.
+#[test]
+fn opaque_tipl_and_binary_mp4_freeforms_preserved_and_preview_writable_gate() {
+    use lofty::config::{ParseOptions, WriteOptions};
+    use lofty::file::AudioFile as _;
+    use lofty::mp4::{Atom, AtomData, AtomIdent, DataType, Mp4File};
+    use lofty::tag::TagExt as _;
+
+    // 1. Odd-count TIPL (3 strings: producer, Alice, orphan_role) + valid TMCL.
+    let odd_tipl = b"\x03producer\0Alice\0orphan_role".to_vec();
+    let tmcl = b"\x03guitar\0Bob".to_vec();
+    let frames = vec![
+        ("TIT2", latin1(&["Opaque TIPL"])),
+        ("TIPL", odd_tipl.clone()),
+        ("TMCL", tmcl),
+    ];
+    let (_dir1, mp3_path) = raw_id3_mp3("opaque-tipl", 4, &frames);
+    let edits = [
+        TagEdit::set_title("Updated Title"),
+        TagEdit::new(TagField::Performer, vec!["Charlie (drums)".to_owned()]),
+    ];
+    tags::save::check_file_writable(track_file(&mp3_path), &edits, None)
+        .expect("odd-count TIPL must not block TMCL performer edit");
+    tags::save_tags(&mp3_path, &edits).expect("odd-count TIPL preserved across TMCL edit");
+    let after_doc = tags::read_document(track_file(&mp3_path)).expect("read after TIPL save");
+    assert_eq!(
+        after_doc.values[&TagField::Performer],
+        vec!["Charlie (drums)".to_owned()]
+    );
+    assert!(
+        std::fs::read(&mp3_path)
+            .unwrap()
+            .windows(odd_tipl.len())
+            .any(|window| window == odd_tipl.as_slice()),
+        "malformed TIPL payload preserved verbatim"
+    );
+
+    // 2. Binary / type-0 MP4 `----` freeform preserved byte-for-byte with DataType::Reserved (0).
+    let (_scratch, m4a_path) = temp_copy("management_full.m4a", "binary-freeform");
+    let raw_payload = vec![0x00, 0x01, 0x02, 0xFE, 0xFF];
+    {
+        let mut file = Mp4File::read_from(
+            &mut std::fs::File::open(&m4a_path).unwrap(),
+            ParseOptions::new(),
+        )
+        .unwrap();
+        let mut ilst = file.ilst_mut().unwrap().clone();
+        ilst.insert(Atom::new(
+            AtomIdent::Freeform {
+                mean: "com.apple.iTunes".into(),
+                name: "iTunNORM".into(),
+            },
+            AtomData::Unknown {
+                code: DataType::Reserved,
+                data: raw_payload.clone(),
+            },
+        ));
+        ilst.save_to_path(&m4a_path, WriteOptions::new()).unwrap();
+    }
+    let m4a_edit = [TagEdit::set_title("Kept Binary Freeform")];
+    tags::save::check_file_writable(track_file(&m4a_path), &m4a_edit, None)
+        .expect("binary MP4 freeform passes check_file_writable");
+    tags::save_tags(&m4a_path, &m4a_edit).expect("binary MP4 freeform saves cleanly");
+    let kept: Vec<(u32, Vec<u8>)> = mp4_atoms(&m4a_path)
+        .into_iter()
+        .filter(|atom| &atom.kind == b"----" && atom.name.as_deref() == Some("iTunNORM"))
+        .flat_map(|atom| atom.types.into_iter().zip(atom.data))
+        .collect();
+    assert_eq!(kept, vec![(0, raw_payload)]);
+
+    // 3. Preview-time `check_file_writable` rejects truncated/corrupt MP3 audio bounds
+    //    with zero temp files created.
+    let (_dir3, corrupt_mp3) = raw_id3_mp3("corrupt-bounds", 4, &[("TIT2", latin1(&["Short"]))]);
+    let raw = std::fs::read(&corrupt_mp3).unwrap();
+    // Truncate everything after the ID3v2 header + frames so audio bounds are empty/missing.
+    let tag_end = 10
+        + ((raw[6] as usize & 0x7F) << 21
+            | (raw[7] as usize & 0x7F) << 14
+            | (raw[8] as usize & 0x7F) << 7
+            | (raw[9] as usize & 0x7F));
+    std::fs::write(&corrupt_mp3, &raw[..tag_end]).unwrap();
+    let err = tags::save::check_file_writable(
+        track_file(&corrupt_mp3),
+        &[TagEdit::set_title("Blocked")],
+        None,
+    )
+    .expect_err("truncated audio bounds refused at preview");
+    assert!(matches!(err, TagsError::SaveRefused { .. }), "{err:?}");
+    let entries: Vec<_> = std::fs::read_dir(corrupt_mp3.parent().unwrap())
+        .unwrap()
+        .collect();
+    assert_eq!(entries.len(), 1, "check_file_writable writes no temp files");
+}
+
+#[test]
+fn mixed_v23_duplicates_and_case_colliding_txxx_handling() {
+    // 1. Mixed ID3v2.3 tag with exact-identical duplicate `TYER` ("2020", "2020")
+    //    and v2.4 `TDRC` ("2020"): deduplication before upgrade lets it save cleanly.
+    let (_d1, dup_v23) = raw_id3_mp3(
+        "mixed-v23-exact-dup-tyer",
+        3,
+        &[
+            ("TIT2", latin1(&["Old Title"])),
+            ("TYER", latin1(&["2020"])),
+            ("TYER", latin1(&["2020"])),
+            ("TDRC", latin1(&["2020"])),
+        ],
+    );
+    let edit_title = [TagEdit::set_title("New Title")];
+    tags::save::check_file_writable(track_file(&dup_v23), &edit_title, None)
+        .expect("exact-identical duplicate TYER in mixed v2.3 passes preflight");
+    tags::save_tags(&dup_v23, &edit_title)
+        .expect("exact-identical duplicate TYER in mixed v2.3 saves cleanly");
+    let doc = tags::read_document(track_file(&dup_v23)).expect("read saved mixed v2.3");
+    assert_eq!(doc.values[&TagField::Title], vec!["New Title".to_owned()]);
+    assert_eq!(doc.values[&TagField::Date], vec!["2020".to_owned()]);
+
+    // 2. Mixed ID3v2.3 tag with conflicting duplicate `TYER` ("2020", "2021")
+    //    and `TDRC` ("2020"): must be refused instead of dropping only the first copy.
+    let (_d2, conflict_v23) = raw_id3_mp3(
+        "mixed-v23-conflict-tyer",
+        3,
+        &[
+            ("TIT2", latin1(&["Old Title"])),
+            ("TYER", latin1(&["2020"])),
+            ("TYER", latin1(&["2021"])),
+            ("TDRC", latin1(&["2020"])),
+        ],
+    );
+    let err = tags::save::check_file_writable(track_file(&conflict_v23), &edit_title, None)
+        .expect_err("conflicting duplicate TYER in mixed v2.3 must refuse at preflight");
+    assert!(matches!(err, TagsError::SaveRefused { .. }), "{err:?}");
+    let save_err = tags::save_tags(&conflict_v23, &edit_title)
+        .expect_err("conflicting duplicate TYER in mixed v2.3 must refuse on save");
+    assert!(
+        matches!(save_err, TagsError::SaveRefused { .. }),
+        "{save_err:?}"
+    );
+
+    // 3. Case-colliding `TXXX` descriptions (`BARCODE` vs `barcode`):
+    //    - Unedited save (changing Title only) must refuse at preflight and save.
+    //    - Editing Barcode replaces both case-matching TXXX frames and passes
+    //      both preflight and post-save verification without VerifyMismatch.
+    let txxx = |desc: &str, val: &str| {
+        let mut payload = vec![3u8]; // UTF-8
+        payload.extend_from_slice(desc.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(val.as_bytes());
+        payload
+    };
+    let (_d3, txxx_case) = raw_id3_mp3(
+        "case-colliding-txxx",
+        4,
+        &[
+            ("TIT2", latin1(&["Case TXXX"])),
+            ("TXXX", txxx("BARCODE", "111")),
+            ("TXXX", txxx("barcode", "222")),
+        ],
+    );
+    let unedited_err = tags::save::check_file_writable(track_file(&txxx_case), &edit_title, None)
+        .expect_err("unedited case-colliding TXXX must refuse at preflight");
+    assert!(
+        matches!(unedited_err, TagsError::SaveRefused { .. }),
+        "{unedited_err:?}"
+    );
+    let edit_barcode = [
+        TagEdit::set_title("Case TXXX Updated"),
+        TagEdit::new(TagField::Barcode, vec!["999".to_owned()]),
+    ];
+    tags::save::check_file_writable(track_file(&txxx_case), &edit_barcode, None)
+        .expect("editing case-colliding TXXX passes preflight");
+    tags::save_tags(&txxx_case, &edit_barcode)
+        .expect("editing case-colliding TXXX saves and verifies without VerifyMismatch");
+    let after = tags::read_document(track_file(&txxx_case)).expect("read after TXXX save");
+    assert_eq!(after.values[&TagField::Barcode], vec!["999".to_owned()]);
+}
+
+/// An Opus stream stored with an `.ogg` extension must sniff its real codec
+/// across tag reads, header/cover-art reads, `tags_kept`, and `save_tags`.
+#[test]
+fn opus_in_ogg_sniffs_across_read_cover_kept_and_save_roundtrip() {
+    let dir = ScratchDir::new("opus-in-ogg");
+    let ogg_path = dir.join("track.ogg");
+    std::fs::copy(fixture("management_full.opus"), &ogg_path).expect("copy opus as .ogg");
+
+    let tf = track_file(&ogg_path);
+    let (read, header) = tags::read::read_scan_metadata(tf, AudioFormat::Ogg)
+        .expect("read Opus-in-.ogg scan metadata");
+    assert!(!read.title.is_empty(), "expected title from Opus-in-.ogg");
+    assert!(header.sample_rate.is_some());
+
+    let open = std::fs::File::open(&ogg_path).expect("open");
+    let cover = tags::read_cover_art_from(&open, &ogg_path).expect("read cover art");
+    assert!(cover.is_some(), "fixture carries embedded cover art");
+
+    let kept = tags::save::tags_kept(tf, PicturesPlan::Untouched).expect("tags_kept");
+    assert!(kept.refusal.is_none(), "refusal: {:?}", kept.refusal);
+
+    let edits = [TagEdit::set_title("Sniffed Opus Title")];
+    let saved = tags::save_tags(&ogg_path, &edits).expect("save_tags");
+    assert_eq!(saved.edits_applied, 1);
+
+    let reread = tags::read::read_tag_only(tf, AudioFormat::Ogg).expect("reread");
+    assert_eq!(reread.title, "Sniffed Opus Title");
+}
+
+/// Described ID3 `COMM` frames are keyed as `id3:COMM:<desc>` so SoundCheck
+/// frames (`iTunNORM`) stay intact when junk comments are scrubbed, owned
+/// empty-description `COMM` stays on `TagField::Comment`, and legacy
+/// `"id3:COMM"` replay still restores described frames.
+#[test]
+fn id3_comm_descriptions_scrub_independently_and_legacy_undo_restores() {
+    use tags::save::read_document;
+    let (_scratch, path) = temp_copy("management_full.mp3", "comm-desc");
+    let encode =
+        |bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    let itunnorm = encode(b"\x03engiTunNORM\x00 00001000 00001000");
+    let junk = encode(b"\x03engJunkTag\x00spam value");
+
+    tags::save_tags(
+        &path,
+        &[
+            TagEdit::new(TagField::Comment, vec!["User comment".to_owned()]),
+            TagEdit::native("id3:COMM:iTunNORM", vec![itunnorm.clone()]),
+            TagEdit::native("id3:COMM:JunkTag", vec![junk.clone()]),
+        ],
+    )
+    .expect("save described COMM frames");
+
+    let doc = read_document(track_file(&path)).expect("read");
+    assert_eq!(
+        doc.values.get(&TagField::Comment),
+        Some(&vec!["User comment".to_owned()])
+    );
+    assert_eq!(
+        doc.native.get("id3:COMM:iTunNORM"),
+        Some(&vec![itunnorm.clone()])
+    );
+    assert_eq!(
+        doc.native.get("id3:COMM:JunkTag"),
+        Some(&vec![junk.clone()])
+    );
+    assert!(!doc.native.contains_key("id3:COMM"));
+
+    // Scrubbing `id3:COMM:JunkTag` leaves `iTunNORM` and owned `Comment` untouched.
+    tags::save_tags(&path, &[TagEdit::native("id3:COMM:JunkTag", Vec::new())])
+        .expect("scrub junk COMM");
+    let after_scrub = read_document(track_file(&path)).expect("read after scrub");
+    assert_eq!(
+        after_scrub.values.get(&TagField::Comment),
+        Some(&vec!["User comment".to_owned()])
+    );
+    assert_eq!(
+        after_scrub.native.get("id3:COMM:iTunNORM"),
+        Some(&vec![itunnorm.clone()])
+    );
+    assert!(!after_scrub.native.contains_key("id3:COMM:JunkTag"));
+
+    // Legacy undo replay using bare `"id3:COMM"` restores all described frames.
+    tags::save_tags(
+        &path,
+        &[TagEdit::native(
+            "id3:COMM",
+            vec![itunnorm.clone(), junk.clone()],
+        )],
+    )
+    .expect("legacy COMM replay");
+    let restored = read_document(track_file(&path)).expect("read after legacy replay");
+    assert_eq!(
+        restored.native.get("id3:COMM:iTunNORM"),
+        Some(&vec![itunnorm])
+    );
+    assert_eq!(restored.native.get("id3:COMM:JunkTag"), Some(&vec![junk]));
+    assert_eq!(
+        restored.values.get(&TagField::Comment),
+        Some(&vec!["User comment".to_owned()])
+    );
+}
+
+/// Restoring a scrubbed undecodable `id3:COMM` frame must preserve kept
+/// described `COMM` frames (such as `iTunNORM`), and description-scoped
+/// `id3:COMM:<desc>` edits must match case-sensitively so `"Note"` and
+/// `"note"` stay independent.
+#[test]
+fn id3_comm_undecodable_restore_keeps_described_frames_and_case_distinct_descs() {
+    use tags::save::read_document;
+    let (_scratch, path) = temp_copy("management_full.mp3", "comm-undecodable-restore");
+    let encode =
+        |bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    let itunnorm = encode(b"\x03engiTunNORM\x00 00001000 00001000");
+    // Latin-1 COMM missing the NUL separator between description and text ->
+    // `decode_lang_text` fails so it is classified as undecodable `id3:COMM`.
+    let undecodable = encode(b"\x00engNoNull");
+    let upper_note = encode(b"\x03engNote\x00upper");
+    let lower_note = encode(b"\x03engnote\x00lower");
+
+    // Plant iTunNORM + undecodable + case-distinct Note/note on the MP3.
+    tags::save_tags(
+        &path,
+        &[
+            TagEdit::native("id3:COMM:iTunNORM", vec![itunnorm.clone()]),
+            TagEdit::native("id3:COMM", vec![undecodable.clone()]),
+            TagEdit::native("id3:COMM:Note", vec![upper_note.clone()]),
+            TagEdit::native("id3:COMM:note", vec![lower_note.clone()]),
+        ],
+    )
+    .expect("plant COMM frames");
+    let planted = read_document(track_file(&path)).expect("read planted");
+    assert_eq!(
+        planted.native.get("id3:COMM:iTunNORM"),
+        Some(&vec![itunnorm.clone()])
+    );
+    assert_eq!(
+        planted.native.get("id3:COMM"),
+        Some(&vec![undecodable.clone()])
+    );
+    assert_eq!(
+        planted.native.get("id3:COMM:Note"),
+        Some(&vec![upper_note.clone()])
+    );
+    assert_eq!(
+        planted.native.get("id3:COMM:note"),
+        Some(&vec![lower_note.clone()])
+    );
+
+    // 1. Scrub undecodable `"id3:COMM"`, then restore it (simulating Baseline Restore).
+    tags::save_tags(&path, &[TagEdit::native("id3:COMM", Vec::new())]).expect("scrub undecodable");
+    let scrubbed = read_document(track_file(&path)).expect("read scrubbed");
+    assert!(!scrubbed.native.contains_key("id3:COMM"));
+    assert_eq!(
+        scrubbed.native.get("id3:COMM:iTunNORM"),
+        Some(&vec![itunnorm.clone()])
+    );
+
+    tags::save_tags(
+        &path,
+        &[TagEdit::native("id3:COMM", vec![undecodable.clone()])],
+    )
+    .expect("restore undecodable");
+    let restored = read_document(track_file(&path)).expect("read restored");
+    assert_eq!(
+        restored.native.get("id3:COMM"),
+        Some(&vec![undecodable]),
+        "undecodable restored"
+    );
+    assert_eq!(
+        restored.native.get("id3:COMM:iTunNORM"),
+        Some(&vec![itunnorm.clone()]),
+        "restoring undecodable COMM must NOT wipe kept iTunNORM"
+    );
+
+    // 2. Removing `id3:COMM:Note` must leave `id3:COMM:note` untouched.
+    tags::save_tags(&path, &[TagEdit::native("id3:COMM:Note", Vec::new())]).expect("remove Note");
+    let after_case = read_document(track_file(&path)).expect("read after case remove");
+    assert!(!after_case.native.contains_key("id3:COMM:Note"));
+    assert_eq!(
+        after_case.native.get("id3:COMM:note"),
+        Some(&vec![lower_note]),
+        "case-distinct id3:COMM:note must survive removal of id3:COMM:Note"
+    );
+    assert_eq!(
+        after_case.native.get("id3:COMM:iTunNORM"),
+        Some(&vec![itunnorm])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pure ID3v2.3 multi-valued upgrade and MBID-aligned ID3v2 read recovery
+// ---------------------------------------------------------------------------
+
+/// A pure ID3v2.3 MP3 receiving multi-valued text or `TXXX` edits upgrades
+/// cleanly to ID3v2.4, writes NUL-separated UTF-8 frames, preserves audio,
+/// `CUSTOM_KEEP`, and numeric `TCON=(24)`, and reports the upgrade note via
+/// `tags_kept_for_edits`.
+#[test]
+fn save_pure_v23_upgrades_to_v24_on_multi_valued_text_edit() {
+    let (_scratch, path) = v23_file(
+        "tags-v23-multi-edit-upgrade",
+        &[
+            ("TIT2", &latin1(&["Arabian Nights"])),
+            ("TPE1", &latin1(&["Alan Menken"])),
+            ("TALB", &latin1(&["Aladdin"])),
+            ("TCON", &latin1(&["(24)"])),
+            ("TYER", &latin1(&["1992"])),
+            ("TORY", &latin1(&["1992"])),
+            ("TXXX", &latin1(&["CUSTOM_KEEP", "keep me"])),
+        ],
+    );
+    let audio = mp3_audio_tail(&std::fs::read(&path).unwrap()).to_vec();
+    let u1 = "10000000-0000-4000-8000-000000000001";
+    let u2 = "10000000-0000-4000-8000-000000000002";
+    let u3 = "10000000-0000-4000-8000-000000000003";
+    let edits = vec![
+        TagEdit::new(
+            TagField::AlbumArtists,
+            texts(&["Alan Menken", "Howard Ashman", "Tim Rice"]),
+        ),
+        TagEdit::new(TagField::MusicBrainzAlbumArtistId, texts(&[u1, u2, u3])),
+    ];
+
+    let inspected = tags::save::inspect_file(track_file(&path), false).unwrap();
+    assert!(inspected.id3_lands_as_v23().unwrap());
+    assert!(
+        inspected
+            .tags_kept(PicturesPlan::Untouched)
+            .unwrap()
+            .upgrade_notes
+            .is_empty()
+    );
+    let kept = inspected
+        .tags_kept_for_edits(PicturesPlan::Untouched, &edits)
+        .unwrap();
+    assert_eq!(kept.refusal, None);
+    assert_eq!(
+        kept.upgrade_notes,
+        vec![
+            "This write saves tags with multiple values, which only ID3v2.4 can keep separate, \
+             so the file is saved as ID3v2.4."
+                .to_owned()
+        ]
+    );
+
+    let report = tags::save_tags(&path, &edits).unwrap();
+    assert_eq!(report.id3_version.as_deref(), Some("2.4"));
+    assert_eq!(id3_frames(&path).0, 4);
+    assert_eq!(
+        id3_txxx_values(&path, "ALBUMARTISTS"),
+        texts(&["Alan Menken", "Howard Ashman", "Tim Rice"])
+    );
+    assert_eq!(
+        id3_txxx_values(&path, "MusicBrainz Album Artist Id"),
+        texts(&[u1, u2, u3])
+    );
+    assert_eq!(id3_txxx_values(&path, "CUSTOM_KEEP"), texts(&["keep me"]));
+    assert_eq!(id3_text_values(&path, "TCON"), texts(&["(24)"]));
+    let (read_tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert_eq!(read_tag.genre.as_deref(), Some("Soundtrack"));
+    assert_eq!(read_tag.album_artists.len(), 3);
+    assert_eq!(read_tag.musicbrainz_album_artist_ids, texts(&[u1, u2, u3]));
+    assert_eq!(mp3_audio_tail(&std::fs::read(&path).unwrap()), audio);
+}
+
+/// A pure ID3v2.3 MP3 receiving only single-valued text/`TXXX` edits, plus
+/// multi-valued `Isrc` (`TSRC`) and multi-valued people credits (`IPLS`), stays
+/// ID3v2.3 with zero upgrade notes.
+#[test]
+fn save_pure_v23_stays_v23_for_single_values_isrc_and_people() {
+    let (_scratch, path) = v23_file(
+        "tags-v23-single-isrc-people",
+        &[
+            ("TIT2", &latin1(&["Old Title"])),
+            ("TPE1", &latin1(&["Solo Artist"])),
+            ("TYER", &latin1(&["2020"])),
+            ("TORY", &latin1(&["2018"])),
+        ],
+    );
+    let audio = mp3_audio_tail(&std::fs::read(&path).unwrap()).to_vec();
+    let edits = vec![
+        TagEdit::new(TagField::Title, texts(&["New Title"])),
+        TagEdit::new(TagField::Artist, texts(&["Solo Artist"])),
+        TagEdit::new(TagField::AlbumArtist, texts(&["Solo Artist"])),
+        TagEdit::new(TagField::Date, texts(&["2024-05-10"])),
+        TagEdit::new(TagField::OriginalDate, texts(&["2019-03-08"])),
+        TagEdit::new(TagField::Isrc, texts(&["GBABC2400001", "GBABC2400002"])),
+        TagEdit::new(
+            TagField::Producer,
+            texts(&["Pia Producer", "Pete Producer"]),
+        ),
+        TagEdit::new(TagField::Engineer, texts(&["Ed Engineer", "Eva Engineer"])),
+    ];
+
+    let inspected = tags::save::inspect_file(track_file(&path), false).unwrap();
+    let kept = inspected
+        .tags_kept_for_edits(PicturesPlan::Untouched, &edits)
+        .unwrap();
+    assert_eq!(kept.refusal, None);
+    assert!(kept.upgrade_notes.is_empty(), "{:?}", kept.upgrade_notes);
+
+    let report = tags::save_tags(&path, &edits).unwrap();
+    assert_eq!(report.id3_version.as_deref(), Some("2.3"));
+    let bytes = std::fs::read(&path).unwrap();
+    let byte_report = inspect_id3_bytes(&bytes).unwrap();
+    assert_eq!(byte_report.version_major, 3);
+    for id in ["TYER", "TDAT", "TORY", "IPLS", "TSRC"] {
+        assert!(byte_report.frame_ids.contains(&id.to_owned()), "{id}");
+    }
+    assert_eq!(
+        id3_text_values(&path, "TSRC"),
+        texts(&["GBABC2400001/GBABC2400002"])
+    );
+    let fields = tags::read_fields(track_file(&path)).unwrap();
+    assert_eq!(
+        fields[&TagField::Isrc],
+        texts(&["GBABC2400001", "GBABC2400002"])
+    );
+    assert_eq!(
+        fields[&TagField::Producer],
+        texts(&["Pia Producer", "Pete Producer"])
+    );
+    assert_eq!(
+        fields[&TagField::Engineer],
+        texts(&["Ed Engineer", "Eva Engineer"])
+    );
+    assert_eq!(mp3_audio_tail(&bytes), audio);
+}
+
+/// A pure ID3v2.3 MP3 carrying an unmovable `LINK` frame allows single-valued
+/// edits in v2.3, but refuses multi-valued text/`TXXX` upgrades cleanly in both
+/// `tags_kept_for_edits` and `save_tags` without modifying the file.
+#[test]
+fn save_pure_v23_with_unmovable_link_refuses_multi_valued_upgrade() {
+    let link_payload = b"TIT2https://example.invalid/\0ref".to_vec();
+    let (_scratch, path) = v23_file(
+        "tags-v23-link-refusal",
+        &[
+            ("TIT2", &latin1(&["Initial"])),
+            ("TYER", &latin1(&["2020"])),
+            ("LINK", &link_payload),
+        ],
+    );
+
+    // Single-valued edits succeed in v2.3 and keep the LINK frame byte-for-byte.
+    let single = vec![TagEdit::set_title("Updated")];
+    let kept_single = tags::save::inspect_file(track_file(&path), false)
+        .unwrap()
+        .tags_kept_for_edits(PicturesPlan::Untouched, &single)
+        .unwrap();
+    assert_eq!(kept_single.refusal, None);
+    let report = tags::save_tags(&path, &single).unwrap();
+    assert_eq!(report.id3_version.as_deref(), Some("2.3"));
+
+    // Multi-valued `AlbumArtists` requires v2.4, so LINK refuses cleanly.
+    let before = std::fs::read(&path).unwrap();
+    let multi = vec![TagEdit::new(
+        TagField::AlbumArtists,
+        texts(&["Alan Menken", "Howard Ashman"]),
+    )];
+    let kept_multi = tags::save::inspect_file(track_file(&path), false)
+        .unwrap()
+        .tags_kept_for_edits(PicturesPlan::Untouched, &multi)
+        .unwrap();
+    let refusal_msg = kept_multi.refusal.expect("LINK refuses upgrade");
+    assert!(refusal_msg.contains("LINK"), "{refusal_msg}");
+    assert!(matches!(
+        tags::save_tags(&path, &multi),
+        Err(TagsError::SaveRefused {
+            refusal: Refusal::SaveFailed { .. },
+            ..
+        })
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// Invalid edits on a pure ID3v2.3 MP3 carrying a `LINK` frame (two values on a
+/// single-valued field or an empty string in a multi-valued field) are refused
+/// as `Refusal::UnencodableItem` before `prepare` runs, never `SaveFailed`.
+#[test]
+fn save_pure_v23_invalid_multi_value_on_single_field_refuses_as_unencodable() {
+    let link_payload = b"TIT2https://example.invalid/\0ref".to_vec();
+    let (_scratch, path) = v23_file(
+        "tags-v23-invalid-before-prepare",
+        &[
+            ("TIT2", &latin1(&["Initial"])),
+            ("TORY", &latin1(&["1992"])),
+            ("LINK", &link_payload),
+        ],
+    );
+    let before = std::fs::read(&path).unwrap();
+    let cases = [
+        (
+            "original_date",
+            TagEdit::new(TagField::OriginalDate, texts(&["1992", "1993"])),
+        ),
+        (
+            "compilation",
+            TagEdit::new(TagField::Compilation, texts(&["1", "0"])),
+        ),
+        (
+            "replaygain_track_gain",
+            TagEdit::new(
+                TagField::ReplayGainTrackGain,
+                texts(&["-6.50 dB", "-7.00 dB"]),
+            ),
+        ),
+        (
+            "album_artists_empty",
+            TagEdit::new(TagField::AlbumArtists, vec!["A".to_owned(), String::new()]),
+        ),
+    ];
+    for (label, edit) in cases {
+        let preflight =
+            tags::save::check_file_writable(track_file(&path), std::slice::from_ref(&edit), None);
+        assert!(
+            matches!(
+                preflight,
+                Err(TagsError::SaveRefused {
+                    refusal: Refusal::UnencodableItem { .. },
+                    ..
+                })
+            ),
+            "{label} preflight: {preflight:?}"
+        );
+        let saved = tags::save_tags(&path, std::slice::from_ref(&edit));
+        assert!(
+            matches!(
+                saved,
+                Err(TagsError::SaveRefused {
+                    refusal: Refusal::UnencodableItem { .. },
+                    ..
+                })
+            ),
+            "{label} save: {saved:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{label}");
+    }
+}
+
+/// When a multi-valued edit on a pure ID3v2.3 file is superseded by a later
+/// single-valued or clearing edit targeting the same frame, the file stays v2.3.
+#[test]
+fn save_pure_v23_superseded_multi_value_stays_v23() {
+    let (_scratch, path) = v23_file(
+        "tags-v23-superseded",
+        &[("TIT2", &latin1(&["Song"])), ("TYER", &latin1(&["2020"]))],
+    );
+    // Field edit superseded by a later single-valued edit of the same field.
+    let edits = vec![
+        TagEdit::new(TagField::AlbumArtists, texts(&["A", "B"])),
+        TagEdit::new(TagField::AlbumArtists, texts(&["A"])),
+    ];
+    let kept = tags::save::inspect_file(track_file(&path), false)
+        .unwrap()
+        .tags_kept_for_edits(PicturesPlan::Untouched, &edits)
+        .unwrap();
+    assert!(kept.upgrade_notes.is_empty(), "{:?}", kept.upgrade_notes);
+    let report = tags::save_tags(&path, &edits).unwrap();
+    assert_eq!(report.id3_version.as_deref(), Some("2.3"));
+    assert_eq!(id3_txxx_values(&path, "ALBUMARTISTS"), texts(&["A"]));
+
+    // Multi-valued `ArtistSort` superseded by a single-valued native TXXX edit.
+    let native_supersede = vec![
+        TagEdit::new(TagField::ArtistSort, texts(&["A, One", "B, Two"])),
+        TagEdit::native("id3:TXXX:ARTISTSORT", texts(&["Only, One"])),
+    ];
+    let report = tags::save_tags(&path, &native_supersede).unwrap();
+    assert_eq!(report.id3_version.as_deref(), Some("2.3"));
+    assert_eq!(id3_txxx_values(&path, "ARTISTSORT"), texts(&["Only, One"]));
+}
+
+/// A synthetic ID3v2.3 tag already holding a NUL-separated multi-valued `TXXX`
+/// frame upgrades cleanly to ID3v2.4 on any edit instead of failing verification.
+#[test]
+fn save_v23_with_existing_multi_valued_txxx_upgrades_to_v24() {
+    let (_scratch, path) = v23_file(
+        "tags-v23-existing-multi-txxx",
+        &[
+            ("TIT2", &latin1(&["Opener"])),
+            ("TYER", &latin1(&["2022"])),
+            ("TXXX", &latin1(&["ARTISTS", "Alpha", "Beta"])),
+        ],
+    );
+    let audio = mp3_audio_tail(&std::fs::read(&path).unwrap()).to_vec();
+    assert!(!tags::save::id3_lands_as_v23(track_file(&path)).unwrap());
+    let kept = tags::save::tags_kept(track_file(&path), PicturesPlan::Untouched).unwrap();
+    assert_eq!(kept.refusal, None);
+    assert_eq!(
+        kept.upgrade_notes,
+        vec![
+            "Its ID3v2.3 tag holds tags with multiple values, which only ID3v2.4 can keep \
+             separate, so it is saved as ID3v2.4."
+                .to_owned()
+        ]
+    );
+
+    let report = tags::save_tags(&path, &[TagEdit::set_title("Renamed")]).unwrap();
+    assert_eq!(report.id3_version.as_deref(), Some("2.4"));
+    assert_eq!(id3_frames(&path).0, 4);
+    assert_eq!(id3_txxx_values(&path, "ARTISTS"), texts(&["Alpha", "Beta"]));
+    assert_eq!(id3_text_values(&path, "TDRC"), texts(&["2022"]));
+    assert_eq!(mp3_audio_tail(&std::fs::read(&path).unwrap()), audio);
+}
+
+/// Read-side ID3v2 recovery splits joined `ARTISTS`/`ALBUMARTISTS` only when
+/// the same side's MusicBrainz artist IDs hold N > 1 distinct 36-char UUIDs
+/// joined by the exact same delimiter (`/` or `;`), never splits `TPE1`/`TPE2`
+/// or names containing `/` with mismatched counts, and leaves non-ID3v2 tags
+/// untouched.
+#[test]
+fn id3v2_recovers_joined_artist_lists_only_when_mbids_align() {
+    let u1 = "10000000-0000-4000-8000-0000000000a1";
+    let u2 = "10000000-0000-4000-8000-0000000000b2";
+    let u3 = "10000000-0000-4000-8000-0000000000c3";
+    let u1_upper = u1.to_ascii_uppercase();
+    assert_ne!(u1_upper, u1);
+    let names_of = |credits: &[AudioArtistCredit]| -> Vec<String> {
+        credits.iter().map(|c| c.name.clone()).collect()
+    };
+
+    // 1. Slash-joined 3 album artists (spaces around `/`, uppercase UUID) ->
+    // 3 aligned credits, scalar MBID = first UUID, combined sort cleared.
+    let (_d, path) = v23_file(
+        "read-matrix-slash-album",
+        &[
+            ("TIT2", &latin1(&["Arabian Nights"])),
+            ("TPE2", &latin1(&["Alan Menken, Howard Ashman & Tim Rice"])),
+            (
+                "TSO2",
+                &latin1(&["Menken, Alan & Ashman, Howard & Rice, Tim"]),
+            ),
+            (
+                "TXXX",
+                &latin1(&["ALBUMARTISTS", "Alan Menken / Howard Ashman / Tim Rice"]),
+            ),
+            (
+                "TXXX",
+                &latin1(&[
+                    "MusicBrainz Album Artist Id",
+                    &format!("{u1_upper} / {u2} / {u3}"),
+                ]),
+            ),
+        ],
+    );
+    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert!(tag.album_artists_listed);
+    assert_eq!(
+        names_of(&tag.album_artists),
+        texts(&["Alan Menken", "Howard Ashman", "Tim Rice"])
+    );
+    assert_eq!(
+        tag.musicbrainz_album_artist_ids,
+        vec![u1_upper.clone(), u2.to_owned(), u3.to_owned()]
+    );
+    assert_eq!(
+        tag.musicbrainz_album_artist_id.as_deref(),
+        Some(u1_upper.as_str())
+    );
+    assert!(tag.album_artists.iter().all(|c| c.sort_name.is_none()));
+
+    // 2. Slash-joined 2 track artists -> 2 aligned credits + scalar MBID.
+    let (_d, path) = v23_file(
+        "read-matrix-slash-track",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TPE1", &latin1(&["LEA & Casper"])),
+            ("TXXX", &latin1(&["ARTISTS", "LEA/Casper"])),
+            (
+                "TXXX",
+                &latin1(&["MusicBrainz Artist Id", &format!("{u1}/{u2}")]),
+            ),
+        ],
+    );
+    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert!(tag.artists_listed);
+    assert_eq!(names_of(&tag.artists), texts(&["LEA", "Casper"]));
+    assert_eq!(tag.musicbrainz_artist_ids, texts(&[u1, u2]));
+    assert_eq!(tag.musicbrainz_artist_id.as_deref(), Some(u1));
+
+    // 3. Semicolon-joined (Picard v2.3 style) -> 2 aligned track artists.
+    let (_d, path) = v23_file(
+        "read-matrix-semi",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TXXX", &latin1(&["ARTISTS", "Alpha; Beta"])),
+            (
+                "TXXX",
+                &latin1(&["MusicBrainz Artist Id", &format!("{u1}; {u2}")]),
+            ),
+        ],
+    );
+    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert_eq!(names_of(&tag.artists), texts(&["Alpha", "Beta"]));
+    assert_eq!(tag.musicbrainz_artist_ids, texts(&[u1, u2]));
+
+    // 4. Semicolon-joined with slash inside one artist name -> keeps "AC/DC".
+    let (_d, path) = v23_file(
+        "read-matrix-semi-acdc",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TXXX", &latin1(&["ARTISTS", "AC/DC; Guest"])),
+            (
+                "TXXX",
+                &latin1(&["MusicBrainz Artist Id", &format!("{u1}; {u2}")]),
+            ),
+        ],
+    );
+    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert_eq!(names_of(&tag.artists), texts(&["AC/DC", "Guest"]));
+    assert_eq!(tag.musicbrainz_artist_ids, texts(&[u1, u2]));
+
+    // 5 & 6. Single-artist names containing `/` ("AC/DC", "K/DA", "/v/") with 0
+    // or 1 MBID -> never split.
+    for (label, name, mbid) in [
+        ("acdc-one", "AC/DC", Some(u1)),
+        ("acdc-none", "AC/DC", None),
+        ("kda-one", "K/DA", Some(u1)),
+        ("v-one", "/v/", Some(u1)),
+    ] {
+        let mut frames: Vec<(&str, Vec<u8>)> = vec![
+            ("TIT2", latin1(&["Song"])),
+            ("TXXX", latin1(&["ARTISTS", name])),
+        ];
+        if let Some(id) = mbid {
+            frames.push(("TXXX", latin1(&["MusicBrainz Artist Id", id])));
+        }
+        let refs: Vec<(&str, &[u8])> = frames.iter().map(|(id, p)| (*id, p.as_slice())).collect();
+        let (_d, path) = v23_file(&format!("read-matrix-{label}"), &refs);
+        let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+        assert_eq!(names_of(&tag.artists), vec![name.to_owned()], "{label}");
+    }
+
+    // 7. "AC/DC/Guest" + 2 UUIDs -> 3 segments != 2 UUIDs -> stays whole.
+    let (_d, path) = v23_file(
+        "read-matrix-acdc-mismatch",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TXXX", &latin1(&["ARTISTS", "AC/DC/Guest"])),
+            (
+                "TXXX",
+                &latin1(&["MusicBrainz Artist Id", &format!("{u1}/{u2}")]),
+            ),
+        ],
+    );
+    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert_eq!(names_of(&tag.artists), texts(&["AC/DC/Guest"]));
+
+    // 8. "A/B" in ARTISTS with no MBIDs -> stays whole.
+    let (_d, path) = v23_file(
+        "read-matrix-no-mbids",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TXXX", &latin1(&["ARTISTS", "A/B"])),
+        ],
+    );
+    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert_eq!(names_of(&tag.artists), texts(&["A/B"]));
+
+    // 9. "A & B" in TPE1 (no ARTISTS) with "u1/u2" -> TPE1 never split, IDs
+    // still cleanly split and scalar MBID gets u1.
+    let (_d, path) = v23_file(
+        "read-matrix-tpe1-only",
+        &[
+            ("TIT2", &latin1(&["Song"])),
+            ("TPE1", &latin1(&["A & B"])),
+            (
+                "TXXX",
+                &latin1(&["MusicBrainz Artist Id", &format!("{u1}/{u2}")]),
+            ),
+        ],
+    );
+    let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+    assert!(!tag.artists_listed);
+    assert_eq!(names_of(&tag.artists), texts(&["A & B"]));
+    assert_eq!(tag.musicbrainz_artist_ids, texts(&[u1, u2]));
+    assert_eq!(tag.musicbrainz_artist_id.as_deref(), Some(u1));
+
+    // 10. ID3v2.4 with NUL-separated [u1, u2] and single ARTISTS = "AC/DC" ->
+    // `raw.len() == 2 != 1`, so `sep == None` and "AC/DC" stays whole.
+    let audio = mp3_audio_tail(&std::fs::read(fixture("management_full.mp3")).unwrap()).to_vec();
+    let mut v24_bytes = id3v24_raw(&[
+        ("TIT2", &latin1(&["Song"])),
+        ("TXXX", &latin1(&["ARTISTS", "AC/DC"])),
+        ("TXXX", &latin1(&["MusicBrainz Artist Id", u1, u2])),
+    ]);
+    v24_bytes.extend_from_slice(&audio);
+    let dir = ScratchDir::new("read-matrix-v24-nul");
+    let v24_path = dir.join("v24.mp3");
+    std::fs::write(&v24_path, &v24_bytes).unwrap();
+    let (tag, _) = tags::read_tags(track_file(&v24_path)).unwrap();
+    assert_eq!(names_of(&tag.artists), texts(&["AC/DC"]));
+    assert_eq!(tag.musicbrainz_artist_ids, texts(&[u1, u2]));
+
+    // 11. Duplicate UUID "u1/u1" and mixed-case "U1/u1" with "A/B" -> unsplit.
+    for (label, ids) in [
+        ("dup-exact", format!("{u1}/{u1}")),
+        ("dup-case", format!("{u1_upper}/{u1}")),
+    ] {
+        let (_d, path) = v23_file(
+            &format!("read-matrix-{label}"),
+            &[
+                ("TIT2", &latin1(&["Song"])),
+                ("TXXX", &latin1(&["ARTISTS", "A/B"])),
+                ("TXXX", &latin1(&["MusicBrainz Artist Id", &ids])),
+            ],
+        );
+        let (tag, _) = tags::read_tags(track_file(&path)).unwrap();
+        assert_eq!(names_of(&tag.artists), texts(&["A/B"]), "{label}");
+    }
+
+    // 12a. FLAC with "A/B" + "u1/u2" -> untouched (ID3v2 only).
+    let (_d, flac_path) = temp_copy("management_full.flac", "read-matrix-flac-slash");
+    tags::save_tags(
+        &flac_path,
+        &[
+            TagEdit::new(TagField::Artists, texts(&["A/B"])),
+            TagEdit::new(
+                TagField::MusicBrainzArtistId,
+                texts(&[&format!("{u1}/{u2}")]),
+            ),
+        ],
+    )
+    .unwrap();
+    let (flac_tag, _) = tags::read_tags(track_file(&flac_path)).unwrap();
+    assert_eq!(names_of(&flac_tag.artists), texts(&["A/B"]));
+    assert_eq!(flac_tag.musicbrainz_artist_ids, vec![format!("{u1}/{u2}")]);
+
+    // 12b. WAV with ID3v2 chunk recovers cleanly; RIFF-INFO-only WAV is untouched.
+    let wav_dir = ScratchDir::new("read-matrix-wav");
+    let riff_only_path = wav_dir.join("riff_only.wav");
+    let mut riff_bytes = std::fs::read(fixture("management_full_riff.wav")).unwrap();
+    let needle = b"Alpha feat. Beta";
+    let replacement = b"Alan/Howard/Rice";
+    let pos = riff_bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("RIFF IART found");
+    riff_bytes[pos..pos + needle.len()].copy_from_slice(replacement);
+    std::fs::write(&riff_only_path, &riff_bytes).unwrap();
+    let (riff_tag, _) = tags::read_tags(track_file(&riff_only_path)).unwrap();
+    assert_eq!(riff_tag.artist, "Alan/Howard/Rice");
+    assert_eq!(names_of(&riff_tag.artists), texts(&["Alan/Howard/Rice"]));
+
+    let id3_wav_path = wav_dir.join("id3.wav");
+    let mut wav_with_id3 = std::fs::read(fixture("management_full_riff.wav")).unwrap();
+    let id3_chunk = id3v23_raw(&[
+        ("TIT2", &latin1(&["WAV Song"])),
+        ("TXXX", &latin1(&["ARTISTS", "Alan Menken/Howard Ashman"])),
+        (
+            "TXXX",
+            &latin1(&["MusicBrainz Artist Id", &format!("{u1}/{u2}")]),
+        ),
+    ]);
+    if !wav_with_id3.len().is_multiple_of(2) {
+        wav_with_id3.push(0);
+    }
+    wav_with_id3.extend_from_slice(b"id3 ");
+    wav_with_id3.extend_from_slice(&(id3_chunk.len() as u32).to_le_bytes());
+    wav_with_id3.extend_from_slice(&id3_chunk);
+    if !id3_chunk.len().is_multiple_of(2) {
+        wav_with_id3.push(0);
+    }
+    let riff_size = (wav_with_id3.len() - 8) as u32;
+    wav_with_id3[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    std::fs::write(&id3_wav_path, &wav_with_id3).unwrap();
+    let (wav_id3_tag, _) = tags::read_tags(track_file(&id3_wav_path)).unwrap();
+    assert!(wav_id3_tag.artists_listed);
+    assert_eq!(
+        names_of(&wav_id3_tag.artists),
+        texts(&["Alan Menken", "Howard Ashman"])
+    );
+    assert_eq!(wav_id3_tag.musicbrainz_artist_ids, texts(&[u1, u2]));
+    assert_eq!(wav_id3_tag.musicbrainz_artist_id.as_deref(), Some(u1));
 }

@@ -36,7 +36,7 @@ import { editionSheet } from '$lib/features/library/components/edition/editionSh
 import AlbumPage from '$lib/features/album/components/ProviderAlbumPage.svelte';
 import AlbumRoute from './+page.svelte';
 import { authStore } from '$lib/stores/authStore.svelte';
-import { HomeQueryKeyFactory } from '$lib/queries/featureKeys';
+import { AppearanceQueryKeyFactory, HomeQueryKeyFactory } from '$lib/queries/featureKeys';
 import { setQueryDataWithPersister } from '$lib/queries/QueryClient';
 import { STALE_DEFAULT } from '$lib/queries/staleTime';
 import { libraryStore } from '$lib/stores/library';
@@ -130,7 +130,8 @@ function localAlbum(): RouteData<'GET /api/v3/library/albums/{id}'> {
 		track_count: 4,
 		row_revision: 1,
 		listing_revision: 1,
-		can_forget: false
+		can_forget: false,
+		grouping_locked: false
 	};
 }
 
@@ -146,8 +147,19 @@ let editionFetch: Fetch;
 let downloadAllowed: boolean;
 let api: FakeApi;
 
+const defaultAppearance: RouteData<'GET /api/v3/me/appearance'> = {
+	theme: null,
+	sidebar_expanded: false,
+	custom_css: { text: '', enabled: true, saved_at: null },
+	site: { css: '', allow_user_css: true },
+	stored: false,
+	track_popularity_flames: 'all'
+};
+
 function routes(): FakeApi {
 	return fakeApi({
+		'GET /api/v3/me/shares': { can_share: false, max_days: 365, shares: [] },
+		'GET /api/v3/me/appearance': defaultAppearance,
 		'GET /api/v3/library/albums/{album_id}/removals': { items: [] },
 		'GET /api/v3/albums/{album_id}/basic': ({ params }) => basic(params.album_id),
 		'GET /api/v3/albums/{album_id}/tracks': {
@@ -162,7 +174,11 @@ function routes(): FakeApi {
 			selected_release_mbid: 'release-remaster'
 		},
 		'GET /api/v3/albums/{album_id}/more-by-artist': { artist_name: 'Lumen', albums: [] },
-		'GET /api/v3/albums/{album_id}/similar': { albums: [], configured: false, source: 'lastfm' },
+		'GET /api/v3/albums/{album_id}/similar': {
+			albums: [],
+			configured: false,
+			source: 'listenbrainz'
+		},
 		'GET /api/v3/albums/{album_id}/editions': {
 			items: [
 				{
@@ -233,7 +249,7 @@ function routes(): FakeApi {
 			plan ?? apiError(404, 'NOT_FOUND', 'No edition chosen'),
 		'GET /api/v3/library/albums/{album_id}/history': () => history,
 		'GET /api/v3/albums/{album_id}/edition/acquire': () => ({ latest: editionFetch }),
-		'GET /api/v3/albums/{album_id}/lastfm': { listeners: 0, playcount: 0, tags: [] },
+		'GET /api/v3/albums/{album_id}/about': { summary: null, source_url: null, tags: [] },
 		'GET /api/v3/albums/{album_id}/plugin-details': { links: [], tags: [] },
 		'GET /api/v3/albums/{album_id}/purchase-options': {
 			bandcamp_search_url: 'https://bandcamp.com/search?q=Daylight%20Hours',
@@ -334,6 +350,150 @@ describe('album detail page remote match', () => {
 			'Daylight Hours',
 			'Lumen'
 		]);
+	});
+});
+
+describe('popular track flames', () => {
+	const recordingMbids = [
+		'78d4c1be-5701-4651-9b37-15664d6a8418',
+		'09db8a2b-5d97-4dbf-b2b4-303f0b838d28',
+		'4e7d3c1a-2b6f-4a8e-9c0d-1f2e3a4b5c6d',
+		'5f8e4d2b-3c7a-4b9f-8d1e-2a3b4c5d6e7f'
+	];
+	const tracksWithRecordings = {
+		tracks: songs.map(([disc, position, title, length], index) => ({
+			disc_number: disc,
+			position,
+			title,
+			length,
+			recording_id: recordingMbids[index]
+		})),
+		total_tracks: songs.length,
+		total_length: songs.reduce((sum, song) => sum + song[3], 0),
+		selected_release_mbid: 'release-remaster'
+	};
+	const widelyPlayed = { name: 'Widely played' };
+	const standout = { name: 'Album standout' };
+
+	it('fills a breakout hit, outlines the standout and follows the Appearance choice', async () => {
+		const popularity = Promise.withResolvers<RouteData<'POST /api/v3/albums/track-popularity'>>();
+		api.use({
+			'GET /api/v3/albums/{album_id}/tracks': tracksWithRecordings,
+			'POST /api/v3/albums/track-popularity': () => popularity.promise
+		});
+		const { client } = await renderPage();
+		await expect.element(trackRow('Ambrosia')).toBeVisible();
+		await expect.element(page.getByRole('img', widelyPlayed)).not.toBeInTheDocument();
+
+		popularity.resolve({
+			recordings: {
+				[recordingMbids[0]]: { listens: 500, listeners: 20_000 },
+				[recordingMbids[1]]: { listens: 5000, listeners: 22_000 },
+				[recordingMbids[2]]: { listens: 3000, listeners: 150_000 },
+				[recordingMbids[3]]: { listens: 100, listeners: 21_000 }
+			}
+		});
+		await expect
+			.element(trackRow('Ambrosia').getByRole('img', widelyPlayed))
+			.toHaveClass(/\btext-base-content\b/);
+		await expect
+			.element(trackRow('Circumambient').getByRole('img', standout))
+			.toHaveClass(/\btext-muted\b/);
+		const flames = page.getByRole('img', { name: /Widely played|Album standout/ });
+		await expect.element(flames.nth(0)).toHaveAccessibleName('Album standout');
+		await expect.element(flames.nth(1)).toHaveAccessibleName('Widely played');
+
+		const appearanceKey = AppearanceQueryKeyFactory.mine(authStore.user?.id);
+		client.setQueryData(appearanceKey, {
+			...defaultAppearance,
+			track_popularity_flames: 'standouts'
+		});
+		await expect.element(page.getByRole('img', widelyPlayed)).not.toBeInTheDocument();
+		await expect.element(trackRow('Circumambient').getByRole('img', standout)).toBeVisible();
+
+		client.setQueryData(appearanceKey, { ...defaultAppearance, track_popularity_flames: 'off' });
+		await expect.element(page.getByRole('img', standout)).not.toBeInTheDocument();
+		await expect.element(page.getByText('Album standout')).not.toBeInTheDocument();
+		expect(api.calls('POST /api/v3/albums/track-popularity')).toHaveLength(1);
+	});
+
+	it('reads counts once, for the held copy edition, when its plan lands after the tracklist', async () => {
+		const deluxeIds = [
+			'6a9f5e3c-4d8b-4c0a-9e2f-3b4c5d6e7f80',
+			'7b0a6f4d-5e9c-4d1b-8f3a-4c5d6e7f8091'
+		];
+		status = (id) =>
+			id === albumId
+				? { album_id: localAlbumId, in_library: true, track_count: 2, tracks: [] }
+				: notHeld(id);
+		const deluxePlan: Plan = {
+			album_id: localAlbumId,
+			artist_name: 'Lumen',
+			title: 'Daylight Hours',
+			release_group_mbid: albumId,
+			release_mbid: 'release-deluxe',
+			identity_revision: 0,
+			is_current: true,
+			same_album: true,
+			edition: {
+				title: 'Daylight Hours',
+				disc_count: 1,
+				track_count: 2,
+				video_discs: [],
+				formats: ['CD']
+			},
+			kept_count: 0,
+			missing_count: 2,
+			other_version_count: 0,
+			unowned_count: 2,
+			duplicate_count: 0,
+			extra_count: 0,
+			files: [],
+			tracks: ['Deluxe Opener', 'Deluxe Closer'].map((title, i) => ({
+				disc_number: 1,
+				position: i + 1,
+				title,
+				length_ms: 200_000,
+				local_track_id: null,
+				recording_mbid: deluxeIds[i],
+				release_track_mbid: `rt-deluxe-${i}`
+			}))
+		};
+		plan = deluxePlan;
+		const planGate = Promise.withResolvers<void>();
+		api.use({
+			'GET /api/v3/albums/{album_id}/tracks': tracksWithRecordings,
+			'GET /api/v3/library/albums/{album_id}/edition/plan': async () => {
+				await planGate.promise;
+				return deluxePlan;
+			},
+			'POST /api/v3/albums/track-popularity': { recordings: {} }
+		});
+		await renderPage();
+		await expect.element(trackRow('Ambrosia')).toBeVisible();
+		await vi.waitFor(() =>
+			expect(api.calls('GET /api/v3/library/albums/{album_id}/edition/plan')).toHaveLength(1)
+		);
+
+		planGate.resolve();
+		await expect.element(trackRow('Deluxe Closer')).toBeVisible();
+		await vi.waitFor(() =>
+			expect(api.calls('POST /api/v3/albums/track-popularity')).toHaveLength(1)
+		);
+		expect(api.calls('POST /api/v3/albums/track-popularity')[0].body).toEqual({
+			recording_mbids: [...deluxeIds].sort()
+		});
+	});
+
+	it('reads no counts while flames are off', async () => {
+		api.use({
+			'GET /api/v3/me/appearance': { ...defaultAppearance, track_popularity_flames: 'off' },
+			'GET /api/v3/albums/{album_id}/tracks': tracksWithRecordings
+		});
+		await renderPage();
+		await expect.element(trackRow('Ambrosia')).toBeVisible();
+		await expect.poll(() => api.calls('GET /api/v3/me/appearance').length).toBeGreaterThan(0);
+		expect(api.calls('POST /api/v3/albums/track-popularity')).toHaveLength(0);
 	});
 });
 
@@ -440,6 +600,84 @@ describe('album detail page track removal', () => {
 		finishRemoval();
 		await vi.waitFor(() => expect(view.client.isMutating()).toBe(0));
 		expect(oldAlbumReads()).toBe(before);
+	});
+});
+
+describe('share links on a matched album', () => {
+	const shareRoute = 'POST /api/v3/me/shares' as const;
+
+	function mayShare(): void {
+		status = (id) =>
+			id === albumId
+				? { album_id: localAlbumId, in_library: true, track_count: 4, tracks: [] }
+				: notHeld(id);
+		api.use({
+			'GET /api/v3/me/shares': { can_share: true, max_days: 365, shares: [] },
+			[shareRoute]: {
+				id: 7,
+				title: 'Daylight Hours',
+				path: '/share/7?sig=abc',
+				url: 'https://music.example/share/7?sig=abc',
+				song_count: 4,
+				created_at: 0,
+				expires_at: 0,
+				visit_count: 0
+			}
+		});
+	}
+
+	it('shares the copy the release group holds', async () => {
+		mayShare();
+		const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+		await renderPage();
+
+		await page.getByLabelText('More album actions').click();
+		const menuLabels = page
+			.getByRole('menuitem')
+			.elements()
+			.map((el) => el.textContent?.trim());
+		expect(menuLabels.indexOf('Share link')).toBe(menuLabels.indexOf('Start radio') + 1);
+		await page.getByRole('menuitem', { name: 'Share link' }).click();
+
+		const dialog = page.getByRole('dialog', { name: 'Share link' });
+		await expect.element(dialog.getByText('https://music.example/share/7?sig=abc')).toBeVisible();
+		await dialog.getByRole('button', { name: 'Copy' }).click();
+		await expect.element(dialog.getByRole('button', { name: 'Copied' })).toBeVisible();
+		expect(writeText).toHaveBeenCalledWith('https://music.example/share/7?sig=abc');
+		expect(api.calls(shareRoute).map((call) => call.body)).toEqual([
+			{ kind: 'album', id: localAlbumId }
+		]);
+		writeText.mockRestore();
+	});
+
+	it('shares one of its songs by its library track', async () => {
+		mayShare();
+		await renderPage();
+
+		await trackRow('Circumambient').getByLabelText('More actions').click();
+		const menuLabels = page
+			.getByRole('menuitem')
+			.elements()
+			.map((el) => el.textContent?.trim());
+		expect(menuLabels.indexOf('Share link')).toBeGreaterThan(-1);
+		expect(menuLabels.indexOf('Share link')).toBeLessThan(menuLabels.indexOf('Remove file'));
+		await page.getByRole('menuitem', { name: 'Share link' }).click();
+
+		await expect.element(page.getByRole('dialog', { name: 'Share link' })).toBeVisible();
+		expect(api.calls(shareRoute).map((call) => call.body)).toEqual([
+			{ kind: 'track', id: 'file-1' }
+		]);
+	});
+
+	it('offers no Share link to someone who may not share', async () => {
+		signIn('user');
+		await renderPage();
+
+		await trackRow('Circumambient').getByLabelText('More actions').click();
+		await expect.element(page.getByRole('menuitem').first()).toBeVisible();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Share link' }))
+			.not.toBeInTheDocument();
 	});
 });
 
@@ -643,10 +881,17 @@ describe('choosing the edition to request', () => {
 			identity_revision: 0,
 			is_current: true,
 			same_album: true,
-			edition: { title: 'Daylight Hours', disc_count: 1, track_count: 4, formats: ['CD'] },
+			edition: {
+				title: 'Daylight Hours',
+				disc_count: 1,
+				track_count: 4,
+				video_discs: [],
+				formats: ['CD']
+			},
 			kept_count: 0,
 			missing_count: 4,
 			other_version_count: 0,
+			unowned_count: 4,
 			duplicate_count: 0,
 			extra_count: 0,
 			files: [],
@@ -756,10 +1001,17 @@ describe('the page agrees with the edition', () => {
 			identity_revision: 0,
 			is_current: true,
 			same_album: true,
-			edition: { title: 'Daylight Hours', disc_count: 2, track_count: 4, formats: ['CD'] },
+			edition: {
+				title: 'Daylight Hours',
+				disc_count: 2,
+				track_count: 4,
+				video_discs: [],
+				formats: ['CD']
+			},
 			kept_count: 3,
 			missing_count: 1,
 			other_version_count: 1,
+			unowned_count: 0,
 			duplicate_count: 0,
 			extra_count: 0,
 			files: songs.map(([disc, position, title], i) => ({
@@ -955,7 +1207,7 @@ describe('the reads of a cold album page', () => {
 	const lower = [
 		'GET /api/v3/albums/{album_id}/more-by-artist',
 		'GET /api/v3/albums/{album_id}/similar',
-		'GET /api/v3/albums/{album_id}/lastfm',
+		'GET /api/v3/albums/{album_id}/about',
 		'GET /api/v3/albums/{album_id}/plugin-details'
 	] as const;
 
@@ -1281,12 +1533,14 @@ describe('per-copy album switcher and admin merge', () => {
 				date: '1998-07-07',
 				country: 'US',
 				disc_count: 2,
+				video_discs: [],
 				track_count: 4,
 				formats: ['CD']
 			},
 			kept_count: 1,
 			missing_count: 3,
 			other_version_count: 0,
+			unowned_count: 3,
 			duplicate_count: 0,
 			extra_count: 0,
 			files: [
@@ -1337,12 +1591,14 @@ describe('per-copy album switcher and admin merge', () => {
 				date: '2018-07-07',
 				country: 'US',
 				disc_count: 1,
+				video_discs: [],
 				track_count: 6,
 				formats: ['CD']
 			},
 			kept_count: 1,
 			missing_count: 5,
 			other_version_count: 0,
+			unowned_count: 5,
 			duplicate_count: 0,
 			extra_count: 0,
 			files: [
@@ -1579,6 +1835,74 @@ describe('per-copy album switcher and admin merge', () => {
 		await page.getByLabelText('More album actions').click();
 		await expect
 			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
+	});
+});
+
+describe('album about card', () => {
+	const aboutRoute = 'GET /api/v3/albums/{album_id}/about' as const;
+
+	it('shows Wikipedia summary, attribution link, and genre tag pills', async () => {
+		api.use({
+			[aboutRoute]: {
+				summary: 'Daylight Hours is the second studio album by Lumen.',
+				source_url: 'https://en.wikipedia.org/wiki/Daylight_Hours',
+				tags: ['dream pop', 'shoegaze']
+			}
+		});
+		await renderPage();
+
+		const aboutRegion = page.getByRole('region', { name: 'About' });
+		await expect.element(aboutRegion).toBeVisible();
+		await expect
+			.element(aboutRegion.getByText('Daylight Hours is the second studio album by Lumen.'))
+			.toBeVisible();
+		const wikiLink = aboutRegion.getByRole('link', { name: 'Wikipedia' });
+		await expect
+			.element(wikiLink)
+			.toHaveAttribute('href', 'https://en.wikipedia.org/wiki/Daylight_Hours');
+		await expect.element(wikiLink).toHaveAttribute('target', '_blank');
+		await expect.element(wikiLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+		const tagLink = aboutRegion.getByRole('link', { name: 'dream pop' });
+		await expect.element(tagLink).toBeVisible();
+		await expect.element(tagLink).toHaveAttribute('href', '/genre?name=dream%20pop');
+		await expect.element(aboutRegion.getByRole('link', { name: 'shoegaze' })).toBeVisible();
+	});
+
+	it('hides cleanly when about returns no summary or tags', async () => {
+		api.use({
+			[aboutRoute]: { summary: null, source_url: null, tags: [] }
+		});
+		await renderPage();
+
+		await vi.waitFor(() => expect(api.calls(aboutRoute).length).toBeGreaterThan(0));
+		await expect.element(page.getByRole('region', { name: 'About' })).not.toBeInTheDocument();
+	});
+
+	it('suppresses duplicate plugin notes and tags already covered by about', async () => {
+		api.use({
+			[aboutRoute]: {
+				summary: 'Wikipedia album overview.',
+				source_url: 'https://en.wikipedia.org/wiki/Daylight_Hours',
+				tags: ['Dream Pop']
+			},
+			'GET /api/v3/albums/{album_id}/plugin-details': {
+				biography: 'Plugin biography that should stay hidden.',
+				links: [],
+				tags: ['dream pop', 'ambient']
+			}
+		});
+		await renderPage();
+
+		const pluginRegion = page.getByRole('region', { name: 'From plugins' });
+		await expect.element(pluginRegion).toBeVisible();
+		await expect.element(pluginRegion.getByText('ambient', { exact: true })).toBeVisible();
+		await expect
+			.element(pluginRegion.getByText('Plugin biography that should stay hidden.'))
+			.not.toBeInTheDocument();
+		await expect
+			.element(pluginRegion.getByText('dream pop', { exact: true }))
 			.not.toBeInTheDocument();
 	});
 });

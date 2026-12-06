@@ -65,7 +65,7 @@ use droppedneedle_kernel::runtime_config::sections::{
 };
 use droppedneedle_library::identify::sources::AcoustIdUnavailable;
 use droppedneedle_library::matching::decide::ACCEPT_TRACK;
-use droppedneedle_library::matching::score::MERGE_LOOKUPS;
+use droppedneedle_library::matching::score::{MERGE_LOOKUPS, TrackPair};
 use droppedneedle_providers::RequestPriority;
 
 /// The rejection a landing answers when AcoustID could not be reached: the
@@ -367,7 +367,10 @@ impl LandingService {
             target.release_mbid = Some(planned.release_mbid.trim().to_ascii_lowercase());
             target.release_preferred = false;
         } else if !target.release_group_mbid.is_empty() {
-            let pin = match library.chosen_edition(&target.release_group_mbid).await {
+            let pin = match library
+                .chosen_edition_with_basis(&target.release_group_mbid)
+                .await
+            {
                 Ok(pin) => pin,
                 Err(error) => {
                     tracing::warn!(task_id = %task.id, %error, "chosen edition unreadable");
@@ -379,15 +382,7 @@ impl LandingService {
                 }
             };
             if let Some(pin) = pin {
-                if target
-                    .release_mbid
-                    .as_deref()
-                    .is_some_and(|asked| asked != pin)
-                {
-                    tracing::info!(task_id = %task.id, %pin, "landing follows the album's chosen edition");
-                }
-                target.release_mbid = Some(pin);
-                target.release_preferred = false;
+                apply_chosen_edition(&mut target, pin, &task.id);
             }
         }
         // Sizes key on the exact reported file, never on a bare name: two
@@ -1447,10 +1442,24 @@ async fn own_album_recording_agrees(
     Ok(Some(heard))
 }
 
-/// The decision, and AcoustID's answer when it was asked. Audio is decoded
-/// only when it can change the decision: the files are untagged, nothing else
-/// shows who they are by, and no other check holds them. Then a fingerprint is
-/// the last evidence that can let them import, and an outage waits.
+/// Most merged-recording lookups per artist-mismatch landing.
+const HEARD_MERGE_LOOKUPS: usize = 15;
+
+/// Why [`decide_hearing`] asked AcoustID for the landed files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HearingReason {
+    /// Untagged files waiting for audio proof of who they are by.
+    ArtistEvidence,
+    /// Artist-credit mismatch waiting for audio confirmation of the recording(s).
+    ArtistMismatch,
+}
+
+/// The decision, and AcoustID's resolved answer when it was asked. Audio is
+/// decoded only when it can change the decision: untagged files whose only
+/// hold is `artist_evidence`, or an artist-credit mismatch whose only hold is
+/// `close_album_match` with [`Reason::WeakMatch`] and [`specs::artist_only_mismatch`].
+/// Then a fingerprint is the last evidence that can let them import, and an
+/// outage waits.
 async fn decide_hearing(
     target: &Target,
     landing: &Landing,
@@ -1464,22 +1473,41 @@ async fn decide_hearing(
         .checks
         .iter()
         .filter(|check| !matches!(check.verdict, Verdict::Accept { .. }));
-    let only_artist_evidence = holding
-        .next()
-        .is_some_and(|check| check.spec == "artist_evidence")
-        && holding.next().is_none();
-    let Some(found) = matched.best().filter(|_| only_artist_evidence) else {
+    let sole_check = match (holding.next(), holding.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    };
+    let Some(found) = matched.best() else {
         return (unheard, None);
     };
-    let files = found
-        .scored
-        .pairs
+    let reason = match sole_check {
+        Some(check) if check.spec == "artist_evidence" => HearingReason::ArtistEvidence,
+        Some(check)
+            if check.spec == "close_album_match"
+                && matches!(
+                    check.verdict,
+                    Verdict::Hold {
+                        code: Reason::WeakMatch,
+                        ..
+                    }
+                )
+                && specs::artist_only_mismatch(target, landing, found) =>
+        {
+            HearingReason::ArtistMismatch
+        }
+        _ => return (unheard, None),
+    };
+    let pairs: Vec<&TrackPair> = match reason {
+        HearingReason::ArtistEvidence => found.scored.pairs.iter().collect(),
+        HearingReason::ArtistMismatch => specs::checked_pairs(target, landing, found),
+    };
+    let files: Vec<(String, PathBuf)> = pairs
         .iter()
-        .map(|pair| {
-            (
-                pair.local.to_string(),
-                landing.audio[pair.local].path.clone(),
-            )
+        .filter_map(|pair| {
+            landing
+                .audio
+                .get(pair.local)
+                .map(|file| (pair.local.to_string(), file.path.clone()))
         })
         .collect();
     let heard = match library
@@ -1492,7 +1520,9 @@ async fn decide_hearing(
             return (unheard, None);
         }
     };
-    let Some(proof) = heard_through_merges(target, landing, found, &heard, library).await else {
+    let Some(proof) =
+        heard_through_merges(target, landing, found, &pairs, &heard, reason, library).await
+    else {
         unheard.outcome = Outcome::Reject(Rejection {
             code: Reason::MusicbrainzUnavailable,
             disposition: Disposition::Temporary,
@@ -1502,37 +1532,84 @@ async fn decide_hearing(
         return (unheard, None);
     };
     let decision = decide(target, landing, policy, matched, Some(&proof), checks);
-    (decision, Some(heard))
+    (decision, Some(proof))
 }
 
-/// `heard` for the artist proof alone: a heard id MusicBrainz merged into the
-/// paired track's recording counts as that recording. At most
-/// [`MERGE_LOOKUPS`], each id once; a lookup that fails agrees with nothing.
-/// Nowhere else: a merged id says nothing to the check that a file is the
-/// track it would land as. `None` when a lookup failed and the proof still
-/// falls short: an outage is not evidence against the files, so they wait.
+/// `heard` with merged recordings resolved for `pairs`: a heard id MusicBrainz
+/// merged into that paired track's recording counts as that recording, both for
+/// the landing proof and for the import fingerprint check on that same pairing.
+/// Already-matched pairs are skipped; lookups are capped per reason (each id
+/// once) and stop early when an artist-mismatch strict majority becomes
+/// impossible. `None` when a lookup failed and the proof still falls short: an
+/// outage is not evidence against the files, so they wait.
 async fn heard_through_merges(
     target: &Target,
     landing: &Landing,
     found: &FoundRelease,
+    pairs: &[&TrackPair],
     heard: &HashMap<String, Vec<String>>,
+    reason: HearingReason,
     library: &dyn LandingLibrary,
 ) -> Option<HashMap<String, Vec<String>>> {
+    let proved = |proof: &HashMap<String, Vec<String>>| match reason {
+        HearingReason::ArtistEvidence => {
+            specs::artist_proof(target, landing, found, Some(proof)).is_some()
+        }
+        HearingReason::ArtistMismatch => {
+            specs::artist_mismatch_proof(target, landing, found, Some(proof)).is_some()
+        }
+    };
     let mut proof = heard.clone();
-    if specs::artist_proof(target, landing, found, Some(&proof)).is_some() {
+    if proved(&proof) {
         return Some(proof);
     }
+    let lookup_cap = match reason {
+        HearingReason::ArtistEvidence => MERGE_LOOKUPS,
+        HearingReason::ArtistMismatch => HEARD_MERGE_LOOKUPS,
+    };
+    let mut answered = 0usize;
+    let mut agreed = 0usize;
+    let mut unresolved: Vec<&TrackPair> = Vec::new();
+    for &pair in pairs {
+        let Some(track) = found.release.tracks.get(pair.track) else {
+            continue;
+        };
+        let Some(recordings) = proof
+            .get(&pair.local.to_string())
+            .filter(|recordings| !recordings.is_empty())
+        else {
+            continue;
+        };
+        answered += 1;
+        if recordings
+            .iter()
+            .any(|recording| recording.eq_ignore_ascii_case(&track.recording_id))
+        {
+            agreed += 1;
+        } else {
+            unresolved.push(pair);
+        }
+    }
+    let mut remaining_unresolved = unresolved.len();
     let mut failed = false;
     let mut canonical: HashMap<String, Option<String>> = HashMap::new();
-    for pair in &found.scored.pairs {
-        let wanted = &found.release.tracks[pair.track].recording_id;
+    for pair in unresolved {
+        if reason == HearingReason::ArtistMismatch && agreed + remaining_unresolved <= answered / 2
+        {
+            break;
+        }
+        remaining_unresolved -= 1;
+        let Some(track) = found.release.tracks.get(pair.track) else {
+            continue;
+        };
+        let wanted = &track.recording_id;
         let Some(recordings) = proof.get_mut(&pair.local.to_string()) else {
             continue;
         };
         for recording in recordings.clone() {
             let id = recording.to_ascii_lowercase();
             if !canonical.contains_key(&id) {
-                if canonical.len() >= MERGE_LOOKUPS {
+                if canonical.len() >= lookup_cap {
                     break;
                 }
                 let answer = library
@@ -1545,17 +1622,18 @@ async fn heard_through_merges(
                     });
                 canonical.insert(id.clone(), answer);
             }
-            if canonical[&id]
-                .as_deref()
+            if canonical
+                .get(&id)
+                .and_then(Option::as_deref)
                 .is_some_and(|merged| merged.eq_ignore_ascii_case(wanted))
             {
                 recordings.push(wanted.clone());
+                agreed += 1;
                 break;
             }
         }
     }
-    (!failed || specs::artist_proof(target, landing, found, Some(&proof)).is_some())
-        .then_some(proof)
+    (!failed || proved(&proof)).then_some(proof)
 }
 
 /// Library folders as the filesystem resolves them.
@@ -1619,6 +1697,32 @@ fn checks_json(checks: &[Check]) -> String {
         tracing::warn!(%error, "import checks not serialized");
         "[]".to_owned()
     })
+}
+
+/// Apply the album's chosen edition to a landing target.
+fn apply_chosen_edition(target: &mut Target, pin: crate::edition::ChosenEdition, task_id: &str) {
+    let is_upgrade = target.origin == "upgrade";
+    let automatic = pin.basis == crate::edition::EditionBasis::BestFit;
+    if is_upgrade && automatic {
+        if target.release_mbid.is_none() {
+            target.release_mbid = Some(pin.release_mbid);
+        }
+        target.release_preferred = true;
+    } else {
+        if target
+            .release_mbid
+            .as_deref()
+            .is_some_and(|asked| asked != pin.release_mbid)
+        {
+            tracing::info!(
+                task_id = %task_id,
+                pin = %pin.release_mbid,
+                "landing follows the album's chosen edition"
+            );
+        }
+        target.release_mbid = Some(pin.release_mbid);
+        target.release_preferred = false;
+    }
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -1685,5 +1789,54 @@ fn hold_item(
             file_size: None,
             file_modified_at: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edition::{ChosenEdition, EditionBasis};
+
+    #[test]
+    fn upgrade_release_preferred_never_bypasses_manual_edition_pin() {
+        let manual_pin = ChosenEdition {
+            release_mbid: "manual-release-mbid".to_owned(),
+            basis: EditionBasis::Manual,
+        };
+        let mut target = Target {
+            origin: "upgrade".to_owned(),
+            release_group_mbid: "rg-1".to_owned(),
+            release_mbid: Some("other-release-mbid".to_owned()),
+            release_preferred: true,
+            ..Target::default()
+        };
+        apply_chosen_edition(&mut target, manual_pin, "task-1");
+        assert!(
+            !target.release_preferred,
+            "manual pin must enforce strict release_preferred = false on upgrade"
+        );
+        assert_eq!(
+            target.release_mbid.as_deref(),
+            Some("manual-release-mbid"),
+            "manual pin must override the upgrade target's release_mbid"
+        );
+
+        let auto_pin = ChosenEdition {
+            release_mbid: "auto-release-mbid".to_owned(),
+            basis: EditionBasis::BestFit,
+        };
+        let mut auto_target = Target {
+            origin: "upgrade".to_owned(),
+            release_group_mbid: "rg-1".to_owned(),
+            release_mbid: None,
+            release_preferred: false,
+            ..Target::default()
+        };
+        apply_chosen_edition(&mut auto_target, auto_pin, "task-2");
+        assert!(auto_target.release_preferred);
+        assert_eq!(
+            auto_target.release_mbid.as_deref(),
+            Some("auto-release-mbid")
+        );
     }
 }

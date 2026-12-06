@@ -838,6 +838,7 @@ const WORKER_CHILD: &str = "a landing or review the download worker waits for";
 const REQUEST: &str = "blocking file or store work, awaited by the request that runs it";
 const CATALOG_WARM: &str =
     "a background catalog warm a read starts, once per key; it logs its own end";
+const CATALOG_LONG_READ: &str = "the catalog's long-pool reads, each awaited by its request, and the missing-tracks pass a read starts, one at a time, which keeps its own result and logs its own failure";
 const DISCOVER_BUILD: &str = "a discover or home build a visit starts; it logs its own end";
 const SESSION_TOUCH: &str = "a session's last-seen touch, queued off the request path, one per session; it logs its own failure";
 const WARM_ENQUEUE: &str =
@@ -880,7 +881,7 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("acquire/src/drop_import/mod.rs", 12, DROP_IMPORT_STEP),
     ("acquire/src/drop_import/mod.rs", 1, DROP_IMPORT),
     ("acquire/src/held/http.rs", 1, HELD_ACTION),
-    ("acquire/src/held/service.rs", 8, AWAITED),
+    ("acquire/src/held/service.rs", 9, AWAITED),
     ("acquire/src/import_folder/mod.rs", 5, LOOP_STEP),
     ("acquire/src/intake/dispose.rs", 1, AWAITED),
     ("acquire/src/landing/hold.rs", 1, AWAITED),
@@ -902,6 +903,7 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("acquire/src/downloads/worker/review.rs", 1, WORKER_CHILD),
     ("auth/src/avatars.rs", 2, REQUEST),
     ("auth/src/passwords.rs", 1, REQUEST),
+    ("auth/src/sqlite/api_keys.rs", 1, SESSION_TOUCH),
     ("auth/src/sqlite/app_passwords.rs", 1, SESSION_TOUCH),
     ("auth/src/sqlite/sessions.rs", 1, SESSION_TOUCH),
     ("auth/src/users/hibp.rs", 1, REQUEST),
@@ -917,8 +919,8 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     // The collections store's long background read: `Db::read_long` blocks.
     ("catalog/src/collections/db.rs", 1, AWAITED),
     ("catalog/src/local/file_lyrics.rs", 1, REQUEST),
-    ("catalog/src/local/store.rs", 1, REQUEST),
-    ("catalog/src/local/perf_tests.rs", 1, BENCHMARKS),
+    ("catalog/src/local/store.rs", 1, CATALOG_LONG_READ),
+    ("catalog/src/local/perf_tests.rs", 2, BENCHMARKS),
     ("catalog/src/artwork/cache.rs", 1, IMAGE_WORK),
     ("catalog/src/artwork/cache.rs", 1, COVER_INDEX_LOAD),
     ("catalog/src/artwork/local.rs", 2, IMAGE_WORK),

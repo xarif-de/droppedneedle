@@ -21,7 +21,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Every way a store call can fail. The string goes to the log only,
 /// never the wire: handlers render the fixed 5xx body.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum StoreError {
     /// The database was too busy to answer in time. The string names the
     /// operation for the log; handlers answer 503 with `Retry-After`.
@@ -72,6 +72,8 @@ droppedneedle_kernel::sql_choice! {
         AlbumCount,
         /// Albums the artist appears on without leading.
         AppearanceCount,
+        /// The caller's plays filed under the artist.
+        MyPlays,
         /// First import time.
         DateAdded,
         /// When the caller favorited it. Lists the caller's favourites only.
@@ -118,6 +120,8 @@ droppedneedle_kernel::sql_choice! {
 /// Album list filter, shared by the catalog and browse surfaces.
 #[derive(Debug, Clone, Default)]
 pub struct AlbumFilter {
+    /// JSON array of the copies whose edition is missing tracks, when requested.
+    pub missing_album_ids: Option<String>,
     /// Title/artist substring, case folded.
     pub q: Option<String>,
     /// Restrict to one album artist.
@@ -253,6 +257,8 @@ pub struct AlbumPageState {
     pub listing_revision: i64,
     /// The newest pending identification review, if any.
     pub pending_review_id: Option<String>,
+    /// True when rescans keep this album's track grouping fixed.
+    pub grouping_locked: bool,
     /// True when the album has no indexed files and nothing holds it back from
     /// being forgotten.
     pub can_forget: bool,

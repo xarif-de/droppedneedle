@@ -5,7 +5,7 @@
 	import LibraryFormatBadge from './LibraryFormatBadge.svelte';
 	import LocalIdentityBadge from './LocalIdentityBadge.svelte';
 	import type { AlbumView } from '$lib/features/library/queries/types';
-	import { libraryAlbumHref } from '$lib/utils/entityRoutes';
+	import { libraryAlbumHref, localAlbumHref } from '$lib/utils/entityRoutes';
 	import { trackCountLabel } from '$lib/utils/trackCount';
 
 	interface Props {
@@ -15,7 +15,7 @@
 	}
 
 	let { album, kind }: Props = $props();
-	let href = $derived(libraryAlbumHref(album));
+	let href = $derived(album.unowned_count ? localAlbumHref(album.id) : libraryAlbumHref(album));
 </script>
 
 <MediaTile
@@ -45,6 +45,8 @@
 			<span class="mr-1" aria-hidden="true">·</span>{album.artist_name}
 		{/if}
 	{/snippet}
+	<!-- A copy missing tracks says how many on a line of its own, under the
+	     count: a tile is too narrow for both on one. -->
 	{#snippet footer()}
 		<p class="flex flex-wrap items-center gap-x-1 font-mono text-xs leading-tight text-muted">
 			<Music class="size-3 shrink-0" aria-hidden="true" />
@@ -55,6 +57,11 @@
 				<span class="whitespace-nowrap"><span aria-hidden="true" class="mr-1">·</span>{kind}</span>
 			{/if}
 		</p>
+		{#if album.unowned_count}
+			<p class="mt-0.5 pl-4 font-mono text-xs leading-tight text-muted">
+				{album.unowned_count} missing
+			</p>
+		{/if}
 	{/snippet}
 	{#snippet overlay()}
 		<div class="absolute top-2 right-2 z-10">

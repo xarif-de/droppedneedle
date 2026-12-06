@@ -111,6 +111,24 @@ pub struct EditionCandidateView {
     pub distance: f64,
     /// What the distance is made of, largest share first.
     pub penalties: Vec<PenaltyView>,
+    /// Candidate release date, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    /// Candidate country code, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// Candidate medium formats, when known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_formats: Vec<String>,
+    /// Candidate release disambiguation, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disambiguation: Option<String>,
+    /// Total tracks on the candidate release, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tracks: Option<usize>,
+    /// Per-track local-vs-candidate diffs, when recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_diffs: Vec<super::models::TrackDiffView>,
 }
 
 impl From<&CandidateEvidence> for EditionCandidateView {
@@ -129,6 +147,31 @@ impl From<&CandidateEvidence> for EditionCandidateView {
                 .map(|penalty| PenaltyView {
                     name: penalty.name.clone(),
                     share: penalty.share,
+                })
+                .collect(),
+            release_date: candidate.release_date.clone(),
+            country: candidate.country.clone(),
+            media_formats: candidate.media_formats.clone(),
+            disambiguation: candidate.disambiguation.clone(),
+            total_tracks: candidate.total_tracks,
+            track_diffs: candidate
+                .track_evidence
+                .iter()
+                .filter_map(|evidence| {
+                    let diff = evidence.diff.as_ref()?;
+                    Some(super::models::TrackDiffView {
+                        local_track_id: evidence.local_track_id.clone(),
+                        local_title: diff.local_title.clone(),
+                        candidate_title: diff.candidate_title.clone(),
+                        local_duration_secs: diff.local_duration_secs,
+                        candidate_duration_secs: diff.candidate_duration_secs,
+                        duration_delta_secs: diff.duration_delta_secs,
+                        local_disc_number: diff.local_disc_number,
+                        local_track_number: diff.local_track_number,
+                        candidate_disc_number: diff.candidate_disc_number,
+                        candidate_track_position: diff.candidate_track_position,
+                        pair_distance: diff.pair_distance,
+                    })
                 })
                 .collect(),
         }
@@ -395,6 +438,14 @@ pub struct EditionSuggestionView {
     pub release_track_mbid: String,
 }
 
+/// A medium of an edition that carries video, not downloadable audio.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct VideoDiscView {
+    pub disc_number: u32,
+    /// Its format as MusicBrainz names it, such as `DVD-Video`.
+    pub format: String,
+}
+
 /// What MusicBrainz says about the planned edition.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct EditionFactsView {
@@ -408,7 +459,11 @@ pub struct EditionFactsView {
     /// One format per medium that names one, in medium order.
     pub formats: Vec<String>,
     pub disc_count: u32,
+    /// The edition's audio tracks: a video disc's tracks are not counted.
     pub track_count: u32,
+    /// The media that carry video: their tracks are listed but never
+    /// counted or fetched.
+    pub video_discs: Vec<VideoDiscView>,
     /// The first label.
     pub label: Option<String>,
     /// The first catalog number.
@@ -434,9 +489,12 @@ pub struct EditionPlanView {
     pub identity_revision: i64,
     pub edition: EditionFactsView,
     pub kept_count: usize,
-    /// Edition tracks no file holds, including those a file is another
-    /// version of.
+    /// Audio tracks of the edition no file holds, including those a file
+    /// is another version of. A video disc's tracks are not counted.
     pub missing_count: usize,
+    /// Missing tracks no file is another version of: what "Get missing
+    /// tracks" asks for.
+    pub unowned_count: usize,
     pub duplicate_count: usize,
     pub other_version_count: usize,
     pub extra_count: usize,
@@ -460,10 +518,12 @@ impl From<PlanReading> for EditionPlanView {
             count(FileFate::Extra),
         );
         let missing_count = plan.missing().count();
+        let unowned_count = plan.unowned().count();
         let edition = plan.edition;
         Self {
             kept_count,
             missing_count,
+            unowned_count,
             duplicate_count,
             other_version_count,
             extra_count,
@@ -478,6 +538,15 @@ impl From<PlanReading> for EditionPlanView {
                 formats: edition.formats,
                 disc_count: edition.disc_count,
                 track_count: edition.track_count,
+                video_discs: edition
+                    .video_discs
+                    .into_iter()
+                    .zip(edition.video_formats)
+                    .map(|(disc_number, format)| VideoDiscView {
+                        disc_number,
+                        format,
+                    })
+                    .collect(),
                 label: edition.label,
                 catalog_number: edition.catalog_number,
                 barcode: edition.barcode,
@@ -1554,6 +1623,7 @@ pub async fn apply_edition_tags(
         expected_row_revision: body.expected_row_revision,
         idempotency_key: body.idempotency_key,
         confirmation: true,
+        selection: None,
     };
     let found =
         blocking(move || management.apply_edition_tags(&album_id, &job_id, request, &caller))

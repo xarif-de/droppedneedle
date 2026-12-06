@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{StatusCode, Uri};
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, Uri};
+use axum::middleware;
 use axum::response::IntoResponse;
+use droppedneedle_auth::session::middleware::require_session;
 use droppedneedle_auth::users::roles::Role;
 use droppedneedle_catalog::discover::facts::KeptFacts;
 use droppedneedle_catalog::discover::listening::{Ask, ListeningData};
@@ -17,9 +20,9 @@ use droppedneedle_catalog::discover::models::PromptService;
 use droppedneedle_catalog::discover::wiring::live_network;
 use droppedneedle_catalog::enrichment::library::LiveEnrichment;
 use droppedneedle_catalog::lyrics::OnlineLyrics;
-use droppedneedle_catalog::metadata::Catalog;
 use droppedneedle_catalog::metadata::library::LocalCatalog;
 use droppedneedle_catalog::metadata::upstream::{LiveCatalogSettings, Upstream};
+use droppedneedle_catalog::metadata::{self, Catalog, CatalogDeps};
 use droppedneedle_catalog::search::enrichment::SearchCounts;
 use droppedneedle_catalog::search::models::{ArtistEnrichmentRequest, EnrichmentBatchRequest};
 use droppedneedle_kernel::http_client::HttpClientFactory;
@@ -30,6 +33,8 @@ use droppedneedle_providers::test_support::{Scripted, ScriptedWire};
 use droppedneedle_providers::{
     ProviderEndpoints, Providers, RequestPriority, ReqwestWire, listenbrainz,
 };
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
 
 use crate::common::auth::AuthRig;
 use crate::common::{PATIENCE, ScratchDir};
@@ -145,7 +150,6 @@ impl Reads {
             Upstream::new(
                 providers.clone(),
                 Arc::new(LiveCatalogSettings::new(&rig.config)),
-                rig.deps.clone(),
                 listening.clone(),
             )
         };
@@ -157,13 +161,7 @@ impl Reads {
                 rig.platform.clock.clone(),
             ),
         );
-        let counts = SearchCounts::new(
-            &providers,
-            rig.config.live(),
-            rig.config.live(),
-            listening.clone(),
-            rig.deps.clone(),
-        );
+        let counts = SearchCounts::new(&providers, rig.config.live(), listening.clone());
         let genres = LiveEnrichment::new(
             upstream(),
             droppedneedle_catalog::test_support::artwork(&rig.platform, &providers),
@@ -354,10 +352,12 @@ async fn similar_artist_counts_lend_no_link() {
     assert_eq!(reads.lent(), [None, None], "no token is sent");
 }
 
-/// ListenBrainz gives an artist's top albums only to a linked account. An
-/// unlinked person's artist page sends nothing, keeps nothing under the
-/// albums' shared key and says to link rather than that ListenBrainz is
-/// down; a linked person reading next still gets the albums from
+/// Artist top albums work keyless via MusicBrainz discography + anonymous
+/// ListenBrainz popularity counts (no token lent, no `needs_account`).
+/// ListenBrainz's own top-recordings endpoint still requires a linked account:
+/// when keyless Deezer also has nothing, an unlinked read sends nothing to
+/// ListenBrainz, keeps nothing under the shared key, and reports
+/// `needs_account` so a linked person reading next still fetches from
 /// ListenBrainz.
 #[tokio::test]
 async fn an_unlinked_read_keeps_nothing_a_linked_one_needs() {
@@ -369,31 +369,127 @@ async fn an_unlinked_read_keeps_nothing_a_linked_one_needs() {
         .await
         .expect("link");
     let reads = Reads::new(&rig);
+    reads.wire.answer(
+        &lb(&format!("popularity/top-recordings-for-artist/{RADIOHEAD}")),
+        200,
+        &[],
+        serde_json::json!([
+            {
+                "recording_mbid": "11111111-1111-4111-8111-111111111111",
+                "recording_name": "Creep",
+                "artist_name": "Radiohead",
+                "release_mbid": "22222222-2222-4222-8222-222222222222",
+                "release_name": "Pablo Honey",
+                "total_listen_count": 50000
+            }
+        ])
+        .to_string(),
+    );
+    reads.wire.on(
+        Method::Post,
+        &lb("metadata/recording/"),
+        Scripted::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        },
+    );
     let artist = RADIOHEAD;
-    let top = |user: &'static str| {
-        reads.catalog.top_albums(
-            user,
+
+    // Keyless top albums: works without a token, lends no token, and does not
+    // pollute ListenBrainz's linked `top_album_refs` cache key.
+    let unlinked_albums = reads
+        .catalog
+        .top_albums(
+            "user-bob",
             artist,
             5,
             Some(ListenSource::Listenbrainz),
             RequestPriority::UserInitiated,
         )
-    };
-
-    let unlinked = top("user-bob").await.unwrap();
-    assert!(unlinked.albums.is_empty());
+        .await
+        .unwrap();
+    assert_eq!(unlinked_albums.source, ListenSource::Listenbrainz);
+    assert!(!unlinked_albums.albums.is_empty(), "{unlinked_albums:?}");
+    assert!(unlinked_albums.needs_account.is_empty());
     assert_eq!(
-        (&unlinked.needs_account, &unlinked.unavailable_sources),
-        (&vec![ListenSource::Listenbrainz], &Vec::new()),
-        "an account is needed, nothing is down"
+        reads.lent_to("popularity/release-group"),
+        [None],
+        "keyless top albums sends no token"
     );
-    assert_eq!(reads.sent(), 0, "nothing was sent without a token");
 
-    let linked = top(USER).await.unwrap();
-    assert_eq!(linked.source, ListenSource::Listenbrainz);
-    assert!(!linked.albums.is_empty(), "{linked:?}");
-    assert!(linked.needs_account.is_empty());
-    assert_eq!(reads.sent(), 1, "nothing was kept, so the read went out");
+    // A linked user visiting next still fetches ListenBrainz's full
+    // `top-release-groups-for-artist` with their own token (unpolluted).
+    let linked_albums = reads
+        .catalog
+        .top_albums(
+            USER,
+            artist,
+            5,
+            Some(ListenSource::Listenbrainz),
+            RequestPriority::UserInitiated,
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked_albums.source, ListenSource::Listenbrainz);
+    assert!(!linked_albums.albums.is_empty(), "{linked_albums:?}");
+    assert!(linked_albums.needs_account.is_empty());
+    assert_eq!(
+        reads.lent_to(&format!(
+            "popularity/top-release-groups-for-artist/{RADIOHEAD}"
+        )),
+        [Some("Token ada-token".to_owned())],
+        "unlinked keyless top albums must not pollute the linked ListenBrainz cache key"
+    );
+
+    // Top songs with Deezer closed: unlinked sends nothing to ListenBrainz
+    // and keeps nothing under ListenBrainz's shared top-songs key.
+    let sent_before_songs = reads.sent();
+    let unlinked_songs = reads
+        .catalog
+        .top_songs(
+            "user-bob",
+            artist,
+            5,
+            Some(ListenSource::Listenbrainz),
+            RequestPriority::UserInitiated,
+        )
+        .await
+        .unwrap();
+    assert!(unlinked_songs.songs.is_empty());
+    assert_eq!(
+        (
+            &unlinked_songs.needs_account,
+            &unlinked_songs.unavailable_sources
+        ),
+        (&vec![ListenSource::Listenbrainz], &Vec::new()),
+        "an account is needed when keyless Deezer also has nothing, nothing is down"
+    );
+    assert_eq!(
+        reads.sent(),
+        sent_before_songs,
+        "nothing was sent to ListenBrainz without a token"
+    );
+
+    let linked_songs = reads
+        .catalog
+        .top_songs(
+            USER,
+            artist,
+            5,
+            Some(ListenSource::Listenbrainz),
+            RequestPriority::UserInitiated,
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked_songs.source, ListenSource::Listenbrainz);
+    assert!(!linked_songs.songs.is_empty(), "{linked_songs:?}");
+    assert!(linked_songs.needs_account.is_empty());
+    assert_eq!(
+        reads.lent_to(&format!("popularity/top-recordings-for-artist/{RADIOHEAD}")),
+        [Some("Token ada-token".to_owned())],
+        "nothing was kept under the shared ListenBrainz key, so the linked read went out"
+    );
 }
 
 /// No album list lends a token, the listening data's or the album page's,
@@ -505,6 +601,163 @@ async fn genre_answers_are_kept() {
     assert!(matches!(&first, Ok(GenreAnswer::Genres(tags)) if !tags.is_empty()));
     assert_eq!(first, second);
     assert_eq!(reads.sent(), 1, "the second plan read the kept answer");
+}
+
+/// The album page reads each recording's counts once: editions and singles
+/// sharing recordings reuse the kept rows, a recording ListenBrainz has no
+/// count for is left out, and a long list goes out in recorded batch sizes.
+#[tokio::test]
+async fn album_popularity_keeps_counts_by_recording() {
+    let rig = AuthRig::new("album-popularity").await;
+    rig.seed_user("ada", Role::User).await;
+    let token = "dn-album-popularity-test-token-00001";
+    rig.sign_in(USER, token).await;
+    let reads = Reads::new(&rig);
+    let popularity = lb("popularity/recording");
+    let answer = json!([
+        { "recording_mbid": seed(1), "total_listen_count": 400, "total_user_count": 80 },
+        { "recording_mbid": seed(2), "total_listen_count": 800, "total_user_count": 21 },
+        { "recording_mbid": seed(3), "total_listen_count": null, "total_user_count": null },
+        { "recording_mbid": seed(4), "total_listen_count": 900, "total_user_count": 1 },
+        { "recording_mbid": seed(5), "total_listen_count": 200, "total_user_count": 14 },
+        { "recording_mbid": seed(6), "total_listen_count": 1000, "total_user_count": 999 },
+        { "recording_mbid": seed(7), "total_listen_count": 1200, "total_user_count": 1000 },
+        { "recording_mbid": seed(8), "total_listen_count": 8400, "total_user_count": 2100 },
+        { "recording_mbid": seed(9), "total_listen_count": 1500, "total_user_count": 1200 },
+        { "recording_mbid": seed(10), "total_listen_count": 3300, "total_user_count": 1900 }
+    ]);
+    reads.wire.on(
+        Method::Post,
+        &popularity,
+        Scripted::Answer {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&answer).unwrap(),
+        },
+    );
+    let app = metadata::routes()
+        .with_state(CatalogDeps {
+            catalog: reads.catalog.clone(),
+        })
+        .into_router()
+        .layer(middleware::from_fn_with_state(
+            rig.session_gate(),
+            require_session,
+        ));
+
+    let rank = async |ids: Vec<String>| {
+        let reply = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v3/albums/track-popularity")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "recording_mbids": ids }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = to_bytes(reply.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+
+    let counts =
+        |listens: u64, listeners: u64| json!({ "listens": listens, "listeners": listeners });
+    let ranked = rank((1..=16).rev().map(seed).collect()).await;
+    assert_eq!(
+        ranked["recordings"],
+        json!({ (seed(1)): counts(400, 80), (seed(2)): counts(800, 21),
+                (seed(4)): counts(900, 1), (seed(5)): counts(200, 14),
+                (seed(6)): counts(1000, 999), (seed(7)): counts(1200, 1000),
+                (seed(8)): counts(8400, 2100), (seed(9)): counts(1500, 1200),
+                (seed(10)): counts(3300, 1900) })
+    );
+    assert_eq!(
+        rank(vec![seed(7)]).await,
+        json!({ "recordings": { (seed(7)): counts(1200, 1000) } })
+    );
+    assert_eq!(
+        reads.sent(),
+        1,
+        "editions and singles reuse cached recording counts"
+    );
+
+    let batch = u32::try_from(listenbrainz::RECORDING_POPULARITY_BATCH).unwrap();
+    rank((100..101 + batch).map(seed).collect()).await;
+    assert_eq!(
+        reads.sent(),
+        3,
+        "one more than a batch goes out in two reads"
+    );
+}
+
+/// Search and the album page keep one row per recording: counts search
+/// filled are what the album page ranks by, with no second read.
+#[tokio::test]
+async fn search_and_album_pages_share_recording_counts() {
+    let rig = AuthRig::new("album-popularity-shared").await;
+    rig.seed_user("ada", Role::User).await;
+    let token = "dn-album-popularity-test-token-00002";
+    rig.sign_in(USER, token).await;
+    let reads = Reads::new(&rig);
+    let answer = json!([
+        { "recording_mbid": seed(1), "total_listen_count": 400, "total_user_count": 80 },
+        { "recording_mbid": seed(2), "total_listen_count": 800, "total_user_count": 21 },
+        { "recording_mbid": seed(3), "total_listen_count": 300, "total_user_count": 30 }
+    ]);
+    reads.wire.on(
+        Method::Post,
+        &lb("popularity/recording"),
+        Scripted::Answer {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&answer).unwrap(),
+        },
+    );
+    let ids: Vec<String> = (1..=3).map(seed).collect();
+    reads.catalog.cached_listen_counts(&[], &ids, true).await;
+    let kept = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let (_, tracks) = reads.catalog.cached_listen_counts(&[], &ids, false).await;
+            if tracks.len() == 3 {
+                return tracks;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("search kept the counts");
+    assert_eq!(kept.get(&seed(2)), Some(&800));
+    assert_eq!(reads.sent(), 1);
+
+    let app = metadata::routes()
+        .with_state(CatalogDeps {
+            catalog: reads.catalog.clone(),
+        })
+        .into_router()
+        .layer(middleware::from_fn_with_state(
+            rig.session_gate(),
+            require_session,
+        ));
+    let reply = app
+        .oneshot(
+            Request::post("/api/v3/albums/track-popularity")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "recording_mbids": ids }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+    let ranked = serde_json::from_slice::<Value>(&body).unwrap();
+    assert_eq!(
+        ranked["recordings"][seed(2)],
+        json!({ "listens": 800, "listeners": 21 })
+    );
+    assert_eq!(reads.sent(), 1, "the album page read what search kept");
 }
 
 /// While ListenBrainz reads are off a Discover build sends nothing to

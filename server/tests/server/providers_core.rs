@@ -1102,22 +1102,17 @@ async fn a_metabrainz_wait_rests_every_metabrainz_host() {
 
 /// The Last.fm rules: an error code inside an answer is read whatever the
 /// status. Error 6 is "no such thing", 29 rests the bucket a second, 11
-/// and 16 are a passing outage worth another try, and 10 is a refused
-/// key, never tried again. The recorded unknown user (error 6 in a 404)
-/// reads as an empty list.
+/// and 16 are a passing outage worth another try, 10 is a refused key,
+/// and 33 is Pro Required.
 #[tokio::test(start_paused = true)]
 async fn lastfm_hooks() {
-    type Check = fn(&Result<Option<lastfm::ArtistInfo>, ProviderError>) -> bool;
+    type Check = fn(&Result<(), ProviderError>) -> bool;
     let envelope = |code: i64| format!(r#"{{"error": {code}, "message": "upstream says so"}}"#);
     let rows: Vec<(&str, Scripted, Check, usize, Duration)> = vec![
         (
             "error 6 in a 200",
-            answer(
-                200,
-                &[],
-                include_str!("../fixtures/lastfm/artist_not_found.json"),
-            ),
-            |result| matches!(result, Ok(None)),
+            answer(200, &[], &envelope(6)),
+            |result| matches!(result, Err(ProviderError::NotFound { .. })),
             1,
             Duration::ZERO,
         ),
@@ -1154,6 +1149,25 @@ async fn lastfm_hooks() {
             Duration::ZERO,
         ),
         (
+            "error 33 in a 403",
+            answer(
+                403,
+                &[],
+                include_str!("../fixtures/lastfm/pro_required.json"),
+            ),
+            |result| {
+                matches!(
+                    result,
+                    Err(error @ ProviderError::SubscriptionRequired { provider: "lastfm" })
+                        if !error.is_retriable()
+                            && !error.trips_breaker()
+                            && error.is_deterministic()
+                )
+            },
+            1,
+            Duration::ZERO,
+        ),
+        (
             "an unlisted code in a 200",
             answer(200, &[], &envelope(8)),
             |result| matches!(result, Err(ProviderError::BadRequest { status: 200, .. })),
@@ -1171,7 +1185,7 @@ async fn lastfm_hooks() {
         let providers = providers_over(&wire);
         let result = providers
             .lastfm
-            .artist_info(&creds, "Radiohead", None, RequestPriority::UserInitiated)
+            .check_api_key(&creds, RequestPriority::UserInitiated)
             .await;
         assert!(check(&result), "{name}: got {result:?}");
         assert_eq!(wire.sent().len(), sends, "{name}: requests sent");
@@ -1182,30 +1196,112 @@ async fn lastfm_hooks() {
         );
     }
 
+    let pro_api =
+        droppedneedle_kernel::error::ApiError::from(ProviderError::SubscriptionRequired {
+            provider: "lastfm",
+        });
+    assert_eq!(pro_api.status().as_u16(), 409, "{pro_api:?}");
+    assert_eq!(pro_api.code(), "PROVIDER_NOT_CONFIGURED");
+}
+
+/// Last.fm credential verification: `check_api_key` uses unsigned
+/// `auth.getToken` without needing a secret; `verify_credentials` uses signed
+/// `auth.getSession` with an unissued token and accepts ONLY Last.fm JSON
+/// error 4 (rejecting a bare HTTP 401, HTTP 200, and errors 10, 13, 26).
+#[tokio::test(start_paused = true)]
+async fn lastfm_credential_verification_uses_free_auth_checks() {
+    let key_only = lastfm::LastFmCredentials {
+        api_key: "key".to_owned(),
+        ..lastfm::LastFmCredentials::default()
+    };
+    let wire = Arc::new(ScriptedWire::new());
+    wire.on(
+        Method::Get,
+        lastfm::DEFAULT_BASE_URL,
+        answer(200, &[], r#"{"token":"abc123"}"#),
+    );
+    providers_over(&wire)
+        .lastfm
+        .check_api_key(&key_only, RequestPriority::UserInitiated)
+        .await
+        .expect("unsigned auth.getToken succeeds without a secret");
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].url.as_str().contains("method=auth.getToken"));
+    assert!(!sent[0].url.as_str().contains("api_sig="));
+
+    let pair = lastfm::LastFmCredentials {
+        api_key: "key".to_owned(),
+        shared_secret: "secret".to_owned(),
+        ..lastfm::LastFmCredentials::default()
+    };
+
+    // JSON error 4 proves both key and secret passed Last.fm's checks.
     let wire = Arc::new(ScriptedWire::new());
     wire.on(
         Method::Get,
         lastfm::DEFAULT_BASE_URL,
         answer(
-            404,
+            403,
             &[],
-            include_str!("../fixtures/lastfm/user_not_found.json"),
+            r#"{"error":4,"message":"Unauthorized Token - This token has not been issued"}"#,
         ),
     );
-    let unknown_user = providers_over(&wire)
+    providers_over(&wire)
         .lastfm
-        .user_top_albums(
-            &creds,
-            "nobody",
-            "overall",
-            3,
-            RequestPriority::UserInitiated,
-        )
-        .await;
-    assert!(
-        matches!(&unknown_user, Ok(rows) if rows.is_empty()),
-        "error 6 in a 404: got {unknown_user:?}"
-    );
+        .verify_credentials(&pair, RequestPriority::UserInitiated)
+        .await
+        .expect("JSON error 4 verifies key and secret");
+    let sent = wire.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].url.as_str().contains("method=auth.getSession"));
+    assert!(sent[0].url.as_str().contains("api_sig="));
+
+    type Check = fn(&Result<(), ProviderError>) -> bool;
+    let refusals: Vec<(&str, Scripted, Check)> = vec![
+        (
+            "bare HTTP 401 from proxy or WAF",
+            answer(401, &[], "Unauthorized"),
+            |r| matches!(r, Err(ProviderError::Unauthorized { provider: "lastfm" })),
+        ),
+        (
+            "unexpected HTTP 200 for unissued token",
+            answer(200, &[], r#"{"ok":true}"#),
+            |r| matches!(r, Err(ProviderError::Payload { .. })),
+        ),
+        (
+            "error 10 invalid key",
+            answer(
+                403,
+                &[],
+                include_str!("../fixtures/lastfm/invalid_key.json"),
+            ),
+            |r| matches!(r, Err(ProviderError::Rejected { code: 10, .. })),
+        ),
+        (
+            "error 13 bad signature",
+            answer(
+                400,
+                &[],
+                r#"{"error":13,"message":"Invalid method signature supplied"}"#,
+            ),
+            |r| matches!(r, Err(ProviderError::Rejected { code: 13, .. })),
+        ),
+        (
+            "error 26 suspended key",
+            answer(403, &[], r#"{"error":26,"message":"Suspended API key"}"#),
+            |r| matches!(r, Err(ProviderError::Rejected { code: 26, .. })),
+        ),
+    ];
+    for (name, scripted, check) in refusals {
+        let wire = Arc::new(ScriptedWire::new());
+        wire.on(Method::Get, lastfm::DEFAULT_BASE_URL, scripted);
+        let result = providers_over(&wire)
+            .lastfm
+            .verify_credentials(&pair, RequestPriority::UserInitiated)
+            .await;
+        assert!(check(&result), "{name}: got {result:?}");
+    }
 }
 
 /// TheAudioDB paces by the key saved: a shared free key, or none, at the
@@ -1280,7 +1376,8 @@ async fn audiodb_rows_follow_the_saved_key() {
     );
 }
 
-/// The AcoustID rules: a 4xx naming error code 4 is a refused key, a 4xx
+/// The AcoustID rules: a 4xx naming error code 4 (invalid app key), 6
+/// (invalid user key) or 21 (missing user key) is a refused key, a 4xx
 /// naming another code waits on that code, and a 200 whose status is not
 /// "ok" an outage.
 #[tokio::test(start_paused = true)]
@@ -1294,6 +1391,24 @@ async fn acoustid_hooks() {
                 400,
                 &[],
                 r#"{"status": "error", "error": {"code": 4, "message": "invalid API key"}}"#,
+            ),
+            |outcome| *outcome == acoustid::BatchOutcome::KeyRefused,
+        ),
+        (
+            "code 6 in a 400",
+            answer(
+                400,
+                &[],
+                r#"{"status": "error", "error": {"code": 6, "message": "invalid user API key"}}"#,
+            ),
+            |outcome| *outcome == acoustid::BatchOutcome::KeyRefused,
+        ),
+        (
+            "code 21 in a 400",
+            answer(
+                400,
+                &[],
+                r#"{"status": "error", "error": {"code": 21, "message": "user API key required"}}"#,
             ),
             |outcome| *outcome == acoustid::BatchOutcome::KeyRefused,
         ),
@@ -1322,6 +1437,7 @@ async fn acoustid_hooks() {
             .acoustid
             .lookup_batch_request(
                 "key",
+                "",
                 &[acoustid::BatchQuery {
                     fingerprint: "print",
                     duration_secs: 200,
@@ -1348,6 +1464,7 @@ async fn acoustid_hooks() {
         .acoustid
         .lookup_batch_request(
             "key",
+            "",
             &[acoustid::BatchQuery {
                 fingerprint: "print",
                 duration_secs: 200,

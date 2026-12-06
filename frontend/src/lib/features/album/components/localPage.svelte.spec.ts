@@ -40,7 +40,8 @@ const album: RouteData<'GET /api/v3/library/albums/{id}'> = {
 	date_added: 1,
 	row_revision: 3,
 	listing_revision: 1,
-	can_forget: false
+	can_forget: false,
+	grouping_locked: false
 };
 
 const track: RouteData<'GET /api/v3/library/albums/{id}/tracks'>['items'][number] = {
@@ -70,8 +71,19 @@ const track: RouteData<'GET /api/v3/library/albums/{id}/tracks'>['items'][number
 	favorite: false
 };
 
+const appearance: RouteData<'GET /api/v3/me/appearance'> = {
+	theme: null,
+	sidebar_expanded: false,
+	custom_css: { text: '', enabled: true, saved_at: null },
+	site: { css: '', allow_user_css: true },
+	stored: false,
+	track_popularity_flames: 'all'
+};
+
 function fakeLibrary(options: { downloadAllowed: boolean }): FakeApi {
 	return fakeApi({
+		'GET /api/v3/me/shares': { can_share: false, max_days: 365, shares: [] },
+		'GET /api/v3/me/appearance': appearance,
 		'GET /api/v3/library/albums/{id}': album,
 		'GET /api/v3/library/albums/{id}/tracks': { items: [track], total: 1, offset: 0, limit: 100 },
 		'GET /api/v3/download/access': { allowed: options.downloadAllowed },
@@ -179,10 +191,17 @@ describe('a local album with no files left', () => {
 				identity_revision: 0,
 				is_current: true,
 				same_album: true,
-				edition: { title: album.title, disc_count: 1, track_count: 0, formats: ['CD'] },
+				edition: {
+					title: album.title,
+					disc_count: 1,
+					track_count: 0,
+					video_discs: [],
+					formats: ['CD']
+				},
 				kept_count: 0,
 				missing_count: 0,
 				other_version_count: 0,
+				unowned_count: 0,
 				duplicate_count: 0,
 				extra_count: 0,
 				files: [],

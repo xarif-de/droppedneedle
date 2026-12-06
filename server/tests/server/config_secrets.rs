@@ -118,6 +118,7 @@ fn every_secret_section_masks_and_keeps() {
     check!(WrappedSettings, api_key, SECRET_MASK, true, "");
     check!(OidcConnection, client_secret, SECRET_MASK, false, "");
     check!(TypedLibrary, acoustid_api_key, SECRET_MASK, false, "");
+    check!(TypedLibrary, acoustid_user_key, SECRET_MASK, false, "");
     check!(
         AdvancedSettings,
         audiodb_api_key,
@@ -158,6 +159,21 @@ fn multi_secret_sections_resolve_each_mask_by_its_own_key() {
     let masked: EventsSettings = store.get_masked::<EventsSettings>().unwrap().into_inner();
     assert_eq!(masked.ticketmaster_api_key.expose(), SECRET_MASK, "events");
     assert_eq!(masked.skiddle_api_key.expose(), SECRET_MASK, "events");
+
+    let mut incoming = TypedLibrary::default();
+    *incoming.acoustid_api_key.expose_mut() = "app-live".to_owned();
+    *incoming.acoustid_user_key.expose_mut() = "user-live".to_owned();
+    store.save_secret_blocking(incoming).unwrap();
+    let mut incoming = TypedLibrary::default();
+    *incoming.acoustid_api_key.expose_mut() = SECRET_MASK.to_owned();
+    *incoming.acoustid_user_key.expose_mut() = "user-next".to_owned();
+    store.save_secret_blocking(incoming).unwrap();
+    let raw = store.get_raw::<TypedLibrary>().unwrap();
+    assert_eq!(raw.acoustid_api_key.expose(), "app-live", "library");
+    assert_eq!(raw.acoustid_user_key.expose(), "user-next", "library");
+    let masked: TypedLibrary = store.get_masked::<TypedLibrary>().unwrap().into_inner();
+    assert_eq!(masked.acoustid_api_key.expose(), SECRET_MASK, "library");
+    assert_eq!(masked.acoustid_user_key.expose(), SECRET_MASK, "library");
 
     // Plugin settings: secret keys are sealed and masked, the rest plain.
     let secrets: HashSet<String> = HashSet::from(["token".to_owned()]);
@@ -333,6 +349,7 @@ fn secrets_never_appear_in_debug_output() {
     assert_redacted(oidc, "redact-me");
     let mut library = TypedLibrary::default();
     *library.acoustid_api_key.expose_mut() = "redact-me".to_owned();
+    *library.acoustid_user_key.expose_mut() = "redact-me".to_owned();
     assert_redacted(library, "redact-me");
     let mut advanced = AdvancedSettings::default();
     *advanced.audiodb_api_key.expose_mut() = "redact-me".to_owned();
@@ -584,4 +601,112 @@ fn musicbrainz_official_clamp_and_mirror_rules() {
             ..
         })
     ));
+}
+
+#[test]
+fn plex_save_validates_resolved_token_and_never_replaces_damaged_row_on_refusal() {
+    use droppedneedle_kernel::runtime_config::Section as _;
+
+    let (_dir, store) = test_store("plex-resolved");
+
+    // Mask over empty storage is refused when login_enabled is true.
+    let err = store
+        .save_secret_blocking(PlexConnection {
+            plex_url: "http://plex:32400".to_owned(),
+            plex_token: Secret::new(SECRET_MASK),
+            enabled: false,
+            login_enabled: true,
+            music_library_ids: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::Validation {
+            section: "plex_settings",
+            field: "plex_token",
+            ..
+        }
+    ));
+
+    // Stored whitespace-only token resolved via mask is refused when login_enabled is true.
+    store
+        .save_secret_blocking(PlexConnection {
+            plex_url: "http://plex:32400".to_owned(),
+            plex_token: Secret::new("   "),
+            enabled: false,
+            login_enabled: false,
+            music_library_ids: Vec::new(),
+        })
+        .unwrap();
+    let err = store
+        .save_secret_blocking(PlexConnection {
+            plex_url: "http://plex:32400".to_owned(),
+            plex_token: Secret::new(SECRET_MASK),
+            enabled: false,
+            login_enabled: true,
+            music_library_ids: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::Validation {
+            section: "plex_settings",
+            field: "plex_token",
+            ..
+        }
+    ));
+
+    // Stored real token resolved via mask succeeds and keeps the real token.
+    store
+        .save_secret_blocking(PlexConnection {
+            plex_url: "http://plex:32400".to_owned(),
+            plex_token: Secret::new("real-plex-token"),
+            enabled: false,
+            login_enabled: false,
+            music_library_ids: Vec::new(),
+        })
+        .unwrap();
+    store
+        .save_secret_blocking(PlexConnection {
+            plex_url: "http://plex:32400".to_owned(),
+            plex_token: Secret::new(SECRET_MASK),
+            enabled: false,
+            login_enabled: true,
+            music_library_ids: Vec::new(),
+        })
+        .unwrap();
+    let raw = store.get_raw::<PlexConnection>().unwrap();
+    assert!(raw.login_enabled);
+    assert_eq!(raw.plex_token.expose(), "real-plex-token");
+
+    // A rejected save over a damaged row does not overwrite it or log replacement.
+    let damaged = r#"{"plex_url":7}"#;
+    store
+        .replace_stored_for_test(PlexConnection::KEY, damaged)
+        .unwrap();
+    let (result, logs) = capture_logs(|| {
+        store.save_secret_blocking(PlexConnection {
+            plex_url: "http://plex:32400".to_owned(),
+            plex_token: Secret::new(""),
+            enabled: false,
+            login_enabled: true,
+            music_library_ids: Vec::new(),
+        })
+    });
+    assert!(matches!(
+        result,
+        Err(ConfigError::Validation {
+            section: "plex_settings",
+            field: "plex_token",
+            ..
+        })
+    ));
+    assert_eq!(
+        store.stored_text(PlexConnection::KEY).as_deref(),
+        Some(damaged)
+    );
+    assert!(
+        !logs.contains("replaced by a save"),
+        "a refused save must not log a replacement warning: {logs}"
+    );
 }

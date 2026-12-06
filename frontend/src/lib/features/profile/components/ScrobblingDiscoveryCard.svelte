@@ -22,16 +22,17 @@
 		createLastFmRequestTokenMutation,
 		createSetLastFmCredentialsMutation
 	} from '$lib/features/profile/queries/ConnectionsMutations.svelte';
-	import { getScrobblePreferencesQuery } from '$lib/features/profile/queries/scrobble-preferences.svelte';
 	import {
 		createRefreshPersonalMixMutation,
-		createUpdateScrobblePreferencesMutation
+		createUpdateScrobblePreferencesMutation,
+		getScrobblePreferencesQuery,
+		getScrobbleStatusQuery
 	} from '$lib/features/profile/queries/scrobble-preferences.svelte';
 	import type {
 		NowPlayingVisibility,
-		ScrobblePreferencesUpdate
+		ScrobblePreferencesUpdate,
+		ServiceScrobbleStatus
 	} from '$lib/features/profile/queries/scrobble-preferences.svelte';
-	import type { MusicSource } from '$lib/stores/musicSource';
 	import { createForgetDiscoverHistoryMutation } from '$lib/features/profile/queries/discover-history.svelte';
 	import {
 		createSaveDiscoverPrefsMutation,
@@ -72,6 +73,7 @@
 
 	const prefsQuery = getScrobblePreferencesQuery();
 	const prefs = $derived(prefsQuery.data);
+	const scrobbleStatusQuery = getScrobbleStatusQuery(() => Boolean(lb || lfmLinked));
 
 	const requestTokenMutation = createLastFmRequestTokenMutation();
 	const exchangeSessionMutation = createLastFmExchangeSessionMutation();
@@ -103,6 +105,42 @@
 		if (hours < 24) return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
 		const days = Math.floor(hours / 24);
 		return `${days} ${days === 1 ? 'day' : 'days'} ago`;
+	}
+	function scrobbleHealth(
+		service: 'lastfm' | 'listenbrainz',
+		status: ServiceScrobbleStatus | undefined
+	): { text: string; warn: boolean } | null {
+		if (!status) return null;
+		if (status.issue === 'session_disconnected') {
+			return {
+				text:
+					service === 'lastfm'
+						? 'Session disconnected · reconnect to scrobble'
+						: 'Token rejected · reconnect to scrobble',
+				warn: true
+			};
+		}
+		const waitingLabel =
+			status.waiting > 0
+				? `${status.waiting} ${status.waiting === 1 ? 'scrobble' : 'scrobbles'} waiting`
+				: null;
+		if (status.issue === 'server_key_rejected' && waitingLabel) {
+			return { text: `${waitingLabel} · server API key rejected`, warn: true };
+		}
+		if (status.issue === 'daily_limit' && waitingLabel) {
+			return { text: `${waitingLabel} · daily limit reached`, warn: false };
+		}
+		if (status.issue === 'retrying' && waitingLabel) {
+			return { text: `${waitingLabel} · retrying`, warn: false };
+		}
+		const lastLabel =
+			status.last_scrobbled_at != null
+				? `Last scrobbled ${checkedAgo(status.last_scrobbled_at)}`
+				: null;
+		if (lastLabel && waitingLabel) return { text: `${lastLabel} · ${waitingLabel}`, warn: false };
+		if (waitingLabel) return { text: waitingLabel, warn: false };
+		if (lastLabel) return { text: lastLabel, warn: false };
+		return null;
 	}
 	function historyLine(history: ListeningHistory): string {
 		if (history.state === 'pending' || history.state === 'exporting')
@@ -141,11 +179,6 @@
 
 	const loading = $derived(connectionsQuery.isPending || prefsQuery.isPending);
 
-	const SOURCES: { value: MusicSource; label: string }[] = [
-		{ value: 'listenbrainz', label: 'ListenBrainz' },
-		{ value: 'lastfm', label: 'Last.fm' }
-	];
-
 	let lbFormOpen = $state(false);
 	let lbToken = $state('');
 	let lbUsername = $state('');
@@ -162,10 +195,6 @@
 	let scrobbleLastfm = $state(false);
 	let scrobbleListenbrainz = $state(false);
 	let navidromeHandlesExternalScrobbles = $state(true);
-	let primarySource = $state<MusicSource>('listenbrainz');
-	// While Last.fm is off, Home and Discover follow ListenBrainz whatever the
-	// stored choice, so that is the one shown.
-	const shownSource = $derived<MusicSource>(lfmOff ? 'listenbrainz' : primarySource);
 	let nowPlayingVisibility = $state<NowPlayingVisibility>('full');
 	let autoRequestPersonalMix = $state(false);
 	let mixRefreshMessage = $state<string | null>(null);
@@ -184,7 +213,6 @@
 			scrobbleLastfm = prefs.scrobble_to_lastfm ?? false;
 			scrobbleListenbrainz = prefs.scrobble_to_listenbrainz ?? false;
 			navidromeHandlesExternalScrobbles = prefs.navidrome_handles_external_scrobbles ?? true;
-			primarySource = prefs.primary_music_source ?? 'listenbrainz';
 			nowPlayingVisibility = prefs.now_playing_visibility ?? 'full';
 			autoRequestPersonalMix = prefs.auto_request_personal_mix ?? false;
 		}
@@ -285,17 +313,10 @@
 				scrobbleLastfm = prefs.scrobble_to_lastfm ?? false;
 				scrobbleListenbrainz = prefs.scrobble_to_listenbrainz ?? false;
 				navidromeHandlesExternalScrobbles = prefs.navidrome_handles_external_scrobbles ?? true;
-				primarySource = prefs.primary_music_source ?? 'listenbrainz';
 				nowPlayingVisibility = prefs.now_playing_visibility ?? 'full';
 				autoRequestPersonalMix = prefs.auto_request_personal_mix ?? false;
 			}
 		}
-	}
-
-	async function selectSource(src: MusicSource) {
-		if (src === primarySource) return;
-		primarySource = src;
-		await savePrefs({ primary_music_source: src });
 	}
 
 	async function refreshPersonalMix() {
@@ -349,9 +370,11 @@
 	tint: string,
 	name: string,
 	username: string | null | undefined,
-	linked: boolean
+	linked: boolean,
+	subtitle?: string,
+	health?: { text: string; warn: boolean } | null
 )}
-	<div class="flex min-w-0 items-center gap-3">
+	<div class="flex min-w-0 flex-[1_1_12rem] items-center gap-3">
 		<span class="sc-icon {tint}" aria-hidden="true">
 			<Icon class="size-5" />
 		</span>
@@ -359,14 +382,26 @@
 			<div class="flex items-center gap-2">
 				<span class="font-semibold">{name}</span>
 				<span
-					class="status status-sm {linked ? 'status-success' : 'status-error'}"
+					class="status status-sm {linked
+						? health?.warn
+							? 'status-warning'
+							: 'status-success'
+						: 'status-error'}"
 					aria-hidden="true"
 				></span>
 			</div>
 			{#if linked}
-				<p class="pf-meta truncate">@{username || 'linked'}</p>
+				<p class="pf-meta truncate">
+					@{username || 'linked'}{#if subtitle}
+						· {subtitle}{/if}
+				</p>
+				{#if health}
+					<p class="mt-0.5 text-xs {health.warn ? 'font-medium text-warning' : 'text-muted'}">
+						{health.text}
+					</p>
+				{/if}
 			{:else}
-				<p class="pf-meta">Not connected</p>
+				<p class="pf-meta">{subtitle ? `Not connected · ${subtitle}` : 'Not connected'}</p>
 			{/if}
 		</div>
 	</div>
@@ -380,13 +415,15 @@
 	{:else}
 		<div>
 			<div class="pf-box px-4 py-3">
-				<div class="flex items-center justify-between gap-3">
+				<div class="flex flex-wrap items-center justify-between gap-3">
 					{@render serviceRow(
 						Music,
 						'text-listenbrainz',
 						'ListenBrainz',
 						lb?.username,
-						Boolean(lb)
+						Boolean(lb),
+						undefined,
+						lb ? scrobbleHealth('listenbrainz', scrobbleStatusQuery.data?.listenbrainz) : null
 					)}
 					<div class="shrink-0">
 						{#if lb}
@@ -498,6 +535,19 @@
 										listens in sync.
 									</p>
 								{/if}
+								{#if history.state == null || history.state === 'forgotten'}
+									<p class="mt-1 text-xs text-muted">
+										Coming from Last.fm?
+										<a
+											href="https://listenbrainz.org/settings/import/"
+											target="_blank"
+											rel="noopener noreferrer"
+											class="link"
+										>
+											Import it into ListenBrainz first
+										</a>
+									</p>
+								{/if}
 							{/snippet}
 							{#snippet loading()}
 								<p class="pf-meta">Checking your history</p>
@@ -549,8 +599,16 @@
 
 		<div>
 			<div class="pf-box px-4 py-3">
-				<div class="flex items-center justify-between gap-3">
-					{@render serviceRow(Radio, 'text-lastfm', 'Last.fm', lfm?.username, lfmLinked)}
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					{@render serviceRow(
+						Radio,
+						'text-lastfm',
+						'Last.fm',
+						lfm?.username,
+						lfmLinked,
+						'Scrobbling and Now Playing',
+						lfmLinked ? scrobbleHealth('lastfm', scrobbleStatusQuery.data?.lastfm) : null
+					)}
 					<div class="flex shrink-0 items-center gap-2">
 						{#if lfm}
 							<Button
@@ -601,15 +659,17 @@
 				<div class="pf-box mt-2 animate-fade-in-up p-3">
 					<div class="space-y-2">
 						<p class="text-xs text-muted">
-							Enter the API key and shared secret of your own
+							Enter your own
 							<a
 								href="https://www.last.fm/api/account/create"
 								target="_blank"
 								rel="noopener noreferrer"
 								class="link"
 							>
-								Last.fm API account
-							</a>, then connect.
+								Last.fm API key
+							</a>
+							and shared secret. Existing keys scrobble free; creating a new key requires Last.fm Pro
+							once.
 						</p>
 						<Input
 							label="Last.fm API key"
@@ -698,32 +758,6 @@
 					}
 				/>
 			{/if}
-		</div>
-
-		<hr class="border-line" />
-
-		<div class="flex flex-wrap items-center justify-between gap-3 px-1">
-			<div>
-				<span class="text-sm font-medium">Primary source</span>
-				<p class="text-xs text-muted">Powers your Home &amp; Discover by default.</p>
-			</div>
-			<div
-				class="inline-flex gap-1 rounded-full bg-base-300/50 p-1"
-				role="group"
-				aria-label="Primary source"
-			>
-				{#each SOURCES as opt (opt.value)}
-					<Button
-						variant={shownSource === opt.value ? 'primary' : 'ghost'}
-						size="sm"
-						aria-pressed={shownSource === opt.value}
-						disabled={updatePrefsMutation.isPending || (lfmOff && opt.value === 'lastfm')}
-						onclick={() => selectSource(opt.value)}
-					>
-						{opt.label}
-					</Button>
-				{/each}
-			</div>
 		</div>
 
 		<hr class="border-line" />

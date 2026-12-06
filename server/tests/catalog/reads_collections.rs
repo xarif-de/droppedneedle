@@ -1099,6 +1099,71 @@ async fn playlist_entry_covers_only_from_known_addresses() {
     assert_eq!(list["playlists"][0]["cover_urls"], json!(kept));
 }
 
+/// A library entry stored with no cover reads its album's own art, else
+/// that album's release group's cover, else none. A stored cover stays, and
+/// an entry that does not play from the library takes nothing.
+#[tokio::test]
+async fn a_library_entry_with_no_cover_reads_its_albums() {
+    let kept = "/api/v3/covers/release-group/0f1e2d3c-1234-4abc-9def-0123456789ab?size=250";
+    let group = "/api/v3/covers/release-group/8a7b6c5d-1234-4abc-9def-0123456789ab?size=250";
+    let rig = Rig::open().await;
+    rig.seed_library().await;
+    rig.seed_owned_album("8A7B6C5D-1234-4ABC-9DEF-0123456789AB")
+        .await;
+    let (db, app) = (rig.runtime.db(), rig.app());
+    let seed = |sql: String| {
+        db.write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "seed",
+            move |tx| {
+                tx.execute_batch(&sql)?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+    };
+    let covers = || async {
+        let (_, detail) = call(
+            &app,
+            Method::GET,
+            "/api/v3/playlists/pl-old",
+            Some(ADA),
+            None,
+        )
+        .await;
+        let tracks = detail["tracks"].as_array().cloned().unwrap_or_default();
+        tracks
+            .iter()
+            .map(|track| track["cover_url"].clone())
+            .collect::<Vec<_>>()
+    };
+    seed(format!(
+        "INSERT INTO catalog_playlists (id, name, created_at, updated_at, user_id) \
+         VALUES ('pl-old', 'Old import', 1, 1, 'u-ada'); \
+         INSERT INTO catalog_playlist_tracks (id, playlist_id, position, track_name, \
+         artist_name, album_name, album_id, library_file_id, cover_url, source_type, \
+         created_at) VALUES ('e-kept', 'pl-old', 0, 'T', 'A', 'B', 'alb-a', 'trk-a1', \
+         '{kept}', 'local', 1), ('e-own', 'pl-old', 1, 'T', 'A', 'B', 'alb-a', 'trk-a2', \
+         '', 'local', 1), ('e-none', 'pl-old', 2, 'T', 'A', 'B', 'alb-1', 'trk-9', NULL, \
+         'local', 1), ('e-away', 'pl-old', 3, 'T', 'A', 'B', 'alb-a', NULL, NULL, 'local', 1);"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        covers().await,
+        [json!(kept), json!(group), Value::Null, Value::Null]
+    );
+
+    seed(
+        "INSERT INTO local_album_artwork (local_album_id, source, version, updated_at) \
+         VALUES ('alb-a', 'folder', 3, 1);"
+            .to_owned(),
+    )
+    .await
+    .unwrap();
+    let own = json!("/api/v3/library/albums/alb-a/artwork?size=250&v=3");
+    assert_eq!(covers().await, [json!(kept), own, Value::Null, Value::Null]);
+}
+
 #[tokio::test]
 async fn favorites_stay_per_user() {
     let rig = Rig::open().await;
@@ -1600,6 +1665,180 @@ async fn a_recording_held_on_another_album_links_its_song() {
 }
 
 #[tokio::test]
+async fn recent_releases_and_unseen_count_exclude_future_releases() {
+    use droppedneedle_kernel::test_support::ManualClock;
+    use std::sync::Arc;
+
+    let ms = |year: i32, month: u8, day: u8| -> i64 {
+        let month = time::Month::try_from(month).unwrap();
+        time::Date::from_calendar_date(year, month, day)
+            .unwrap()
+            .with_hms(12, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp()
+            * 1_000
+    };
+
+    let rig = Rig::open().await;
+    let clock = Arc::new(ManualClock::at(ms(2026, 12, 1)));
+    let state = CollectionsState::new(
+        CollectionsDb::new(rig.runtime.db().clone(), clock.clone()),
+        droppedneedle_catalog::local::store::LocalCatalog::new(rig.runtime.db().clone()),
+        droppedneedle_kernel::jobs::queue::JobQueue::new(rig.runtime.db().clone(), clock.clone()),
+    );
+    let app = collections::routes().with_state(state).into_router();
+
+    let artist = "11111111-1111-4111-8111-111111111111";
+    let disc_old = ms(2026, 10, 2);
+    let disc_past = ms(2026, 11, 20);
+    let disc_undated = ms(2026, 11, 25);
+    let disc_future = ms(2026, 11, 30);
+    let disc_today = ms(2026, 12, 1);
+
+    rig.runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "seed follow releases",
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO acquire_followed_artists \
+                     (user_id, artist_mbid, artist_mbid_lower, artist_name, auto_download, \
+                      followed_at, updated_at) \
+                     VALUES ('u-ada', ?1, ?1, 'Aurora', 0, 1, 1)",
+                    rusqlite::params![artist],
+                )?;
+                let rows: &[(&str, &str, Option<&str>, i64)] = &[
+                    ("rg-old", "Old Record", Some("2026-10-01"), disc_old),
+                    ("rg-past", "Recent Record", Some("2026-11-20"), disc_past),
+                    ("rg-today", "Today Record", Some("2026-12-01"), disc_today),
+                    ("rg-undated", "Undated Record", None, disc_undated),
+                    (
+                        "rg-future",
+                        "Future Record",
+                        Some("2026-12-15"),
+                        disc_future,
+                    ),
+                ];
+                for &(rg, title, date, discovered_at) in rows {
+                    tx.execute(
+                        "INSERT INTO acquire_new_release_feed \
+                         (release_group_mbid_lower, release_group_mbid, artist_mbid_lower, \
+                          artist_name, title, first_release_date, discovered_at) \
+                         VALUES (?1, ?1, ?2, 'Aurora', ?3, ?4, ?5)",
+                        rusqlite::params![rg, artist, title, date, discovered_at],
+                    )?;
+                }
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+        .await
+        .unwrap();
+
+    let item_ids = |body: &Value| -> Vec<String> {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["release_group_mbid"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // On 2026-12-01: Last 30 days keeps today, past-in-window and undated,
+    // and leaves out both future-dated and older-than-window releases.
+    let (status, recent) = call(
+        &app,
+        Method::GET,
+        "/api/v3/following/new-releases/recent?days=30&limit=50",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    assert_eq!(recent["total"], 3, "{recent}");
+    assert_eq!(item_ids(&recent), ["rg-today", "rg-past", "rg-undated"]);
+
+    // Unseen count counts the 4 released rows, not the unreleased future one.
+    let (status, unseen) = call(
+        &app,
+        Method::GET,
+        "/api/v3/following/new-releases/unseen-count",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unseen}");
+    assert_eq!(unseen["count"], 4, "{unseen}");
+
+    // Visiting on 2026-12-05 clears the badge while rg-future is still unreleased.
+    clock.set(ms(2026, 12, 5));
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v3/following/new-releases/seen",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, unseen) = call(
+        &app,
+        Method::GET,
+        "/api/v3/following/new-releases/unseen-count",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(unseen["count"], 0, "{unseen}");
+
+    // On release day (2026-12-15), rg-future enters Last 30 days and becomes unseen.
+    clock.set(ms(2026, 12, 15));
+    let (_, recent) = call(
+        &app,
+        Method::GET,
+        "/api/v3/following/new-releases/recent?days=30&limit=50",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(recent["total"], 4, "{recent}");
+    assert_eq!(
+        item_ids(&recent),
+        ["rg-future", "rg-today", "rg-past", "rg-undated"]
+    );
+    let (_, unseen) = call(
+        &app,
+        Method::GET,
+        "/api/v3/following/new-releases/unseen-count",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(unseen["count"], 1, "{unseen}");
+
+    // Marking seen on release day clears it back to zero.
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v3/following/new-releases/seen",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, unseen) = call(
+        &app,
+        Method::GET,
+        "/api/v3/following/new-releases/unseen-count",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(unseen["count"], 0, "{unseen}");
+}
+
+#[tokio::test]
 async fn store_faults_render_fixed_500_envelopes() {
     let rig = Rig::open().await;
     // Every read below fails inside SQLite on a table that is not there.
@@ -1625,4 +1864,393 @@ async fn store_faults_render_fixed_500_envelopes() {
         let raw = String::from_utf8(bytes).unwrap();
         assert!(!raw.contains("table"), "{raw}");
     }
+}
+
+/// Folders are each person's own. A person files any playlist they may
+/// read, theirs or another's, and nobody else sees their folders or can
+/// use them: another's folder and a playlist they may not read are not
+/// found. A folder can't go inside itself, however deep; a rename leaves
+/// it in place and a `null` parent moves it to the top. Deleting one moves
+/// its folders up a level, puts its playlists back at the top and touches
+/// no playlist. Two folders may hold one playlist, and a move keeps one. A
+/// placement of a playlist that stops being readable is no longer shown.
+#[tokio::test]
+async fn playlist_folders_are_each_persons_own() {
+    let rig = Rig::open().await;
+    let app = rig.app();
+    let make = |name: &'static str, who: Identity| {
+        let app = app.clone();
+        async move {
+            let (_, made) = call(
+                &app,
+                Method::POST,
+                "/api/v3/playlists",
+                Some(who),
+                Some(json!({"name": name})),
+            )
+            .await;
+            made["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let road = make("Road Trip", ADA).await;
+    let bobs = make("Bob's Mix", BOB).await;
+    let folder = |made: &Value, name: &str| -> String {
+        made["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|folder| folder["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (status, made) = call(
+        &app,
+        Method::POST,
+        "/api/v3/playlist-folders",
+        Some(ADA),
+        Some(json!({"name": " Trips "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let trips = folder(&made, "Trips");
+    let (_, made) = call(
+        &app,
+        Method::POST,
+        "/api/v3/playlist-folders",
+        Some(ADA),
+        Some(json!({"name": "Summer", "parent_id": trips})),
+    )
+    .await;
+    let summer = folder(&made, "Summer");
+    let (status, filed) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/playlists/{road}/folder"),
+        Some(ADA),
+        Some(json!({"folder_id": summer})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+    assert_eq!(
+        filed["placements"],
+        json!([{"playlist_id": road, "folder_id": summer, "sort_order": 1}])
+    );
+    // A playlist sits in one folder: filing it in another moves it.
+    let (status, moved) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/playlists/{road}/folder"),
+        Some(ADA),
+        Some(json!({"folder_id": trips})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(
+        moved["placements"],
+        json!([{"playlist_id": road, "folder_id": trips, "sort_order": 2}])
+    );
+    let (status, filed) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/playlists/{road}/folder"),
+        Some(ADA),
+        Some(json!({"folder_id": summer})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+
+    let (_, theirs) = call(
+        &app,
+        Method::GET,
+        "/api/v3/playlist-folders",
+        Some(BOB),
+        None,
+    )
+    .await;
+    assert_eq!(
+        theirs,
+        json!({"folders": [], "placements": []}),
+        "unseen by others"
+    );
+    for (method, uri, body) in [
+        (
+            Method::PATCH,
+            format!("/api/v3/playlist-folders/{trips}"),
+            Some(json!({"name": "Mine"})),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v3/playlist-folders/{trips}"),
+            None,
+        ),
+        (
+            Method::PUT,
+            format!("/api/v3/playlists/{bobs}/folder"),
+            Some(json!({"folder_id": trips})),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v3/playlists/{road}/folder"),
+            Some(json!({"folder_id": null})),
+        ),
+        (
+            Method::POST,
+            "/api/v3/playlist-folders".to_owned(),
+            Some(json!({"name": "In", "parent_id": trips})),
+        ),
+    ] {
+        let (status, _) = call(&app, method.clone(), &uri, Some(BOB), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+
+    let (status, _) = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/v3/playlist-folders/{trips}"),
+        Some(ADA),
+        Some(json!({"parent_id": summer})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "not inside itself");
+
+    call(
+        &app,
+        Method::PATCH,
+        &format!("/api/v3/playlists/{bobs}/visibility"),
+        Some(BOB),
+        Some(json!({"is_public": true})),
+    )
+    .await;
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/playlists/{bobs}/folder"),
+        Some(ADA),
+        Some(json!({"folder_id": trips})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "another's public playlist files");
+
+    let (status, left) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/v3/playlist-folders/{trips}"),
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{left}");
+    assert_eq!(
+        left["folders"],
+        json!([{"id": summer, "name": "Summer", "parent_id": null, "sort_order": 1}]),
+        "its folder moves up a level"
+    );
+    assert_eq!(
+        left["placements"],
+        json!([{"playlist_id": road, "folder_id": summer, "sort_order": 1}]),
+        "the playlist filed only there shows at the top"
+    );
+    assert_eq!(left["folders"].as_array().unwrap().len(), 1);
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/v3/playlists/{bobs}"),
+        Some(BOB),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "no playlist is touched");
+
+    call(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/playlists/{bobs}/folder"),
+        Some(ADA),
+        Some(json!({"folder_id": summer})),
+    )
+    .await;
+    call(
+        &app,
+        Method::PATCH,
+        &format!("/api/v3/playlists/{bobs}/visibility"),
+        Some(BOB),
+        Some(json!({"is_public": false})),
+    )
+    .await;
+    let (_, now) = call(
+        &app,
+        Method::GET,
+        "/api/v3/playlist-folders",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(
+        now["placements"],
+        json!([{"playlist_id": road, "folder_id": summer, "sort_order": 1}]),
+        "a playlist she may no longer read is not shown"
+    );
+
+    // A folder can't go into a folder it holds, however deep.
+    let folders_now = |made: &Value| -> Vec<(String, String, Value)> {
+        made["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|folder| {
+                (
+                    folder["id"].as_str().unwrap().to_owned(),
+                    folder["name"].as_str().unwrap().to_owned(),
+                    folder["parent_id"].clone(),
+                )
+            })
+            .collect()
+    };
+    let parent_of = |made: &Value, id: &str| -> Value {
+        folders_now(made)
+            .into_iter()
+            .find(|(folder, _, _)| folder == id)
+            .unwrap()
+            .2
+    };
+    let make_folder = |name: &'static str, parent: Option<String>| {
+        let app = app.clone();
+        async move {
+            let (status, made) = call(
+                &app,
+                Method::POST,
+                "/api/v3/playlist-folders",
+                Some(ADA),
+                Some(json!({"name": name, "parent_id": parent})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{made}");
+            folder(&made, name)
+        }
+    };
+    let outer = make_folder("Outer", None).await;
+    let middle = make_folder("Middle", Some(outer.clone())).await;
+    let inner = make_folder("Inner", Some(middle.clone())).await;
+    let patch = |id: String, body: Value| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                Method::PATCH,
+                &format!("/api/v3/playlist-folders/{id}"),
+                Some(ADA),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, _) = patch(outer.clone(), json!({"parent_id": inner})).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "not inside its own grandchild"
+    );
+
+    // A rename leaves the folder where it is; `null` moves it to the top.
+    let (status, renamed) = patch(inner.clone(), json!({"name": "Deepest"})).await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(
+        parent_of(&renamed, &inner),
+        json!(middle),
+        "rename keeps it"
+    );
+    let (status, lifted) = patch(inner.clone(), json!({"parent_id": null})).await;
+    assert_eq!(status, StatusCode::OK, "{lifted}");
+    assert_eq!(parent_of(&lifted, &inner), Value::Null, "null is the top");
+    assert!(
+        folders_now(&lifted)
+            .iter()
+            .any(|(id, name, _)| *id == inner && name == "Deepest"),
+        "a move keeps its name"
+    );
+    let (status, _) = patch(inner.clone(), json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "nothing to change");
+    let (status, _) = patch(inner.clone(), json!({"parent_id": middle})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Deleting a folder that holds a folder and a playlist moves the
+    // folder up one level and puts the playlist back at the top.
+    call(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/playlists/{road}/folder"),
+        Some(ADA),
+        Some(json!({"folder_id": middle})),
+    )
+    .await;
+    let (status, left) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/v3/playlist-folders/{middle}"),
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{left}");
+    assert_eq!(parent_of(&left, &inner), json!(outer), "up one level");
+    assert_eq!(left["placements"], json!([]), "the playlist is at the top");
+
+    // A placement is one per person, playlist and folder, so two folders
+    // may hold the same playlist; the web UI's move keeps one.
+    let place = |folder: Option<String>, sort_order: i64| {
+        let (road, folder) = (road.clone(), folder.clone());
+        rig.runtime.db().write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "seed placement",
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO catalog_playlist_placements \
+                     (user_id, playlist_id, folder_id, sort_order, placed_at) \
+                     VALUES ('u-ada', ?1, ?2, ?3, 1)",
+                    rusqlite::params![road, folder, sort_order],
+                )?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+    };
+    place(Some(summer.clone()), 7).await.unwrap();
+    place(Some(outer.clone()), 8).await.unwrap();
+    place(None, 9).await.unwrap();
+    assert!(
+        place(Some(summer.clone()), 10).await.is_err(),
+        "once a folder"
+    );
+    assert!(place(None, 11).await.is_err(), "once at the top");
+    let (_, both) = call(
+        &app,
+        Method::GET,
+        "/api/v3/playlist-folders",
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(
+        both["placements"],
+        json!([
+            {"playlist_id": road, "folder_id": summer, "sort_order": 7},
+            {"playlist_id": road, "folder_id": outer, "sort_order": 8},
+            {"playlist_id": road, "folder_id": null, "sort_order": 9},
+        ])
+    );
+    let (status, moved) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/playlists/{road}/folder"),
+        Some(ADA),
+        Some(json!({"folder_id": inner})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(
+        moved["placements"],
+        json!([{"playlist_id": road, "folder_id": inner, "sort_order": 1}]),
+        "a move takes it out of every other place"
+    );
 }

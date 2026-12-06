@@ -17,6 +17,8 @@
 	import { getPlaylistMembersV3Query } from '$lib/features/playlists/queries/PlaylistV3Queries.svelte';
 	import PlaylistDiscoveryModal from '$lib/features/discover/components/PlaylistDiscoveryModal.svelte';
 	import PlaylistExportModal from '$lib/features/playlists/components/PlaylistExportModal.svelte';
+	import MoveToFolderModal from '$lib/features/playlists/components/MoveToFolderModal.svelte';
+	import { canFile } from '$lib/features/playlists/components/madeForYou';
 	import { toastStore } from '$lib/stores/toast';
 	import { formatTotalDurationSec, formatRelativeTime } from '$lib/utils/formatting';
 	import { getSourceColor, getSourceLabel, playlistSourceType } from '$lib/utils/sources';
@@ -40,9 +42,13 @@
 		Trash2,
 		Users,
 		FileMusic,
+		FolderInput,
 		FileSpreadsheet,
+		Link,
 		Radio
 	} from 'lucide-svelte';
+	import { createShareLink } from '$lib/features/profile/queries/shares.svelte';
+	import ShareLinkModal from '$lib/features/profile/components/ShareLinkModal.svelte';
 	import { startRadio } from '$lib/features/player/playback/launchRadio';
 	import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
 	import NavidromeIcon from '$lib/media/icons/NavidromeIcon.svelte';
@@ -237,6 +243,9 @@
 	}
 
 	let exportModal = $state<ReturnType<typeof PlaylistExportModal> | null>(null);
+	let folderModal = $state<ReturnType<typeof MoveToFolderModal> | null>(null);
+
+	const shareLink = createShareLink();
 
 	const menuItems = $derived.by(() => {
 		const items: MenuItem[] = [
@@ -246,13 +255,27 @@
 				onclick: () => void startRadio({ seed_type: 'playlist', seed_id: playlist.id })
 			}
 		];
+		if (shareLink.can) {
+			items.push({
+				label: 'Share link',
+				icon: Link,
+				onclick: () => void shareLink.share('playlist', playlist.id)
+			});
+		}
 		if (canEdit) {
 			items.push({ label: 'Edit name', icon: PencilLine, onclick: startEditName });
-			items.push({ label: 'Share', icon: Users, onclick: () => onshare?.() });
+			items.push({ label: 'Share with users', icon: Users, onclick: () => onshare?.() });
 		}
 		// A playlist shared with the caller; leaving a public one hides nothing.
 		if (!playlist.is_owner && !playlist.is_public) {
 			items.push({ label: 'Leave playlist', icon: LogOut, onclick: () => onleave?.() });
+		}
+		if (canFile(playlist)) {
+			items.push({
+				label: 'Move to folder',
+				icon: FolderInput,
+				onclick: () => folderModal?.show()
+			});
 		}
 		items.push({
 			label: 'Export as M3U',
@@ -474,6 +497,11 @@
 </section>
 
 <PlaylistExportModal bind:this={exportModal} playlistId={playlist.id} />
+{#if canFile(playlist)}
+	<MoveToFolderModal bind:this={folderModal} playlistId={playlist.id} />
+{/if}
+
+<ShareLinkModal link={shareLink} />
 
 <PlaylistDiscoveryModal
 	bind:open={discoverModalOpen}

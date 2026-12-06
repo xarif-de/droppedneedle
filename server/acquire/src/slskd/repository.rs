@@ -14,11 +14,13 @@ use droppedneedle_library::tags::format_for_extension;
 use tokio::sync::Semaphore;
 use unicode_normalization::UnicodeNormalization;
 
-use super::client::SlskdClient;
+use super::client::{SearchLimits, SlskdClient};
 use super::http::SlskdHttp;
-use super::models::{SlskdEnqueueResponse, SlskdTransfer, SlskdUserSearchResponse};
+use super::models::{
+    SlskdEnqueueResponse, SlskdServerState, SlskdTransfer, SlskdUserSearchResponse,
+};
 use super::policy::DownloadPolicy;
-use super::query::{album_query_ladder, track_query_ladder};
+use super::query::{album_query_ladder, artist_only_queries, track_query_ladder};
 use crate::client_error::{ClientError, Service};
 use crate::landing::DownloadsFolder;
 
@@ -26,6 +28,26 @@ use crate::landing::DownloadsFolder;
 /// the mount. Small: it is a settings-page check
 /// and a wrong mount makes each a full walk.
 const DIAGNOSIS_SAMPLE: usize = 3;
+
+/// What the artist-only rungs ask for: enough to find one folder. At
+/// slskd's own limits of 250 responses and 25,000 files (slskd 0.26.2,
+/// Soulseek.NET 10.0.2), a short or common name brought back enough to run
+/// slskd out of memory (#735).
+const ARTIST_ONLY_LIMITS: SearchLimits = SearchLimits {
+    responses: 30,
+    files: 2_000,
+};
+
+/// What slskd's status says while it is not logged in to Soulseek.
+const NOT_LOGGED_IN: &str = "slskd is running but not logged in to the Soulseek network";
+
+/// Whether the `server` block of slskd's application status says it is
+/// logged in; none when the block is missing or doesn't say.
+fn logged_in(info: &serde_json::Map<String, serde_json::Value>) -> Option<bool> {
+    info.get("server")
+        .and_then(|server| serde_json::from_value::<SlskdServerState>(server.clone()).ok())
+        .and_then(|server| server.logged_in())
+}
 
 /// Correlation key for one enqueue: slskd returns no batch GUID, so the
 /// `(username, filenames)` pair is the task identity.
@@ -221,6 +243,13 @@ impl<T: SlskdHttp> SlskdRepository<T> {
                             .and_then(|value| value.as_str())
                             .map(str::to_owned)
                     });
+                if logged_in(&info) == Some(false) {
+                    return ServiceStatus {
+                        ok: false,
+                        version,
+                        message: NOT_LOGGED_IN.to_owned(),
+                    };
+                }
                 let message = version
                     .as_ref()
                     .map_or_else(|| "slskd".to_owned(), |v| format!("slskd {v}"));
@@ -241,13 +270,15 @@ impl<T: SlskdHttp> SlskdRepository<T> {
         album_title: &str,
         year: Option<i32>,
     ) -> Result<Vec<SearchResult>, ClientError> {
+        let artist_only = artist_only_queries(artist_name);
         for query in album_query_ladder(artist_name, album_title, year) {
-            let results = self.run_search(&query).await?;
+            let limits = artist_only.contains(&query).then_some(ARTIST_ONLY_LIMITS);
+            let results = self.run_search(&query, limits).await?;
             if !results.is_empty() {
                 return Ok(results);
             }
         }
-        Ok(Vec::new())
+        self.nothing_found().await
     }
 
     /// Track acquisition search: like [`Self::search_album`] but every rung
@@ -260,12 +291,33 @@ impl<T: SlskdHttp> SlskdRepository<T> {
         album_title: Option<&str>,
     ) -> Result<Vec<SearchResult>, ClientError> {
         for query in track_query_ladder(artist_name, track_title, album_title) {
-            let results = self.run_search(&query).await?;
+            let results = self.run_search(&query, None).await?;
             if !results.is_empty() {
                 return Ok(results);
             }
         }
-        Ok(Vec::new())
+        self.nothing_found().await
+    }
+
+    /// No search found anything. A slskd logged out of the Soulseek
+    /// network finds nothing for every search, which says nothing about
+    /// the music, so that answers as slskd being away: the task waits
+    /// rather than failing.
+    async fn nothing_found(&self) -> Result<Vec<SearchResult>, ClientError> {
+        match self.client.health_check().await {
+            Ok(info) if logged_in(&info) == Some(false) => Err(ClientError::Unavailable {
+                service: Service::Slskd,
+                detail: NOT_LOGGED_IN.to_owned(),
+            }),
+            Ok(_) => Ok(Vec::new()),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "slskd login check failed after empty search; treating search as empty"
+                );
+                Ok(Vec::new())
+            }
+        }
     }
 
     /// Enqueue files from one peer. The correlation key is
@@ -278,6 +330,16 @@ impl<T: SlskdHttp> SlskdRepository<T> {
             detail: "enqueue requires at least one file".to_owned(),
         })?;
         let username = first.username.clone();
+        // slskd refuses a request that names a file twice with a 500 ("Two or
+        // more files in request are duplicated", slskd 0.25.1 in issue #677).
+        // 0.25.1 and 0.26.2 compare name and size, its main branch the name
+        // alone, and a transfer is keyed by peer and name, so each name goes
+        // once.
+        let mut seen = HashSet::new();
+        let files: Vec<&EnqueueFile> = files
+            .iter()
+            .filter(|file| seen.insert(file.filename.as_str()))
+            .collect();
         let requested: Vec<String> = files.iter().map(|file| file.filename.clone()).collect();
         let payload: Vec<(String, i64)> = files
             .iter()
@@ -476,30 +538,54 @@ impl<T: SlskdHttp> SlskdRepository<T> {
             .map_err(|err| ClientError::transport(Service::Slskd, err.to_string()))
     }
 
-    /// Run one query rung: start the search, then poll past the search
-    /// window by the completion grace.
-    async fn run_search(&self, query: &str) -> Result<Vec<SearchResult>, ClientError> {
+    /// Run one query rung: start the search and poll past the search
+    /// window by the completion grace. Once slskd has finished it and its
+    /// responses are read, delete it, so searches don't pile up in slskd's
+    /// search database (#735). One still running when the wait ends, or
+    /// whose read failed, is left to slskd.
+    async fn run_search(
+        &self,
+        query: &str,
+        limits: Option<SearchLimits>,
+    ) -> Result<Vec<SearchResult>, ClientError> {
         let _permit = self
             .search_permits
             .acquire()
             .await
             .map_err(|err| ClientError::transport(Service::Slskd, err.to_string()))?;
         let timeout = self.policy.search_timeout;
-        let search = self.client.start_search(query, timeout).await?;
+        let search = self.client.start_search(query, timeout, limits).await?;
+        let Some(results) = self.read_search(&search.id, timeout).await? else {
+            return Ok(Vec::new());
+        };
+        if let Err(error) = self.client.delete_search(&search.id).await {
+            tracing::warn!(search_id = %search.id, %error, "slskd search not deleted");
+        }
+        Ok(results)
+    }
+
+    /// Poll one started search until it completes and read its responses,
+    /// or `None` when its window and grace pass first: slskd restarts a
+    /// search's timeout on every answer, so a slow trickle can outlast it.
+    async fn read_search(
+        &self,
+        search_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Vec<SearchResult>>, ClientError> {
         let deadline = tokio::time::Instant::now() + timeout + self.policy.completion_grace;
         loop {
             if tokio::time::Instant::now() >= deadline {
                 tracing::warn!(
-                    search_id = %search.id,
+                    %search_id,
                     waited_secs = (timeout + self.policy.completion_grace).as_secs(),
                     "slskd search did not complete in time"
                 );
-                return Ok(Vec::new());
+                return Ok(None);
             }
-            let state = self.client.get_search_state(&search.id).await?;
+            let state = self.client.get_search_state(search_id).await?;
             if state.is_complete {
-                let responses = self.client.get_search_responses(&search.id).await?;
-                return Ok(parse_search_responses(&responses));
+                let responses = self.client.get_search_responses(search_id).await?;
+                return Ok(Some(parse_search_responses(&responses)));
             }
             tokio::time::sleep(self.policy.poll_interval).await;
         }
@@ -508,11 +594,17 @@ impl<T: SlskdHttp> SlskdRepository<T> {
 
 /// Translate peer responses to per-file hits.
 /// Walks up past disc-pattern directories (`Disc N` / `CD N`)
-/// so multi-disc albums group by the album-level folder.
+/// so multi-disc albums group by the album-level folder. A peer can list a
+/// file more than once; it is kept once, so the folder holds each file once
+/// and an enqueue never names one twice.
 pub fn parse_search_responses(responses: &[SlskdUserSearchResponse]) -> Vec<SearchResult> {
     let mut out = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for response in responses {
         for file in &response.files {
+            if !seen.insert((response.username.as_str(), file.filename.as_str())) {
+                continue;
+            }
             let parts: Vec<&str> = file.filename.split(['/', '\\']).collect();
             let mut parent = parts.get(parts.len().saturating_sub(2)).unwrap_or(&"");
             if !parent.is_empty() && is_disc_dir(parent) && parts.len() >= 3 {
@@ -964,7 +1056,38 @@ fn mount_has_any_file(mount: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_datetime;
+    use super::{SlskdUserSearchResponse, parse_datetime, parse_search_responses};
+
+    /// A peer that lists a file twice, in one response or in two, gives it
+    /// once; another peer's copy of the same name stays.
+    #[test]
+    fn a_file_listed_twice_by_one_peer_is_kept_once() {
+        let peer = |name: &str, files: &[&str]| -> SlskdUserSearchResponse {
+            let files: Vec<serde_json::Value> = files
+                .iter()
+                .map(|file| serde_json::json!({"filename": file, "size": 10}))
+                .collect();
+            serde_json::from_value(serde_json::json!({"username": name, "files": files}))
+                .expect("response decodes")
+        };
+        let found = parse_search_responses(&[
+            peer("alice", &["A\\Album\\01 One.flac", "A\\Album\\01 One.flac"]),
+            peer("bob", &["A\\Album\\01 One.flac"]),
+            peer("alice", &["A\\Album\\01 One.flac", "A\\Album\\02 Two.flac"]),
+        ]);
+        let listed: Vec<(&str, &str)> = found
+            .iter()
+            .map(|hit| (hit.username.as_str(), hit.filename.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("alice", "A\\Album\\01 One.flac"),
+                ("bob", "A\\Album\\01 One.flac"),
+                ("alice", "A\\Album\\02 Two.flac"),
+            ]
+        );
+    }
 
     /// slskd's timestamps read to unix seconds, naive ones as UTC, with an
     /// offset taken off and fractions dropped; a date that does not exist

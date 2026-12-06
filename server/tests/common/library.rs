@@ -295,6 +295,7 @@ pub fn library_core(
             platform.config.slskd_downloads_path.clone(),
             platform.config.plugins_dir(),
         ),
+        Arc::new(droppedneedle_library::wiring::NoopTrackRetargeter),
     )
     .expect("library write side builds")
 }
@@ -352,15 +353,6 @@ impl EnrichmentPort for NoEnrichment {
     fn listenbrainz_genres<'a>(
         &'a self,
         _release_group_mbid: &'a str,
-        _background: bool,
-    ) -> BoxFuture<'a, Result<droppedneedle_library::management::enrich::GenreAnswer, String>> {
-        Box::pin(async { Ok(droppedneedle_library::management::enrich::GenreAnswer::Off) })
-    }
-
-    fn lastfm_genres<'a>(
-        &'a self,
-        _artist: &'a str,
-        _album: &'a str,
         _background: bool,
     ) -> BoxFuture<'a, Result<droppedneedle_library::management::enrich::GenreAnswer, String>> {
         Box::pin(async { Ok(droppedneedle_library::management::enrich::GenreAnswer::Off) })

@@ -13,6 +13,32 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::collections::state::AutoDownloadState;
 use droppedneedle_kernel::runtime_config::sections::ListenSource;
+use droppedneedle_library::matching::model::is_video_format;
+
+/// The recordings on one displayed album tracklist.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AlbumTrackPopularityRequest {
+    /// MusicBrainz recording IDs, across all discs of the edition.
+    #[schema(max_items = 1000)]
+    pub recording_mbids: Vec<String>,
+}
+
+/// ListenBrainz counts for the displayed album tracklist. A recording
+/// ListenBrainz has no count for is left out.
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct AlbumTrackPopularityResponse {
+    /// Counts keyed by lowercase MusicBrainz recording ID.
+    pub recordings: BTreeMap<String, RecordingPopularity>,
+}
+
+/// One recording's ListenBrainz counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct RecordingPopularity {
+    /// Plays.
+    pub listens: u64,
+    /// Distinct listeners behind them.
+    pub listeners: u64,
+}
 
 /// How one optional source fared while a page was built. Sources that
 /// answered normally are left out of the map.
@@ -26,7 +52,7 @@ pub enum SourceStatus {
 }
 
 /// Per-source health for one page, keyed by source (`musicbrainz`,
-/// `audiodb`, `lastfm`, ...). `None` when every source answered.
+/// `audiodb`, `listenbrainz`, ...). `None` when every source answered.
 pub type ServiceStatus = Option<BTreeMap<String, SourceStatus>>;
 
 /// Where a page's core data came from.
@@ -444,62 +470,16 @@ pub struct TopAlbumsResponse {
     pub needs_account: Vec<ListenSource>,
 }
 
-/// A Last.fm tag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct LastFmTag {
-    /// Tag name.
-    pub name: String,
-    /// Tag page.
-    pub url: Option<String>,
-}
-
-/// A similar artist according to Last.fm.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct LastFmSimilarArtist {
-    /// Artist name.
-    pub name: String,
-    /// Artist MBID, when Last.fm knows it.
-    pub mbid: Option<String>,
-    /// Similarity, 0 to 1.
-    #[serde(rename = "match")]
-    pub match_score: f64,
-    /// Last.fm page.
-    pub url: Option<String>,
-}
-
-/// `GET /artists/{artist_mbid}/lastfm`. Empty when Last.fm is off or the
-/// user has no Last.fm key.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct LastFmArtistEnrichment {
-    /// Biography, HTML stripped.
-    pub bio: Option<String>,
-    /// Short summary, HTML stripped.
+/// `GET /albums/{album_id}/about`: keyless Wikipedia summary and merged
+/// MusicBrainz/ListenBrainz tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AlbumAboutResponse {
+    /// Plain-text Wikipedia summary, when available.
     pub summary: Option<String>,
-    /// Tags.
-    pub tags: Vec<LastFmTag>,
-    /// Listener count; null when Last.fm sent none.
-    pub listeners: Option<i64>,
-    /// Play count; null when Last.fm sent none.
-    pub playcount: Option<i64>,
-    /// Similar artists.
-    pub similar_artists: Vec<LastFmSimilarArtist>,
-    /// Last.fm page.
-    pub url: Option<String>,
-}
-
-/// `GET /albums/{album_id}/lastfm`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct LastFmAlbumEnrichment {
-    /// Wiki summary, HTML stripped.
-    pub summary: Option<String>,
-    /// Tags.
-    pub tags: Vec<LastFmTag>,
-    /// Listener count; null when Last.fm sent none.
-    pub listeners: Option<i64>,
-    /// Play count; null when Last.fm sent none.
-    pub playcount: Option<i64>,
-    /// Last.fm page.
-    pub url: Option<String>,
+    /// Source Wikipedia page URL, present only when `summary` is set.
+    pub source_url: Option<String>,
+    /// Up to ten deduplicated genre and community tags.
+    pub tags: Vec<String>,
 }
 
 /// What kind of purchase a link offers.
@@ -620,14 +600,71 @@ pub struct AlbumTrack {
     pub media_format: Option<String>,
 }
 
+/// How many tracks, given each one's medium format, are audio: a track
+/// on a video medium (DVD, Blu-ray and the like, [`is_video_format`]) is
+/// never downloaded, so an edition's count leaves it out.
+#[must_use]
+pub fn audio_track_count<'a>(formats: impl IntoIterator<Item = Option<&'a str>>) -> u32 {
+    let audio = formats
+        .into_iter()
+        .filter(|format| !format.is_some_and(is_video_format))
+        .count();
+    u32::try_from(audio).unwrap_or(u32::MAX)
+}
+
+/// A medium of an edition that carries video, not downloadable audio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AlbumVideoDisc {
+    pub disc_number: u32,
+    /// Its format as MusicBrainz names it, such as `DVD-Video`.
+    pub format: String,
+}
+
+/// The media of `tracks` that carry video ([`is_video_format`]), in disc
+/// order.
+#[must_use]
+pub fn video_discs(tracks: &[AlbumTrack]) -> Vec<AlbumVideoDisc> {
+    let mut discs: Vec<AlbumVideoDisc> = Vec::new();
+    for track in tracks {
+        let Some(format) = track
+            .media_format
+            .as_deref()
+            .filter(|format| is_video_format(format))
+        else {
+            continue;
+        };
+        if !discs
+            .iter()
+            .any(|disc| disc.disc_number == track.disc_number)
+        {
+            discs.push(AlbumVideoDisc {
+                disc_number: track.disc_number,
+                format: format.to_owned(),
+            });
+        }
+    }
+    discs.sort_by_key(|disc| disc.disc_number);
+    discs
+}
+
+/// The medium formats of `tracks`, one per track, for [`audio_track_count`].
+pub fn track_formats(tracks: &[AlbumTrack]) -> impl Iterator<Item = Option<&str>> {
+    tracks.iter().map(|track| track.media_format.as_deref())
+}
+
 /// `GET /albums/{album_id}/tracks`: the tracklist of the edition the page
 /// shows (pinned, owned, or MusicBrainz's best).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AlbumTracksInfo {
     /// Tracks in disc and position order.
     pub tracks: Vec<AlbumTrack>,
-    /// Track count.
+    /// How many of the tracks are audio: a video disc's tracks are listed
+    /// but not counted.
     pub total_tracks: u32,
+    /// The media that carry video, whose tracks are listed but never
+    /// counted or fetched.
+    #[serde(default)]
+    pub video_discs: Vec<AlbumVideoDisc>,
     /// Total length in milliseconds, when any track has one.
     pub total_length: Option<u64>,
     /// First label.
@@ -775,14 +812,6 @@ pub struct DiscoveryQuery {
     pub source: Option<ListenSource>,
 }
 
-/// Query for `GET /artists/{artist_mbid}/lastfm`.
-#[derive(Debug, Clone, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct ArtistLastFmQuery {
-    /// Artist name, the Last.fm fallback key.
-    pub artist_name: String,
-}
-
 /// Query for `GET /artists/{artist_mbid}/purchase-options`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -800,14 +829,4 @@ pub struct AlbumArtistQuery {
     pub artist_id: String,
     /// How many to return, 1 to 30 (default 10).
     pub count: Option<u32>,
-}
-
-/// Query for `GET /albums/{album_id}/lastfm`.
-#[derive(Debug, Clone, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct AlbumLastFmQuery {
-    /// Artist name for the Last.fm lookup.
-    pub artist_name: String,
-    /// Album title for the Last.fm lookup.
-    pub album_name: String,
 }

@@ -207,6 +207,12 @@ Run from the repo root. `make help` lists every target.
   `admin`. Trusted and admin auto-approve and skip quotas.
 - Browsers use session cookies, devices and scripts bearer tokens. The design
   is settled, at the top of `server/auth/src/session/mod.rs`.
+- Admin-managed API keys (`auth_api_keys`, `dnk_` prefix) authenticate through
+  the session gate via `X-Api-Key` or `Authorization: Bearer`, require the
+  owning account to still be `admin`, and have their `ApiKeyScope` enforced
+  centrally (fail-closed on missing `MatchedPath`) in
+  `server/auth/src/session/scope.rs`; new credential, security or mutating
+  `GET` routes join its policy there.
 - One principal: the session gate reads the token and its user in one query
   and puts one `droppedneedle_auth::Principal` in the request; nothing else
   puts one there, and nothing re-reads the user row per request. A handler
@@ -349,7 +355,9 @@ Run from the repo root. `make help` lists every target.
   export API (`export.rs`), then kept current by `listens.sync`, each listen
   once by its time and names. An imported listen is never a play: nothing
   writes `library_play_history` from it, no play count, scrobble or statistic
-  reads it, and a listen in the same second as one of their plays here is not
+  reads it (except Your year, only while the person turns on "Include my
+  ListenBrainz listens"), and a listen in the same second as one of their
+  plays here is not
   kept. Every import write checks the person's `media_history_imports` row
   still reads the same file, so a forget stops an import already under way.
 - "Forget my history" (`catalog/src/discover/forget.rs`) deletes a person's
@@ -368,6 +376,12 @@ Run from the repo root. `make help` lists every target.
   `catalog_rotation_lists`; only its refresh
   (`catalog/src/collections/rotation/`) writes its songs, it is read-only
   on the web and in apps, and it reads only the person's own data.
+- A download task row is memory: the copies its landings turned down, the
+  storage quota, the upgrade sweep's spacing and which task is newest for
+  its ask all read it. Nothing deletes `download_tasks` rows but an
+  account's removal; Clear hides them through `cleared_at`, and only the
+  Downloads list, its failed count, the bulk retry and the retry pass's
+  candidates skip hidden rows.
 - Every table has one owning area, listed in `server/table-owners.txt` and
   checked by a test. Only the owner writes and migrates it.
 - A read model derived from other tables (a summary table or a column) is
@@ -383,6 +397,11 @@ Run from the repo root. `make help` lists every target.
   row and before its AFTER DELETE trigger). The tables it follows are
   never written with REPLACE, which removes rows without firing their
   delete triggers.
+- Album-artist ownership is `local_albums.album_artist_id` union
+  `local_album_artists.local_artist_id` (deduplicated per album, owned live
+  albums only), kept in `library_artist_counts` and
+  `library_artist_album_credits` by triggers; `local_albums.album_artist_id`
+  stays the position-0 primary artist for single-slot fields and sorting.
 - A result Discover computes per person is not a read model, and the trigger
   rule above does not apply to it. The taste build and the candidate pool
   are rebuilt whole by their job and written only by `rebuild` in
@@ -495,10 +514,7 @@ Run from the repo root. `make help` lists every target.
   `catalog/src/discover/listening/similar.rs`: ListenBrainz labs'
   co-listening list, kept in `catalog_artist_neighbours` with each
   neighbour's count in `catalog_artist_listeners`, ordered by score over the
-  neighbour's listener count to `FAME_EXPONENT`. Last.fm's list stands in
-  only while ListenBrainz reads are off or have nothing for the artist,
-  except in the candidate pool, which reads it beside labs' as a second
-  opinion (Discover, below). No list is ordered or cut by listen counts
+  neighbour's listener count to `FAME_EXPONENT`. No list is ordered or cut by listen counts
   alone. A failed labs read rests labs in the ListenBrainz client, so a pass
   stops at its first failure.
 - The User-Agent is `DroppedNeedleApp/v<version> (<contact>; <site>)`, the form
@@ -515,7 +531,7 @@ Run from the repo root. `make help` lists every target.
   | `brainzmash` | 10 a second, one in flight | ours: no published number, cools down on 429 | 2026-10-18 |
   | `musicbrainz-mirror` | set by the admin; a public host uses the `musicbrainz` row | ours | 2026-10-18 |
   | `listenbrainz` | 1 a second, no burst | theirs: at most 1 a second, 429 past it | 2026-10-18 |
-  | `lastfm` | 5 a second, burst 10 | ours: no published number | 2026-10-18 |
+  | `lastfm` | 1.5 a second, burst 3 | theirs: 2 a second average over 5 minutes and 50000 a month; held at 1.5 a second | 2026-12-01 |
   | `audiodb` | 30 a minute, held at 0.48 a second | theirs: the shared key is banned if over-used, never raise it | 2026-10-18 |
   | `audiodb-premium` | 100 a minute, held at 1.6 a second | theirs | 2026-10-18 |
   | `audiodb-media` | 5 a second, burst 2 | ours: no published number | 2026-10-18 |
@@ -629,6 +645,30 @@ Run from the repo root. `make help` lists every target.
   `server/scripts/library-file-gate.sh` (in `make check` and CI) refuses a
   rename, copy, link or remove in `library/src` outside `publish/`, except
   the lines it lists with their reasons.
+- Single-write import coordination: `TypedLibrary` keeps independent per-aspect
+  import switches (`import_write_tags`, `import_embed_artwork`,
+  `import_external_cover`, `import_move_sidecars`) separate from the import
+  naming script and decoupled from `LocalMetadata`, and coordinates with
+  automatic Library Management so imports write once.
+- Unmatched local-tag management: manual organization and the tag editor
+  operate on unmatched albums through the synthetic `local:<album_id>` manifest
+  in `library/src/management/custom.rs` without minting fake MusicBrainz IDs;
+  automatic runs skip unmatched albums unless `unmatched_albums` is
+  `local_tags`.
+- Inline publish freshness and cache carry-forward: `commit_bundle` refreshes
+  `local_tracks` inline, updates `library_folder_digests` and live
+  `WatcherState` after cleanup, and carries forward
+  `library_loudness_measurements` and `library_sound_analyses` across pure
+  moves and `AudioDigest`-verified tag writes.
+- Safe tag healing and swap placement: intra-album track swaps and shifts stage
+  through `.swap-bak` / `SwapSource` before `RENAME_NOREPLACE`; opt-in
+  `normalize_tags` requires `AudioDigest` verification and stores header-only
+  raw bytes in `UndoDir`.
+- Pure ID3v2.3 MP3s stay ID3v2.3 on single-valued writes (`Isrc`/`TSRC` and
+  `IPLS` people credits included), and upgrade automatically to ID3v2.4 with a
+  preview warning whenever the existing tag is mixed or a write sets more than
+  one value on a text or `TXXX` frame other than `TSRC` (refusing cleanly if
+  unmovable `LINK`/chapter frames block upgrade).
 - Manual Apply uses the exact sealed preview and rejects stale state.
 - A preview that was never applied loses its plan items a day after it
   expires; its job, snapshot and History stay.
@@ -1015,7 +1055,7 @@ Run from the repo root. `make help` lists every target.
   album gate offers (below) that the library does not hold and is not
   fetching, and that the person has not played, said no to, marked known or
   put off. A candidate that only sources the person turned off found ("Not
-  this source": Last.fm, or ListenBrainz's picks) is left out; labs'
+  this source": ListenBrainz's picks) is left out; labs'
   co-listening, the library and MusicBrainz cannot be turned off. A
   new-artist candidate's artist is not one they know (their taste rows, or
   any library artist with a MusicBrainz id, an album of theirs held or not),
@@ -1028,10 +1068,7 @@ Run from the repo root. `make help` lists every target.
   depth, then artist id: nothing random and no date. A candidate's support
   is the sum, over the person's seeds whose kept similar-artists list names
   its artist, of the seed's weight times the link's strength (co-listening
-  with fame divided out, the best 1.0). Where the person's Last.fm key works
-  and Last.fm's list is kept, it is a second opinion: a link both name is
-  `AGREEMENT_BOOST` times as strong, and a neighbour only Last.fm names
-  counts with its match, fame divided the same way. With two taste groups
+  with fame divided out, the best 1.0). With two taste groups
   or more, an artist under `HUB_SHARE` of whose support comes from one group
   is left out. The depth (`catalog_discover_prefs.depth`: home ground, next
   door by default, or far out) tilts support by the artist's listeners only
@@ -1098,6 +1135,11 @@ Run from the repo root. `make help` lists every target.
 - Which Jellyfin routes are public is the one route table in
   `compat/src/jellyfin/router.rs`; every other row is signed in by its
   layer before the handler runs, and the limiter reads the same table.
+- `/share/` is the public compat prefix for signed share links
+  (`compat/src/shares.rs`, `compat/src/subsonic/share.rs`), open while
+  share links are on, whether or not the OpenSubsonic API is. The link's
+  HMAC is checked in constant time before any database read, and every
+  refusal is the same empty 404.
 - The apps' similar songs and instant mix (Subsonic `getSimilarSongs`,
   `sonicSimilarity`, Jellyfin `Similar` and `InstantMix`) answer from the
   library's sound search, library tracks only, with no provider call and
@@ -1201,47 +1243,72 @@ Run from the repo root. `make help` lists every target.
 - UI: Tailwind v4 with the daisyUI themes and the named colours (muted,
   title, action, paper, focus, edge, line) in `src/theme.css`, no new hex
   colors elsewhere. Build on `src/lib/ui` (`Button`, `IconButton`, `Card`,
-  `Input`, `Modal`, `CardTitle`, `CardActions`, `ConfirmDialog`, `Field`,
+  `Input`, `Modal` (a `text-xs`, `text-sm` or `text-base` heading inside
+  it reads as a plain Inter label, not an Anton title; `size="story"` fills
+  the viewport borderless with no chrome or `data-part`), `CardTitle`,
+  `CardActions`, `ConfirmDialog` (`phrase` for
+  typed confirmation, `paper` stock for file-write confirms), `Field`,
   `TextField`, `NumberField`, `SecretField`, `PasswordField`, `SelectField`,
   `TextAreaField`, `CodeField` (a CSS editor, CodeMirror loaded on first
   use), `ToggleRow` (`leading` puts the switch before its label, for a slim
-  row), `RadioCards`, `SegmentedChoice` (two or three short options side by
-  side, one radio group; `look="caps"` in mono capitals, for a page header),
-  `StatusChip`, `SectionHead` (a shelf's title row), `ListPageHeader` (a
-  browse page's title, count, lede or a hub's tagline, ticket and record,
-  with an optional brush stroke after the title; `backStyle="link"` puts a
-  mono caps back link over the title, `compact` suits a working page,
-  `facts` puts a figure and two lines on the ticket, which a phone leaves
-  out), `SaveBar`, `AsyncButton`, `QueryBoundary`, `RatingStars` (`quiet`
+  row; `control` and `reserveControl` place a dependent control under the
+  label without shifting vertical rhythm), `ToggleSection` (a bordered
+  section with its switch in the header and its body mounted only while on,
+  for one saved switch that gates three or more controls, with `fix`
+  linking a disabled reason to where it is put right; one or two use
+  `ToggleRow`'s `control`, and never a setup-first connection card or a
+  preset-linked group), `RadioCards`, `SegmentedChoice`
+  (two or three short options side by side, one radio group, 44px tall on
+  a phone or touch screen; `look="caps"` in mono capitals, for a page
+  header; `size="sm"` as tall as a small button beside it),
+  `SelectionBar` (a flat bar for bulk actions on a ticked list: the count,
+  Clear and right-aligned actions, a working state with progress; sticky
+  under the list's toolbar on a desktop and docked at the foot of a phone,
+  clear of the bottom bar and the player), `StatusChip`,
+  `SectionHead` (a shelf's title row), `ColumnHeading` (a table's column
+  heading; with `onsort` a 44px button that sorts by it, its arrow and
+  `aria-sort` showing the order), `ListPageHeader` (a browse page's
+  title, count, lede or a hub's tagline, ticket and record, with an optional
+  brush stroke after the title; `backStyle="link"` puts a mono caps back
+  link over the title, `compact` suits a working page, `facts` puts a figure
+  and two lines on the ticket, which a phone leaves out), `SaveBar` (`tone`
+  for primary or warning actions, `sticky` pin to the foot of the scroll
+  view while dirty), `AsyncButton`, `QueryBoundary`, `RatingStars` (`quiet`
   in list rows), `StatRow` (counts split by rules, an `accent` one in the
-  title colour), `JumpTabs` (a page's sticky section strip; `look="pills"`
-  fills the current link, `actions` sit at its end, `look="rail"` stands it
-  in a left column with icons, `onjump` opens a folded section first),
+  title colour, an `href` one a link to where those items are listed),
+  `JumpTabs` (a page's sticky section strip; `look="pills"` fills the
+  current link, `actions` sit at its end, `look="rail"` stands it in a left
+  column with icons, `onjump` opens a folded section first),
   `PageTabs` (a strip of links between sibling pages, the current one
   filled, scrolling sideways on a narrow screen), `HalftonePhoto` (a photo
-  printed as a fading halftone), `FillText` (text that fills its flex
+  printed as a fading halftone; `fade="vertical"` fades both top and bottom
+  into stock when placed below a top bar), `FillText` (text that fills its flex
   parent's height and fades where it is cut), `Knob` (a rotary slider: a
   dial over a dotted scale), `SideDrawer` (a panel from the right over a
   dimmed page, with `Tabs`' `caps` look for its tabs), `PageShell`,
   `Toaster`, `CoverPlaceholder`, `UnsavedChangesGuard`, `Logo`,
-  `PaperPanel` (the light island), `Card`'s `torn` paper, `acid` torn sheet
+  `PaperPanel` (the light island; `foot` keeps a closing line in view
+  under a scrolling body), `Card`'s `torn` paper, `acid` torn sheet
   and `note` callout (a hint beside a page's main actions), `Modal`'s and
-  `ConfirmDialog`'s `paper` stock (a confirm that starts a write),
+  `ConfirmDialog`'s `paper` stock (a confirm that starts a write; a `Modal`
+  sheet takes it too, for a decision that ends in one),
   `Button`'s condensed caps sizes (`display`, `display-sm`), `paper` outline
-  (a button on a paper card, filled while `active`, a pressed toggle) and
+  (a button on a paper card, filled while `active`, a pressed toggle),
   `danger-outline` (a red outline beside outline buttons), `AuthFrame` and
   `AuthCard` (a signed-out page's frame and its torn paper card with folder
   tabs), the `dn-toolbar` and `dn-list-grid` classes for a list's controls
   and grid, and the decoration `FritFrame` (the page's dot frame, mounted
   once by the shell and once by `AuthFrame`), `FritEdge`, `VinylSleeve`,
-  `VinylRecord`, `BarcodeOrnament`, `BarcodeTicket`, `Illustration`
+  `VinylRecord`, `BarcodeOrnament` (`keepOnPhone` keeps it under 480px on a
+  ticket), `BarcodeTicket`, `Illustration`
   (turntable, dripping heart, folder sticker, and the halftone prints record
   crate, tag boxes and fingerprint),
   `HalftoneArt` (a record, crowd or map printed in dots, for an empty card's
   corner), the Counter's pieces `Tape` (a torn tape label: `acid`, `ink`,
   `warn` with its warning sign, `embossed` for a pick found by sound),
   `Panel` (hardware with an edge: `metal` plate with screws, `mat` counter,
-  `tray` inset tray), `ReceiptStrip` and `Receipt` (a till strip of figures;
+  `tray` inset tray), `ReceiptStrip` (`flat` sits flush inside a paper card
+  or ticket) and `Receipt` (a till strip of figures;
   the full till sheet as a table), `Bin` with `DividerTab` (a record bin
   filed under name-only tabs, the current row a paper slip pulled forward),
   `Sticker` (a pick's state on a sleeve's corner, in `StatusChip`'s words),
@@ -1260,7 +1327,9 @@ Run from the repo root. `make help` lists every target.
   sideways) and `folder` look (paper divider tabs over a paper panel, the
   current one joined to it); in `src/lib/media` the one album and artist
   tile, `MediaTile` (`wrapName` in a dense artist grid) and
-  `MediaTileSkeleton`): do not
+  `MediaTileSkeleton`, and `TrackPopularityBadge` (a tracklist row's flame
+  in a fixed slot after the number: filled for widely played, outline for
+  an album standout) with `TrackPopularityLegend` for the panel's head): do not
   hand-write a button, a card, a text input, a modal, a confirm, a form row,
   a `<dialog>` or a query's loading, error and empty branches (lint refuses
   a `<dialog>` outside `src/lib/ui` and any `confirm()`). Lint refuses a raw
@@ -1277,6 +1346,12 @@ Run from the repo root. `make help` lists every target.
   from `$lib/ui/motion`.
 - Never mark something as selected, current or highlighted with a coloured
   stripe on its left edge (a `border-left` accent or an inset left shadow).
+- Library Management containers and confirms: read-only inspection uses
+  `SideDrawer`; resolving editions, customizing rules, activation sample
+  checks, mixed undo and restore use `Modal size="sheet"`; file-write confirms
+  use `ConfirmDialog` with `paper` and `tone="warning"`; typed `CONFIRM` is
+  reserved strictly for irreversible deletions (`Purge original backups` and
+  `Empty Recycle Bin`).
 - In-app links and `goto` go through `withBasePath`; lint refuses a bare root
   path.
 - A library view says `art_missing` when the server knows the cover routes

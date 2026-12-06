@@ -162,9 +162,9 @@ pub struct DownloadTaskResponse {
     pub queue_position_end: Option<i64>,
     /// Waiting in the peer's upload queue with no bytes yet.
     pub remote_queued: bool,
-    /// Sources tried so far.
+    /// Attempts made so far.
     pub attempt_number: i64,
-    /// Sources the task may try in all.
+    /// Attempts the task may make in all.
     pub attempt_total: i64,
     /// Whether another source may still be tried.
     pub has_next_source: bool,
@@ -348,7 +348,7 @@ pub struct RetryDownloadResponse {
 /// Clear outcome.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ClearDownloadsResponse {
-    /// Finished tasks removed.
+    /// Downloads hidden.
     pub cleared: i64,
 }
 
@@ -606,8 +606,12 @@ pub async fn retry_task_handler(
     }))
 }
 
-/// Remove finished (completed and cancelled) downloads from the queue.
-/// Admins clear every user's. `POST /api/v3/downloads/clear`.
+/// Hide finished, stopped, partly imported and failed downloads that will
+/// not run again from the queue. Downloads that will still retry and
+/// downloads with files in Held files stay. Nothing is deleted, and Retry
+/// import shows a hidden download again. Answers 409, hiding nothing, while
+/// the download settings cannot be read. Admins clear every user's.
+/// `POST /api/v3/downloads/clear`.
 #[utoipa::path(
     post,
     tag = "downloads",

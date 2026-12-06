@@ -12,10 +12,10 @@ use super::models::{
     AlbumView, ArtistListScope, ArtistListSort, ArtistPage, ArtistQuery, ArtistView, CursorQuery,
     DecadeShelf, DecadesResponse, FormatMode, HeldTracks, LetterBucket, LetterIndex, LetterKey,
     LibraryAlbumStatus, LibraryMembershipRequest, LibraryMembershipResponse, LibraryStatusTrack,
-    ListOrder, ListPageQuery, LyricLine, LyricsView, ManagementHoldView, PageQuery, RatingMode,
-    RecentQuery, ResolveTracksRequest, ResolveTracksResponse, ResolvedTrack, StatsView,
+    ListOrder, ListPageQuery, LyricLine, LyricsView, ManagementHoldView, PageQuery, PlayStatView,
+    RatingMode, RecentQuery, ResolveTracksRequest, ResolveTracksResponse, ResolvedTrack, StatsView,
     SuggestionReason, SuggestionTrack, SuggestionsQuery, SuggestionsResponse, TrackListPage,
-    TrackListSort, TrackPage, TrackPlayStat, TrackQuery, TrackView, TracksMode, UnlinkedCopies,
+    TrackListSort, TrackPage, TrackQuery, TrackView, TracksMode, UnlinkedCopies,
     UnlinkedCopiesQuery,
 };
 use super::sql;
@@ -234,6 +234,7 @@ fn artist_sort(sort: Option<ArtistListSort>, favorites: bool) -> ArtistSort {
         Some(ArtistListSort::AlbumCount) => ArtistSort::AlbumCount,
         Some(ArtistListSort::AppearanceCount) => ArtistSort::AppearanceCount,
         Some(ArtistListSort::DateAdded) => ArtistSort::DateAdded,
+        Some(ArtistListSort::MyPlays) => ArtistSort::MyPlays,
     }
 }
 
@@ -555,6 +556,28 @@ async fn attach_copy_hints(
     Ok(())
 }
 
+/// The caller's plays of each of a page's `ids` of `kind`, every id
+/// present: an item never played counts zero with no last play.
+async fn page_play_stats(
+    deps: &LibraryDeps,
+    user_id: &str,
+    kind: &str,
+    ids: Vec<String>,
+) -> Result<HashMap<String, PlayStatView>, LibraryFailure> {
+    let history = deps.catalog.play_stats(user_id, kind, &ids).await?;
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let (play_count, last_played) = history.get(&id).copied().unwrap_or_default();
+            let stat = PlayStatView {
+                play_count,
+                last_played,
+            };
+            (id, stat)
+        })
+        .collect())
+}
+
 /// Favorite flags for one page of ids. Empty pages skip the store call.
 async fn favorites_for(
     deps: &LibraryDeps,
@@ -608,6 +631,7 @@ async fn artist_record(deps: &LibraryDeps, id: &str) -> Result<ArtistRecord, Lib
 /// The album list's filter, checked.
 fn album_filter(query: &AlbumQuery, user_id: &str) -> Result<AlbumFilter, LibraryFailure> {
     Ok(AlbumFilter {
+        missing_album_ids: None,
         q: clean_q(query.q.as_deref()),
         artist_id: query.artist_id.clone(),
         decade: check_decade(query.decade)?,
@@ -628,11 +652,23 @@ pub async fn list_albums(
     query: &AlbumQuery,
 ) -> Result<AlbumPage, LibraryFailure> {
     let (limit, _) = page(paging.limit, None, 50, 200)?;
-    let filter = album_filter(query, user_id)?;
+    let mut filter = album_filter(query, user_id)?;
+    let missing = if query.missing_tracks == Some(true) {
+        let missing = deps.catalog.missing_albums().await?;
+        filter.missing_album_ids = Some(missing.ids_json.clone());
+        Some(missing)
+    } else {
+        None
+    };
     let favorites = filter.favorites_of.is_some();
     let sort = album_sort(query.sort, favorites);
     let descending = descending(query.order, sort == AlbumSort::Favorited);
-    let order = list_order(format!("albums/{sort:?}/{descending}"), favorites);
+    let mode = if missing.is_some() {
+        "/missing-tracks"
+    } else {
+        ""
+    };
+    let order = list_order(format!("albums/{sort:?}/{descending}{mode}"), favorites);
     let after = start(
         paging,
         &order,
@@ -643,7 +679,13 @@ pub async fn list_albums(
         .catalog
         .list_albums(&filter, sort, descending, limit, &after)
         .await?;
-    album_page(deps, user_id, order, &after, page).await
+    let mut page = album_page(deps, user_id, order, &after, page).await?;
+    if let Some(missing) = missing {
+        for album in &mut page.items {
+            album.unowned_count = missing.counts.get(&album.id).copied();
+        }
+    }
+    Ok(page)
 }
 
 /// The album list's letter index for its filters and sort: by title or by
@@ -653,10 +695,13 @@ pub async fn album_letters(
     user_id: &str,
     query: &AlbumQuery,
 ) -> Result<LetterIndex, LibraryFailure> {
-    let filter = album_filter(query, user_id)?;
+    let mut filter = album_filter(query, user_id)?;
     let sort = album_sort(query.sort, filter.favorites_of.is_some());
     if !matches!(sort, AlbumSort::Name | AlbumSort::Artist) {
         return Ok(letter_index(Vec::new(), false));
+    }
+    if query.missing_tracks == Some(true) {
+        filter.missing_album_ids = Some(deps.catalog.missing_albums().await?.ids_json.clone());
     }
     let counts = deps.catalog.album_letters(&filter, sort).await?;
     Ok(letter_index(counts, descending(query.order, false)))
@@ -692,6 +737,7 @@ pub async fn get_album(
         row_revision: state.row_revision,
         listing_revision: state.listing_revision,
         pending_review_id: state.pending_review_id,
+        grouping_locked: state.grouping_locked,
         can_forget: state.can_forget,
     })
 }
@@ -816,12 +862,14 @@ pub async fn artist_letters(
     Ok(letter_index(counts, descending(query.order, false)))
 }
 
-/// One page of catalog artists.
+/// One page of catalog artists, with the caller's play figures when asked
+/// for or sorted by them.
 pub async fn list_artists(
     deps: &LibraryDeps,
     user_id: &str,
     paging: &ListPageQuery,
     query: &ArtistQuery,
+    include_play_stats: bool,
 ) -> Result<ArtistPage, LibraryFailure> {
     let (limit, _) = page(paging.limit, None, 50, 200)?;
     let q = clean_q(query.q.as_deref());
@@ -834,7 +882,9 @@ pub async fn list_artists(
     // most come first; the tag turns a cursor from before them into a 400.
     let kept = match sort {
         ArtistSort::AlbumCount | ArtistSort::AppearanceCount => "/kept",
-        ArtistSort::Name | ArtistSort::DateAdded | ArtistSort::Favorited => "",
+        ArtistSort::Name | ArtistSort::DateAdded | ArtistSort::Favorited | ArtistSort::MyPlays => {
+            ""
+        }
     };
     let order = list_order(
         format!("artists/{scope:?}/{sort:?}/{descending}{kept}"),
@@ -857,11 +907,17 @@ pub async fn list_artists(
             limit,
             &after,
             &artist_bounds(query, user_id)?,
+            user_id,
         )
         .await?;
     let ids: Vec<String> = page.items.iter().map(|record| record.id.clone()).collect();
     let favorites = favorites_for(deps, user_id, "artist", &ids).await?;
     let missing = artists_missing_art(deps, &page.items).await?;
+    let play_stats = if include_play_stats || sort == ArtistSort::MyPlays {
+        Some(page_play_stats(deps, user_id, "artist", ids).await?)
+    } else {
+        None
+    };
     Ok(ArtistPage {
         items: page
             .items
@@ -876,6 +932,7 @@ pub async fn list_artists(
         album_artist_total,
         contributor_total,
         next: next_cursor(order, &after, page.next),
+        play_stats,
     })
 }
 
@@ -1000,21 +1057,7 @@ pub async fn list_tracks(
     let favorites = favorites_for(deps, user_id, "track", &ids).await?;
     let missing = track_albums_missing_art(deps, &page.items).await?;
     let play_stats = if query.include_play_stats {
-        let history = deps.catalog.play_stats(user_id, "track", &ids).await?;
-        Some(
-            ids.into_iter()
-                .map(|id| {
-                    let (play_count, last_played) = history.get(&id).copied().unwrap_or_default();
-                    (
-                        id,
-                        TrackPlayStat {
-                            play_count,
-                            last_played,
-                        },
-                    )
-                })
-                .collect(),
-        )
+        Some(page_play_stats(deps, user_id, "track", ids).await?)
     } else {
         None
     };
@@ -1126,7 +1169,7 @@ pub async fn suggestions(
         None => Vec::new(),
     };
     let mut seen = HashSet::new();
-    let mut items = Vec::new();
+    let mut picked = Vec::new();
     for (reason, records) in [
         (SuggestionReason::Recent, newest),
         (SuggestionReason::Rediscover, oldest),
@@ -1135,16 +1178,26 @@ pub async fn suggestions(
     ] {
         for record in records {
             if seen.insert(record.id.clone()) {
-                items.push(SuggestionTrack::from((record, reason)));
+                picked.push((record, reason));
             }
-            if items.len() >= limit as usize {
+            if picked.len() >= limit as usize {
                 break;
             }
         }
-        if items.len() >= limit as usize {
+        if picked.len() >= limit as usize {
             break;
         }
     }
+    let (records, reasons): (Vec<TrackRecord>, Vec<SuggestionReason>) = picked.into_iter().unzip();
+    let missing = track_albums_missing_art(deps, &records).await?;
+    let items = records
+        .into_iter()
+        .zip(reasons)
+        .map(|(record, reason)| {
+            let art_missing = missing.contains(&record.album_id);
+            SuggestionTrack::from((record, reason, art_missing))
+        })
+        .collect();
     Ok(SuggestionsResponse { items })
 }
 

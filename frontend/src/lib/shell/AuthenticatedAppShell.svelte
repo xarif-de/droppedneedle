@@ -303,7 +303,7 @@
 		return () => unregisterPlaylistModal(ref);
 	});
 
-	// auth-gated work must track the session reactively: an in-app login/logout is a
+	// auth-gated work must track the session reactively: an in-app login is a
 	// goto() that never remounts this layout, so mount-time checks left integrations
 	// disabled until hard refresh (#155). bodies run untracked so only the auth flag
 	// re-triggers them - nowPlayingReporter.start() reads player $state and would
@@ -429,6 +429,9 @@
 		{viewer}
 		updateAvailable={versionUpdateAvailable}
 		onsearch={() => (searchOpen = true)}
+		ontoggle={() => {
+			if (isDesktopSidebar) saveSidebar(!sidebarStore.expanded);
+		}}
 	/>
 </div>
 
@@ -530,7 +533,7 @@
 
 	.droppedneedle-main-content.droppedneedle-player-visible {
 		padding-bottom: calc(
-			var(--ms-bottom-nav-offset) + var(--ms-player-height) + var(--ms-page-bottom-gap)
+			var(--ms-bottom-nav-offset) + var(--ms-player-clearance) + var(--ms-page-bottom-gap)
 		);
 	}
 
@@ -557,7 +560,7 @@
 		}
 
 		.droppedneedle-main-content.droppedneedle-player-visible {
-			padding-bottom: 6rem;
+			padding-bottom: var(--ms-player-clearance);
 		}
 	}
 </style>

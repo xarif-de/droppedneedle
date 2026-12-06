@@ -1,13 +1,13 @@
 <!--
 	The player bar: a bordered panel along the bottom of every signed-in page
 	while a track is loaded. Left, what is playing, with its heart and stars;
-	middle, skip by rating, the transport and the seek bar; right (medium
-	width and up), the buttons that open the drawer on its Queue, Lyrics and
-	Sound tabs, the volume and where the track comes from. "Close
-	player" is a tab on the bar's top edge. Phones get the cover, the names,
-	the heart and previous, play and next, and a queue tab beside "Close
-	player" that opens the drawer (its own tabs hold the lyrics and the
-	sound settings). While a station plays (not on a phone), the track's
+	middle, skip by rating, the transport (shuffle, previous, play, next,
+	repeat) and the seek bar; right (medium width and up), the buttons that
+	open the drawer on its Queue, Lyrics and Sound tabs, the volume and
+	where the track comes from. "Close player" is a tab on the bar's top
+	edge. Phones get the cover, the names, the heart and previous, play
+	and next, and a queue tab beside "Close player" that opens the drawer
+	(its own tabs hold the lyrics and the sound settings). While a station plays (not on a phone), the track's
 	reason, the "Found by sound" mark on a track found by sound, More like
 	this and Not this for a library track, and Keep for one the library lacks,
 	which asks for its album at once.
@@ -15,7 +15,11 @@
 <script lang="ts">
 	import { isValidMbid } from '$lib/utils/formatting';
 	import { part } from '$lib/ui/parts';
-	import { formatLabel, playerStore } from '$lib/features/player/state/player.svelte';
+	import {
+		formatLabel,
+		playerStore,
+		REPEAT_LABELS
+	} from '$lib/features/player/state/player.svelte';
 	import { deckFocus } from '$lib/features/player/state/deckFocus.svelte';
 	import { eqStore } from '$lib/features/player/state/eq.svelte';
 	import { scrobbleManager } from '$lib/features/player/state/scrobble.svelte';
@@ -51,6 +55,8 @@
 	import { libraryStore } from '$lib/stores/library';
 	import { skipByRating } from '$lib/features/player/state/skipByRating.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
+	import { servicePath } from '$lib/shell/navItems';
+	import { useServiceEntries } from '$lib/shell/serviceEntries.svelte';
 	import { playedAlbumHref, playedArtistHref } from '$lib/utils/entityRoutes';
 	import { getLyricsQuery } from '$lib/features/player/queries/lyrics.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
@@ -59,6 +65,8 @@
 		X,
 		Music,
 		Shuffle,
+		Repeat,
+		Repeat1,
 		SkipBack,
 		CircleAlert,
 		Pause,
@@ -77,6 +85,12 @@
 		Ban,
 		Download
 	} from 'lucide-svelte';
+
+	// the cover and the title open the Listening Room while it has a navigation entry
+	const services = useServiceEntries();
+	const roomHref = $derived(
+		services.hasEntry('localfiles') ? withBasePath(servicePath('localfiles')) : null
+	);
 
 	const floor = $derived(skipByRating.floor);
 	const floorLabel = $derived(
@@ -317,19 +331,38 @@
 
 		<div class="dn-player__grid">
 			<div class="dn-player__now" data-part={part('player-bar-now')}>
-				<AlbumImage
-					mbid={isValidMbid(np.albumId) ? np.albumId : ''}
-					customUrl={np.coverUrl ?? null}
-					alt={np.albumName}
-					size="full"
-					requestSize={250}
-					lazy={false}
-					rounded="sm"
-					className="dn-player__cover"
-				/>
+				{#snippet cover()}
+					<AlbumImage
+						mbid={!np.coverUrl && np.sourceType !== 'local' && isValidMbid(np.albumId)
+							? np.albumId
+							: ''}
+						customUrl={np.coverUrl ?? null}
+						alt={np.albumName}
+						size="full"
+						requestSize={250}
+						lazy={false}
+						rounded="sm"
+						className="dn-player__cover"
+					/>
+				{/snippet}
+				{#if roomHref}
+					<a href={roomHref} class="dn-player__cover-link" aria-label="Open the Listening Room">
+						{@render cover()}
+					</a>
+				{:else}
+					{@render cover()}
+				{/if}
 				<div class="min-w-0">
 					<p class="truncate text-[0.9375rem] leading-tight font-bold md:text-base">
-						{#if np.trackName}{np.trackName}{:else}{@render albumName()}{/if}
+						{#if np.trackName && roomHref}
+							<a
+								href={roomHref}
+								class="dn-player__link dn-player__title-link inline-block max-w-full truncate align-top"
+								title="Open the Listening Room"
+							>
+								{np.trackName}
+							</a>
+						{:else if np.trackName}{np.trackName}{:else}{@render albumName()}{/if}
 					</p>
 					<p class="truncate text-xs text-muted md:text-[0.8125rem]">
 						{#if np.trackName}{@render albumName()}<span class="px-1" aria-hidden="true">
@@ -346,27 +379,33 @@
 							Track {playerStore.currentTrackNumber} of {playerStore.queueLength}
 						</p>
 					{/if}
-					{#if stationItem}
+					{#if stationItem && (bySound || reason || steerable || keepWhat)}
 						<div class="dn-player__station">
-							{#if bySound}
-								<Tape look="embossed" size="sm">Found by sound</Tape>
-							{/if}
-							{#if reason}
-								<p class="dn-player__why truncate" title={reason.line}>{reason.line}</p>
+							{#if bySound || reason}
+								<p class="dn-player__station-why">
+									{#if bySound}
+										<Tape look="embossed" size="sm">Found by sound</Tape>
+									{/if}
+									{#if reason}
+										<span class="truncate" title={reason.line}>{reason.line}</span>
+									{/if}
+								</p>
 							{/if}
 							{#if steerable}
 								<Button
-									variant="ghost"
+									variant="neutral"
 									size="xs"
 									icon={Plus}
+									class="dn-player__tab"
 									onclick={() => stationItem && void steerRadio('more_like', stationItem)}
 								>
 									More like this
 								</Button>
 								<Button
-									variant="ghost"
+									variant="neutral"
 									size="xs"
 									icon={Ban}
+									class="dn-player__tab"
 									onclick={() => stationItem && void steerRadio('not_this', stationItem)}
 								>
 									Not this
@@ -377,6 +416,7 @@
 									size="xs"
 									icon={kept ? Check : Download}
 									disabled={kept}
+									class="dn-player__tab"
 									onclick={keep}
 								>
 									{kept ? 'Requested' : 'Keep'}
@@ -516,6 +556,17 @@
 						disabled={!playerStore.hasNext}
 						onclick={() => playerStore.nextTrack()}
 					/>
+					{#if playerStore.hasQueue}
+						<IconButton
+							icon={playerStore.repeatMode === 'one' ? Repeat1 : Repeat}
+							label={REPEAT_LABELS[playerStore.repeatMode]}
+							active={playerStore.repeatMode !== 'off'}
+							aria-pressed={playerStore.repeatMode !== 'off'}
+							disabled={!playerStore.canRepeat}
+							class="hidden sm:inline-flex"
+							onclick={() => playerStore.cycleRepeat()}
+						/>
+					{/if}
 				</div>
 
 				<div class="hidden w-full items-center gap-2.5 sm:flex">
@@ -689,12 +740,17 @@
 		bottom: 100%;
 		display: flex;
 	}
-	.dn-player__tabs :global(.dn-player__tab) {
+	:is(.dn-player__tabs, .dn-player__station) :global(.dn-player__tab) {
+		flex: none;
 		border-bottom-width: 0;
 		border-bottom-right-radius: 0;
 		border-bottom-left-radius: 0;
 	}
-	.dn-player__tabs :global(.dn-player__tab + .dn-player__tab) {
+	:is(.dn-player__tabs, .dn-player__station) :global(.dn-player__tab:is(:hover, :focus-visible)) {
+		position: relative;
+		z-index: 1;
+	}
+	:is(.dn-player__tabs, .dn-player__station) > :global(* + *) {
 		margin-left: -1px;
 	}
 
@@ -713,10 +769,23 @@
 		align-items: center;
 		gap: 0.75rem;
 	}
+	/* rounded like the cover, so the kit's focus ring follows its corners */
+	.dn-player__cover-link {
+		display: block;
+		flex-shrink: 0;
+		border-radius: var(--radius-sm);
+	}
+
 	.dn-player__now :global(.dn-player__cover) {
 		width: 3.25rem;
 		height: 3.25rem;
 		flex-shrink: 0;
+	}
+
+	/* room inside the clipped title row for the title link's focus ring */
+	.dn-player__now p:has(> .dn-player__title-link) {
+		margin: -0.25rem;
+		padding: 0.25rem;
 	}
 
 	.dn-player__link:hover {
@@ -732,24 +801,42 @@
 		color: var(--dn-muted);
 	}
 
-	/* a station's line and its steering, on a pointer-sized bar only */
+	/* a station's line and its steering, perched on the bar's top-left edge
+	   mirroring Close player on the top-right so the bar keeps its fixed height */
 	.dn-player__station {
+		position: absolute;
+		bottom: 100%;
+		left: 1rem;
 		display: none;
-		align-items: center;
-		gap: 0.375rem;
-		min-width: 0;
-		margin-top: 0.25rem;
+		max-width: min(calc(100% - 7rem), 44rem);
 	}
 	@media (min-width: 640px) {
 		.dn-player__station {
 			display: flex;
 		}
 	}
-	.dn-player__why {
+	@media (min-width: 768px) {
+		.dn-player__station {
+			max-width: min(calc(100% - 11rem), 44rem);
+		}
+	}
+	.dn-player__station-why {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
 		min-width: 0;
+		height: var(--ms-player-tabs-height);
 		margin: 0;
+		padding: 0 0.5rem;
+		border: 1px solid var(--dn-edge);
+		border-bottom-width: 0;
+		border-radius: var(--radius-field) var(--radius-field) 0 0;
+		background: var(--color-base-200);
 		font-size: 0.75rem;
 		color: var(--dn-muted);
+	}
+	.dn-player__station-why :global(.dn-tape) {
+		flex: none;
 	}
 
 	.dn-player__transport {

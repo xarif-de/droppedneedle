@@ -122,7 +122,7 @@
 			quality ? { key: 'Quality', value: quality } : null,
 			evidenceChips[0] ? { key: 'Bitrate', value: evidenceChips[0] } : null,
 			attemptNumber > 0 && attemptTotal > 0
-				? { key: 'Trying', value: `${attemptNumber} of ${attemptTotal}` }
+				? { key: 'Attempt', value: `${attemptNumber} of ${attemptTotal}` }
 				: null,
 			isQueued ? { key: 'Queue', value: livePosition ?? queueLabel } : null
 		].filter((fact) => fact !== null)
@@ -223,7 +223,7 @@
 		<div class="source-facts">
 			{#if attemptNumber > 0 && attemptTotal > 0}
 				<span>
-					<ListOrdered class="size-3" aria-hidden="true" /> Trying source {attemptNumber} of {attemptTotal}
+					<ListOrdered class="size-3" aria-hidden="true" /> Attempt {attemptNumber} of {attemptTotal}
 				</span>
 			{/if}
 			{#if isQueued && livePosition}
@@ -303,8 +303,8 @@
 		gap: 0.5rem 1rem;
 		max-width: 42rem;
 		padding: 0.65rem 0.75rem;
-		border-left: 2px solid var(--dn-title);
-		border-radius: 0.25rem 0.75rem 0.75rem 0.25rem;
+		border: 1px solid var(--dn-line);
+		border-radius: var(--radius-box);
 		background: var(--color-base-300);
 	}
 	.source-quality {

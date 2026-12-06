@@ -8,15 +8,17 @@
 
 <script lang="ts">
 	// The library lists' filter button: a track count bound, the formats to
-	// keep (With) or hide (Without), each with its count, and the caller's
-	// star rating. Each category has its own direction. The menu changes the
-	// filters as it goes; the list follows. A category is shown only when
+	// keep (With) or hide (Without), each with its count, the caller's star
+	// rating, and switches for favourites and for albums missing tracks of
+	// their edition. Each category has its own direction. The menu changes
+	// the filters as it goes; the list follows. A category is shown only when
 	// the page passes its handler. On the album list the button reads as
 	// the format select it leads with.
 	import { Check, Layers, ListFilter, X } from 'lucide-svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import Popover from '$lib/ui/Popover.svelte';
 	import RatingStars from '$lib/ui/RatingStars.svelte';
+	import ToggleRow from '$lib/ui/ToggleRow.svelte';
 	import type { components } from '$lib/api/v3/openapi';
 
 	type FormatCount = components['schemas']['AlbumFormatCount'];
@@ -39,6 +41,14 @@
 		rating?: number;
 		ratingMode?: RatingMode;
 		onRating?: (stars: number, mode: RatingMode) => void;
+		/** Narrow a main library list to favourited items only. */
+		favoritesOnly?: boolean;
+		onFavoritesOnly?: (value: boolean) => void;
+		/** Narrow the album list to copies missing tracks of their edition. */
+		missingTracks?: boolean;
+		onMissingTracks?: (enabled: boolean) => void;
+		/** Reset all filters together when the list stores them in the URL. */
+		onReset?: () => void;
 	}
 
 	let {
@@ -53,7 +63,12 @@
 		onFormats = undefined,
 		rating = 0,
 		ratingMode = 'atLeast',
-		onRating = undefined
+		onRating = undefined,
+		favoritesOnly = false,
+		onFavoritesOnly = undefined,
+		missingTracks = false,
+		onMissingTracks = undefined,
+		onReset = undefined
 	}: Props = $props();
 
 	const PRESETS = [1, 2, 3, 5, 10];
@@ -63,7 +78,9 @@
 	const active = $derived(
 		(onMinTracks && minTracks > 1 ? 1 : 0) +
 			(onFormats && formats.length > 0 ? 1 : 0) +
-			(onRating && rating > 0 ? 1 : 0)
+			(onRating && rating > 0 ? 1 : 0) +
+			(onFavoritesOnly && favoritesOnly ? 1 : 0) +
+			(onMissingTracks && missingTracks ? 1 : 0)
 	);
 	const label = (min: number) =>
 		tracksMode === 'below' ? `< ${min}` : min <= 1 ? 'Any' : `${min}+`;
@@ -82,9 +99,15 @@
 	}
 
 	function reset() {
+		if (onReset) {
+			onReset();
+			return;
+		}
 		onMinTracks?.(1, 'atLeast');
 		onFormats?.([], 'with');
 		onRating?.(0, 'atLeast');
+		onFavoritesOnly?.(false);
+		onMissingTracks?.(false);
 	}
 </script>
 
@@ -115,6 +138,17 @@
 	class={formatCounts && onFormats ? 'sm:w-58' : ''}
 >
 	{#snippet children(close)}
+		<!-- First, so a phone reaches it without scrolling the tall panel. -->
+		{#if onMissingTracks}
+			<ToggleRow
+				label="Missing tracks"
+				bind:checked={() => missingTracks, (value) => onMissingTracks(value)}
+			/>
+			{#if onMinTracks || (formatCounts && onFormats) || onRating || onFavoritesOnly}
+				<div class="divider my-0"></div>
+			{/if}
+		{/if}
+
 		{#if onMinTracks}
 			<div class="space-y-2">
 				<div class="flex items-center justify-between">
@@ -241,6 +275,16 @@
 							: `Only what you rated ${rating} star${rating === 1 ? '' : 's'} or fewer.`}
 				</p>
 			</div>
+		{/if}
+
+		{#if onFavoritesOnly}
+			{#if onMinTracks || (formatCounts && onFormats) || onRating}
+				<div class="divider my-0"></div>
+			{/if}
+			<ToggleRow
+				label="Favourites only"
+				bind:checked={() => favoritesOnly, (value) => onFavoritesOnly(value)}
+			/>
 		{/if}
 
 		<div class="flex justify-between pt-1">

@@ -311,6 +311,329 @@ async fn sqlite_fixture() -> SqliteFixture {
     }
 }
 
+/// A release document for the missing-tracks tests: one disc of `tracks`
+/// by `artist`, 200 s each, then a medium for each `(position, format)` in
+/// `extra` holding one bonus track.
+fn release_document(
+    id: &str,
+    group: &str,
+    title: &str,
+    artist: &str,
+    tracks: &[&str],
+    extra: &[(u32, &str)],
+) -> droppedneedle_library::matching::model::Release {
+    use droppedneedle_library::matching::model::{
+        CreditedArtist, Release, ReleaseMedium, ReleaseTrack,
+    };
+    let mut release = Release {
+        id: id.into(),
+        release_group_id: group.into(),
+        title: title.into(),
+        artists: vec![CreditedArtist {
+            name: artist.into(),
+            ..Default::default()
+        }],
+        tracks: tracks
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let position = u32::try_from(index + 1).unwrap();
+                ReleaseTrack {
+                    id: format!("{id}-{position}"),
+                    recording_id: format!("{id}-rec-{position}"),
+                    title: (*name).into(),
+                    disc: 1,
+                    position,
+                    absolute_position: position,
+                    length_ms: Some(200_000),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let count = u32::try_from(tracks.len()).unwrap();
+    for (position, format) in extra {
+        release.media.push(ReleaseMedium {
+            position: *position,
+            format: Some((*format).into()),
+            track_count: 1,
+            ..Default::default()
+        });
+        release.tracks.push(ReleaseTrack {
+            id: format!("{id}-medium-{position}"),
+            title: format!("Bonus {format}"),
+            disc: *position,
+            position: 1,
+            absolute_position: count + position,
+            ..Default::default()
+        });
+    }
+    release
+}
+
+/// The missing-tracks filter lists, before paging, each copy whose
+/// accepted edition has audio tracks no file holds, with how many: each
+/// copy against its own edition, a video disc left out. A release
+/// document that lands without a catalog write is picked up.
+#[tokio::test]
+async fn missing_albums_use_each_copys_edition_before_paging() {
+    use droppedneedle_kernel::{db::Lane, test_support::ManualClock};
+    use droppedneedle_library::identify::sqlite::SqliteIdentifyStore;
+
+    let fixture = sqlite_fixture().await;
+    seed(
+        &fixture,
+        "UPDATE local_album_external_identities SET release_mbid='edition-long' WHERE local_album_id='al1';
+         INSERT INTO local_album_external_identities
+         (local_album_id,provider,release_group_mbid,release_mbid,decision_source,selected_at)
+         VALUES ('al2','musicbrainz','rg1','edition-short','manual',1000),
+                ('al3','musicbrainz','rg2','edition-peak','manual',1000);
+         UPDATE local_tracks SET title='Renamed opener',title_folded='renamed opener' WHERE id='t1';
+         INSERT INTO local_track_external_identities
+         (local_track_id,provider,release_mbid,release_track_mbid,recording_mbid,decision_source,selected_at)
+         VALUES ('t1','musicbrainz','edition-long','edition-long-1','rec-opener','manual',1000),
+                ('t2','musicbrainz','edition-long','edition-long-2','rec-closer','manual',1000);",
+    )
+    .await;
+    let store = SqliteIdentifyStore::new(
+        fixture.runtime.db().clone(),
+        Arc::new(ManualClock::at(1_790_000_000_000)),
+    );
+    let keep = |release| {
+        store
+            .save_release(&release, Lane::Foreground)
+            .expect("release is kept");
+    };
+    keep(release_document(
+        "edition-long",
+        "rg1",
+        "First Light",
+        "Aurora",
+        &["Opener", "Closer", "Gone"],
+        &[],
+    ));
+    keep(release_document(
+        "edition-short",
+        "rg1",
+        "Second Dawn",
+        "Aurora",
+        &["Single"],
+        &[],
+    ));
+
+    let auth = AuthRig::new("missing-album-copies").await;
+    let shared = deps(&auth, fixture.runtime.db(), None);
+    let router = || app(shared.clone(), Some(ADA));
+    let url = "/api/v3/library/albums?missing_tracks=true&limit=1";
+    let (status, before) = get(router(), url).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(
+        before["total"], 1,
+        "only al1's edition is on file: {before}"
+    );
+    keep(release_document(
+        "edition-peak",
+        "rg2",
+        "Lone Peak",
+        "Boreal",
+        &["Peak", "Encore"],
+        &[(2, " DVD-Video "), (3, "DVD-Audio")],
+    ));
+
+    // The request that meets the new document waits for the pass it starts.
+    let (status, first) = get(router(), url).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["total"], 2, "the new document counts: {first}");
+    assert_eq!(first["items"][0]["id"], "al1", "{first}");
+    assert_eq!(first["items"][0]["unowned_count"], 1, "{first}");
+    let cursor = first["next"].as_str().expect("next copy");
+    let (status, second) = get(router(), &format!("{url}&after={cursor}")).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["items"][0]["id"], "al3", "{second}");
+    assert_eq!(second["items"][0]["unowned_count"], 2, "{second}");
+    let (_, by_offset) = get(router(), &format!("{url}&offset=1")).await;
+    assert_eq!(by_offset["items"], second["items"], "{by_offset}");
+    let (_, filtered) = get(router(), &format!("{url}&formats=mp3")).await;
+    assert_eq!(filtered["total"], 0, "{filtered}");
+    let (_, letters) = get(
+        router(),
+        "/api/v3/library/albums/letters?missing_tracks=true",
+    )
+    .await;
+    assert_eq!(
+        sorted_ids(&letters["letters"], "key"),
+        ["F", "L"],
+        "{letters}"
+    );
+}
+
+/// An unconfirmed guess names a release the files may not be: the
+/// missing-tracks filter never lists it, whatever that release lacks.
+#[tokio::test]
+async fn missing_albums_leave_out_a_guessed_edition() {
+    use droppedneedle_kernel::{db::Lane, test_support::ManualClock};
+    use droppedneedle_library::identify::sqlite::SqliteIdentifyStore;
+
+    let fixture = sqlite_fixture().await;
+    seed(
+        &fixture,
+        "UPDATE local_album_external_identities SET release_mbid='edition-long' WHERE local_album_id='al1';
+         INSERT INTO local_album_external_identities
+         (local_album_id,provider,release_group_mbid,release_mbid,decision_source,selected_at)
+         VALUES ('al3','musicbrainz','rg2','edition-peak','automatic',1000);
+         INSERT INTO library_album_match_state (local_album_id, state, reason_code, updated_at)
+         VALUES ('al3', 'unconfirmed', 'UNCONFIRMED_MATCH', 1000);",
+    )
+    .await;
+    let store = SqliteIdentifyStore::new(
+        fixture.runtime.db().clone(),
+        Arc::new(ManualClock::at(1_790_000_000_000)),
+    );
+    for release in [
+        release_document(
+            "edition-long",
+            "rg1",
+            "First Light",
+            "Aurora",
+            &["Opener", "Closer", "Gone"],
+            &[],
+        ),
+        release_document(
+            "edition-peak",
+            "rg2",
+            "Lone Peak",
+            "Boreal",
+            &["Peak", "Encore"],
+            &[],
+        ),
+    ] {
+        store
+            .save_release(&release, Lane::Foreground)
+            .expect("release is kept");
+    }
+    let auth = AuthRig::new("missing-album-guess").await;
+    let (status, listed) = get(
+        app(deps(&auth, fixture.runtime.db(), None), Some(ADA)),
+        "/api/v3/library/albums?missing_tracks=true",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(sorted_ids(&listed["items"], "id"), ["al1"], "{listed}");
+}
+
+/// A copy's count on the missing-tracks list is its album page's: the
+/// edition plan's `unowned_count`, for a copy whose files all sit on
+/// tracks and for one whose files the plan scores, with a file that is
+/// another version of a track and a video disc.
+#[tokio::test]
+async fn missing_tracks_count_is_the_album_pages() {
+    use droppedneedle_kernel::db::Lane;
+
+    let app = TestApp::start("missing-tracks-pin").await;
+    let auth = app.login_admin().await;
+    let headers = [("authorization", auth.as_str())];
+    app.seed(
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES \
+         ('mp-a1', 'Aurora', 'aurora', 'group', 1000, 1000), \
+         ('mp-a2', 'Boreal', 'boreal', 'person', 1000, 1000);
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+         album_artist_name, album_artist_name_folded, album_artist_id, year, grouping_source, \
+         created_at, updated_at) VALUES \
+         ('mp-scored', 'r1', 'mp1', 'First Light', 'first light', 'Aurora', 'aurora', 'mp-a1', 1994, 'automatic', 1000, 1000), \
+         ('mp-placed', 'r1', 'mp2', 'Lone Peak', 'lone peak', 'Boreal', 'boreal', 'mp-a2', 1995, 'automatic', 1000, 1000);
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, \
+         file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name, artist_name_folded, \
+         album_title, album_title_folded, album_artist_name, album_artist_name_folded, \
+         disc_number, track_number, year, duration_seconds, file_format, availability, \
+         ingest_source, imported_at, membership_source) VALUES \
+         ('mp-s1', 'mp-scored', 'r1', '/m/s1.flac', 's1.flac', 'hs1', 4000000, 1, 'ss1', 'Opener', 'opener', \
+          'Aurora', 'aurora', 'First Light', 'first light', 'Aurora', 'aurora', 1, 1, 1994, 200.0, 'flac', 'indexed', 'scan', 1000.0, 'automatic'), \
+         ('mp-s2', 'mp-scored', 'r1', '/m/s2.flac', 's2.flac', 'hs2', 4000000, 1, 'ss2', 'Closer', 'closer', \
+          'Aurora', 'aurora', 'First Light', 'first light', 'Aurora', 'aurora', 1, 2, 1994, 200.0, 'flac', 'indexed', 'scan', 1000.0, 'automatic'), \
+         ('mp-s4', 'mp-scored', 'r1', '/m/s4.flac', 's4.flac', 'hs4', 4000000, 1, 'ss4', 'Gone', 'gone', \
+          'Aurora', 'aurora', 'First Light', 'first light', 'Aurora', 'aurora', 1, 9, 1994, 290.0, 'flac', 'indexed', 'scan', 1000.0, 'automatic'), \
+         ('mp-p1', 'mp-placed', 'r1', '/m/p1.flac', 'p1.flac', 'hp1', 4000000, 1, 'sp1', 'Peak', 'peak', \
+          'Boreal', 'boreal', 'Lone Peak', 'lone peak', 'Boreal', 'boreal', 1, 1, 1995, 200.0, 'flac', 'indexed', 'scan', 1000.0, 'automatic'), \
+         ('mp-p2', 'mp-placed', 'r1', '/m/p2.flac', 'p2.flac', 'hp2', 4000000, 1, 'sp2', 'Encore', 'encore', \
+          'Boreal', 'boreal', 'Lone Peak', 'lone peak', 'Boreal', 'boreal', 1, 2, 1995, 200.0, 'flac', 'indexed', 'scan', 1000.0, 'automatic');
+         INSERT INTO local_album_external_identities \
+         (local_album_id, provider, release_group_mbid, release_mbid, decision_source, selected_at) VALUES \
+         ('mp-scored', 'musicbrainz', 'mp-rg1', 'mp-long', 'manual', 1000), \
+         ('mp-placed', 'musicbrainz', 'mp-rg2', 'mp-peak', 'manual', 1000);
+         INSERT INTO local_track_external_identities \
+         (local_track_id, provider, release_mbid, release_track_mbid, recording_mbid, decision_source, selected_at) VALUES \
+         ('mp-s1', 'musicbrainz', 'mp-long', 'mp-long-1', 'mp-long-rec-1', 'manual', 1000), \
+         ('mp-p1', 'musicbrainz', 'mp-peak', 'mp-peak-1', 'mp-peak-rec-1', 'manual', 1000), \
+         ('mp-p2', 'musicbrainz', 'mp-peak', 'mp-peak-2', 'mp-peak-rec-2', 'manual', 1000);",
+    )
+    .await;
+    let store = &app.state().library.identify_store;
+    for release in [
+        release_document(
+            "mp-long",
+            "mp-rg1",
+            "First Light",
+            "Aurora",
+            &["Opener", "Closer", "Middle", "Gone"],
+            &[(2, "DVD-Video")],
+        ),
+        release_document(
+            "mp-peak",
+            "mp-rg2",
+            "Lone Peak",
+            "Boreal",
+            &["Peak", "Encore", "Summit"],
+            &[],
+        ),
+    ] {
+        store
+            .save_release(&release, Lane::Foreground)
+            .expect("release is kept");
+    }
+
+    let (status, list) = app
+        .call(
+            "GET",
+            "/api/v3/library/albums?missing_tracks=true",
+            &headers,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let listed: HashMap<&str, &Value> = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|album| (album["id"].as_str().expect("id"), &album["unowned_count"]))
+        .collect();
+    for album in ["mp-scored", "mp-placed"] {
+        let (status, plan) = app
+            .call(
+                "GET",
+                &format!("/api/v3/library/albums/{album}/edition/plan"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(plan["unowned_count"], 1, "{album}: {plan}");
+        assert_eq!(
+            listed.get(album),
+            Some(&&plan["unowned_count"]),
+            "{album}: {list}"
+        );
+        if album == "mp-scored" {
+            assert_eq!(
+                (&plan["missing_count"], &plan["other_version_count"]),
+                (&serde_json::json!(2), &serde_json::json!(1)),
+                "the video disc is not missing, Gone is another version: {plan}"
+            );
+        }
+    }
+    app.stop().await;
+}
+
 /// The store reads the seeded catalog back: album lists with their counts,
 /// identity and filters, sorts and the release group lookup, an album's
 /// tracks and copies, artist scopes and credits, track filters and stats,
@@ -740,14 +1063,25 @@ async fn album_and_artist_pages_answer_the_seeded_catalog() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
-    // A suggested track names its credited artist, so the player links it.
+    // A suggested track names its credited artist, so the player links it,
+    // and carries its album's release group and whether its cover routes
+    // answer 404, so a queue shows the cover the album shows.
     let (status, body) = get(app(deps.clone(), Some(ADA)), "/api/v3/library/suggestions").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let peak = body["items"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["track_id"] == "t6"))
-        .expect("t6 suggested");
+    let suggested = |id: &str| {
+        body["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["track_id"] == id))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} suggested: {body}"))
+    };
+    let peak = suggested("t6");
     assert_eq!(peak["artist_id"], "a2", "{peak}");
+    assert!(peak["release_group_mbid"].is_null(), "{peak}");
+    assert_eq!(peak["art_missing"], true, "{peak}");
+    let opener = suggested("t1");
+    assert_eq!(opener["release_group_mbid"], "rg1", "{opener}");
+    assert_eq!(opener["art_missing"], false, "{opener}");
 
     // An album page's revision and pending review.
     let uri = "/api/v3/library/albums/al2";
@@ -1369,6 +1703,70 @@ async fn lists_filter_by_formats_and_minimum_tracks() {
     assert!(
         seen_filtered_out,
         "the fixture has an artist the minimum drops"
+    );
+}
+
+/// The artist list orders by the caller's own plays, most first, whole
+/// list before paging, and carries the page's play figures by artist id
+/// when sorted by them or asked for; nobody else's plays count.
+#[tokio::test]
+async fn artist_page_sorts_and_displays_the_callers_play_history() {
+    let fixture = sqlite_fixture().await;
+    seed(
+        &fixture,
+        "INSERT INTO auth_users (id, display_name, role, created_at)
+         VALUES ('user-ada', 'Ada', 'user', 1);
+         INSERT INTO library_play_history
+         (id, user_id, local_artist_id, track_name, artist_name, played_at) VALUES
+         ('artist-listen1', 'user-ada', 'a2', 'Song', 'Boreal', 1000),
+         ('artist-listen2', 'user-ada', 'a2', 'Song', 'Boreal', 2000),
+         ('artist-listen3', 'u1', 'a1', 'Song', 'Aurora', 3000);",
+    )
+    .await;
+    let auth = AuthRig::new("artist-page-history").await;
+    let router = |caller| app(deps(&auth, fixture.runtime.db(), None), Some(caller));
+    let route = "/api/v3/library/artists";
+    let (status, plain) = get(router(ADA), route).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    assert!(plain.get("play_stats").is_none(), "{plain}");
+
+    for (caller, first_wanted, plays, last, second_wanted) in [
+        (ADA, "a2", 2, 2.0, "a1"),
+        (("u1", Role::User), "a1", 1, 3.0, "a2"),
+    ] {
+        let path = format!("{route}?scope=album_artists&sort=my_plays&order=desc&limit=1");
+        let (status, first) = get(router(caller), &path).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["items"][0]["id"], first_wanted, "{first}");
+        assert_eq!(
+            first["play_stats"],
+            serde_json::json!({first_wanted: {"play_count": plays, "last_played": last}}),
+            "{first}"
+        );
+        let cursor = first["next"].as_str().expect("next artist");
+        let (status, second) = get(router(caller), &format!("{path}&after={cursor}")).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["items"][0]["id"], second_wanted, "{second}");
+        assert_eq!(
+            second["play_stats"],
+            serde_json::json!({second_wanted: {"play_count": 0, "last_played": null}}),
+            "{second}"
+        );
+    }
+
+    let (status, page) = get(
+        router(ADA),
+        &format!("{route}?include_play_stats=true&scope=album_artists"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["play_stats"],
+        serde_json::json!({
+            "a1": {"play_count": 0, "last_played": null},
+            "a2": {"play_count": 2, "last_played": 2.0},
+        }),
+        "{page}"
     );
 }
 
@@ -2327,4 +2725,230 @@ async fn album_detail_and_copies_carry_copy_hints_while_list_omits_them() {
             "list_albums must not populate edition_label: {item}"
         );
     }
+}
+
+#[tokio::test]
+async fn multi_album_artist_ownership_lists_counts_and_displays_joint_albums() {
+    use droppedneedle_kernel::db::Lane;
+
+    let dir = ScratchDir::new("reads-library-multi-album-artist");
+    let runtime = crate::common::scratch_runtime(&dir.join("app.db")).await;
+    let db = runtime.db();
+    let seed = [
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES \
+         ('alan', 'Alan Menken', 'alan menken', 'person', 1000, 1000), \
+         ('howard', 'Howard Ashman', 'howard ashman', 'person', 1100, 1100), \
+         ('tim', 'Tim Rice', 'tim rice', 'person', 1200, 1200), \
+         ('robin', 'Robin Williams', 'robin williams', 'person', 1300, 1300), \
+         ('solo', 'Canonical Solo', 'canonical solo', 'person', 1400, 1400)",
+        "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+         album_artist_name, album_artist_name_folded, album_artist_id, year, \
+         grouping_source, created_at, updated_at, retired_into_album_id) VALUES \
+         ('al-joint', 'r1', 'g-joint', 'Aladdin', 'aladdin', \
+          'Alan Menken, Howard Ashman & Tim Rice', 'alan menken, howard ashman & tim rice', \
+          'alan', 1992, 'automatic', 1000, 1000, NULL), \
+         ('al-solo', 'r1', 'g-solo', 'Solo Record', 'solo record', \
+          'Old Solo Tag', 'old solo tag', 'solo', 1995, 'automatic', 1100, 1100, NULL), \
+         ('al-retired', 'r1', 'g-ret', 'Retired Joint', 'retired joint', \
+          'Alan Menken, Howard Ashman & Tim Rice', 'alan menken, howard ashman & tim rice', \
+          'alan', 1992, 'automatic', 900, 900, 'al-joint')",
+        "INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) VALUES \
+         ('al-joint', 0, 'alan', 'main'), \
+         ('al-joint', 1, 'howard', 'main'), \
+         ('al-joint', 2, 'tim', 'main'), \
+         ('al-joint', 3, 'howard', 'main'), \
+         ('al-solo', 0, 'solo', 'main'), \
+         ('al-retired', 0, 'alan', 'main'), \
+         ('al-retired', 1, 'howard', 'main'), \
+         ('al-retired', 2, 'tim', 'main')",
+        "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, \
+         file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name, artist_name_folded, \
+         album_title, album_title_folded, album_artist_name, album_artist_name_folded, \
+         disc_number, track_number, year, duration_seconds, file_format, availability, \
+         ingest_source, imported_at, membership_source) VALUES \
+         ('tj1', 'al-joint', 'r1', '/m/tj1.flac', 'tj1.flac', 'hj1', 4000000, 1, 'sj1', \
+          'Friend Like Me', 'friend like me', 'Robin Williams', 'robin williams', \
+          'Aladdin', 'aladdin', 'Alan Menken, Howard Ashman & Tim Rice', \
+          'alan menken, howard ashman & tim rice', 1, 1, 1992, 148.0, 'flac', 'indexed', \
+          'scan', 1000, 'automatic'), \
+         ('tj2', 'al-joint', 'r1', '/m/tj2.flac', 'tj2.flac', 'hj2', 4000000, 1, 'sj2', \
+          'A Whole New World', 'a whole new world', 'Alan Menken', 'alan menken', \
+          'Aladdin', 'aladdin', 'Alan Menken, Howard Ashman & Tim Rice', \
+          'alan menken, howard ashman & tim rice', 1, 2, 1992, 160.0, 'flac', 'indexed', \
+          'scan', 1100, 'automatic'), \
+         ('ts1', 'al-solo', 'r1', '/m/ts1.flac', 'ts1.flac', 'hs1', 3000000, 1, 'ss1', \
+          'Only One', 'only one', 'Canonical Solo', 'canonical solo', \
+          'Solo Record', 'solo record', 'Old Solo Tag', 'old solo tag', \
+          1, 1, 1995, 200.0, 'flac', 'indexed', 'scan', 1200, 'automatic'), \
+         ('tr1', 'al-retired', 'r1', '/m/tr1.flac', 'tr1.flac', 'hr1', 3000000, 1, 'sr1', \
+          'Ghost Track', 'ghost track', 'Alan Menken', 'alan menken', \
+          'Retired Joint', 'retired joint', 'Alan Menken, Howard Ashman & Tim Rice', \
+          'alan menken, howard ashman & tim rice', 1, 1, 1992, 150.0, 'flac', 'indexed', \
+          'scan', 900, 'automatic')",
+        "INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) VALUES \
+         ('tj1', 0, 'alan', 'main'), \
+         ('tj1', 1, 'howard', 'main'), \
+         ('tj1', 2, 'robin', 'guest'), \
+         ('tj2', 0, 'alan', 'main'), \
+         ('ts1', 0, 'solo', 'main'), \
+         ('tr1', 0, 'alan', 'main')",
+    ]
+    .join(";\n");
+    db.write(Lane::Foreground, "multi album artist seed", move |tx| {
+        tx.execute_batch(&seed)
+            .map_err(droppedneedle_kernel::db::DbError::from)
+    })
+    .await
+    .expect("seed runs");
+
+    let beside = AuthRig::new("reads-library-multi-album-artist").await;
+    let router = app(deps(&beside, db, None), Some(ADA));
+
+    // Scope = album_artists: Alan, Howard, Tim and Solo (never Robin).
+    let (status, album_artists) = get(
+        router.clone(),
+        "/api/v3/library/artists?scope=album_artists&sort=name&order=asc",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{album_artists}");
+    let items = album_artists["items"].as_array().expect("items");
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["alan", "solo", "howard", "tim"]);
+    assert_eq!(album_artists["album_artist_total"], 4);
+    assert_eq!(album_artists["contributor_total"], 1);
+    for id in ["alan", "howard", "tim"] {
+        let row = items
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(
+            row["album_count"], 1,
+            "{id} album_count (deduped, no retired)"
+        );
+        assert_eq!(
+            row["led_track_count"], 2,
+            "{id} led_track_count (deduped, no retired)"
+        );
+        assert_eq!(
+            row["appearance_album_count"], 0,
+            "{id} appearance_album_count"
+        );
+    }
+
+    // Scope = contributors: only track-only guest Robin.
+    let (status, contributors) = get(
+        router.clone(),
+        "/api/v3/library/artists?scope=contributors&sort=appearance_count&order=desc",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{contributors}");
+    let contrib_ids: Vec<&str> = contributors["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(contrib_ids, ["robin"]);
+    assert_eq!(contributors["items"][0]["album_count"], 0);
+    assert_eq!(contributors["items"][0]["appearance_album_count"], 1);
+
+    // Scope = all sorted by album_count desc: all 4 album artists precede Robin.
+    let (status, by_albums) = get(
+        router.clone(),
+        "/api/v3/library/artists?scope=all&sort=album_count&order=desc",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_albums}");
+    let all_ids: Vec<&str> = by_albums["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(all_ids, ["alan", "solo", "howard", "tim", "robin"]);
+    assert_eq!(by_albums["total"], 5);
+    assert_eq!(by_albums["album_artist_total"], 4);
+    assert_eq!(by_albums["contributor_total"], 1);
+
+    // min_tracks on scope=album_artists counts distinct owned albums' tracks
+    // (Alan, Howard, Tim have 2 tracks; Solo has 1; Howard's duplicate credit does not make 4).
+    let (status, min2) = get(
+        router.clone(),
+        "/api/v3/library/artists?scope=album_artists&min_tracks=2&sort=name&order=asc",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{min2}");
+    let min2_ids: Vec<&str> = min2["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(min2_ids, ["alan", "howard", "tim"]);
+
+    let (status, min3) = get(
+        router.clone(),
+        "/api/v3/library/artists?scope=album_artists&min_tracks=3",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{min3}");
+    assert_eq!(min3["items"].as_array().expect("items").len(), 0);
+    assert_eq!(min3["total"], 0);
+
+    // Artist albums & appearances endpoints for co-album-artists and track guest.
+    for co_id in ["howard", "tim"] {
+        let (status, albums) = get(
+            router.clone(),
+            &format!("/api/v3/library/artists/{co_id}/albums"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{co_id} albums: {albums}");
+        assert_eq!(albums["total"], 1, "{co_id} total");
+        assert_eq!(albums["items"][0]["id"], "al-joint");
+        assert_eq!(
+            albums["items"][0]["artist_name"],
+            "Alan Menken, Howard Ashman & Tim Rice"
+        );
+
+        let (status, apps) = get(
+            router.clone(),
+            &format!("/api/v3/library/artists/{co_id}/appearances"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{co_id} appearances: {apps}");
+        assert_eq!(
+            apps["total"], 0,
+            "{co_id} must not appear on own joint album"
+        );
+        assert_eq!(apps["items"].as_array().expect("items").len(), 0);
+
+        let (status, filtered) = get(
+            router.clone(),
+            &format!("/api/v3/library/albums?artist_id={co_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{co_id} filter: {filtered}");
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["items"][0]["id"], "al-joint");
+    }
+
+    let (status, robin_apps) =
+        get(router.clone(), "/api/v3/library/artists/robin/appearances").await;
+    assert_eq!(status, StatusCode::OK, "{robin_apps}");
+    assert_eq!(robin_apps["total"], 1);
+    assert_eq!(robin_apps["items"][0]["id"], "al-joint");
+
+    // Joint album displays full joint credit string; single-artist album keeps canonical display_name.
+    let (status, joint_detail) = get(router.clone(), "/api/v3/library/albums/al-joint").await;
+    assert_eq!(status, StatusCode::OK, "{joint_detail}");
+    assert_eq!(
+        joint_detail["artist_name"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    let (status, solo_detail) = get(router, "/api/v3/library/albums/al-solo").await;
+    assert_eq!(status, StatusCode::OK, "{solo_detail}");
+    assert_eq!(solo_detail["artist_name"], "Canonical Solo");
 }

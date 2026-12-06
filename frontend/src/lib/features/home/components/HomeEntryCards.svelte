@@ -12,6 +12,9 @@
 	import { withBasePath } from '$lib/utils/basePath';
 	import Card from '$lib/ui/Card.svelte';
 
+	let { showMusic = true, showImport = true }: { showMusic?: boolean; showImport?: boolean } =
+		$props();
+
 	type CardState = 'loading' | 'prompt' | 'error' | 'stats';
 	interface Stat {
 		value: string;
@@ -33,11 +36,14 @@
 
 	const integrations = useIntegrationStatus();
 	const localEnabled = $derived(integrations.current.localfiles);
-	const canImport = $derived(authStore.isTrusted);
+	const canImport = $derived(showImport && authStore.isTrusted);
 
-	const localStatsQuery = getLocalStatsV3Query(() => localEnabled);
-	const libraryStatsQuery = getLibraryStatsQuery();
-	const libraryActivityQuery = getLibraryActivityQuery(() => authStore.user?.id);
+	// a hidden Your Music card reads nothing
+	const localStatsQuery = getLocalStatsV3Query(() => showMusic && localEnabled);
+	const libraryStatsQuery = getLibraryStatsQuery(() => showMusic);
+	const libraryActivityQuery = getLibraryActivityQuery(() =>
+		showMusic ? authStore.user?.id : undefined
+	);
 
 	const localStats = $derived(localStatsQuery.data);
 	const libraryStats = $derived(libraryStatsQuery.data);
@@ -215,11 +221,13 @@
 {/snippet}
 
 <div
-	class="discover-section-enter grid grid-cols-1 gap-4 sm:gap-5 {canImport ? 'lg:grid-cols-2' : ''}"
+	class="discover-section-enter grid grid-cols-1 gap-4 sm:gap-5 {showMusic && canImport
+		? 'lg:grid-cols-[minmax(0,3fr)_minmax(15rem,1fr)]'
+		: ''}"
 >
-	{@render entryCard(musicCard)}
+	{#if showMusic}{@render entryCard(musicCard)}{/if}
 	{#if canImport}
-		<DropImportZone className="h-full">
+		<DropImportZone compact className="h-full">
 			{#snippet footer()}
 				<a href={withBasePath('/downloads?tab=import')} class="history-link">
 					View import history

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('$lib/queries/QueryClient', () => ({ invalidateQueriesWithPersister: vi.fn() }));
 
-import { EFFECTS, type Sweep } from './effects';
+import { applyEffectsIn, EFFECTS, favoritesChanged, type Sweep } from './effects';
+import { invalidateQueriesWithPersister } from '$lib/queries/QueryClient';
 
 const every = (feature: string, ...parts: string[]): Sweep => ({
 	everyScope: [feature, ...parts]
@@ -18,6 +19,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		every('library-management'),
 		every('home'),
 		every('local'),
+		every('playlists', 'smart-matches'),
 		every('downloads'),
 		every('drop-import'),
 		key(U, 'search'),
@@ -86,22 +88,29 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	userQuotaChanged: [key('admin', 'auth', 'user-quota', 'u')],
 	albumReread: [
 		key(U, 'albums', 'tracks', 'job'),
+		key('shared', 'albums', 'about', 'job'),
 		key(U, 'album-match', 'job'),
 		key(U, 'library', 'album', 'job')
 	],
 	albumHeaderChanged: [key(U, 'albums', 'basic', 'job')],
 	appPasswordsChanged: [key(U, 'connect-apps', 'app-passwords')],
+	sharesChanged: [key(U, 'connect-apps', 'shares')],
 	appPasswordRosterChanged: [key('admin', 'connect-apps', 'app-passwords')],
 	connectAppsSettingsChanged: [
 		key('shared', 'connect-apps', 'settings'),
-		key('shared', 'connect-apps', 'conversion')
+		key('shared', 'connect-apps', 'conversion'),
+		every('connect-apps', 'shares')
 	],
 	appConnectSettingsChanged: [key('admin', 'connect-apps', 'app-connect')],
 	myConnectAppsChanged: [key(U, 'connect-apps', 'mine')],
 	myAppearanceChanged: [key(U, 'appearance', 'mine')],
 	siteAppearanceChanged: [key('admin', 'appearance', 'site'), every('appearance', 'mine')],
 	userCustomCssChanged: [key('admin', 'appearance', 'user-custom-css', 'u')],
-	connectionsChanged: [key(U, 'me', 'connections'), key(U, 'spotify', 'link')],
+	connectionsChanged: [
+		key(U, 'me', 'connections'),
+		key(U, 'spotify', 'link'),
+		key(U, 'me', 'scrobble-status')
+	],
 	sourcePlaylistsChanged: [key(U, 'source-playlists', 'job')],
 	spotifyPlaylistsChanged: [key(U, 'spotify', 'playlists')],
 	playlistSyncChanged: [
@@ -117,6 +126,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key(U, 'year')
 	],
 	listeningHistoryChanged: [key(U, 'me', 'listening-history'), key(U, 'year')],
+	yearReviewListensChanged: [key(U, 'year'), key(U, 'me', 'scrobble-preferences')],
 	recommendationSourcesChanged: [
 		key(U, 'albums', 'similar'),
 		key(U, 'artist'),
@@ -190,12 +200,23 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	anyFollowChanged: [every('following')],
 	homeChanged: [every('home')],
 	playlistListChanged: [key(U, 'playlists', 'list')],
+	playlistFoldersChanged: [key(U, 'playlists', 'folders')],
 	playlistRotationChanged: [key(U, 'playlists', 'rotation'), key(U, 'playlists', 'list')],
+	smartPlaylistChanged: [
+		key(U, 'playlists', 'smart-list'),
+		key(U, 'playlists', 'smart-detail', 'job'),
+		key(U, 'playlists', 'smart-matches', 'job')
+	],
+	smartPlaylistRemoved: [key(U, 'playlists', 'smart-list')],
 	playlistChanged: [key(U, 'playlists', 'detail', 'job'), key(U, 'playlists', 'members', 'job')],
 	pluginsChanged: [every('plugins')],
 	pluginFilesChanged: [key('admin', 'plugins', 'files', 'u')],
 	profileChanged: [key(U, 'profile')],
-	ratingsChanged: [key(U, 'ratings'), { key: [U, 'library', 'catalog'], mark: true }],
+	ratingsChanged: [
+		key(U, 'ratings'),
+		key(U, 'playlists', 'smart-matches'),
+		{ key: [U, 'library', 'catalog'], mark: true }
+	],
 	albumMatchesChanged: [key(U, 'album-match')],
 	remoteSourceChanged: [key(U, 'remotes', 'job')],
 	anyLibraryChanged: [every('library')],
@@ -203,6 +224,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key('admin', 'me', 'scrobble-preferences', 'personal-mix-approvals')
 	],
 	sessionsChanged: [key(U, 'auth', 'sessions', 'list')],
+	apiKeysChanged: [key('admin', 'api-keys', 'list')],
 	backupsChanged: [key('admin', 'system', 'backups'), key('admin', 'health', 'problems')],
 	cacheStatsChanged: [key(U, 'admin', 'cache', 'stats')],
 	anyArtistChanged: [every('artist')],
@@ -218,7 +240,8 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key(U, 'library', 'album'),
 		key(U, 'library', 'catalog', 'unconfirmed'),
 		key(U, 'library', 'catalog', 'stats'),
-		key('admin', 'library', 'reviews')
+		key('admin', 'library', 'reviews'),
+		every('library-management')
 	],
 	albumGroupChanged: [
 		key(U, 'albums', 'basic', 'job'),
@@ -230,7 +253,9 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	albumHistoryChanged: [key(U, 'library', 'catalog', 'album-history', 'job')],
 	favoritesChanged: [
 		{ key: [U, 'library', 'catalog'], mark: true },
-		{ key: [U, 'library', 'album'], mark: true }
+		{ key: [U, 'library', 'album'], mark: true },
+		{ key: [U, 'library', 'catalog', 'stats'], exact: true },
+		{ key: [U, 'library', 'catalog'], favoritesLists: true }
 	],
 	downloadTaskListChanged: [{ key: [U, 'downloads', 'tasks', 'anon', 0], exact: true }],
 	downloadActivityChanged: [{ key: [U, 'downloads', 'tasks', 'anon', 0, 'activity'], exact: true }],
@@ -261,5 +286,36 @@ describe('effects', () => {
 
 	it('names every fact in the table', () => {
 		expect(Object.keys(EFFECTS).sort()).toEqual(Object.keys(EXPECTED).sort());
+	});
+
+	it('favoritesChanged actively refetches stats and mounted favourites list queries only', async () => {
+		const mockInvalidate = vi.mocked(invalidateQueriesWithPersister);
+		mockInvalidate.mockClear();
+
+		await applyEffectsIn(undefined, [favoritesChanged('u')]);
+
+		const filters = mockInvalidate.mock.calls.map(([filter]) => filter);
+		expect(filters).toContainEqual({
+			queryKey: [U, 'library', 'catalog', 'stats'],
+			exact: true
+		});
+		const listSweep = filters.find(
+			(filter) =>
+				Array.isArray(filter?.queryKey) &&
+				filter.queryKey.join('/') === `${U}/library/catalog` &&
+				typeof filter.predicate === 'function'
+		);
+		expect(listSweep).toBeDefined();
+		const matches = listSweep!.predicate!;
+		const check = (queryKey: readonly unknown[]) =>
+			matches({ queryKey } as Parameters<typeof matches>[0]);
+
+		expect(check([U, 'library', 'catalog', 'album-block', { favorites: true }, 0])).toBe(true);
+		expect(check([U, 'library', 'catalog', 'artist-block', { favorites: true }, 0])).toBe(true);
+		expect(check([U, 'library', 'catalog', 'track-block', { favorites: true }, 0])).toBe(true);
+		expect(check([U, 'library', 'catalog', 'album-letters', { favorites: true }])).toBe(true);
+		expect(check([U, 'library', 'catalog', 'album-block', { favorites: false }, 0])).toBe(false);
+		expect(check([U, 'library', 'catalog', 'track-block', { limit: 100 }, 0])).toBe(false);
+		expect(check([U, 'library', 'catalog', 'album-detail', 'a1'])).toBe(false);
 	});
 });

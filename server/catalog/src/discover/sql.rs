@@ -264,6 +264,13 @@ droppedneedle_kernel::sql! {
         + " AND EXISTS (SELECT 1 FROM local_tracks t \
          WHERE t.local_album_id = a.id AND t.availability = 'indexed') \
          ORDER BY a.created_at DESC, a.id LIMIT ?1";
+    /// Library albums with a release year and an indexed track, newest release
+    /// year first.
+    pub(super) LATEST_RELEASE_ALBUMS = HOME_ALBUM_SELECT
+        + " AND EXISTS (SELECT 1 FROM local_tracks t \
+         WHERE t.local_album_id = a.id AND t.availability = 'indexed') \
+         AND a.year IS NOT NULL \
+         ORDER BY a.year DESC, a.created_at DESC, a.id LIMIT ?1";
     /// Albums with tracks tagged with one genre, recently changed first.
     pub(super) GENRE_ALBUMS = HOME_ALBUM_SELECT
         + " AND EXISTS (SELECT 1 FROM local_tracks t \
@@ -271,7 +278,7 @@ droppedneedle_kernel::sql! {
          AND EXISTS (SELECT 1 FROM local_track_genres g \
          WHERE g.local_track_id = t.id AND g.folded_name = ?1)) \
          ORDER BY a.updated_at DESC, a.title COLLATE NOCASE, a.id LIMIT ?2";
-    pub(super) row HomeAlbumColumns for [RECENT_ALBUMS, GENRE_ALBUMS] {
+    pub(super) row HomeAlbumColumns for [RECENT_ALBUMS, LATEST_RELEASE_ALBUMS, GENRE_ALBUMS] {
         id: String,
         title: String,
         artist_name: Option<String>,
@@ -387,7 +394,8 @@ droppedneedle_kernel::sql! {
 
     /// The columns radio reads from [`RADIO_TRACK_SELECT`].
     fragment RADIO_TRACK_COLUMNS = "SELECT id, title, artist_name, album_title, file_format, \
-         duration_seconds, recording_mbid, artist_mbid, album_artist_mbid, release_group_mbid ";
+         duration_seconds, recording_mbid, artist_mbid, album_artist_mbid, release_group_mbid, \
+         local_album_id ";
     /// Owned, indexed tracks with their MusicBrainz ids. The artist and
     /// album columns prefer the identified ids over the embedded tags.
     fragment RADIO_TRACK_SELECT = "SELECT t.id AS id, t.title AS title, \
@@ -404,7 +412,8 @@ droppedneedle_kernel::sql! {
              AS album_artist_mbid, \
          lower(COALESCE(ae.release_group_mbid, CASE WHEN "
          + (not_yet_identified!("a"))
-         + " THEN t.embedded_release_group_mbid END)) AS release_group_mbid \
+         + " THEN t.embedded_release_group_mbid END)) AS release_group_mbid, \
+         t.local_album_id AS local_album_id \
          FROM local_tracks t \
          JOIN local_albums a ON a.id = t.local_album_id \
          LEFT JOIN local_track_artists ta ON ta.local_track_id = t.id AND ta.position = 0 \
@@ -435,6 +444,7 @@ droppedneedle_kernel::sql! {
         artist_mbid: String,
         album_artist_mbid: String,
         release_group_mbid: Option<String>,
+        local_album_id: String,
     }
     /// A playlist the caller may read: their own, a public one, or one
     /// shared with them.
@@ -640,7 +650,7 @@ droppedneedle_kernel::sql! {
          WHERE singleton = 1";
     /// The clear generation and a user's row, read together.
     pub(super) CACHED_PAGE = "SELECT g.generation AS generation, p.source AS source, \
-         p.listenbrainz AS listenbrainz, p.lastfm AS lastfm, p.payload AS payload, \
+         p.listenbrainz AS listenbrainz, p.payload AS payload, \
          p.built_at AS built_at \
          FROM catalog_page_generations g \
          LEFT JOIN catalog_cached_pages p ON p.user_id = ?1 AND p.page = ?2 \
@@ -649,19 +659,18 @@ droppedneedle_kernel::sql! {
         generation: i64,
         source: Option<String>,
         listenbrainz: Option<bool>,
-        lastfm: Option<bool>,
         payload: Option<Vec<u8>>,
         built_at: Option<Millis>,
     }
     /// Keep a user's page while the user exists and the generation holds.
     pub(super) SAVE_CACHED_PAGE = "INSERT INTO catalog_cached_pages \
-             (user_id, page, source, listenbrainz, lastfm, payload, built_at) \
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
+             (user_id, page, source, listenbrainz, payload, built_at) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
          WHERE EXISTS (SELECT 1 FROM auth_users WHERE id = ?1) \
-           AND (SELECT generation FROM catalog_page_generations WHERE singleton = 1) = ?8 \
+           AND (SELECT generation FROM catalog_page_generations WHERE singleton = 1) = ?7 \
          ON CONFLICT(user_id, page) DO UPDATE SET \
              source = excluded.source, listenbrainz = excluded.listenbrainz, \
-             lastfm = excluded.lastfm, payload = excluded.payload, \
+             payload = excluded.payload, \
              built_at = excluded.built_at";
     /// Drop one user's page.
     pub(super) FORGET_CACHED_PAGE = "DELETE FROM catalog_cached_pages \
@@ -883,12 +892,6 @@ droppedneedle_kernel::sql! {
         source_mbid_lower: String,
         release_group_mbid: Option<String>,
     }
-    /// Remember one release to release-group answer.
-    pub(super) SAVE_RESOLUTION = "INSERT INTO catalog_mbid_resolutions \
-             (source_mbid_lower, source_mbid, release_group_mbid) \
-         VALUES (?1, ?1, ?2) \
-         ON CONFLICT(source_mbid_lower) DO UPDATE SET \
-             release_group_mbid = excluded.release_group_mbid";
     /// Remember one genre learned for an artist.
     pub(super) LEARN_ARTIST_GENRE = "INSERT INTO catalog_artist_genres \
              (artist_mbid, genre_folded, genre, learned_at) \

@@ -1,15 +1,18 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { GitMerge } from 'lucide-svelte';
+	import { createShareLink } from '$lib/features/profile/queries/shares.svelte';
+	import ShareLinkModal from '$lib/features/profile/components/ShareLinkModal.svelte';
 	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
 	import BackButton from '$lib/ui/BackButton.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
-	import LastFmAlbumEnrichmentComponent from '$lib/features/lastfm/components/LastFmAlbumEnrichment.svelte';
+	import AlbumAboutCard from './AlbumAboutCard.svelte';
 	import DeleteAlbumModal from '$lib/features/album/components/DeleteAlbumModal.svelte';
 	import EmptyCopyNote from './EmptyCopyNote.svelte';
 	import ForgetAlbumModal from './ForgetAlbumModal.svelte';
@@ -17,6 +20,8 @@
 	import AddToPlaylistModal from '$lib/features/playlists/components/AddToPlaylistModal.svelte';
 	import { ApiError } from '$lib/api/errors';
 	import { createAlbumPageState } from '../state/albumPageState.svelte';
+	import { createTrackPopularity } from '../state/trackPopularity.svelte';
+	import TrackPopularityLegend from '$lib/media/TrackPopularityLegend.svelte';
 	import AlbumHeader from './AlbumHeader.svelte';
 	import AlbumHeroSkeleton from './AlbumHeroSkeleton.svelte';
 	import PaperPanel from '$lib/ui/PaperPanel.svelte';
@@ -34,7 +39,7 @@
 	import { trackCountLabel } from '$lib/utils/trackCount';
 	import LibraryFormatBadge from '$lib/features/library/components/LibraryFormatBadge.svelte';
 	import { formatCopyLabel } from '$lib/features/library/components/edition/editionCopy';
-	import AlbumOrganizationDialog from '$lib/features/library-management/components/AlbumOrganizationDialog.svelte';
+	import AlbumGroupingDialog from '$lib/features/library-management/components/AlbumGroupingDialog.svelte';
 	import SingleAlbumOrganizeModal from '$lib/features/library-management/components/SingleAlbumOrganizeModal.svelte';
 	import ManagementHoldSection from '$lib/features/library-management/components/ManagementHoldSection.svelte';
 	import RecycledRemovals from '$lib/features/library-management/components/RecycledRemovals.svelte';
@@ -75,6 +80,13 @@
 	const albumState = createAlbumPageState(
 		() => data.albumId,
 		() => requestedCopyId
+	);
+	const popularity = createTrackPopularity(
+		() =>
+			albumState.renderedTrackSections.flatMap((section) =>
+				section.items.map(({ track }) => track.recording_id)
+			),
+		() => albumState.tracksSettled
 	);
 	// The page is keyed by release group, but the library reads take local
 	// album ids: when `?copy=` names one copy, status targets that copy; else
@@ -119,6 +131,24 @@
 	const openCopyEmpty = $derived(
 		Boolean(localAlbumQuery.data && localAlbumQuery.data.track_count === 0)
 	);
+	const shareLink = createShareLink();
+	const trackMenuItems: typeof albumState.getTrackContextMenuItems = (
+		track,
+		resolvedLocal,
+		resolvedJellyfin,
+		resolvedNavidrome = null,
+		resolvedPlex = null
+	) =>
+		albumState.getTrackContextMenuItems(
+			track,
+			resolvedLocal,
+			resolvedJellyfin,
+			resolvedNavidrome,
+			resolvedPlex,
+			shareLink.can && resolvedLocal
+				? () => void shareLink.share('track', resolvedLocal.track_file_id)
+				: undefined
+		);
 	const canForgetEmpty = $derived(
 		Boolean(authStore.isAdmin && openCopyEmpty && localAlbumQuery.data?.can_forget)
 	);
@@ -269,6 +299,18 @@
 		return undefined;
 	});
 
+	const knownAlbumTags = $derived.by(() => {
+		const seen = new SvelteSet<string>();
+		const unique: string[] = [];
+		for (const tag of albumState.albumAbout?.tags ?? []) {
+			const key = tag.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			unique.push(tag);
+		}
+		return unique;
+	});
+
 	$effect(() => {
 		const canonicalId = albumState.album?.musicbrainz_id;
 		if (canonicalId && canonicalId !== data.albumId) {
@@ -353,6 +395,9 @@
 			{localAlbumId}
 			{localCopies}
 			noLocalFiles={openCopyEmpty}
+			onshare={shareLink.can && localAlbumId && localAlbumQuery.data && !openCopyEmpty
+				? () => void shareLink.share('album', localAlbumId)
+				: undefined}
 			onforget={canForgetEmpty ? () => (forgetDialogOpen = true) : undefined}
 			onorganize={authStore.isAdmin && localAlbumQuery.data && !openCopyEmpty
 				? (action) => void startOrganization(action)
@@ -546,6 +591,7 @@
 								onAlbumLinkUpdate={albumState.handleAlbumLinkUpdate}
 								onQuotaUpdate={albumState.handleQuotaUpdate}
 							/>
+							<TrackPopularityLegend tiers={popularity.legend} />
 						{/snippet}
 						<AlbumTrackList
 							{album}
@@ -564,6 +610,7 @@
 							navidromeTracks={albumState.navidromeTracks}
 							plexTracks={albumState.plexTracks}
 							trackLinks={albumState.trackLinks}
+							popularRecordings={popularity.tiers}
 							youtubeEnabled={integrations.current.youtube}
 							youtubeApiConfigured={integrations.current.youtube_api}
 							jellyfinEnabled={integrations.current.jellyfin}
@@ -576,6 +623,7 @@
 							heldByPosition={albumState.heldByPosition}
 							trackDownloadTasks={albumState.trackDownloadTasks}
 							editionRows={albumState.editionRows}
+							videoDiscs={tracksInfo.video_discs ?? []}
 							releaseGroupMbid={album.musicbrainz_id}
 							releaseMbid={tracksInfo.selected_release_mbid}
 							trackRatings={ratingsQuery.data?.tracks}
@@ -586,7 +634,7 @@
 							onPlaySourceTrack={albumState.playSourceTrack}
 							onTrackGenerated={albumState.handleTrackGenerated}
 							onQuotaUpdate={albumState.handleQuotaUpdate}
-							getTrackContextMenuItems={albumState.getTrackContextMenuItems}
+							getTrackContextMenuItems={trackMenuItems}
 						/>
 					</PaperPanel>
 					<AddToPlaylistModal bind:this={albumState.playlistModalRef} />
@@ -644,20 +692,15 @@
 				</LazySection>
 			{/if}
 
-			{#if albumState.loadingLastfm || albumState.lastfmEnrichment}
-				<LazySection key={data.albumId} onshow={albumState.showLastfm}>
-					<LastFmAlbumEnrichmentComponent
-						enrichment={albumState.lastfmEnrichment}
-						loading={albumState.loadingLastfm}
-					/>
-				</LazySection>
-			{/if}
+			<LazySection key={data.albumId} onshow={albumState.showAbout}>
+				<AlbumAboutCard about={albumState.albumAbout} loading={albumState.loadingAbout} />
+			</LazySection>
 
 			<LazySection>
 				<AlbumPluginDetails
 					releaseGroupMbid={album.musicbrainz_id}
-					hasNotes={!!albumState.lastfmEnrichment?.summary}
-					knownTags={(albumState.lastfmEnrichment?.tags ?? []).map((tag) => tag.name)}
+					hasNotes={Boolean(albumState.albumAbout?.summary?.trim())}
+					knownTags={knownAlbumTags}
 				/>
 			</LazySection>
 
@@ -687,6 +730,8 @@
 	/>
 {/if}
 
+<ShareLinkModal link={shareLink} />
+
 {#if albumState.showDeleteModal && albumState.album}
 	<DeleteAlbumModal
 		albumTitle={albumState.album.title}
@@ -702,7 +747,7 @@
 {/if}
 
 {#if organizationMounted && authStore.isAdmin && localAlbumQuery.data}
-	<AlbumOrganizationDialog
+	<AlbumGroupingDialog
 		bind:this={organization}
 		album={localAlbumQuery.data}
 		tracks={activeCopyTracks}

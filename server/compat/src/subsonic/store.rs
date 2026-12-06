@@ -13,6 +13,7 @@ use crate::library::{CompatError, CompatLibrary, ImageBytes, SoundSeed, cover_ve
 use crate::playback::{CompatPlayback, Reporter};
 use crate::queues::CompatQueues;
 use crate::settings::LiveSettings;
+use crate::shares::CompatShares;
 use crate::sound::CompatSound;
 use crate::subsonic::advanced;
 use crate::subsonic::ids::{IdKind, without_cover_version};
@@ -21,12 +22,16 @@ use crate::subsonic::records::{
     AlbumSort, BookmarkRecord, ClientInfo, LastScan, NowPlayingRow, PlaylistDetail, PlaylistEntry,
     PlaylistRecord, PlaylistSummary, QueueState, ScanStatusData, TranscodeDecisionData,
 };
-use crate::subsonic::views::{ViewAlbum, ViewArtist, ViewGenre, ViewRating, ViewTrack};
+use crate::subsonic::share::ShareSigner;
+use crate::subsonic::views::{
+    ViewAlbum, ViewAlbumArtist, ViewArtist, ViewGenre, ViewRating, ViewTrack,
+};
 use droppedneedle_auth::users::UsersDeps;
 use droppedneedle_catalog::collections::service::{SavedPlaylist, Visible};
 use droppedneedle_catalog::collections::store::ratings::{ItemRating, RatedKind};
 use droppedneedle_catalog::local::player::{
-    AlbumIds, AlbumOrder, AlbumQuery, PlayerAlbum, PlayerIds, PlayerTrack, TrackOrder, TrackQuery,
+    AlbumArtistCredit, AlbumIds, AlbumOrder, AlbumQuery, PlayerAlbum, PlayerIds, PlayerTrack,
+    TrackOrder, TrackQuery,
 };
 use droppedneedle_catalog::local::stores::ArtistRecord;
 use droppedneedle_kernel::runtime_config::Crypto;
@@ -78,6 +83,17 @@ fn kind_name(kind: IdKind) -> &'static str {
     }
 }
 
+fn view_album_artists(credits: &[AlbumArtistCredit]) -> Vec<ViewAlbumArtist> {
+    credits
+        .iter()
+        .map(|credit| ViewAlbumArtist {
+            artist_id: credit.artist_id.clone(),
+            name: credit.name.clone(),
+            musicbrainz_artist_id: credit.artist_mbid.clone(),
+        })
+        .collect()
+}
+
 /// A track as the converters see it. `local_first` is the local-art
 /// setting its cover version is worked out under.
 fn view_track(track: PlayerTrack, local_first: bool) -> ViewTrack {
@@ -95,6 +111,7 @@ fn view_track(track: PlayerTrack, local_first: bool) -> ViewTrack {
         artist_mbid: track.artist_id,
         album_artist_name: track.album_artist_name,
         album_artist_mbid: Some(track.album_artist_id),
+        album_artists: Vec::new(),
         track_number: track.track_number,
         disc_number: track.disc_number,
         year: track.year,
@@ -144,6 +161,13 @@ fn album_musicbrainz_id(ids: Option<&AlbumIds>) -> Option<String> {
 /// the local-art setting `local_first`.
 fn view_album(album: PlayerAlbum, ids: &PlayerIds, local_first: bool) -> ViewAlbum {
     let record = album.record;
+    let release_types = album.release_type.map(|kind| {
+        let mut types = vec![kind];
+        if record.is_compilation && types[0] != "compilation" {
+            types.push("compilation".to_owned());
+        }
+        types
+    });
     let musicbrainz_album_id = album_musicbrainz_id(ids.albums.get(&record.id));
     let version = cover_version(
         record.art_version,
@@ -155,6 +179,7 @@ fn view_album(album: PlayerAlbum, ids: &PlayerIds, local_first: bool) -> ViewAlb
         title: record.title,
         artist_name: Some(record.artist_name),
         artist_mbid: Some(record.artist_id),
+        album_artists: Vec::new(),
         track_count: Some(record.track_count as i64),
         release_song_count: None,
         total_duration_seconds: Some(record.total_duration_seconds),
@@ -172,7 +197,7 @@ fn view_album(album: PlayerAlbum, ids: &PlayerIds, local_first: bool) -> ViewAlb
         sort_name: album.sort_name,
         original_release_date: album.original_release_date,
         release_date: album.release_date,
-        release_types: None,
+        release_types,
         disc_titles: Vec::new(),
         cover_version: Some(version),
     }
@@ -224,13 +249,18 @@ fn saved_record(saved: SavedPlaylist) -> PlaylistRecord {
 pub struct SubsonicStore {
     library: CompatLibrary,
     queues: CompatQueues,
+    shares: CompatShares,
     playback: CompatPlayback,
     users: UsersDeps,
     scan: Scans,
     crypto: Arc<Crypto>,
     pictures: PictureSigner,
+    share_links: ShareSigner,
     settings: LiveSettings,
     caller: Option<String>,
+    /// The library's change counter and when this server first saw it,
+    /// milliseconds: what apps read as `lastModified`.
+    revision_seen: Arc<std::sync::Mutex<(i64, i64)>>,
 }
 
 impl SubsonicStore {
@@ -246,15 +276,28 @@ impl SubsonicStore {
     ) -> Self {
         Self {
             library,
+            shares: queues.shares(),
             queues,
             playback,
             users,
             scan,
             pictures: PictureSigner::new(Arc::clone(&crypto)),
+            share_links: ShareSigner::new(Arc::clone(&crypto)),
             crypto,
             settings,
             caller: None,
+            revision_seen: Arc::new(std::sync::Mutex::new((-1, 0))),
         }
+    }
+
+    /// Share links.
+    pub fn shares(&self) -> &CompatShares {
+        &self.shares
+    }
+
+    /// Signs and checks share links.
+    pub fn share_links(&self) -> &ShareSigner {
+        &self.share_links
     }
 
     /// The platform clock the users deps carry.
@@ -271,9 +314,27 @@ impl SubsonicStore {
         tracks: Vec<PlayerTrack>,
     ) -> Result<Vec<ViewTrack>, CompatError> {
         let local_first = self.library.local_art_first();
+        let mut album_ids: Vec<String> =
+            tracks.iter().map(|track| track.album_id.clone()).collect();
+        album_ids.sort();
+        album_ids.dedup();
+        let album_credits = if album_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.library.album_artist_credits(&album_ids).await?
+        };
         let mut views = tracks
             .into_iter()
-            .map(|track| view_track(track, local_first))
+            .map(|track| {
+                let credits = album_credits
+                    .get(&track.album_id)
+                    .map(|list| view_album_artists(list))
+                    .unwrap_or_default();
+                ViewTrack {
+                    album_artists: credits,
+                    ..view_track(track, local_first)
+                }
+            })
             .collect::<Vec<_>>();
         if let Some(user_id) = &self.caller {
             let ids = views
@@ -308,13 +369,23 @@ impl SubsonicStore {
             .collect::<Vec<_>>();
         let player_ids = self.library.player_ids(&ids, &[]).await?;
         let counts = self.library.release_song_counts(&ids).await?;
+        let album_credits = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.library.album_artist_credits(&ids).await?
+        };
         let local_first = self.library.local_art_first();
         let mut views = albums
             .into_iter()
             .map(|album| {
                 let count = counts.get(&album.record.id).copied();
+                let credits = album_credits
+                    .get(&album.record.id)
+                    .map(|list| view_album_artists(list))
+                    .unwrap_or_default();
                 ViewAlbum {
                     release_song_count: count,
+                    album_artists: credits,
                     ..view_album(album, &player_ids, local_first)
                 }
             })
@@ -427,9 +498,21 @@ impl SubsonicStore {
         self.tracks_for_caller(tracks).await
     }
 
-    /// Library revision for getIndexes freshness.
-    pub async fn get_library_revision(&self) -> Result<i64, CompatError> {
-        self.library.revision().await
+    /// When the library last changed, for `lastModified`: the time, in
+    /// milliseconds, this server first saw the library's current change
+    /// counter. Apps read it as a date (#696). It lives in memory, so after
+    /// a restart it starts again at the first read and apps sync once.
+    pub async fn get_library_changed_at(&self) -> Result<i64, CompatError> {
+        let revision = self.library.revision().await?;
+        let mut seen = self
+            .revision_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.0 != revision {
+            // Always later than the last one, so an echo never hides a change.
+            *seen = (revision, self.users.clock.now_ms().max(seen.1 + 1));
+        }
+        Ok(seen.1)
     }
 
     /// Artist plus its albums, or None.
@@ -495,30 +578,9 @@ impl SubsonicStore {
                 disc_titles.push((track.disc_number, title.clone()));
             }
         }
-        let release_type = {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for track in &tracks {
-                if let Some(kind) = track.release_type.as_deref().map(str::trim)
-                    && !kind.is_empty()
-                {
-                    *counts.entry(kind).or_default() += 1;
-                }
-            }
-            counts
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
-                .map(|(kind, _)| kind.to_lowercase())
-        };
         let mut views = self.albums_for_caller(vec![album]).await?;
         Ok(views.pop().map(|mut view| {
             view.disc_titles = disc_titles;
-            if let Some(kind) = release_type {
-                let mut types = vec![kind];
-                if view.is_compilation == Some(true) && !types.iter().any(|t| t == "compilation") {
-                    types.push("compilation".to_owned());
-                }
-                view.release_types = Some(types);
-            }
             view
         }))
     }

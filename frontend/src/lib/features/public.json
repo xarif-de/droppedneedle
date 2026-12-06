@@ -29,7 +29,6 @@
 		"components/FoundOnDiscover.svelte",
 		"components/PlaylistDiscoveryModal.svelte",
 		"components/SampleButton.svelte",
-		"components/SimpleSourceSwitcher.svelte",
 		"queries/DiscoverDemand.svelte.ts",
 		"queries/later.svelte.ts",
 		"queries/types.ts",
@@ -40,6 +39,7 @@
 		"components/AlbumDownloadStatus.svelte",
 		"components/DropImportZone.svelte",
 		"components/HeldFileRow.svelte",
+		"components/ManualSearch.svelte",
 		"components/TrackDownloadStatus.svelte",
 		"components/TrackRequestButton.svelte",
 		"queries/DownloadClientQueries.svelte.ts",
@@ -63,7 +63,6 @@
 	"genre": ["components/GenreAlbumCard.svelte"],
 	"health": ["components/problemText.ts", "queries/problems.svelte.ts"],
 	"home": ["queries/home.svelte.ts"],
-	"lastfm": ["components/LastFmAlbumEnrichment.svelte", "components/LastFmEnrichment.svelte"],
 	"library": [
 		"components/AlbumHistory.svelte",
 		"components/ArtistAppearancesSection.svelte",
@@ -78,6 +77,7 @@
 		"components/LocalIdentityBadge.svelte",
 		"components/NoFilesBadge.svelte",
 		"components/edition/EditionPlate.svelte",
+		"components/edition/EditionSheet.svelte",
 		"components/edition/editionCopy.ts",
 		"components/edition/editionSheetState.svelte.ts",
 		"queries/EditionQueries.svelte.ts",
@@ -100,12 +100,13 @@
 		"queries/types.ts"
 	],
 	"library-management": [
-		"components/AlbumOrganizationDialog.svelte",
+		"components/AlbumGroupingDialog.svelte",
 		"components/AlbumRetagPairs.svelte",
 		"components/DuplicateAlbums.svelte",
 		"components/LibraryRootPolicyEditor.svelte",
 		"components/LibraryScanScheduleControl.svelte",
 		"components/ManagementHoldSection.svelte",
+		"components/MixedUndoSheet.svelte",
 		"components/OperationJobStrip.svelte",
 		"components/RecycleBinFolderAccept.svelte",
 		"components/RecycledRemovals.svelte",
@@ -150,17 +151,21 @@
 	"playlists": [
 		"components/AddToPlaylistModal.svelte",
 		"queries/PlaylistV3Queries.svelte.ts",
+		"queries/playlistV3Adapter.ts",
 		"queries/spotify.svelte.ts",
 		"state/playlistModal.svelte.ts"
 	],
 	"profile": [
 		"components/CssSnippetsMenu.svelte",
 		"components/CssVariablesPanel.svelte",
+		"components/ShareLinkModal.svelte",
 		"components/cssVocabulary.ts",
 		"queries/ConnectionsMutations.svelte.ts",
 		"queries/ConnectionsQuery.svelte.ts",
+		"queries/appearance.svelte.ts",
 		"queries/connect-apps.svelte.ts",
 		"queries/listening-history.svelte.ts",
+		"queries/shares.svelte.ts",
 		"queries/scrobble-preferences.svelte.ts"
 	],
 	"remote-library": [
@@ -175,10 +180,13 @@
 		"queries/types.ts"
 	],
 	"search": [
+		"components/SearchNotice.svelte",
+		"components/searchStatus.ts",
 		"queries/SearchQueryKeyFactory.ts",
 		"queries/SearchV3Adapters.ts",
 		"queries/SearchV3Queries.svelte.ts",
 		"queries/enrichment.ts",
+		"queries/types.ts",
 		"queries/unifiedSearchQuery.ts"
 	],
 	"settings": [
@@ -192,6 +200,6 @@
 		"queries/section-prefs.svelte.ts"
 	],
 	"upgrade": [],
-	"year": ["components/YearReviewCard.svelte"],
+	"year": ["components/YearHomeTicket.svelte", "components/YearReviewCard.svelte"],
 	"youtube": ["components/AlbumYouTubeBar.svelte", "queries/types.ts", "queries/youtube.svelte.ts"]
 }

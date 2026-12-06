@@ -1,5 +1,5 @@
 //! The production enrichment port Library Management plans through: the
-//! catalog's ListenBrainz and Last.fm clients, the online lyrics, the shared
+//! catalog's ListenBrainz client, the online lyrics, the shared
 //! artwork cache and AcoustID, behind the library's [`EnrichmentPort`]. A person's
 //! own preview asks at user priority, an automatic run at background
 //! priority.
@@ -15,8 +15,8 @@ use crate::artwork::{ArtworkService, CoverPending};
 use crate::lyrics::{LyricsError, OnlineLyrics};
 use crate::metadata::upstream::Upstream;
 use droppedneedle_library::management::enrich::{
-    AcoustIdAnswer, AcoustIdPrint, Cover, EnrichmentPort, ExtrasWanted, GenreAnswer, LyricsFound,
-    LyricsQuery, normalize_lrc,
+    AcoustIdAnswer, AcoustIdPrint, CachePeek, Cover, EnrichmentPort, ExtrasWanted, GenreAnswer,
+    LyricsFound, LyricsQuery, normalize_lrc,
 };
 use droppedneedle_library::management::genre::Candidate;
 use droppedneedle_library::matching::model::ReleaseExtras;
@@ -44,7 +44,7 @@ const ACOUSTID_ANSWERS_KEPT: usize = 1_000;
 /// asked for is fixed, so it is not part of the key.
 type PrintKey = (String, u32);
 
-/// The production port: the catalog's ListenBrainz and Last.fm clients,
+/// The production port: the catalog's ListenBrainz client,
 /// the online lyrics the player shares, the shared artwork cache, and
 /// AcoustID on identification's rate limit.
 pub struct LiveEnrichment {
@@ -118,12 +118,16 @@ impl LiveEnrichment {
         }
     }
 
-    /// The AcoustID key from the settings, blank when none is set; `None`
-    /// when the settings do not read, which is never "no key".
-    fn acoustid_key(&self) -> Option<String> {
-        self.library
-            .read()
-            .map(|settings| settings.acoustid_api_key.expose().trim().to_owned())
+    /// The AcoustID application key and user key from the settings, each
+    /// blank when not set; `None` when the settings do not read, which is
+    /// never "no key".
+    fn acoustid_key(&self) -> Option<(String, String)> {
+        self.library.read().map(|settings| {
+            (
+                settings.acoustid_api_key.expose().trim().to_owned(),
+                settings.acoustid_user_key.expose().trim().to_owned(),
+            )
+        })
     }
 }
 
@@ -172,37 +176,36 @@ impl EnrichmentPort for LiveEnrichment {
         })
     }
 
-    fn lastfm_genres<'a>(
+    fn peek_listenbrainz_genres<'a>(
         &'a self,
-        artist: &'a str,
-        album: &'a str,
-        background: bool,
-    ) -> BoxFuture<'a, Result<GenreAnswer, String>> {
+        release_group_mbid: &'a str,
+    ) -> BoxFuture<'a, CachePeek<Vec<Candidate>>> {
         Box::pin(async move {
-            if self.upstream.lastfm_switched_off() {
-                return Ok(GenreAnswer::Off);
+            if self.upstream.listenbrainz_switched_off() {
+                return CachePeek::Off;
             }
-            let (client, creds) = self
+            let key =
+                droppedneedle_providers::listenbrainz::release_group_genres_key(release_group_mbid);
+            match self
                 .upstream
-                .lastfm("")
+                .cache()
+                .peek::<droppedneedle_providers::listenbrainz::ReleaseGroupMetadata>(&key)
                 .await
-                .ok_or_else(|| "the Last.fm settings could not be read".to_owned())?;
-            let priority = priority(background);
-            let mut out = Vec::new();
-            for answer in [
-                client
-                    .album_top_genres(&creds, artist, album, priority)
-                    .await,
-                client.artist_top_genres(&creds, artist, priority).await,
-            ] {
-                let tags = answer.map_err(|error| error.to_string())?;
-                out.extend(tags.into_iter().map(|tag| Candidate {
-                    name: tag.name,
-                    count: Some(tag.weight),
-                    curated: false,
-                }));
+            {
+                Some(Some(metadata)) => CachePeek::Hit(
+                    metadata
+                        .release_group_tags
+                        .iter()
+                        .map(|tag| Candidate {
+                            name: tag.tag.clone(),
+                            count: Some(tag.count),
+                            curated: tag.genre_mbid.is_some(),
+                        })
+                        .collect(),
+                ),
+                Some(None) => CachePeek::Hit(Vec::new()),
+                None => CachePeek::Uncached,
             }
-            Ok(GenreAnswer::Genres(out))
         })
     }
 
@@ -224,6 +227,26 @@ impl EnrichmentPort for LiveEnrichment {
                 }
                 Err(LyricsError::Resting) => Err(LRCLIB_RESTING.to_owned()),
                 Err(LyricsError::Failed(error)) => Err(format!("LRCLIB did not answer: {error}")),
+            }
+        })
+    }
+
+    fn peek_lyrics<'a>(
+        &'a self,
+        query: &'a LyricsQuery,
+    ) -> BoxFuture<'a, CachePeek<Option<LyricsFound>>> {
+        Box::pin(async move {
+            let lookup = crate::lyrics::LyricsQuery {
+                title: &query.title,
+                artist: &query.artist,
+                album: &query.album,
+                duration_secs: query.duration_seconds,
+            };
+            match self.lyrics.kept(lookup).await {
+                Some(candidate) => {
+                    CachePeek::Hit(candidate.and_then(|candidate| lyrics_answer(query, candidate)))
+                }
+                None => CachePeek::Uncached,
             }
         })
     }
@@ -258,6 +281,26 @@ impl EnrichmentPort for LiveEnrichment {
         })
     }
 
+    fn peek_front_cover<'a>(
+        &'a self,
+        release_mbid: &'a str,
+        release_group_mbid: &'a str,
+    ) -> BoxFuture<'a, CachePeek<Option<Cover>>> {
+        Box::pin(async move {
+            match self
+                .artwork
+                .peek_front_cover(release_mbid, release_group_mbid)
+                .await
+            {
+                Some(found) => CachePeek::Hit(found.map(|cover| Cover {
+                    bytes: cover.bytes,
+                    mime: cover.content_type,
+                })),
+                None => CachePeek::Uncached,
+            }
+        })
+    }
+
     fn edition_cover<'a>(
         &'a self,
         release_mbid: &'a str,
@@ -281,6 +324,21 @@ impl EnrichmentPort for LiveEnrichment {
                     mime: cover.content_type,
                 })),
                 Err(CoverPending) => Err("the cover is still being fetched".to_owned()),
+            }
+        })
+    }
+
+    fn peek_edition_cover<'a>(
+        &'a self,
+        release_mbid: &'a str,
+    ) -> BoxFuture<'a, CachePeek<Option<Cover>>> {
+        Box::pin(async move {
+            match self.artwork.peek_edition_front_cover(release_mbid).await {
+                Some(found) => CachePeek::Hit(found.map(|cover| Cover {
+                    bytes: cover.bytes,
+                    mime: cover.content_type,
+                })),
+                None => CachePeek::Uncached,
             }
         })
     }
@@ -334,7 +392,7 @@ impl EnrichmentPort for LiveEnrichment {
         use droppedneedle_providers::acoustid::{BatchOutcome, BatchQuery, Unanswered};
         Box::pin(async move {
             // Settings that do not read make the work wait.
-            let Some(key) = self.acoustid_key() else {
+            let Some((key, user)) = self.acoustid_key() else {
                 return AcoustIdAnswer::SettingsUnreadable;
             };
             if key.is_empty() {
@@ -362,7 +420,7 @@ impl EnrichmentPort for LiveEnrichment {
                 .collect();
             match self
                 .acoustid
-                .lookup_batch_request(&key, &queries, priority(background))
+                .lookup_batch_request(&key, &user, &queries, priority(background))
                 .await
             {
                 BatchOutcome::Answered(entries) => {

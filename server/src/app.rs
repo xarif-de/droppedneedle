@@ -10,8 +10,8 @@
 //! 3. The content-security layer (every native response; the compat shims
 //!    are left alone), compression, and `request_scope` (request id, span,
 //!    the 5xx boundary). They wrap steps 4 and 5, fallbacks included.
-//! 4. Pre-routing. On a compat path (`/subsonic`, `/jellyfin`, in any
-//!    case) a preflight answers 204 with compat CORS before auth, a
+//! 4. Pre-routing. On a compat path (`/subsonic`, `/jellyfin`, `/share/`,
+//!    in any case) a preflight answers 204 with compat CORS before auth, a
 //!    case-variant path is rewritten to the casing its compat route
 //!    recorded (Feishin posts lower-case Jellyfin paths), and every answer
 //!    carries compat CORS and no 404 carries `Allow`, so a native 404 or
@@ -229,6 +229,9 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         .area(droppedneedle_compat::user_settings::routes(), |state| {
             state.compat.user_settings()
         })
+        .area(droppedneedle_compat::my_shares::routes(), |state| {
+            state.compat.share_links()
+        })
         .area(
             droppedneedle_media::remotes::playlist_sync::routes(),
             |state| state.jobs.playlist_sync(),
@@ -237,6 +240,9 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
             state.library_services.clone()
         })
         .area(local::routes(), |state| state.catalog.local.clone())
+        .area(collections::smart_playlists::routes(), |state| {
+            state.catalog.local.clone()
+        })
         .area(discover::routes(), |state| state.catalog.discover.clone())
         .area(collections::routes(), |state| {
             state.catalog.collections.clone()

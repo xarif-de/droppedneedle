@@ -5,6 +5,8 @@
 	import IconButton from '$lib/ui/IconButton.svelte';
 	import RatingStars from '$lib/ui/RatingStars.svelte';
 	import LocalFilesIcon from '$lib/media/icons/LocalFilesIcon.svelte';
+	import TrackPopularityBadge from '$lib/media/TrackPopularityBadge.svelte';
+	import type { TrackPopularityTiers } from '$lib/media/trackPopularity';
 	import FavoriteHeart from '$lib/features/library/components/FavoriteHeart.svelte';
 	import LibraryFormatBadge from '$lib/features/library/components/LibraryFormatBadge.svelte';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
@@ -19,6 +21,8 @@
 
 	interface Props {
 		tracks: TrackView[];
+		/** Flames by lowercase recording id; left out, the rows keep no flame slot. */
+		popularRecordings?: TrackPopularityTiers;
 		/** A sentence about a file, by track id, shown on its row. */
 		notes?: Map<string, string>;
 		getTrackMenuItems?: (track: TrackView) => MenuItem[];
@@ -34,6 +38,7 @@
 
 	let {
 		tracks,
+		popularRecordings,
 		notes,
 		getTrackMenuItems,
 		trackRatings = {},
@@ -84,7 +89,18 @@
 				<span class="w-8 shrink-0 text-center text-sm text-muted tabular-nums">
 					{track.disc_number}.{track.track_number}
 				</span>
-				<div class="order-last flex basis-full items-center gap-2 pb-1 pl-10 sm:contents">
+				{#if popularRecordings}
+					<TrackPopularityBadge
+						tier={track.recording_mbid
+							? popularRecordings[track.recording_mbid.toLowerCase()]
+							: undefined}
+					/>
+				{/if}
+				<div
+					class="order-last flex basis-full items-center gap-2 pb-1 {popularRecordings
+						? 'pl-16'
+						: 'pl-10'} sm:contents"
+				>
 					<div class="shrink-0 sm:order-1 sm:w-[5.5rem]">
 						<LibraryFormatBadge format={track.format} bitrate={track.bit_rate} size="badge-xs" />
 					</div>

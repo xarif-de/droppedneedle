@@ -1,14 +1,18 @@
-//! A v2.3 tag holding v2.4 frames, or several genres in one `TCON`,
-//! saved whole as ID3v2.4.
+//! A v2.3 tag holding v2.4 frames, multi-valued text frames, or receiving
+//! multi-valued text/`TXXX` edits, saved whole as ID3v2.4.
 
-use super::Refusal;
+use std::collections::HashMap;
+use std::path::Path;
+
 use super::document::FieldRead;
 use super::id3::{date_parts, frame_key, id3_read_as, id3_text, key_multiset, raw_map, text_map};
 use super::id3_bytes::{
     DeepId3, FrameStatus, Id3FrameTruth, Id3TextTruth, People, decode_people, encode_id3_strings,
-    parse_id3_deep, people_payload,
+    is_key_value_id, parse_id3_deep, people_payload,
 };
+use super::id3_edit::joined_on_v23;
 use super::kept::PicturesPlan;
+use super::{Refusal, TagEdit};
 use crate::tags::fields::{Id3Target, TagField};
 use crate::tags::{AudioFormat, TagsError, TrackFile, format_for_path};
 
@@ -35,6 +39,16 @@ const UPGRADE_NOTE: &str =
 const GENRES_NOTE: &str = "Its ID3v2.3 genre tag holds several genres, which only ID3v2.4 can \
      keep, so it is saved as ID3v2.4.";
 
+/// The first note on a v2.3 tag that already holds multi-valued text or `TXXX`
+/// frames beyond genres.
+const MULTI_TEXT_NOTE: &str = "Its ID3v2.3 tag holds tags with multiple values, which only \
+     ID3v2.4 can keep separate, so it is saved as ID3v2.4.";
+
+/// The first note on a pure v2.3 tag upgraded because the planned write sets
+/// multiple values in a text or `TXXX` frame.
+const MULTI_EDIT_NOTE: &str = "This write saves tags with multiple values, which only ID3v2.4 \
+     can keep separate, so the file is saved as ID3v2.4.";
+
 /// The fields held as text whose v2.3 home differs from their v2.4 one,
 /// with the words a conflict note uses for two of their values.
 const MOVED_FIELDS: &[(TagField, &str)] = &[
@@ -56,15 +70,14 @@ const PEOPLE_FIELDS: &[TagField] = &[
     TagField::DjMixer,
 ];
 
-/// A v2.3 tag that holds v2.4 frames, or several genres in one `TCON`:
-/// lofty's v2.3 writer drops the frames and turns the genres into
-/// `(Pop)Rock`, which reads back as other values, and its v2.4 writer
-/// keeps both.
+/// A v2.3 tag that holds v2.4 frames or multi-valued text/`TXXX` frames:
+/// lofty's v2.3 writer drops v2.4 frames and cannot keep NUL-separated values
+/// separate, whereas its v2.4 writer keeps them all.
 pub(super) fn is_mixed_v23(tag: &DeepId3) -> bool {
-    tag.major == 3 && (holds_v24_frames(tag) || holds_several_genres(tag))
+    tag.major == 3 && (holds_v24_frames(tag) || holds_multi_valued_text(tag))
 }
 
-fn holds_v24_frames(tag: &DeepId3) -> bool {
+pub(super) fn holds_v24_frames(tag: &DeepId3) -> bool {
     tag.frames
         .iter()
         .any(|frame| V24_ONLY_IDS.contains(&frame.id.as_str()))
@@ -80,29 +93,124 @@ fn holds_several_genres(tag: &DeepId3) -> bool {
     })
 }
 
-/// The tag as a save writes it: a mixed v2.3 tag as its ID3v2.4 form,
-/// any other as it is.
+fn holds_multi_valued_text(tag: &DeepId3) -> bool {
+    tag.frames.iter().any(|frame| {
+        frame
+            .text
+            .as_ref()
+            .is_some_and(|text| text.values.len() > 1)
+    })
+}
+
+fn holds_non_genre_multi_valued_text(tag: &DeepId3) -> bool {
+    tag.frames.iter().any(|frame| {
+        frame.id != "TCON"
+            && frame
+                .text
+                .as_ref()
+                .is_some_and(|text| text.values.len() > 1)
+    })
+}
+
+/// True when the effective final ID3 targets of `edits` require ID3v2.4:
+/// a field edit setting >1 value on a text/`TXXX` frame other than `TSRC`,
+/// a native `id3:TXXX:` edit with >1 value, or a valid native text frame edit
+/// with >1 value or a non-empty v2.4-only frame id.
+pub(super) fn edits_need_v24(edits: &[TagEdit]) -> bool {
+    #[derive(Hash, PartialEq, Eq)]
+    enum TargetKey {
+        Text(String),
+        User(String),
+    }
+    let mut effective: HashMap<TargetKey, bool> = HashMap::new();
+    // Follow `resolve_edits` order: all field edits first, then native edits
+    // superseding earlier edits on the same target.
+    for edit in edits
+        .iter()
+        .filter(|edit| edit.native.is_none() && edit.spelling.is_none())
+    {
+        match edit.field.id3(true) {
+            Id3Target::Text(id) => {
+                effective.insert(
+                    TargetKey::Text(id.to_owned()),
+                    joined_on_v23(edit.field) && edit.values.len() > 1,
+                );
+            }
+            Id3Target::User(desc) => {
+                effective.insert(
+                    TargetKey::User(desc.to_ascii_lowercase()),
+                    edit.values.len() > 1,
+                );
+            }
+            Id3Target::Ufid(_)
+            | Id3Target::Pair(..)
+            | Id3Target::SplitDate
+            | Id3Target::Lyrics
+            | Id3Target::People(..)
+            | Id3Target::Comment => {}
+        }
+    }
+    for edit in edits {
+        let Some(key) = &edit.native else {
+            continue;
+        };
+        let Some(("id3", rest)) = key.split_once(':') else {
+            continue;
+        };
+        if let Some(desc) = rest.strip_prefix("TXXX:") {
+            effective.insert(
+                TargetKey::User(desc.to_ascii_lowercase()),
+                edit.values.len() > 1,
+            );
+        } else if rest.len() == 4 && rest.starts_with('T') && !is_key_value_id(rest) {
+            let needs =
+                edit.values.len() > 1 || (V24_ONLY_IDS.contains(&rest) && !edit.values.is_empty());
+            effective.insert(TargetKey::Text(rest.to_owned()), needs);
+        }
+    }
+    effective.values().any(|needs| *needs)
+}
+
+pub(super) fn needs_v24(tag: &DeepId3, edits: &[TagEdit]) -> bool {
+    tag.major == 3 && (is_mixed_v23(tag) || edits_need_v24(edits))
+}
+
+/// The tag as a save writes it when no edits require an upgrade: a mixed v2.3
+/// tag as its ID3v2.4 form, any other as it is.
 pub(super) fn as_saved(tag: DeepId3) -> Result<DeepId3, Refusal> {
-    if is_mixed_v23(&tag) {
+    as_saved_for_edits(tag, &[])
+}
+
+/// The tag as a save applying `edits` writes it: upgraded to ID3v2.4 when the
+/// existing v2.3 tag is mixed or `edits` need ID3v2.4, else as it is.
+pub(super) fn as_saved_for_edits(tag: DeepId3, edits: &[TagEdit]) -> Result<DeepId3, Refusal> {
+    if needs_v24(&tag, edits) {
         Ok(upgrade_to_v24(&tag)?.tag)
     } else {
         Ok(tag)
     }
 }
 
-/// What a save does to the file's ID3 version: nothing unless its v2.3
-/// tag is mixed. Then the first note says it is saved as ID3v2.4 and
-/// why, and one more names each value the tag holds twice, in a v2.3
-/// and a v2.4 frame, differently.
-pub(super) fn upgrade_notes(tag: &DeepId3) -> Result<Vec<String>, Refusal> {
-    if !is_mixed_v23(tag) {
+/// What a save applying `edits` does to the file's ID3 version: nothing unless
+/// the v2.3 tag is mixed or `edits` need ID3v2.4. Then the first note says it
+/// is saved as ID3v2.4 and why, and one more names each value the tag holds
+/// twice, in a v2.3 and a v2.4 frame, differently.
+pub(super) fn upgrade_notes_for_edits(
+    tag: &DeepId3,
+    edits: &[TagEdit],
+) -> Result<Vec<String>, Refusal> {
+    if !needs_v24(tag, edits) {
         return Ok(Vec::new());
     }
     let upgrade = upgrade_to_v24(tag)?;
     let first = if holds_v24_frames(tag) {
         UPGRADE_NOTE
-    } else {
+    } else if holds_non_genre_multi_valued_text(tag) {
+        MULTI_TEXT_NOTE
+    } else if holds_several_genres(tag) {
         GENRES_NOTE
+    } else {
+        MULTI_EDIT_NOTE
     };
     let mut notes = vec![first.to_owned()];
     notes.extend(upgrade.conflicts);
@@ -115,10 +223,11 @@ const ONE_PER_TAG_IDS: &[&str] = &[
     "MCDI", "ETCO", "MLLT", "SYTC", "RVRB", "PCNT", "RBUF", "POSS", "OWNE", "SEEK", "ASPI",
 ];
 
-/// Why a save cannot move this tag to ID3v2.4 whole: a mixed v2.3 tag
-/// whose chapter or `LINK` frames cannot move unchanged. In plain words.
-pub(super) fn unmovable_frames(tag: &DeepId3) -> Option<String> {
-    if is_mixed_v23(tag) {
+/// Why a save applying `edits` cannot move this tag to ID3v2.4 whole: a v2.3
+/// tag that needs ID3v2.4 whose chapter or `LINK` frames cannot move unchanged.
+/// In plain words.
+pub(super) fn unmovable_frames_for_edits(tag: &DeepId3, edits: &[TagEdit]) -> Option<String> {
+    if needs_v24(tag, edits) {
         v24_layouts(tag).err()
     } else {
         None
@@ -128,55 +237,97 @@ pub(super) fn unmovable_frames(tag: &DeepId3) -> Option<String> {
 /// Why a save cannot keep this tag (as saved) whole, in plain words, or
 /// `None` when it can. The writer keeps one of two identical frames,
 /// one `PCNT` and the like, and one `UFID` per owner, so a tag holding
-/// more would lose a frame, and undo could put back only one. Pictures
+/// more would lose a frame, and undo could put back only one. An exact
+/// byte- and status-identical copy loses nothing: prepare drops it, the
+/// pictures' included. Pictures
 /// a save writes are exempt: identical ones read as one, so the list it
 /// writes and the one undo restores hold what they all held. Two that
 /// differ only in text encoding read as two, and `pictures_refusal`
 /// refuses those.
 pub(super) fn frames_kept_once(tag: &DeepId3, pictures: PicturesPlan) -> Option<String> {
     let replaced = pictures == PicturesPlan::Written;
-    let mut seen: std::collections::HashSet<(&str, &[u8])> = std::collections::HashSet::new();
+    let mut seen_apic: std::collections::HashMap<&[u8], FrameStatus> =
+        std::collections::HashMap::new();
+    let mut seen_one_per_tag: std::collections::HashMap<&str, (&[u8], FrameStatus)> =
+        std::collections::HashMap::new();
+    let mut seen_ufid: std::collections::HashMap<&[u8], (&[u8], FrameStatus)> =
+        std::collections::HashMap::new();
     for frame in tag
         .frames
         .iter()
         .filter(|frame| frame.text.is_none())
         .filter(|frame| !(replaced && frame.id == "APIC"))
     {
-        let key: &[u8] = if ONE_PER_TAG_IDS.contains(&frame.id.as_str()) {
-            &[]
+        if frame.id == "APIC" {
+            // An exact byte- and status-identical copy is deduplicated
+            // losslessly in prepare, as other raw frames are.
+            if seen_apic
+                .insert(frame.payload.as_slice(), frame.status)
+                .is_some_and(|status| status != frame.status)
+            {
+                return Some(
+                    "The file's ID3 tag holds two APIC frames where the tag writer keeps only one, so saving its tags would lose one."
+                        .to_owned(),
+                );
+            }
+        } else if ONE_PER_TAG_IDS.contains(&frame.id.as_str()) {
+            let entry = (frame.payload.as_slice(), frame.status);
+            match seen_one_per_tag.get(frame.id.as_str()) {
+                None => {
+                    seen_one_per_tag.insert(frame.id.as_str(), entry);
+                }
+                Some(prev) if *prev == entry => {
+                    // Exact byte- and status-identical duplicate: deduplicated losslessly in prepare.
+                }
+                Some(_) => {
+                    return Some(format!(
+                        "The file's ID3 tag holds two {} frames where the tag writer keeps only one, so saving its tags would lose one.",
+                        frame.id
+                    ));
+                }
+            }
         } else if frame.id == "UFID" {
-            frame
+            let owner = frame
                 .payload
                 .split(|byte| *byte == 0)
                 .next()
-                .unwrap_or_default()
-        } else {
-            &frame.payload
-        };
-        if !seen.insert((frame.id.as_str(), key)) {
-            return Some(format!(
-                "The file's ID3 tag holds two {} frames where the tag writer keeps only one, so saving its tags would lose one.",
-                frame.id
-            ));
+                .unwrap_or_default();
+            let entry = (frame.payload.as_slice(), frame.status);
+            match seen_ufid.get(owner) {
+                None => {
+                    seen_ufid.insert(owner, entry);
+                }
+                Some(prev) if *prev == entry => {
+                    // Exact byte- and status-identical duplicate: deduplicated losslessly in prepare.
+                }
+                Some(_) => {
+                    return Some(
+                        "The file's ID3 tag holds two UFID frames where the tag writer keeps only one, so saving its tags would lose one."
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
     None
 }
 
-/// Whether a save of this file writes ID3v2.3: an MP3 whose tag is v2.3
-/// and not mixed (a mixed tag is saved as v2.4). Such a save
-/// joins several values of one text frame with "/", and a read gives
-/// them back as one value.
+/// Whether this file starts as an unmixed ID3v2.3 tag. Single-valued saves
+/// keep ID3v2.3; saves carrying multiple values on a text or `TXXX` frame
+/// other than `TSRC` upgrade to ID3v2.4.
 pub fn id3_lands_as_v23(at: TrackFile<'_>) -> Result<bool, TagsError> {
-    let path = at.path();
+    if format_for_path(at.path())? != AudioFormat::Mp3 {
+        return Ok(false);
+    }
+    super::inspect::inspect_file(at, false)?.id3_lands_as_v23()
+}
+
+/// Whether `bytes` from `path` will land as ID3v2.3 on save.
+pub fn id3_lands_as_v23_bytes(path: &Path, bytes: &[u8]) -> Result<bool, TagsError> {
     if format_for_path(path)? != AudioFormat::Mp3 {
         return Ok(false);
     }
-    let bytes = at.read().map_err(|source| TagsError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let tag = parse_id3_deep(&bytes).map_err(|refusal| TagsError::TagRead {
+    let tag = parse_id3_deep(bytes).map_err(|refusal| TagsError::TagRead {
         path: path.display().to_string(),
         reason: refusal.to_string(),
     })?;
@@ -340,6 +491,19 @@ pub(super) fn upgrade_to_v24(tag: &DeepId3) -> Result<Upgrade, Refusal> {
             continue;
         };
         let sources = home_frames(tag, field.id3(true));
+        if tag.conflicting_text_keys.contains(home) {
+            return Err(Refusal::NoByteInventory {
+                detail: format!("duplicate conflicting {home} frames cannot be upgraded"),
+            });
+        }
+        for index in &sources {
+            let src_key = frame_key(&tag.frames[*index]);
+            if tag.conflicting_text_keys.contains(&src_key) {
+                return Err(Refusal::NoByteInventory {
+                    detail: format!("duplicate conflicting {src_key} frames cannot be upgraded"),
+                });
+            }
+        }
         if let FieldRead::Values(new) = id3_read_as(tag, field, false) {
             if !values_agree(field, &old, &new) {
                 let label: Vec<String> = sources
@@ -373,6 +537,11 @@ pub(super) fn upgrade_to_v24(tag: &DeepId3) -> Result<Upgrade, Refusal> {
         && let Some(index) = tag.frames.iter().position(|frame| frame.id == "TSRC")
         && id3_text(tag, "TSRC") != Some(&split)
     {
+        if tag.conflicting_text_keys.contains("TSRC") {
+            return Err(Refusal::NoByteInventory {
+                detail: "duplicate conflicting TSRC frames cannot be upgraded".to_owned(),
+            });
+        }
         frames[index] = Some(v24_text_frame("TSRC", split));
         moved.insert("TSRC".to_owned());
     }
@@ -427,6 +596,7 @@ pub(super) fn upgrade_to_v24(tag: &DeepId3) -> Result<Upgrade, Refusal> {
         major: 4,
         minor: 0,
         frames: out,
+        conflicting_text_keys: tag.conflicting_text_keys.clone(),
     };
     check_upgrade(tag, &upgraded, &moved, people.as_ref())?;
     Ok(Upgrade {

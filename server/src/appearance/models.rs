@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
-use super::ThemeChoice;
+use super::{ThemeChoice, TrackPopularityFlames};
 
 /// Everything the browser needs to paint the caller's pages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -14,6 +14,8 @@ pub struct MyAppearance {
     pub custom_css: MyCustomCss,
     /// Whether the caller keeps the desktop sidebar expanded.
     pub sidebar_expanded: bool,
+    /// Which flames album pages show on popular tracks.
+    pub track_popularity_flames: TrackPopularityFlames,
     /// The site's CSS and whether the caller's own applies.
     pub site: SiteAppearance,
     /// False while the caller has saved nothing to their account.
@@ -55,6 +57,10 @@ pub struct AppearanceUpdate {
     #[serde(default, deserialize_with = "present")]
     #[schema(nullable = false)]
     pub sidebar_expanded: Option<bool>,
+    /// Which flames album pages show on popular tracks.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(nullable = false)]
+    pub track_popularity_flames: Option<TrackPopularityFlames>,
 }
 
 /// A change to a person's own CSS. A field left out keeps its value.

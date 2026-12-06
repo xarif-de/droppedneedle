@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { Check, Disc3, FileUp, FolderCog, FolderTree, Play, Trash2 } from 'lucide-svelte';
+	import { Check, Disc3, FileUp, FolderCog, FolderTree, Link, Play, Trash2 } from 'lucide-svelte';
+	import { createShareLink } from '$lib/features/profile/queries/shares.svelte';
+	import ShareLinkModal from '$lib/features/profile/components/ShareLinkModal.svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import NoFilesBadge from '$lib/features/library/components/NoFilesBadge.svelte';
 	import LocalIdentityBadge from '$lib/features/library/components/LocalIdentityBadge.svelte';
@@ -11,7 +13,7 @@
 	import EditionPlate from '$lib/features/library/components/edition/EditionPlate.svelte';
 	import { editionSheet } from '$lib/features/library/components/edition/editionSheetState.svelte';
 	import FoundOnDiscover from '$lib/features/discover/components/FoundOnDiscover.svelte';
-	import AlbumOrganizationDialog from '$lib/features/library-management/components/AlbumOrganizationDialog.svelte';
+	import AlbumGroupingDialog from '$lib/features/library-management/components/AlbumGroupingDialog.svelte';
 	import SingleAlbumOrganizeModal from '$lib/features/library-management/components/SingleAlbumOrganizeModal.svelte';
 	import LocalAlbumTrackList from '$lib/features/library/components/LocalAlbumTrackList.svelte';
 	import LocalFilesIcon from '$lib/media/icons/LocalFilesIcon.svelte';
@@ -39,6 +41,8 @@
 	import FavoriteHeart from '$lib/features/library/components/FavoriteHeart.svelte';
 	import { createSetFavoriteMutation } from '$lib/features/library/queries/FavoriteMutations.svelte';
 	import { getDownloadAccessQuery } from '$lib/features/album/queries/DownloadAccessQuery.svelte';
+	import { createTrackPopularity } from '../state/trackPopularity.svelte';
+	import TrackPopularityLegend from '$lib/media/TrackPopularityLegend.svelte';
 	import {
 		getAlbumEditionStatusQuery,
 		getEditionPlanQuery
@@ -79,6 +83,7 @@
 	const tracksQuery = getLibraryAlbumTracksQuery(() => albumId);
 	const album = $derived(albumQuery.data);
 	const tracks = $derived(tracksQuery.data?.items ?? []);
+	const popularity = createTrackPopularity(() => tracks.map((track) => track.recording_mbid));
 	// The track count is over files in the library: none means nothing to play.
 	const hasFiles = $derived((album?.track_count ?? 0) > 0);
 	const copiesQuery = getLibraryAlbumCopiesQuery(() =>
@@ -134,6 +139,7 @@
 	}
 
 	let playlistModal = $state<{ open: (tracks: QueueItem[]) => void } | null>(null);
+	const shareLink = createShareLink();
 
 	// Same 4-item menu as provider rows, via the shared builder: the native
 	// track adapts to the provider shapes (the backend download param is the
@@ -166,7 +172,9 @@
 			null,
 			null,
 			playlistModal,
-			downloadAllowed
+			downloadAllowed,
+			undefined,
+			shareLink.can ? () => void shareLink.share('track', track.id) : undefined
 		);
 	}
 
@@ -203,6 +211,14 @@
 	// curator on a local-only album.
 	const menuItems = $derived.by(() => {
 		const items: MenuItem[] = [];
+		if (shareLink.can && album && hasFiles) {
+			const shared = album;
+			items.push({
+				label: 'Share link',
+				icon: Link,
+				onclick: () => void shareLink.share('album', shared.id)
+			});
+		}
 		if (authStore.isAdmin) {
 			if (canManageFiles && album) {
 				items.push({
@@ -443,9 +459,11 @@
 									<LocalFilesIcon class="h-5 w-5" />
 								{/snippet}
 							</AlbumSourceBar>
+							<TrackPopularityLegend tiers={popularity.legend} />
 						{/snippet}
 						<LocalAlbumTrackList
 							{tracks}
+							popularRecordings={popularity.tiers}
 							framed={false}
 							notes={fileNotes}
 							getTrackMenuItems={getLocalTrackMenuItems}
@@ -481,7 +499,7 @@
 		</div>
 
 		{#if authStore.isAdmin}
-			<AlbumOrganizationDialog bind:this={organization} {album} {tracks} />
+			<AlbumGroupingDialog bind:this={organization} {album} {tracks} />
 			{#if organizeFilesAlbumId}
 				<SingleAlbumOrganizeModal
 					bind:open={organizeFilesOpen}
@@ -512,6 +530,7 @@
 			/>
 		{/if}
 		<AddToPlaylistModal bind:this={playlistModal} />
+		<ShareLinkModal link={shareLink} />
 	{/if}
 </div>
 

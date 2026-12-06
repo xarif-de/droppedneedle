@@ -1,6 +1,6 @@
 # Lists on rotation
 
-Lists on rotation are five playlists DroppedNeedle makes for you from your own library and keeps fresh. Two are always there, Added recently and On repeat. The other three take turns: every Monday they are swapped for other ideas, and the shuffled ones get new songs. They sit at the top of Playlists, under "Made for you", after Your Weekly Mix.
+Lists on rotation are five playlists DroppedNeedle makes for you from your own library and keeps fresh, plus your year's Needle Drop beside them. Two of the five are always there, Added recently and On repeat. The other three take turns: every Monday they are swapped for other ideas, and the shuffled ones get new songs. They sit at the top of Playlists, under "Made for you", after Your Weekly Mix.
 
 ## Contents
 
@@ -9,6 +9,7 @@ Lists on rotation are five playlists DroppedNeedle makes for you from your own l
 - [Keeping one, saving a copy](#keeping-one-saving-a-copy)
 - [In music apps](#in-music-apps)
 - [Turning them off](#turning-them-off)
+- [Smart playlists (web only)](#smart-playlists-web-only)
 
 ## The ideas
 
@@ -27,14 +28,17 @@ Each list is made from one idea. Only your own rows count: your plays here (in t
 | A year ago | What you played in the 30 days up to this day a year ago, most played first. |
 | The 1990s (a decade) | Songs from one decade. Each time it comes on, it moves to the next decade with enough songs. |
 | Long ones | Songs of 7 minutes or more. |
+| Needle Drop 2026 | Your 100 most played songs this year (from 1 January, UTC), most played first. Always on, beside the five. |
 
-A list needs 20 songs to go on (the two always-on lists need 10). On the Playlists page, the dashed Ideas tile after the lists names the ideas waiting their turn, with those skipped because they have too few songs under it.
+A list needs 20 songs to go on (the always-on lists need 10). On the Playlists page, the dashed Ideas tile after the lists names the ideas waiting their turn, with those skipped because they have too few songs under it.
 
 ## When they change
 
-Every Monday at 00:00 UTC the three rotating lists are picked again: ideas that were not on lately come first, and ideas with too few songs are skipped. Lists that draw their songs at random (all but Added recently, On repeat and A year ago) draw a new 50 at the same time. Five stars, Lossless, Long ones and the decade keep those 50 all week; Never played, Deep cuts, Forgotten favourites and Artists you follow also drop a song once you play it. The others follow your library and your plays. Every list is brought up to date once a day.
+Every Monday at 00:00 UTC the three rotating lists are picked again: ideas that were not on lately come first, and ideas with too few songs are skipped. Lists that draw their songs at random (all but Added recently, On repeat, A year ago and Needle Drop) draw a new 50 at the same time. Five stars, Lossless, Long ones and the decade keep those 50 all week; Never played, Deep cuts, Forgotten favourites and Artists you follow also drop a song once you play it. The others follow your library and your plays. Every list is brought up to date once a day.
 
 The lists are made for people who used DroppedNeedle in the last two weeks.
+
+On the first refresh of a new year, last year's Needle Drop becomes an ordinary playlist of yours, which you can keep, change or delete, and the new year's starts once you have played 10 songs.
 
 ## Keeping one, saving a copy
 
@@ -52,3 +56,11 @@ The lists show in your Subsonic and Jellyfin apps like your other playlists, mar
 ## Turning them off
 
 Turn off **Lists on rotation** in Profile, under Scrobbling & Discovery. That deletes the lists. Turning it back on makes a fresh set within a minute or so.
+
+## Smart playlists (web only)
+
+A smart playlist is a rule you save yourself: every song in the library you rated at least so many stars. Under **Playlists**, choose **New smart playlist** in the Smart playlists heading, name it and pick the lowest rating. Its songs follow your ratings: rate a song up and it joins, rate it down and it leaves.
+
+Open one to play or shuffle every song it matches. **Edit rule** changes its name or rating, and its menu deletes it. Deleting it keeps your songs and ratings.
+
+Smart playlists are private to your account and live in the web app and apps that use DroppedNeedle's own API. They don't show in Subsonic or Jellyfin apps.

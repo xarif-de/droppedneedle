@@ -21,6 +21,33 @@ export interface EditionFactsLike {
 	country?: string | null;
 	formats?: string[] | null;
 	track_count?: number | null;
+	label?: string | null;
+	catalog_number?: string | null;
+	barcode?: string | null;
+	packaging?: string | null;
+	status?: string | null;
+}
+
+/** Strip empty strings and MusicBrainz's literal "[none]" placeholder from catalog numbers. */
+export function catalogNumberLabel(value: string | null | undefined): string | null {
+	const trimmed = value?.trim();
+	if (!trimmed || trimmed.toLowerCase() === '[none]') return null;
+	return trimmed;
+}
+
+/** Extra distinguishing metadata shown when two editions otherwise share a row summary. */
+export function editionExtraDetails(facts: EditionFactsLike): string[] {
+	const fullDate = facts.date && facts.date.trim().length > 4 ? facts.date.trim() : null;
+	const status =
+		facts.status && facts.status.trim().toLowerCase() !== 'official' ? facts.status.trim() : null;
+	return [
+		facts.label?.trim() || null,
+		catalogNumberLabel(facts.catalog_number),
+		facts.barcode?.trim() || null,
+		fullDate,
+		facts.packaging?.trim() || null,
+		status
+	].filter((value): value is string => Boolean(value));
 }
 
 export function count(n: number, one: string, many: string): string {
@@ -86,9 +113,9 @@ export function planFit(plan: EditionPlan): string | null {
 	return fitLine(plan.kept_count, plan.files.length);
 }
 
-/** Tracks of the edition no file holds in any version. */
+/** Tracks of the edition no file holds in any version, as the server counts them. */
 export function trulyMissing(plan: EditionPlan): number {
-	return Math.max(0, plan.missing_count - plan.other_version_count);
+	return plan.unowned_count;
 }
 
 const isAre = (n: number) => (n === 1 ? 'is' : 'are');
@@ -190,7 +217,7 @@ export function plateCopy(
 			disc: { tone: busy ? 'busy' : 'accent', fill: 1, spinning: Boolean(busy) }
 		};
 	} else if (status.edition_kind === 'release') {
-		const total = plan?.tracks.length ?? 0;
+		const total = plan?.edition.track_count ?? 0;
 		const kept = plan?.kept_count ?? 0;
 		const missing = plan ? trulyMissing(plan) : 0;
 		const versions = plan?.other_version_count ?? 0;

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import {
 		isRedactedPlaylist,
 		type PlaylistSummary,
@@ -12,14 +13,39 @@
 	import { createPlaylistV3Mutation } from '$lib/features/playlists/queries/PlaylistV3Mutations.svelte';
 	import { toPageList } from '$lib/features/playlists/queries/playlistV3Adapter';
 	import { withBasePath } from '$lib/utils/basePath';
-	import { FileText, Plus, RefreshCw, Search, TriangleAlert, Upload } from 'lucide-svelte';
+	import {
+		ChevronRight,
+		FileText,
+		FolderPlus,
+		Plus,
+		RefreshCw,
+		Search,
+		TriangleAlert,
+		Upload
+	} from 'lucide-svelte';
 	import SpotifyIcon from '$lib/media/icons/SpotifyIcon.svelte';
 	import MadeForYouShelf from '$lib/features/playlists/components/MadeForYouShelf.svelte';
+	import SmartPlaylistShelf from '$lib/features/playlists/components/SmartPlaylistShelf.svelte';
 	import PlaylistImport from '$lib/features/playlists/components/PlaylistImport.svelte';
 	import PlaylistRow from '$lib/features/playlists/components/PlaylistRow.svelte';
+	import FolderRow from '$lib/features/playlists/components/FolderRow.svelte';
+	import FolderNameModal from '$lib/features/playlists/components/FolderNameModal.svelte';
+	import MoveFolderModal from '$lib/features/playlists/components/MoveFolderModal.svelte';
+	import {
+		createDeletePlaylistFolderMutation,
+		getPlaylistFoldersQuery,
+		type PlaylistFolderV3
+	} from '$lib/features/playlists/queries/folders.svelte';
+	import {
+		childFolders,
+		filedAway,
+		filedIn,
+		trail
+	} from '$lib/features/playlists/state/folderTree';
+	import ConfirmDialog from '$lib/ui/ConfirmDialog.svelte';
 	import PlaylistRowSkeleton from '$lib/features/playlists/components/PlaylistRowSkeleton.svelte';
 	import RedactedPlaylistRow from '$lib/features/playlists/components/RedactedPlaylistRow.svelte';
-	import { isMadeForYou } from '$lib/features/playlists/components/madeForYou';
+	import { canFile, isMadeForYou } from '$lib/features/playlists/components/madeForYou';
 	import Button from '$lib/ui/Button.svelte';
 	import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
 	import IconButton from '$lib/ui/IconButton.svelte';
@@ -43,14 +69,57 @@
 	let madeForYou = $derived(summaries.filter(isMadeForYou));
 	let myPlaylists = $derived(summaries.filter((p) => p.is_owner && !isMadeForYou(p)));
 	let sharedPlaylists = $derived(summaries.filter((p) => !p.is_owner));
+	let sharedAtTop = $derived(sharedPlaylists.filter((p) => !away.has(p.id)));
 	let redactedPlaylists = $derived(items.filter(isRedactedPlaylist) as RedactedPlaylist[]);
+
+	// The person's own folders. `?folder=` names the one open; none is the top.
+	const foldersQuery = getPlaylistFoldersQuery(() => authStore.isAuthenticated);
+	const deleteFolder = createDeletePlaylistFolderMutation();
+	let folders = $derived(foldersQuery.data?.folders ?? []);
+	// Lists the app keeps never go in a folder, so none shows twice.
+	let fileable = $derived(new Map(summaries.filter(canFile).map((p) => [p.id, p])));
+	let placements = $derived(
+		(foldersQuery.data?.placements ?? []).filter((p) => fileable.has(p.playlist_id))
+	);
+	let openId = $derived(page.url.searchParams.get('folder'));
+	let path = $derived(trail(folders, openId));
+	let openFolder = $derived(path.at(-1) ?? null);
+	let away = $derived(filedAway(placements));
+	let shownFolders = $derived(childFolders(folders, openFolder?.id ?? null));
+	let filedHere = $derived(
+		openFolder ? filedIn(placements, openFolder.id).flatMap((id) => fileable.get(id) ?? []) : []
+	);
+	const folderHref = (id: string | null) =>
+		withBasePath(id ? `/playlists?folder=${encodeURIComponent(id)}` : '/playlists');
+
+	let naming = $state<{ id: string; name: string } | null>(null);
+	let nameOpen = $state(false);
+	function newFolder() {
+		naming = null;
+		nameOpen = true;
+	}
+
+	let moving = $state<PlaylistFolderV3 | null>(null);
+	let moveOpen = $state(false);
+
+	let deleting = $state<{ id: string; name: string } | null>(null);
+	let deleteOpen = $state(false);
+
+	// An open folder needs the folders read too, or the page would show the top.
+	let loading = $derived(query.isLoading || (openId !== null && foldersQuery.isPending));
 	let errorMessage = $derived(
 		query.isError
 			? query.error instanceof Error
 				? query.error.message
 				: "Couldn't load playlists"
-			: null
+			: openId !== null && foldersQuery.isError
+				? "Couldn't load your folders"
+				: null
 	);
+	function retry() {
+		if (query.isError) void query.refetch();
+		if (foldersQuery.isError) void foldersQuery.refetch();
+	}
 
 	let search = $state('');
 	let searchOpen = $state(false);
@@ -60,15 +129,22 @@
 		{ value: 'name', label: 'A-Z' }
 	];
 
+	let searching = $derived(search.trim() !== '');
 	let shownPlaylists = $derived.by(() => {
 		const needle = search.trim().toLocaleLowerCase();
+		// A search looks through your playlists and the shared ones you filed,
+		// wherever they are; otherwise the top leaves filed ones out.
 		const found = needle
-			? myPlaylists.filter((p) => p.name.toLocaleLowerCase().includes(needle))
-			: [...myPlaylists];
+			? [...myPlaylists, ...sharedPlaylists.filter((p) => away.has(p.id))].filter((p) =>
+					p.name.toLocaleLowerCase().includes(needle)
+				)
+			: myPlaylists.filter((p) => !away.has(p.id));
 		return sort === 'name'
 			? found.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
 			: found.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 	});
+	let topFolders = $derived(searching ? [] : shownFolders);
+	let hasOwn = $derived(myPlaylists.length > 0 || folders.length > 0 || away.size > 0);
 
 	let importOpen = $state(false);
 	let importItems = $derived<MenuItem[]>([
@@ -165,8 +241,8 @@
 			</div>
 		{/if}
 
-		{#if query.isLoading}
-			<div class="pl-rows" aria-busy="true">
+		{#if loading}
+			<div class="pl-rows" role="status" aria-label="Loading playlists" aria-busy="true">
 				{#each Array(8) as _, i (`skeleton-${i}`)}
 					<PlaylistRowSkeleton />
 				{/each}
@@ -178,26 +254,53 @@
 			>
 				<TriangleAlert class="size-5 shrink-0 text-error" aria-hidden="true" />
 				<p class="min-w-0 flex-1 basis-56 text-sm">{errorMessage}</p>
-				<Button
-					variant="outline"
-					size="display-sm"
-					icon={RefreshCw}
-					onclick={() => void query.refetch()}
-				>
-					Retry
-				</Button>
+				<Button variant="outline" size="display-sm" icon={RefreshCw} onclick={retry}>Retry</Button>
 			</div>
+		{:else if openFolder}
+			<nav aria-label="Folder" class="pl-trail">
+				<a href={folderHref(null)}>Your playlists</a>
+				{#each path as step (step.id)}
+					<ChevronRight class="size-3.5 shrink-0" aria-hidden="true" />
+					{#if step.id === openFolder.id}
+						<span aria-current="page">{step.name}</span>
+					{:else}
+						<a href={folderHref(step.id)}>{step.name}</a>
+					{/if}
+				{/each}
+			</nav>
+			<section aria-label={openFolder.name}>
+				<SectionHead title={openFolder.name} wrap>
+					{#snippet chips()}
+						<span class="pl-count">{shownFolders.length + filedHere.length}</span>
+					{/snippet}
+					{#snippet actions()}
+						{@render newFolderButton()}
+					{/snippet}
+				</SectionHead>
+				<div class="pl-rows">
+					{#each shownFolders as folder (folder.id)}
+						{@render folderRow(folder)}
+					{/each}
+					{#each filedHere as playlist (playlist.id)}
+						<PlaylistRow {playlist} />
+					{/each}
+					{#if shownFolders.length === 0 && filedHere.length === 0}
+						<p class="pl-none">Nothing here yet. File a playlist from its menu.</p>
+					{/if}
+				</div>
+			</section>
 		{:else}
 			<MadeForYouShelf lists={madeForYou} />
 
 			<section aria-label="Your playlists">
 				<SectionHead title="Your playlists" wrap>
 					{#snippet chips()}
-						<span class="pl-count">{myPlaylists.length}</span>
+						<span class="pl-count">{topFolders.length + shownPlaylists.length}</span>
 					{/snippet}
 					{#snippet actions()}
-						{#if myPlaylists.length > 0}
-							<div class="pl-tools">
+						<div class="pl-tools">
+							{@render newFolderButton()}
+							{#if hasOwn}
 								<IconButton
 									variant={searchOpen ? 'neutral' : 'ghost'}
 									size="sm"
@@ -217,12 +320,18 @@
 										bind:value={search}
 									/>
 								</div>
-								<SegmentedChoice label="Sort" look="caps" options={SORTS} bind:value={sort} />
-							</div>
-						{/if}
+								<SegmentedChoice
+									label="Sort"
+									look="caps"
+									size="sm"
+									options={SORTS}
+									bind:value={sort}
+								/>
+							{/if}
+						</div>
 					{/snippet}
 				</SectionHead>
-				{#if searchOpen}
+				{#if searchOpen && hasOwn}
 					<div class="mb-3 sm:hidden">
 						<Input
 							type="search"
@@ -235,7 +344,7 @@
 						/>
 					</div>
 				{/if}
-				{#if myPlaylists.length === 0}
+				{#if !hasOwn}
 					<button type="button" class="pl-create" onclick={() => (showNewInput = true)}>
 						<span class="pl-create__plus" aria-hidden="true"><Plus class="size-5" /></span>
 						<span class="min-w-0">
@@ -245,24 +354,35 @@
 					</button>
 				{:else}
 					<div class="pl-rows">
+						{#each topFolders as folder (folder.id)}
+							{@render folderRow(folder)}
+						{/each}
 						{#each shownPlaylists as playlist (playlist.id)}
 							<PlaylistRow {playlist} />
 						{:else}
-							<p class="pl-none">No playlist matches "{search.trim()}"</p>
+							{#if searching}
+								<p class="pl-none">No playlist matches "{search.trim()}"</p>
+							{/if}
 						{/each}
 					</div>
 				{/if}
 			</section>
 
-			{#if sharedPlaylists.length > 0 || redactedPlaylists.length > 0}
+			{#if authStore.user}
+				{#key authStore.user.id}
+					<SmartPlaylistShelf />
+				{/key}
+			{/if}
+
+			{#if sharedAtTop.length > 0 || redactedPlaylists.length > 0}
 				<section aria-label="Shared with you">
 					<SectionHead title="Shared with you">
 						{#snippet chips()}
-							<span class="pl-count">{sharedPlaylists.length + redactedPlaylists.length}</span>
+							<span class="pl-count">{sharedAtTop.length + redactedPlaylists.length}</span>
 						{/snippet}
 					</SectionHead>
 					<div class="pl-rows">
-						{#each sharedPlaylists as playlist (playlist.id)}
+						{#each sharedAtTop as playlist (playlist.id)}
 							<PlaylistRow {playlist} />
 						{/each}
 						{#each redactedPlaylists as playlist (playlist.id)}
@@ -274,6 +394,56 @@
 		{/if}
 	</div>
 </div>
+
+{#snippet newFolderButton()}
+	<Button variant="outline" size="sm" icon={FolderPlus} class="max-sm:hidden" onclick={newFolder}>
+		New folder
+	</Button>
+	<IconButton
+		variant="outline"
+		size="sm"
+		icon={FolderPlus}
+		label="New folder"
+		class="sm:hidden"
+		onclick={newFolder}
+	/>
+{/snippet}
+
+{#snippet folderRow(folder: PlaylistFolderV3)}
+	<FolderRow
+		name={folder.name}
+		href={folderHref(folder.id)}
+		folders={childFolders(folders, folder.id).length}
+		playlists={filedIn(placements, folder.id).length}
+		onrename={() => {
+			naming = { id: folder.id, name: folder.name };
+			nameOpen = true;
+		}}
+		onmove={() => {
+			moving = folder;
+			moveOpen = true;
+		}}
+		ondelete={() => {
+			deleting = { id: folder.id, name: folder.name };
+			deleteOpen = true;
+		}}
+	/>
+{/snippet}
+
+<FolderNameModal bind:open={nameOpen} folder={naming} parentId={openFolder?.id ?? null} />
+<MoveFolderModal bind:open={moveOpen} folder={moving} {folders} />
+
+<ConfirmDialog
+	bind:open={deleteOpen}
+	title="Delete folder"
+	message={deleting
+		? `Delete "${deleting.name}"? Its folders move up a level and its playlists go back to the top.`
+		: ''}
+	confirmLabel="Delete"
+	tone="danger"
+	pending={deleteFolder.isPending}
+	onconfirm={() => (deleting ? deleteFolder.mutateAsync(deleting.id) : undefined)}
+/>
 
 <style>
 	.pl-actions {
@@ -288,6 +458,30 @@
 		align-items: center;
 		gap: 0.75rem;
 		max-width: 44rem;
+	}
+
+	.pl-trail {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.375rem;
+		font-family: var(--font-mono);
+		font-size: 0.75rem;
+		font-weight: 700;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--dn-muted);
+	}
+	.pl-trail a {
+		color: var(--dn-title);
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+	.pl-trail a:hover {
+		text-decoration-thickness: 2px;
+	}
+	.pl-trail [aria-current] {
+		color: var(--color-base-content);
 	}
 
 	.pl-count {

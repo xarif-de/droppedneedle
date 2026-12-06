@@ -40,7 +40,7 @@ pub use error::UsersError;
 pub use roles::{Admin, Curator, Principal, Role, RoleRequired, SessionKind, User};
 
 use crate::avatars::Avatars;
-use crate::sqlite::{AppPasswords, LastFmLinks, RecoveryCodes, Sessions, Users};
+use crate::sqlite::{ApiKeys, AppPasswords, LastFmLinks, RecoveryCodes, Sessions, Users};
 use droppedneedle_kernel::runtime_config::Live;
 use droppedneedle_kernel::runtime_config::sections::{DEFAULT_MIN_PASSWORD_LEN, SecuritySettings};
 use droppedneedle_kernel::{clock::Clock, ids::IdGenerator, runtime_config::crypto::Crypto};
@@ -56,6 +56,8 @@ pub struct UsersDeps {
     pub sessions: Sessions,
     /// App-password rows.
     pub app_passwords: AppPasswords,
+    /// Admin-managed scoped API keys.
+    pub api_keys: ApiKeys,
     /// Per-user Last.fm links.
     pub lastfm: LastFmLinks,
     /// Recovery code rows.
@@ -153,10 +155,13 @@ where
         .admin(routes!(admin_list_users, admin_create_user))
         .admin(routes!(admin_delete_user))
         .admin(routes!(admin_set_role))
+        .admin(routes!(admin_set_display_name))
         .admin(routes!(admin_revoke_sessions))
         .admin(routes!(admin_mint_recovery_code))
         .admin(routes!(admin_list_app_passwords))
         .admin(routes!(admin_revoke_app_password))
+        .admin(routes!(list_api_keys, create_api_key))
+        .admin(routes!(revoke_api_key))
         .admin(routes!(admin_import_list_jellyfin))
         .admin(routes!(admin_import_list_plex))
         .admin(routes!(admin_import_users))

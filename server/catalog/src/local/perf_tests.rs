@@ -294,11 +294,12 @@ const TRACK_SORTS: [TrackSort; 5] = [
 ];
 
 /// Every artist sort.
-const ARTIST_SORTS: [ArtistSort; 4] = [
+const ARTIST_SORTS: [ArtistSort; 5] = [
     ArtistSort::Name,
     ArtistSort::DateAdded,
     ArtistSort::AlbumCount,
     ArtistSort::AppearanceCount,
+    ArtistSort::MyPlays,
 ];
 
 /// The album list's id order for each sort and direction over every album
@@ -388,6 +389,7 @@ async fn album_pages_match_the_fixture() {
     let fixture = seed_small().await;
     let filter =
         |q: Option<&str>, artist: Option<&str>, decade, format: Option<&str>| AlbumFilter {
+            missing_album_ids: None,
             q: q.map(str::to_owned),
             artist_id: artist.map(str::to_owned),
             decade,
@@ -448,6 +450,38 @@ async fn album_pages_match_the_fixture() {
         .map(|album| format!("{album:?}"))
         .collect();
     assert_eq!(records, ALBUM_RECORDS);
+}
+
+/// A request that stops waiting leaves the missing-tracks pass it started
+/// to finish and keep its list: the next request reads that list and
+/// starts no other pass.
+#[tokio::test]
+async fn a_dropped_request_leaves_its_missing_tracks_pass_to_finish() {
+    let fixture = seed_small().await;
+    let mut seen = fixture.catalog.watch_missing();
+    let catalog = fixture.catalog.clone();
+    let first = tokio::spawn(async move { catalog.missing_albums().await });
+    within(&mut seen, |state| state.passes == 1).await;
+    first.abort();
+    within(&mut seen, |state| state.last.is_some()).await;
+    fixture
+        .catalog
+        .missing_albums()
+        .await
+        .expect("the kept list");
+    assert_eq!(seen.borrow().passes, 1, "no second pass");
+}
+
+/// Wait, at most ten seconds of wall time, until the kept missing-tracks
+/// list passes `check`.
+async fn within(
+    seen: &mut tokio::sync::watch::Receiver<local::store::MissingState>,
+    check: impl FnMut(&local::store::MissingState) -> bool,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), seen.wait_for(check))
+        .await
+        .expect("the pass moves on in time")
+        .expect("the store stays");
 }
 
 /// An album's primary bitrate is the rounded average of indexed tracks in
@@ -621,8 +655,9 @@ async fn filtered_player_totals_count_once_per_revision() {
 }
 
 /// The artist list's id order for each sort and direction over every
-/// credited artist of the small fixture.
-const ARTIST_ORDERS: [(ArtistSort, bool, [&str; 3]); 8] = [
+/// credited artist of the small fixture, `u-load`'s plays
+/// ([`seed_artist_plays`]) ordering by plays.
+const ARTIST_ORDERS: [(ArtistSort, bool, [&str; 3]); 10] = [
     (ArtistSort::Name, false, ["a1", "a2", "a3"]),
     (ArtistSort::Name, true, ["a3", "a2", "a1"]),
     (ArtistSort::AlbumCount, false, ["a3", "a1", "a2"]),
@@ -631,7 +666,28 @@ const ARTIST_ORDERS: [(ArtistSort, bool, [&str; 3]); 8] = [
     (ArtistSort::DateAdded, true, ["a3", "a2", "a1"]),
     (ArtistSort::AppearanceCount, false, ["a2", "a1", "a3"]),
     (ArtistSort::AppearanceCount, true, ["a1", "a3", "a2"]),
+    (ArtistSort::MyPlays, false, ["a1", "a3", "a2"]),
+    (ArtistSort::MyPlays, true, ["a2", "a3", "a1"]),
 ];
+
+/// Plays filed under the small fixture's artists: `u-load` played Boreal
+/// twice and the guest once, and Aurora never, while `u-other` played
+/// Aurora most.
+async fn seed_artist_plays(fixture: &Fixture) {
+    write_batch(
+        fixture,
+        "artist plays",
+        "INSERT INTO auth_users (id, display_name, role, created_at) VALUES \
+         ('u-load', 'Load', 'user', 0), ('u-other', 'Other', 'user', 0); \
+         INSERT INTO library_play_history (id, user_id, local_artist_id, track_name, \
+         artist_name, played_at) VALUES \
+         ('ap-1', 'u-load', 'a2', 'x', 'x', 1000), ('ap-2', 'u-load', 'a2', 'x', 'x', 2000), \
+         ('ap-3', 'u-load', 'a3', 'x', 'x', 3000), ('ap-4', 'u-other', 'a1', 'x', 'x', 4000), \
+         ('ap-5', 'u-other', 'a1', 'x', 'x', 5000), ('ap-6', 'u-other', 'a1', 'x', 'x', 6000);"
+            .to_owned(),
+    )
+    .await;
+}
 
 /// The small fixture's credited artists with their counts: a double credit
 /// counts once, Empty Halls has no files and is not counted, and an album's
@@ -677,6 +733,7 @@ async fn walk_artists(
                 limit,
                 &after,
                 &ArtistBounds::default(),
+                "u-load",
             )
             .await
             .expect("lists");
@@ -693,11 +750,13 @@ async fn walk_artists(
 /// both directions, a name filter, walked by cursor one page and two at a
 /// time, with the scope totals; text filters with LIKE metacharacters and
 /// quotes; single gets of live, retired and unknown ids. The retired artist
-/// and the uncredited placeholders are never listed. The player apps' page
-/// at an offset reads the same order.
+/// and the uncredited placeholders are never listed. The order by plays
+/// counts only the caller's. The player apps' page at an offset reads the
+/// same order, and refuses the order by plays, having no listener.
 #[tokio::test]
 async fn artist_pages_match_the_fixture() {
     let fixture = seed_small().await;
+    seed_artist_plays(&fixture).await;
     let scopes: [(ArtistScope, &[&str]); 4] = [
         (ArtistScope::All, &["a1", "a2", "a3"]),
         (ArtistScope::AlbumArtists, &["a1", "a2"]),
@@ -728,11 +787,15 @@ async fn artist_pages_match_the_fixture() {
                     (named.clone(), vec![totals; pages]),
                     "{what} q={q:?} limit={limit}"
                 );
-                let (artists, total, led, contributors) = fixture
+                let at_offset = fixture
                     .catalog
                     .list_artists(scope, q, sort, descending, limit, 1)
-                    .await
-                    .expect("lists at an offset");
+                    .await;
+                if sort == ArtistSort::MyPlays {
+                    assert!(at_offset.is_err(), "{what} names no listener at an offset");
+                    continue;
+                }
+                let (artists, total, led, contributors) = at_offset.expect("lists at an offset");
                 assert_eq!(
                     (artist_ids(&artists), (total, led, contributors)),
                     (
@@ -766,6 +829,7 @@ async fn artist_pages_match_the_fixture() {
                 50,
                 &After::default(),
                 &ArtistBounds::default(),
+                "u-load",
             )
             .await
             .expect("lists");
@@ -786,6 +850,7 @@ async fn artist_pages_match_the_fixture() {
             50,
             &After::default(),
             &ArtistBounds::default(),
+            "u-load",
         )
         .await
         .expect("lists");
@@ -1614,8 +1679,9 @@ async fn assert_hot_plans(db: &Db) {
 
     let plan = explain_unbound(db, &sql::album_page(AlbumSort::Name, false, false)).await;
     assert!(
-        plan.iter()
-            .all(|line| !line.contains("SCAN ") || line.contains("USING")),
+        plan.iter().all(|line| !line.contains("SCAN ")
+            || line.contains("USING")
+            || line.contains("json_each VIRTUAL TABLE")),
         "album id page never table-scans: {plan:?}"
     );
 
@@ -1754,7 +1820,7 @@ async fn assert_filter_plans(db: &Db) {
                 .all(|line| line.starts_with("SEARCH ") && line.contains("=?"))
         })
     };
-    let album_aliases = ["t2", "mat", "ur"];
+    let album_aliases = ["laa", "t2", "mat", "ur"];
     for (name, text) in [
         ("album page", sql::album_page(AlbumSort::Name, false, false)),
         (
@@ -1802,7 +1868,7 @@ async fn assert_filter_plans(db: &Db) {
         );
     }
 
-    let artist_aliases = ["mla", "ml", "map", "ur"];
+    let artist_aliases = ["mla", "ml", "mlaa", "mlb", "mlae", "map", "ur"];
     for scope in [
         ArtistScope::All,
         ArtistScope::AlbumArtists,
@@ -2945,7 +3011,10 @@ async fn assert_artist_counts(db: &Db, step: &str) {
         db,
         "SELECT c.local_artist_id, t.local_album_id, COUNT(DISTINCT t.id), \
          b.retired_into_album_id IS NULL, \
-         b.retired_into_album_id IS NULL AND b.album_artist_id != c.local_artist_id \
+         b.retired_into_album_id IS NULL \
+         AND b.album_artist_id != c.local_artist_id \
+         AND NOT EXISTS (SELECT 1 FROM local_album_artists laa \
+          WHERE laa.local_album_id = b.id AND laa.local_artist_id = c.local_artist_id) \
          FROM local_track_artists c JOIN local_tracks t ON t.id = c.local_track_id \
          JOIN local_albums b ON b.id = t.local_album_id \
          WHERE t.availability = 'indexed' GROUP BY 1, 2 ORDER BY 1, 2",
@@ -2967,13 +3036,23 @@ async fn assert_artist_counts(db: &Db, step: &str) {
         db,
         &format!(
             "SELECT r.id, r.folded_name, \
-             (SELECT COUNT(*) FROM local_albums lo WHERE lo.album_artist_id = r.id \
-              AND lo.retired_into_album_id IS NULL AND lo.has_indexed_track = 1), \
+             (SELECT COUNT(DISTINCT owned.album_id) FROM ( \
+                 SELECT lo.id AS album_id FROM local_albums lo \
+                 WHERE lo.album_artist_id = r.id AND lo.retired_into_album_id IS NULL \
+                   AND lo.has_indexed_track = 1 \
+                 UNION \
+                 SELECT lb.id AS album_id FROM local_album_artists laa \
+                 JOIN local_albums lb ON lb.id = laa.local_album_id \
+                 WHERE laa.local_artist_id = r.id AND lb.retired_into_album_id IS NULL \
+                   AND lb.has_indexed_track = 1 \
+             ) owned), \
              (SELECT COUNT(DISTINCT t.local_album_id) FROM local_track_artists c \
               JOIN local_tracks t ON t.id = c.local_track_id \
               JOIN local_albums b ON b.id = t.local_album_id \
               WHERE c.local_artist_id = r.id AND t.availability = 'indexed' \
-              AND b.retired_into_album_id IS NULL AND b.album_artist_id != r.id), 0, 0 \
+              AND b.retired_into_album_id IS NULL AND b.album_artist_id != r.id \
+              AND NOT EXISTS (SELECT 1 FROM local_album_artists laa \
+               WHERE laa.local_album_id = b.id AND laa.local_artist_id = r.id)), 0, 0 \
              FROM local_artists r WHERE r.retired_into_artist_id IS NULL AND {} ORDER BY 1",
             sql::CREDITED_PREDICATE
         ),
@@ -3155,6 +3234,59 @@ async fn artist_counts_follow_every_write() {
         "DELETE FROM local_album_artists WHERE local_album_id = 'al1' AND position = 1;".to_owned(),
     )
     .await;
+    // Promoting an artist already in library_artist_counts with a track
+    // appearance on the same album flips appearance 1 -> 0 and increments
+    // album_count; removing that co-album-artist credit flips it back 0 -> 1.
+    step(
+        "co-album-artist promoted over track appearance",
+        "INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) \
+         VALUES ('al1', 1, 'a6', 'main'); \
+         INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) \
+         VALUES ('al7', 1, 'a6', 'main');"
+            .to_owned(),
+    )
+    .await;
+    step(
+        "co-album-artist removed while track credit remains",
+        "DELETE FROM local_album_artists WHERE local_album_id = 'al7' AND position = 1; \
+         DELETE FROM local_album_artists WHERE local_album_id = 'al1' AND position = 1;"
+            .to_owned(),
+    )
+    .await;
+    // Merging two co-album-artists on the same album leaves duplicate positions
+    // pointing at one artist (counted once); deleting one duplicate keeps ownership.
+    step(
+        "duplicate co-album-artist positions via merge",
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) \
+         VALUES ('a7', 'Golf', 'golf', 'person', 3000000, 3000000); \
+         INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) \
+         VALUES ('al6', 2, 'a7', 'main'); \
+         UPDATE local_album_artists SET local_artist_id = 'a5' \
+         WHERE local_album_id = 'al6' AND position = 2;"
+            .to_owned(),
+    )
+    .await;
+    step(
+        "one duplicate co-album-artist position removed",
+        "DELETE FROM local_album_artists WHERE local_album_id = 'al6' AND position = 2;".to_owned(),
+    )
+    .await;
+    // Retiring a joint album while keeping its local_album_artists rows drops
+    // album_count for every co-artist; bringing it back restores them.
+    step(
+        "joint album retired with credits intact",
+        "UPDATE local_albums SET retired_into_album_id = 'al1', updated_at = 5300 \
+         WHERE id = 'al6';"
+            .to_owned(),
+    )
+    .await;
+    step(
+        "joint album unretired",
+        "UPDATE local_albums SET retired_into_album_id = NULL, updated_at = 5350 \
+         WHERE id = 'al6';"
+            .to_owned(),
+    )
+    .await;
     step(
         "artist renamed",
         "UPDATE local_artists SET display_name = 'Aardvark', folded_name = 'aardvark' \
@@ -3222,7 +3354,8 @@ async fn artist_counts_follow_every_write() {
 /// tracks. This holds whether the planner has statistics or not (a fresh
 /// install has none until the daily ANALYZE after the first plays).
 /// Subsonic's album lists and play counts read the plays alone, through
-/// the same two indexes.
+/// the same two indexes. The artist list's play figures and its order by
+/// plays read the index of plays filed under an artist.
 async fn assert_history_plans(db: &Db, state: &str) {
     use local::player::{
         AlbumSequence, AlbumShape, HistoryKey, ItemKind, PlayedFilter, TrackKey, TrackShape,
@@ -3536,6 +3669,42 @@ async fn assert_history_plans(db: &Db, state: &str) {
         )),
         "album counts read the plays with no track from their own index, {state}: {plan:?}"
     );
+
+    // The artist list's play figures and its order by plays read the plays
+    // filed under an artist from their own index alone, the order counting
+    // them in the index's order with no sort to group them.
+    let sql = sql::player_play_stats(ItemKind::Artist, ListLen::new(1));
+    let binds = [ExplainBind::Text(Some("u1")), ExplainBind::Text(Some("a1"))];
+    let plan = explain(db, &sql, &binds).await;
+    assert!(
+        plan.len() == 1 && plan[0].contains("COVERING INDEX idx_play_history_user_artist"),
+        "artist counts come from the index alone, {state}: {plan:?}"
+    );
+    for after in [false, true] {
+        let sql = sql::artist_page(
+            ArtistScope::AlbumArtists,
+            ArtistSort::MyPlays,
+            true,
+            after,
+            false,
+            false,
+        );
+        let plan = explain_unbound(db, &sql).await;
+        let history: Vec<&String> = plan
+            .iter()
+            .filter(|line| line.contains("library_play_history"))
+            .collect();
+        assert!(
+            matches!(history.as_slice(), [only] if only.starts_with(
+                "SEARCH library_play_history USING COVERING INDEX idx_play_history_user_artist \
+                 (user_id=?"
+            )) && !plan
+                .iter()
+                .any(|line| line.contains("TEMP B-TREE FOR GROUP BY")),
+            "the order by plays counts the listener's plays by artist from their index, \
+             {state}: {plan:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3554,20 +3723,24 @@ async fn history_plans_read_the_listeners_plays_first() {
         }
         plays.push_str(&format!("('u{user}', 'U', 'user', 0)"));
     }
+    // Each play is filed under its track's artist too, as a play is written.
     plays.push_str(
         "; INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
-         track_name, artist_name, played_at) VALUES ",
+         local_artist_id, track_name, artist_name, played_at) VALUES ",
     );
+    let tracks = [
+        ("t1", "al1", "a1"),
+        ("t4", "al2", "a1"),
+        ("t6", "al3", "a2"),
+        ("t8", "al5", "a2"),
+    ];
     for user in 0..200 {
-        for (index, (track, album)) in [("t1", "al1"), ("t4", "al2"), ("t6", "al3"), ("t8", "al5")]
-            .iter()
-            .enumerate()
-        {
+        for (index, (track, album, artist)) in tracks.iter().enumerate() {
             if user + index > 0 {
                 plays.push_str(", ");
             }
             plays.push_str(&format!(
-                "('plan-{user}-{index}', 'u{user}', '{track}', '{album}', 'x', 'x', \
+                "('plan-{user}-{index}', 'u{user}', '{track}', '{album}', '{artist}', 'x', 'x', \
                  {})",
                 play_at(&format!("2026-01-01T00:00:{index:02}+00:00"))
             ));
@@ -3960,6 +4133,8 @@ const PLAY_ROWS: usize = 1000;
 /// plays each, so the history table is shared as a real one is. `p-u1`
 /// also has 40,000 plays that name no track, one in eight of them filed
 /// under an album: what an upgrade leaves when plays fit no single song.
+/// A play of a track is filed under its album and its artist, as a play is
+/// written.
 async fn seed_100k_plays(fixture: &Fixture) {
     let mut listeners = String::from(
         "INSERT INTO auth_users (id, display_name, role, created_at) \
@@ -4019,16 +4194,17 @@ async fn seed_100k_plays(fixture: &Fixture) {
     for (chunk_index, chunk) in rows.chunks(PLAY_ROWS).enumerate() {
         let mut sql = String::from(
             "INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
-             track_name, artist_name, played_at) VALUES ",
+             local_artist_id, track_name, artist_name, played_at) VALUES ",
         );
         for (index, (user, track, minute)) in chunk.iter().enumerate() {
             if index > 0 {
                 sql.push_str(", ");
             }
             sql.push_str(&format!(
-                "('p-h{chunk_index}-{index}', '{user}', 'p-t{track:06}', 'p-al{:05}', 'x', 'x', \
-                 {})",
+                "('p-h{chunk_index}-{index}', '{user}', 'p-t{track:06}', 'p-al{:05}', \
+                 'p-a{:04}', 'x', 'x', {})",
                 track / 10,
+                track / 200,
                 play_at(&format!(
                     "2026-01-{:02}T{:02}:{:02}:00+00:00",
                     minute / 1440 + 1,
@@ -4069,6 +4245,68 @@ async fn seed_100k_marks(fixture: &Fixture) {
         sql.push_str(&format!("('p-u1', 'p-t{track:06}', {played}, {unplayed})"));
     }
     write_batch(fixture, "perf marks", sql).await;
+}
+
+/// How many copies the 100k seed's editions leave missing tracks: every
+/// matched album, each two tracks short.
+const PERF_SHORT_COPIES: usize = 5000;
+
+/// Give every matched 100k album an accepted edition on file: its ten
+/// files' titles, then two bonus tracks no file holds. No file sits on a
+/// track, so the missing-tracks pass scores every copy, its slowest path.
+async fn seed_100k_editions(fixture: &Fixture) {
+    use droppedneedle_library::identify::sqlite::SqliteIdentifyStore;
+    use droppedneedle_library::matching::model::{CreditedArtist, Release, ReleaseTrack};
+
+    write_batch(
+        fixture,
+        "perf editions",
+        "UPDATE local_album_external_identities SET release_mbid = \
+         'p-rel' || substr(local_album_id, 5) WHERE local_album_id LIKE 'p-al%';"
+            .to_owned(),
+    )
+    .await;
+    let store = SqliteIdentifyStore::new(
+        fixture.db().clone(),
+        std::sync::Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+            1_790_000_000_000,
+        )),
+    );
+    for album in (0..10000).step_by(2) {
+        let id = format!("p-rel{album:05}");
+        let titles = (0..10)
+            .map(|track| format!("Perf Track {:06}", album * 10 + track))
+            .chain(["Perf Bonus One".to_owned(), "Perf Bonus Two".to_owned()]);
+        let release = Release {
+            id: id.clone(),
+            release_group_id: perf_group(album),
+            title: format!("Perf Album {album:05}"),
+            artists: vec![CreditedArtist {
+                name: format!("Perf Artist {:04}", album / 20),
+                ..Default::default()
+            }],
+            tracks: titles
+                .enumerate()
+                .map(|(index, title)| {
+                    let position = u32::try_from(index + 1).expect("a small position");
+                    ReleaseTrack {
+                        id: format!("{id}-{position}"),
+                        recording_id: format!("{id}-rec-{position}"),
+                        title,
+                        disc: 1,
+                        position,
+                        absolute_position: position,
+                        length_ms: Some(200_000),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        store
+            .save_release(&release, Lane::Foreground)
+            .expect("release is kept");
+    }
 }
 
 /// Guests over the 100k catalog: 1,000 artists who lead nothing, the n-th
@@ -4120,7 +4358,9 @@ fn percentile(sorted: &mut [f64], pct: f64) -> f64 {
 async fn perf_100k_endpoints_hold_p95() {
     let fixture = seed_small().await;
     seed_100k(&fixture).await;
+    seed_100k_editions(&fixture).await;
     seed_100k_guests(&fixture).await;
+    seed_100k_plays(&fixture).await;
     // Settle the store like production: the seed leaves megabytes of WAL
     // no steady-state server carries, and the bench seeds checkpoint too.
     let checkpoint = fixture.runtime.checkpoint().clone();
@@ -4203,6 +4443,7 @@ async fn perf_100k_endpoints_hold_p95() {
         "library_tracks_by_artist_deep_99500",
         "library_albums_at_6000",
         "library_artists_at_300",
+        "library_artists_by_my_plays_at_300",
         "library_tracks_at_60000",
         "library_tracks_by_artist_at_60000",
         "library_albums_letters",
@@ -4213,10 +4454,12 @@ async fn perf_100k_endpoints_hold_p95() {
         "library_contributors_by_appearances",
         "library_artists_by_appearances",
         "library_artists_by_album_count",
+        "library_artists_by_my_plays",
         "library_albums_formats",
         "library_albums_in_a_format",
         "library_albums_without_a_format",
         "library_albums_min_tracks",
+        "library_albums_missing_tracks",
         "library_artists_min_tracks",
         "library_album_artists_min_tracks_by_album_count",
         "library_contributors_min_tracks",
@@ -4280,6 +4523,22 @@ async fn perf_100k_endpoints_hold_p95() {
             samples.push(tick.elapsed().as_secs_f64() * 1000.0);
         }
     }
+    // The missing-tracks pass over every copy on an accepted edition, paid
+    // once per catalog write or release document that lands: timed and
+    // reported, not budgeted. The list it keeps is budgeted above.
+    let mut passes = Vec::new();
+    for _ in 0..5 {
+        let tick = std::time::Instant::now();
+        read_timed(
+            &fixture.catalog,
+            &search,
+            "library_albums_missing_tracks_cold",
+            &deep,
+        )
+        .await;
+        passes.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+    reported.push(("library_albums_missing_tracks_cold", passes));
     let mut report = Vec::new();
     for (name, samples) in reported.iter_mut().chain(&mut endpoints).chain(&mut cold) {
         let p95 = percentile(samples, 95.0);
@@ -4344,6 +4603,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
     let name = match name.strip_suffix("_cold") {
         Some(warm) => {
             catalog.forget_totals();
+            catalog.forget_missing();
             warm
         }
         None => name,
@@ -4364,8 +4624,12 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
         ..Default::default()
     };
     let unbounded = ArtistBounds::default();
-    let artists =
-        |scope, sort| catalog.artist_list(scope, None, None, sort, true, 48, &first, &unbounded);
+    // The caller is the listener the 100k plays seed, for the order by plays.
+    let artists = |scope, sort| {
+        catalog.artist_list(
+            scope, None, None, sort, true, 48, &first, &unbounded, "p-u1",
+        )
+    };
     match name {
         "library_albums" | "local_albums" => {
             catalog
@@ -4390,6 +4654,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                     50,
                     &first,
                     &ArtistBounds::default(),
+                    "u-load",
                 )
                 .await
                 .expect("lists");
@@ -4406,6 +4671,11 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
         }
         "library_artists_by_album_count" => {
             artists(ArtistScope::All, ArtistSort::AlbumCount)
+                .await
+                .expect("lists");
+        }
+        "library_artists_by_my_plays" => {
+            artists(ArtistScope::AlbumArtists, ArtistSort::MyPlays)
                 .await
                 .expect("lists");
         }
@@ -4465,6 +4735,28 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                     48,
                     &at,
                     &unbounded,
+                    "u-load",
+                )
+                .await
+                .expect("lists");
+            assert_eq!(page.items.len(), 48, "{name}");
+        }
+        "library_artists_by_my_plays_at_300" => {
+            let at = After {
+                offset: 300,
+                ..After::default()
+            };
+            let (page, ..) = catalog
+                .artist_list(
+                    ArtistScope::AlbumArtists,
+                    None,
+                    None,
+                    ArtistSort::MyPlays,
+                    true,
+                    48,
+                    &at,
+                    &unbounded,
+                    "p-u1",
                 )
                 .await
                 .expect("lists");
@@ -4546,6 +4838,20 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                 .await
                 .expect("lists");
         }
+        "library_albums_missing_tracks" => {
+            let missing = catalog.missing_albums().await.expect("missing tracks");
+            assert_eq!(missing.counts.len(), PERF_SHORT_COPIES, "{name}");
+            assert!(missing.counts.values().all(|count| *count == 2), "{name}");
+            let filter = AlbumFilter {
+                missing_album_ids: Some(missing.ids_json.clone()),
+                ..Default::default()
+            };
+            let page = catalog
+                .list_albums(&filter, AlbumSort::Name, false, 50, &first)
+                .await
+                .expect("lists");
+            assert_eq!(page.items.len(), 50, "{name}");
+        }
         "library_artists_min_tracks" | "library_artists_min_tracks_none_reach" => {
             // A 100k artist holds 200 tracks.
             let min = if name == "library_artists_min_tracks" {
@@ -4566,6 +4872,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                         min_tracks: Some(min),
                         ..ArtistBounds::default()
                     },
+                    "u-load",
                 )
                 .await
                 .expect("lists");
@@ -4584,6 +4891,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                         min_tracks: Some(5),
                         ..ArtistBounds::default()
                     },
+                    "u-load",
                 )
                 .await
                 .expect("lists");
@@ -4602,6 +4910,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                         min_tracks: Some(2),
                         ..ArtistBounds::default()
                     },
+                    "u-load",
                 )
                 .await
                 .expect("lists");

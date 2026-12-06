@@ -43,7 +43,9 @@ use super::stores::{Approval, AttemptLanding, RELEASE_FRESH_SECS, StoreError, la
 use crate::corrections::artist_convergence::{
     any_waiting, converge_ids, follow_moved, follow_waiting,
 };
-use crate::corrections::continuation::{DRAIN_BOUND, Scope, continue_tracks, drain_continuations};
+use crate::corrections::continuation::{
+    DRAIN_BOUND, NoopTrackRetargeter, Scope, TrackRetargeter, continue_tracks, drain_continuations,
+};
 use crate::identify::sql::{
     AlbumFactTrack, AlbumFactsRow, DocumentCopy, JobRow, LAND_JOB, MatchFlagRow, OUTAGE_PROBE,
     OutageProbe, REQUEUE_PROBE, REQUEUE_WAITED_OUT, ReviewRow, StoredDocument, StoredFingerprint,
@@ -82,6 +84,8 @@ pub struct SqliteIdentifyStore {
     db: Db,
     /// Wall time for job, review and identity stamps.
     clock: Arc<dyn Clock>,
+    /// Live cross-area port keeping playback events aligned on continuation.
+    track_retargeter: Arc<dyn TrackRetargeter>,
     /// Where the sweep of the app's artist links goes on from.
     link_cursor: Mutex<String>,
     /// When an album sweep last found nothing to do, and this store's
@@ -161,15 +165,29 @@ fn changing<T>(
 
 impl SqliteIdentifyStore {
     pub fn new(db: Db, clock: Arc<dyn Clock>) -> Self {
+        Self::retargeting(db, clock, Arc::new(NoopTrackRetargeter))
+    }
+
+    pub fn retargeting(
+        db: Db,
+        clock: Arc<dyn Clock>,
+        track_retargeter: Arc<dyn TrackRetargeter>,
+    ) -> Self {
         Self {
             db,
             clock,
+            track_retargeter,
             link_cursor: Mutex::new(String::new()),
             swept: Mutex::new(None),
             drained: Mutex::new(None),
             writes: AtomicU64::new(0),
             failing: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The cross-area track retargeter wired into this store.
+    pub(crate) fn track_retargeter(&self) -> &dyn TrackRetargeter {
+        self.track_retargeter.as_ref()
     }
 
     /// The wall clock this store stamps its rows by.
@@ -264,7 +282,12 @@ impl SqliteIdentifyStore {
                             params![identity.local_track_id],
                             |row| row.get(0),
                         )?;
-                        continue_tracks(tx, Scope::Album(&album), self.clock.now_secs())?;
+                        continue_tracks(
+                            tx,
+                            Scope::Album(&album),
+                            self.clock.now_secs(),
+                            self.track_retargeter.as_ref(),
+                        )?;
                     }
                     Ok(())
                 })
@@ -285,7 +308,7 @@ impl SqliteIdentifyStore {
                         now: self.clock.now_secs(),
                     };
                     Ok(matches!(
-                        identity::seal_automatic(tx, seal, inputs)?,
+                        identity::seal_automatic(tx, seal, inputs, self.track_retargeter.as_ref())?,
                         AutomaticOutcome::Done { .. }
                     ))
                 })
@@ -315,6 +338,7 @@ impl SqliteIdentifyStore {
                     input_revision,
                     now: self.clock.now_secs(),
                 },
+                self.track_retargeter.as_ref(),
             )
         })
     }
@@ -588,77 +612,85 @@ impl SqliteIdentifyStore {
     /// `None` means the album does not exist.
     pub fn album_facts(&self, local_album_id: &str) -> Result<Option<LocalAlbumFacts>, StoreError> {
         self.db.read_blocking("identify.album_facts", |conn| {
-            let album = conn
-                .query_row(
-                    crate::identify::sql::ALBUM_FACTS.text(),
-                    params![local_album_id],
-                    AlbumFactsRow::read,
-                )
-                .optional()?;
-            let Some(album) = album else {
-                return Ok(None);
-            };
-            // In the same read as the facts, so a seal can tell whether the
-            // files moved after they were read.
-            let input_revision = album_input_revision(conn, local_album_id)?;
-            let mut stmt = conn.prepare(crate::identify::sql::ALBUM_FACT_TRACKS.text())?;
-            let mut tracks = Vec::new();
-            let mut locked = Vec::new();
-            let rows = stmt.query_map(params![local_album_id], |row| {
-                let row = AlbumFactTrack::read(row)?;
-                Ok((
-                    LocalTrackFacts {
-                        local_track_id: row.id,
-                        title: row.title,
-                        artist_name: row.artist_name,
-                        track_number: row.track_number.max(0) as u32,
-                        disc_number: row.disc_number.max(0) as u32,
-                        duration_secs: row.duration_seconds.map(|seconds| seconds.max(0.0) as u64),
-                        recording_mbid: row.embedded_recording_mbid,
-                        release_track_mbid: row.embedded_release_track_mbid,
-                        release_mbid: row.embedded_release_mbid,
-                        release_group_mbid: row.embedded_release_group_mbid,
-                        root_id: row.root_id,
-                        relative_path: row.relative_path,
-                        stat_revision: row.stat_revision,
-                        duration_exact: row.duration_seconds.filter(|seconds| *seconds > 0.0),
-                        duration_measured: row.duration_measured == Some(1),
-                        media: row.media,
-                        barcode: row.barcode,
-                        catalog_number: row.catalog_number,
-                        release_country: row.release_country,
-                        total_discs: row.total_discs.and_then(|total| u32::try_from(total).ok()),
-                        isrcs: row
-                            .isrcs
-                            .as_deref()
-                            .unwrap_or_default()
-                            .split(',')
-                            .filter(|isrc| !isrc.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    },
-                    row.membership_locked,
-                ))
-            })?;
-            for row in rows {
-                let (track, membership_locked) = row?;
-                if membership_locked {
-                    locked.push(track.local_track_id.clone());
-                }
-                tracks.push(track);
-            }
-            Ok(Some(LocalAlbumFacts {
-                local_album_id: local_album_id.to_owned(),
-                title: album.title,
-                album_artist_name: album.album_artist_name,
-                year: album.year.and_then(|year| i32::try_from(year).ok()),
-                tracks,
-                locked_track_ids: locked,
-                is_compilation: album.is_compilation,
-                input_revision,
-            }))
+            Ok(album_facts_on(conn, local_album_id)?)
         })
     }
+}
+
+/// Facts for callers that already hold a catalog read snapshot.
+pub(crate) fn album_facts_on(
+    conn: &rusqlite::Connection,
+    local_album_id: &str,
+) -> rusqlite::Result<Option<LocalAlbumFacts>> {
+    let album = conn
+        .query_row(
+            crate::identify::sql::ALBUM_FACTS.text(),
+            params![local_album_id],
+            AlbumFactsRow::read,
+        )
+        .optional()?;
+    let Some(album) = album else {
+        return Ok(None);
+    };
+    // In the same read as the facts, so a seal can tell whether the
+    // files moved after they were read.
+    let input_revision = album_input_revision(conn, local_album_id)?;
+    let mut stmt = conn.prepare_cached(crate::identify::sql::ALBUM_FACT_TRACKS.text())?;
+    let mut tracks = Vec::new();
+    let mut locked = Vec::new();
+    let rows = stmt.query_map(params![local_album_id], |row| {
+        let row = AlbumFactTrack::read(row)?;
+        Ok((
+            LocalTrackFacts {
+                local_track_id: row.id,
+                title: row.title,
+                artist_name: row.artist_name,
+                track_number: row.track_number.max(0) as u32,
+                disc_number: row.disc_number.max(0) as u32,
+                duration_secs: row.duration_seconds.map(|seconds| seconds.max(0.0) as u64),
+                recording_mbid: row.embedded_recording_mbid,
+                release_track_mbid: row.embedded_release_track_mbid,
+                release_mbid: row.embedded_release_mbid,
+                release_group_mbid: row.embedded_release_group_mbid,
+                root_id: row.root_id,
+                relative_path: row.relative_path,
+                stat_revision: row.stat_revision,
+                duration_exact: row.duration_seconds.filter(|seconds| *seconds > 0.0),
+                duration_measured: row.duration_measured == Some(1),
+                media: row.media,
+                barcode: row.barcode,
+                catalog_number: row.catalog_number,
+                release_country: row.release_country,
+                total_discs: row.total_discs.and_then(|total| u32::try_from(total).ok()),
+                isrcs: row
+                    .isrcs
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter(|isrc| !isrc.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            },
+            row.membership_locked,
+        ))
+    })?;
+    for row in rows {
+        let (track, membership_locked) = row?;
+        if membership_locked {
+            locked.push(track.local_track_id.clone());
+        }
+        tracks.push(track);
+    }
+    Ok(Some(LocalAlbumFacts {
+        local_album_id: local_album_id.to_owned(),
+        title: album.title,
+        album_artist_name: album.album_artist_name,
+        year: album.year.and_then(|year| i32::try_from(year).ok()),
+        tracks,
+        locked_track_ids: locked,
+        is_compilation: album.is_compilation,
+        input_revision,
+    }))
 }
 
 /// Version tag for stored prints: the Chromaprint pipeline in
@@ -1209,7 +1241,12 @@ impl SqliteIdentifyStore {
                 .db
                 .write_blocking(Lane::Background, "identify.drain_continuations", |tx| {
                     changing(tx, |tx| {
-                        Ok(drain_continuations(tx, DRAIN_BOUND, self.clock.now_secs())?)
+                        Ok(drain_continuations(
+                            tx,
+                            DRAIN_BOUND,
+                            self.clock.now_secs(),
+                            self.track_retargeter.as_ref(),
+                        )?)
                     })
                 })
                 .map(|written| self.landed(written));
@@ -1869,7 +1906,9 @@ impl SqliteIdentifyStore {
         let approved = self
             .db
             .write_blocking(APPROVE_LANE, "identify.approve_review", |tx| {
-                changing(tx, |tx| approve_tx(tx, &*self.clock, approval))
+                changing(tx, |tx| {
+                    approve_tx(tx, &*self.clock, approval, self.track_retargeter.as_ref())
+                })
             })
             .map(|written| self.landed(written))?;
         if approved {
@@ -1887,6 +1926,7 @@ fn approve_tx(
     tx: &Transaction<'_>,
     clock: &dyn Clock,
     approval: &Approval,
+    retargeter: &dyn TrackRetargeter,
 ) -> Result<bool, StoreError> {
     let album = &approval.album.local_album_id;
     let Some(group) = approval.album.release_group_mbid.as_deref() else {
@@ -1919,6 +1959,7 @@ fn approve_tx(
             by_user_id: &approval.by_user_id,
             now: clock.now_secs(),
         },
+        retargeter,
     )?;
     // A person settled the album's edition: its "Looks wrong" marks go.
     crate::edition::looks_wrong::clear(tx, album)?;

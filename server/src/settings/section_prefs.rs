@@ -1,14 +1,15 @@
 //! Per-user section visibility prefs (`/me/section-prefs`).
 //!
-//! The home and discover entries come from the catalog's section list,
-//! the sidebar's from the list here; only the per-user disabled sets
-//! persist, in
-//! `app_section_prefs`. Reads overlay the disabled set on the catalog and
-//! compute `available` from service requirements plus per-user link state
-//! (ListenBrainz row, Last.fm session behind the master switch; the
-//! native library is always present). Writes replace one page's disabled
-//! set per call and reject unknown keys, so a stale client learns its
-//! catalog drifted instead of silently dropping toggles.
+//! The home and discover entries come from the catalog's section list.
+//! Home's cards and the sidebar's entries are page chrome, not built
+//! sections: they are listed here and no page build reads them. Only
+//! per-user disabled sets persist, in `app_section_prefs`. Reads overlay
+//! the disabled set on the catalog and compute `available` from service
+//! requirements plus per-user link state (ListenBrainz row, Last.fm
+//! session behind the master switch; the native library is always
+//! present). Writes replace one page's disabled set per call and reject
+//! unknown keys, so a stale client learns its catalog drifted instead of
+//! silently dropping toggles.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -17,7 +18,6 @@ use rusqlite::OptionalExtension as _;
 
 use super::models::{SectionPage, SectionPrefItem, SectionPrefsResponse, SectionPrefsUpdate};
 use super::sql;
-use droppedneedle_auth::sqlite::LastFmLinks;
 use droppedneedle_catalog::discover::sections::{self, Page};
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::db::time::Millis;
@@ -57,9 +57,38 @@ const SIDEBAR: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Home's cards outside its built sections: key, title and description.
+const HOME_CARDS: &[(&str, &str, &str)] = &[
+    (
+        "your_music_card",
+        "Your Music",
+        "Library totals and a shortcut to your music.",
+    ),
+    (
+        "import_card",
+        "Import music",
+        "The upload area and import history shortcut.",
+    ),
+    (
+        "now_playing_card",
+        "Now Playing",
+        "The current playback card on Home.",
+    ),
+    (
+        "discover_preview_card",
+        "Discover preview",
+        "A preview of your weekly picks.",
+    ),
+    (
+        "year_in_review_card",
+        "Year in Review",
+        "The seasonal link to your listening recap.",
+    ),
+];
+
 /// The entries of one page, in page order.
 pub fn catalog(page: SectionPage) -> Vec<CatalogEntry> {
-    let sections_of = |page: Page| {
+    let sections_of = |page: Page| -> Vec<CatalogEntry> {
         sections::of(page)
             .map(|def| CatalogEntry {
                 key: def.key.name(),
@@ -71,7 +100,17 @@ pub fn catalog(page: SectionPage) -> Vec<CatalogEntry> {
             .collect()
     };
     match page {
-        SectionPage::Home => sections_of(Page::Home),
+        SectionPage::Home => HOME_CARDS
+            .iter()
+            .map(|(key, title, description)| CatalogEntry {
+                key: (*key).to_owned(),
+                title,
+                description,
+                zone: "Home cards",
+                requires: None,
+            })
+            .chain(sections_of(Page::Home))
+            .collect(),
         SectionPage::Discover => sections_of(Page::Discover),
         SectionPage::Sidebar => SIDEBAR
             .iter()
@@ -92,12 +131,10 @@ pub fn valid_keys(page: SectionPage) -> HashSet<String> {
 }
 
 /// Per-user section prefs over `app_section_prefs`, and the link state
-/// behind section availability: ListenBrainz rows from `user_connections`,
-/// Last.fm sessions from the auth-owned link store.
+/// behind section availability: ListenBrainz rows from `user_connections`.
 pub struct SectionPrefs {
     db: Db,
     clock: Arc<dyn Clock>,
-    lastfm: LastFmLinks,
     app_lists: QueueAppLists,
 }
 
@@ -123,20 +160,13 @@ pub fn queue_through(due: Arc<droppedneedle_catalog::discover::due::Due>) -> Que
 }
 
 impl SectionPrefs {
-    /// The prefs over the database and the Last.fm link store; `clock`
-    /// stamps each change, and a save queues the person's Discover app
-    /// playlists' refresh through `app_lists`, which follows their
-    /// sections.
-    pub fn new(
-        db: Db,
-        clock: Arc<dyn Clock>,
-        lastfm: LastFmLinks,
-        app_lists: QueueAppLists,
-    ) -> Self {
+    /// The prefs over the database; `clock` stamps each change, and a save
+    /// queues the person's Discover app playlists' refresh through
+    /// `app_lists`, which follows their sections.
+    pub fn new(db: Db, clock: Arc<dyn Clock>, app_lists: QueueAppLists) -> Self {
         Self {
             db,
             clock,
-            lastfm,
             app_lists,
         }
     }
@@ -210,23 +240,11 @@ impl SectionPrefs {
             }
         }
     }
-
-    /// Whether the user linked Last.fm (a session was exchanged).
-    async fn is_lastfm_linked(&self, user_id: &str) -> bool {
-        self.lastfm
-            .get(user_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|link| link.session_key_encrypted.is_some())
-    }
 }
 
 /// The admin switches that gate a service's sections.
 #[derive(Debug, Clone, Copy)]
 pub struct Masters {
-    /// Last.fm is switched on.
-    pub lastfm: bool,
     /// ListenBrainz reads are switched on.
     pub listenbrainz: bool,
     /// Sound analysis is switched on.
@@ -234,10 +252,9 @@ pub struct Masters {
 }
 
 /// Build one page: catalog entries overlaid with the disabled set,
-/// `available` from requirements plus link state. The Last.fm switch
-/// gates `lastfm` sections (v2 required global creds, which v3 dropped),
-/// the ListenBrainz reads switch gates `listenbrainz` ones and the sound
-/// analysis switch `sound_analysis` ones; the library is always present.
+/// `available` from requirements plus link state. The ListenBrainz reads
+/// switch gates `listenbrainz` sections and the sound analysis switch
+/// `sound_analysis` ones; the library is always present.
 pub async fn page(
     prefs: &SectionPrefs,
     user_id: &str,
@@ -249,16 +266,13 @@ pub async fn page(
         .await
         .map_err(|cause| store_failure("section prefs read", cause))?;
     let listenbrainz = masters.listenbrainz && prefs.is_listenbrainz_linked(user_id).await;
-    let lastfm = masters.lastfm && prefs.is_lastfm_linked(user_id).await;
     let availability: HashMap<&str, bool> = HashMap::from([
         ("listenbrainz", listenbrainz),
-        ("lastfm", lastfm),
         ("library", true),
         ("sound_analysis", masters.sound_analysis),
     ]);
     let switched_on: HashMap<&str, bool> = HashMap::from([
         ("listenbrainz", masters.listenbrainz),
-        ("lastfm", masters.lastfm),
         ("sound_analysis", masters.sound_analysis),
     ]);
     Ok(catalog(page)

@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ libraryLoads: 0, userLoads: 0, musicbrainzLoads: 0 }));
+const state = vi.hoisted(() => ({
+	libraryLoads: 0,
+	userLoads: 0,
+	musicbrainzLoads: 0,
+	apiKeysLoads: 0
+}));
 
 vi.mock('./SettingsLibrary.svelte', () => {
 	state.libraryLoads += 1;
@@ -18,6 +23,13 @@ vi.mock('./SettingsUsers.svelte', () => {
 
 vi.mock('./SettingsMusicBrainz.svelte', () => {
 	state.musicbrainzLoads += 1;
+	const Component = function () {};
+	Component.prototype = {};
+	return { default: Component };
+});
+
+vi.mock('./SettingsApiKeys.svelte', () => {
+	state.apiKeysLoads += 1;
 	const Component = function () {};
 	Component.prototype = {};
 	return { default: Component };
@@ -56,9 +68,21 @@ it('hides MusicBrainz for non-admin route tabs while retaining admin visibility'
 	expect(isSettingsTabVisible('musicbrainz', true)).toBe(true);
 });
 
-it('shows a member only the tabs they can use', () => {
+it('hides API Keys for non-admin users and loads it only for admins', async () => {
+	expect(isSettingsTabVisible('api-keys', false)).toBe(false);
+	expect(isSettingsTabVisible('api-keys', true)).toBe(true);
+
+	await expect(loadSettingsTab('api-keys', false)).resolves.toBeNull();
+	expect(state.apiKeysLoads).toBe(0);
+
+	await expect(loadSettingsTab('api-keys', true)).resolves.not.toBeNull();
+	expect(state.apiKeysLoads).toBe(1);
+});
+
+it('shows a member only the tabs they can use', async () => {
 	for (const tab of ['home', 'discover']) expect(isSettingsTabVisible(tab, false)).toBe(true);
-	for (const tab of ['library', 'connect-apps', 'sidebar', 'music-source', 'about']) {
+	for (const tab of ['library', 'connect-apps', 'sidebar', 'about']) {
 		expect(isSettingsTabVisible(tab, false)).toBe(false);
 	}
+	await expect(loadSettingsTab('music-source', true)).resolves.toBeNull();
 });

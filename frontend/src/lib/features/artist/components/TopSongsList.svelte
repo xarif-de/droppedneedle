@@ -3,6 +3,7 @@
 	import type { QueueItem, SourceType } from '$lib/features/player/playback/types';
 	import { getResolvedTracksQuery } from '$lib/features/library/queries/LibraryQueries.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
+	import { getCoverUrl } from '$lib/utils/errorHandling';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
@@ -12,12 +13,11 @@
 		songs: TopSong[];
 		loading?: boolean;
 		configured?: boolean;
-		source?: string;
 		/** The artist whose page this is, which a play from the list says it came from. */
 		artistId?: string;
 	}
 
-	let { songs, loading = false, configured = true, source = '', artistId }: Props = $props();
+	let { songs, loading = false, configured = true, artistId }: Props = $props();
 
 	function resolveKey(rgMbid: string, disc: number, track: number): string {
 		return `${rgMbid}|${disc}|${track}`;
@@ -68,7 +68,7 @@
 				trackNumber: song.track_number ?? 0,
 				albumId: song.release_group_mbid ?? '',
 				albumName: song.release_name ?? '',
-				coverUrl: null,
+				coverUrl: getCoverUrl(null, song.release_group_mbid ?? ''),
 				sourceType: resolved.source as SourceType,
 				format: resolved.format ?? undefined,
 				duration: resolved.duration ?? undefined,
@@ -124,7 +124,6 @@
 				<TrackRow
 					{song}
 					position={i + 1}
-					{source}
 					showPreview={true}
 					resolvedTrack={getResolvedTrack(song)}
 					onPlay={() => handlePlay(song)}

@@ -1,4 +1,4 @@
-// Shared by the Automation tab's specs: the mocked query, mutation and
+// Shared by the Rules tab's specs: the mocked query, mutation and
 // session-storage modules, and the settings they start from. Each spec mocks
 // the modules with these objects, so they all drive one set of fakes.
 import { vi } from 'vitest';
@@ -161,7 +161,8 @@ export function baseSettings(): LibraryManagementSettingsResponse {
 					tagging_script_ids: [],
 					preserve_fields: [],
 					scrub_unmanaged_tags: false,
-					preserve_embedded_art_during_scrub: true
+					preserve_embedded_art_during_scrub: true,
+					normalize_tags: false
 				},
 				genres: {
 					enabled: true,
@@ -170,9 +171,7 @@ export function baseSettings(): LibraryManagementSettingsResponse {
 					maximum_count: 5,
 					musicbrainz_minimum_count: 1,
 					listenbrainz_minimum_count: 1,
-					lastfm_minimum_weight: 10,
 					listenbrainz_curated_only: true,
-					lastfm_whitelist_only: true,
 					canonicalize: true,
 					allowlist: [],
 					denylist: [],
@@ -208,7 +207,8 @@ export function baseSettings(): LibraryManagementSettingsResponse {
 						windows_legacy_path_limit: false
 					},
 					move_sidecars: true,
-					sidecar_patterns: ['*.cue']
+					sidecar_patterns: ['*.cue'],
+					path_rules: []
 				},
 				enrichment: {
 					lyrics: {
@@ -221,7 +221,7 @@ export function baseSettings(): LibraryManagementSettingsResponse {
 					replaygain: { enabled: false, mode: 'preserve', album_aware: true, required: false }
 				},
 				notification: { refresh_external_servers: false },
-				identity: { automatic_edition_acceptance_enabled: false }
+				identity: { automatic_edition_acceptance_enabled: false, unmatched_albums: 'skip' }
 			}
 		],
 		default_profile_id: profileId,

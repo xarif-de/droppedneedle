@@ -60,8 +60,8 @@ import { getActiveRequestsQuery } from '$lib/features/requests/queries/RequestQu
 import { createSwitchRequestedEditionMutation } from '$lib/features/library/queries/EditionQueries.svelte';
 import type { EditionRequestPick } from '$lib/features/library/components/edition/editionSheetState.svelte';
 import {
+	getAlbumAboutQuery,
 	getAlbumBasicQuery,
-	getAlbumLastFmQuery,
 	getAlbumTracksQuery,
 	getAlbumYouTubeLinkQuery,
 	getAlbumYouTubeTrackLinksQuery,
@@ -98,12 +98,17 @@ export interface SourceCallbacks {
  * extra MusicBrainz request.
  */
 function tracksInfoFromEditionPlan(plan: EditionPlan): AlbumTracksInfo {
+	const video = new Map(plan.edition.video_discs.map((disc) => [disc.disc_number, disc.format]));
 	const tracks = plan.tracks.map((track) => ({
 		disc_number: track.disc_number,
 		position: track.position,
 		title: track.title,
 		length: track.length_ms ?? null,
-		media_format: plan.edition.formats[track.disc_number - 1] ?? plan.edition.formats[0] ?? null,
+		media_format:
+			video.get(track.disc_number) ??
+			plan.edition.formats[track.disc_number - 1] ??
+			plan.edition.formats[0] ??
+			null,
 		recording_id: track.recording_mbid,
 		release_track_id: track.release_track_mbid
 	}));
@@ -112,7 +117,8 @@ function tracksInfoFromEditionPlan(plan: EditionPlan): AlbumTracksInfo {
 		.filter((length): length is number => typeof length === 'number' && length > 0);
 	return {
 		tracks,
-		total_tracks: tracks.length,
+		total_tracks: plan.edition.track_count,
+		video_discs: plan.edition.video_discs,
 		total_length: lengths.length > 0 ? lengths.reduce((sum, len) => sum + len, 0) : null,
 		selected_release_mbid: plan.release_mbid,
 		label: plan.edition.label ?? null,
@@ -150,12 +156,12 @@ export function createAlbumPageState(
 	const error = $derived(basicQuery.isError && !album ? 'Error loading album' : null);
 	const tracksQuery = getAlbumTracksQuery(userId, albumIdGetter);
 
-	// The shelves and the Last.fm panel sit below the fold: each reads once
-	// its section has come near view, and again for each album it shows.
+	// The shelves and the about card sit below the fold: each reads once its
+	// section has come near view, and again for each album it shows.
 	let discoveryShownFor = $state<string | null>(null);
-	let lastfmShownFor = $state<string | null>(null);
+	let aboutShownFor = $state<string | null>(null);
 	const showDiscovery = () => (discoveryShownFor = albumIdGetter());
-	const showLastfm = () => (lastfmShownFor = albumIdGetter());
+	const showAbout = () => (aboutShownFor = albumIdGetter());
 
 	// The shelves also wait for the tracklist, which the page shows first.
 	const discoveryParams = () => ({
@@ -169,12 +175,11 @@ export function createAlbumPageState(
 		!!album?.artist_id && (moreByArtistQuery.isPending || similarAlbumsQuery.isPending)
 	);
 
-	// Last.fm and YouTube are read only while they are switched on.
-	const lastFmQuery = getAlbumLastFmQuery(() =>
-		album && integrations.lastfm && lastfmShownFor === albumIdGetter()
-			? { albumId: albumIdGetter(), artistName: album.artist_name, albumName: album.title }
-			: null
+	const aboutQuery = getAlbumAboutQuery(() =>
+		aboutShownFor === albumIdGetter() ? albumIdGetter() : ''
 	);
+
+	// YouTube is read only while it is switched on.
 	const youtubeAlbumId = () => (integrations.youtube ? albumIdGetter() : '');
 	const youtubeLinkQuery = getAlbumYouTubeLinkQuery(youtubeAlbumId);
 	const youtubeTrackLinksQuery = getAlbumYouTubeTrackLinksQuery(youtubeAlbumId);
@@ -404,6 +409,17 @@ export function createAlbumPageState(
 		}
 		return base;
 	});
+	// Whether `tracksInfo` is the tracklist the page will keep: the default
+	// tracklist has settled, and so has the held copy's edition plan when the
+	// copy holds an edition. Reads keyed on the tracklist wait for it, so
+	// they never go out for the default edition first.
+	const tracksSettled = $derived.by(() => {
+		if (tracksQuery.isPending || libraryStatusQuery.isPending) return false;
+		if (!localAlbumId) return true;
+		if (editionStatusQuery.data?.album_id !== localAlbumId) return editionStatusQuery.isError;
+		if (editionStatusQuery.data.edition_kind !== 'release') return true;
+		return editionPlanQuery.data?.album_id === localAlbumId || editionPlanQuery.isError;
+	});
 	const tracksError = $derived(tracksQuery.isError && !tracksInfo);
 	const renderedTrackSections = $derived(
 		tracksInfo ? buildRenderedTrackSections(tracksInfo.tracks) : []
@@ -451,7 +467,7 @@ export function createAlbumPageState(
 	const localTracks = $derived([...localOnEdition].sort(compareDiscTrack));
 	const localTrackMap = $derived(buildSortedTrackMap(localOnEdition));
 	const editionCounts = $derived(
-		editionPlan ? { kept: editionPlan.kept_count, total: editionPlan.tracks.length } : null
+		editionPlan ? { kept: editionPlan.kept_count, total: editionPlan.edition.track_count } : null
 	);
 	const libraryUnmatchedFiles = $derived(
 		editionPlan ? unmatchedFiles(editionPlan, libraryTracksById) : []
@@ -665,7 +681,8 @@ export function createAlbumPageState(
 		resolvedLocal: LocalTrackInfo | null,
 		resolvedJellyfin: RemoteTrack | null,
 		resolvedNavidrome: RemoteTrack | null = null,
-		resolvedPlex: RemoteTrack | null = null
+		resolvedPlex: RemoteTrack | null = null,
+		onShare?: () => void
 	): MenuItem[] {
 		if (!album) return [];
 		return getTrackContextMenuItemsImpl(
@@ -679,7 +696,8 @@ export function createAlbumPageState(
 			downloadAllowed,
 			authStore.isTrusted
 				? (fileId: string) => openRemoveFileDialog(fileId, track.title)
-				: undefined
+				: undefined,
+			onShare
 		);
 	}
 
@@ -804,6 +822,9 @@ export function createAlbumPageState(
 		get loadingBasic() {
 			return basicQuery.isPending;
 		},
+		get tracksSettled() {
+			return tracksSettled;
+		},
 		get loadingTracks() {
 			return tracksQuery.isPending;
 		},
@@ -873,14 +894,14 @@ export function createAlbumPageState(
 		get loadingPlex() {
 			return plexMatchQuery.isLoading;
 		},
-		get lastfmEnrichment() {
-			return lastFmQuery.data ?? null;
+		get albumAbout() {
+			return aboutQuery.data ?? null;
 		},
-		get loadingLastfm() {
-			return integrations.lastfm && lastFmQuery.isPending;
+		get loadingAbout() {
+			return aboutQuery.isPending;
 		},
 		showDiscovery,
-		showLastfm,
+		showAbout,
 		get renderedTrackSections() {
 			return renderedTrackSections;
 		},

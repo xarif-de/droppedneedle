@@ -11,6 +11,11 @@ import { AlbumQueryKeyFactory } from './AlbumQueryKeyFactory';
 import { fetchAlbumTracks } from './albumTracks';
 import { PERSIST, PERSIST_PROVIDER } from '$lib/queries/persistedCache';
 import { authStore } from '$lib/stores/authStore.svelte';
+import {
+	popularityTiers,
+	type TrackPopularityFlames,
+	type TrackPopularityTiers
+} from '$lib/media/trackPopularity';
 
 type UserId = string | null | undefined;
 
@@ -41,6 +46,39 @@ export const getAlbumTracksQuery = (getUserId: Getter<UserId>, getAlbumId: Gette
 			enabled: !!albumId,
 			staleTime: STALE_SLOW,
 			queryFn: ({ signal }: { signal: AbortSignal }) => fetchAlbumTracks(albumId, signal)
+		};
+	});
+
+/** Most recordings one popularity read takes; the server refuses more. */
+export const MAX_POPULARITY_RECORDINGS = 1000;
+
+/**
+ * ListenBrainz counts for a tracklist's recordings, as tiers for `mode`.
+ * Sends nothing while `mode` is off or not known yet, or before `getReady`.
+ */
+export const getAlbumTrackPopularityQuery = (
+	getRecordingMbids: Getter<string[]>,
+	getMode: Getter<TrackPopularityFlames | null>,
+	getReady: Getter<boolean>
+) =>
+	createQuery(() => {
+		const ids = getRecordingMbids();
+		const mode = getMode();
+		return {
+			queryKey: AlbumQueryKeyFactory.trackPopularity(ids),
+			enabled:
+				!!authStore.user?.id &&
+				getReady() &&
+				mode !== null &&
+				mode !== 'off' &&
+				ids.length > 0 &&
+				ids.length <= MAX_POPULARITY_RECORDINGS,
+			staleTime: STALE_SLOW,
+			retry: false,
+			queryFn: ({ signal }: { signal: AbortSignal }) =>
+				api.v3.POST(v3('/api/v3/albums/track-popularity'), { recording_mbids: ids }, { signal }),
+			select: ({ recordings }): TrackPopularityTiers =>
+				popularityTiers(ids, recordings, mode ?? 'off')
 		};
 	});
 
@@ -95,30 +133,18 @@ export const getSimilarAlbumsQuery = (
 		};
 	});
 
-// Last.fm answers null when it is not configured.
-export const getAlbumLastFmQuery = (
-	getParams: Getter<{ albumId: string; artistName: string; albumName: string } | null>
-) =>
+export const getAlbumAboutQuery = (getAlbumId: Getter<string>) =>
 	createQuery(() => {
-		const params = getParams();
-		const albumId = params?.albumId ?? '';
-		const artistName = params?.artistName ?? '';
-		const albumName = params?.albumName ?? '';
+		const albumId = getAlbumId();
 		return {
-			meta: PERSIST,
-			queryKey: AlbumQueryKeyFactory.lastFm(albumId, artistName, albumName),
+			meta: PERSIST_PROVIDER,
+			queryKey: AlbumQueryKeyFactory.about(albumId),
 			enabled: !!albumId,
 			staleTime: STALE_SLOW,
-			queryFn: async ({ signal }: { signal: AbortSignal }) =>
-				(await api.v3.GET(
-					v3('/api/v3/albums/{album_id}/lastfm', {
-						path: { album_id: albumId },
-						query: { artist_name: artistName, album_name: albumName }
-					}),
-					{
-						signal
-					}
-				)) ?? null
+			queryFn: ({ signal }: { signal: AbortSignal }) =>
+				api.v3.GET(v3('/api/v3/albums/{album_id}/about', { path: { album_id: albumId } }), {
+					signal
+				})
 		};
 	});
 

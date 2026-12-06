@@ -120,6 +120,8 @@ export const ConnectAppsQueryKeyFactory = {
 	conversion: () => key(SHARED, 'connect-apps', 'conversion'),
 	appPasswords: (userId: string) => key(userScope(userId), 'connect-apps', 'app-passwords'),
 	mine: (userId: string) => key(userScope(userId), 'connect-apps', 'mine'),
+	// The caller's share links.
+	shares: (userId: string) => key(userScope(userId), 'connect-apps', 'shares'),
 	// The oversight roster is the same for every admin.
 	adminAppPasswords: () => key(ADMIN, 'connect-apps', 'app-passwords'),
 	// The apps that may sign in through the browser.
@@ -144,6 +146,7 @@ export const ProfileQueryKeyFactory = {
 
 export const ScrobblePreferencesQueryKeyFactory = {
 	get: (userId: string | null | undefined) => key(userScope(userId), 'me', 'scrobble-preferences'),
+	status: (userId: string | null | undefined) => key(userScope(userId), 'me', 'scrobble-status'),
 	// The admin queue, the same for every admin.
 	personalMixApprovals: () => key(ADMIN, 'me', 'scrobble-preferences', 'personal-mix-approvals')
 };

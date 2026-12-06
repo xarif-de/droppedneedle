@@ -166,6 +166,7 @@ fn album_filter_values(filter: &AlbumFilter) -> Vec<Value> {
         pattern.clone(),
         pattern,
         artist.clone(),
+        artist.clone(),
         artist,
         decade.clone(),
         decade.clone(),
@@ -183,6 +184,8 @@ fn album_filter_values(filter: &AlbumFilter) -> Vec<Value> {
         Value::Integer(i64::from(!filter.tracks_below)),
     ]);
     values.extend(rating_values(filter.rating.as_ref()));
+    let missing = text(filter.missing_album_ids.as_deref());
+    values.extend([missing.clone(), missing]);
     values
 }
 
@@ -404,7 +407,7 @@ impl LocalCatalog {
         values.push(Value::Integer(-1));
         self.letters(
             format!("album letters {sort:?} {filter:?}"),
-            favorites || filter.rating.is_some(),
+            favorites || filter.rating.is_some() || filter.missing_album_ids.is_some(),
             "library.albums.letters",
             sql::album_letters(sort, favorites),
             values,
@@ -468,7 +471,9 @@ impl LocalCatalog {
         let total = self
             .list_totals(
                 format!("albums {filter:?}"),
-                favorites_of.is_some() || filter.rating.is_some(),
+                favorites_of.is_some()
+                    || filter.rating.is_some()
+                    || filter.missing_album_ids.is_some(),
                 "library.albums.count",
                 move |conn| {
                     let total: i64 = match favorites_of {
@@ -563,6 +568,7 @@ impl LocalCatalog {
                     row_revision: row.row_revision,
                     listing_revision: row.listing_revision,
                     pending_review_id: row.pending_review_id,
+                    grouping_locked: row.grouping_locked,
                     can_forget: row.can_forget,
                 })
             })
@@ -639,7 +645,8 @@ impl LocalCatalog {
 
     /// One page of artists in scope at an offset, for the player apps,
     /// plus the match total, the album-artist total, and the contributor
-    /// total (totals honor `q`, ignore paging).
+    /// total (totals honor `q`, ignore paging). The apps' pages name no
+    /// listener, so the order by one's plays is refused.
     pub async fn list_artists(
         &self,
         scope: ArtistScope,
@@ -649,6 +656,11 @@ impl LocalCatalog {
         limit: u64,
         offset: u64,
     ) -> Result<ArtistListing, StoreError> {
+        if sort == ArtistSort::MyPlays {
+            return Err(StoreError::Internal(
+                "the artist page at an offset has no listener to order by plays".to_owned(),
+            ));
+        }
         let mut page_values = name_filter(q);
         page_values.extend([count(limit), count(offset)]);
         // Page the ids first; counts aggregate over the page below.
@@ -674,7 +686,8 @@ impl LocalCatalog {
     /// everyone's artists, are remembered per catalog revision.
     /// `favorites_of` narrows the page and its totals to that user's
     /// favourites; `min_tracks` to artists holding at least that many
-    /// indexed tracks, credited or on albums they lead.
+    /// indexed tracks, credited or on albums they lead. `user_id` is the
+    /// caller, whose plays the order by plays counts.
     #[allow(clippy::too_many_arguments)]
     pub async fn artist_list(
         &self,
@@ -686,6 +699,7 @@ impl LocalCatalog {
         limit: u64,
         after: &After,
         bounds: &ArtistBounds,
+        user_id: &str,
     ) -> Result<ArtistKeyedListing, StoreError> {
         let keys = if favorites_of.is_some() {
             sql::favorite_artist_keys(sort, descending)
@@ -696,6 +710,10 @@ impl LocalCatalog {
         let mut names: Vec<Value> = favorites_value(favorites_of, sort == ArtistSort::Favorited)
             .into_iter()
             .collect();
+        // The order by plays reads the caller's, bound after the favourites.
+        if sort == ArtistSort::MyPlays {
+            names.push(Value::Text(user_id.to_owned()));
+        }
         names.extend(name_filter(q));
         // The page names the bounds only when they filter, after its walk.
         let bound_values = artist_bound_values(bounds, scope);
@@ -906,20 +924,17 @@ impl LocalCatalog {
         &self,
         ids: &[String],
     ) -> Result<(HashMap<String, (u64, u64)>, HashMap<String, Credits>), StoreError> {
-        let values = texts(ids);
+        let len = ListLen::new(ids.len());
+        let mut values = texts(ids);
+        values.extend(texts(ids));
         let albums = self
             .read("library.artists.list", move |conn| {
-                rows(
-                    conn,
-                    &sql::artist_album_counts(ListLen::new(values.len())),
-                    &values,
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            (unsigned(row.get(1)?), unsigned(row.get(2)?)),
-                        ))
-                    },
-                )
+                rows(conn, &sql::artist_album_counts(len), &values, |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (unsigned(row.get(1)?), unsigned(row.get(2)?)),
+                    ))
+                })
             })
             .await?;
         let values = texts(ids);
@@ -968,7 +983,8 @@ impl LocalCatalog {
     ) -> Result<KeyedPage<AlbumRecord>, StoreError> {
         let keys = sql::title_keys();
         let artist = Value::Text(artist_id.to_owned());
-        let mut values = vec![artist.clone()];
+        let filter = vec![artist.clone(), artist];
+        let mut values = filter.clone();
         if let Some(key) = &after.key {
             values.extend(sql::after_values(&keys, key));
         }
@@ -979,7 +995,7 @@ impl LocalCatalog {
             .await?;
         let total: i64 = self
             .read("library.artists.albums.count", move |conn| {
-                scalar(conn, sql::LED_ALBUM_COUNT.text(), &[artist])
+                scalar(conn, sql::LED_ALBUM_COUNT.text(), &filter)
             })
             .await?;
         Ok(KeyedPage {
@@ -999,7 +1015,7 @@ impl LocalCatalog {
     ) -> Result<KeyedPage<AlbumRecord>, StoreError> {
         let keys = sql::title_keys();
         let artist = Value::Text(artist_id.to_owned());
-        let filter = vec![artist.clone(), artist];
+        let filter = vec![artist.clone(), artist.clone(), artist];
         let mut values = filter.clone();
         if let Some(key) = &after.key {
             values.extend(sql::after_values(&keys, key));

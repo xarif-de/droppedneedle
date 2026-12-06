@@ -132,6 +132,8 @@ pub struct RotationInfo {
     pub idea: RotationIdea,
     /// The decade it shows, for the decade idea: 1990 for the 1990s.
     pub decade: Option<i32>,
+    /// The calendar year it counts, for Needle Drop: 2026 for Needle Drop 2026.
+    pub year: Option<i32>,
     /// True when the owner keeps it on rotation past Monday.
     pub pinned: bool,
     /// True for the ideas that stay on whenever they have songs.
@@ -421,6 +423,81 @@ pub struct PlaylistMember {
 pub struct MembersResponse {
     /// Members.
     pub members: Vec<PlaylistMember>,
+}
+
+/// One of a person's playlist folders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlaylistFolder {
+    /// Folder id.
+    pub id: String,
+    /// Name.
+    pub name: String,
+    /// The folder it sits in; none at the top.
+    pub parent_id: Option<String>,
+    /// Its place among its parent's items, as the person set it; none
+    /// sorts after the rest, by name.
+    pub sort_order: Option<i64>,
+}
+
+/// Where a person filed one playlist: in a folder, or at the top.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlaylistPlacement {
+    /// Playlist id.
+    pub playlist_id: String,
+    /// The folder; none at the top.
+    pub folder_id: Option<String>,
+    /// Its place among the folder's items.
+    pub sort_order: Option<i64>,
+}
+
+/// A person's playlist folders and where they filed their playlists. A
+/// playlist with no placement shows at the top.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlaylistFoldersResponse {
+    /// Every folder, flat: `parent_id` builds the tree.
+    pub folders: Vec<PlaylistFolder>,
+    /// Every placement of a playlist they may still read.
+    pub placements: Vec<PlaylistPlacement>,
+}
+
+/// New folder body.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateFolderBody {
+    /// Name.
+    pub name: String,
+    /// The folder to make it in; none for the top.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+}
+
+/// Folder change body: each field given changes, at least one.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdateFolderBody {
+    /// New name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The folder to move it into; `null` moves it to the top. Leaving it
+    /// out keeps it where it is.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    pub parent_id: Option<Option<String>>,
+}
+
+/// Tell "sent as null" (`Some(None)`) apart from "left out" (`None`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// File a playlist in one folder, out of any others.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MovePlaylistBody {
+    /// The folder; none for the top.
+    #[serde(default)]
+    pub folder_id: Option<String>,
 }
 
 /// Share-with body: everyone the playlist is shared with, replacing the

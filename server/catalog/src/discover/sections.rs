@@ -65,7 +65,7 @@ pub enum SectionKey {
     DailyMixes,
     /// Discover: album radios per seed artist.
     RadioSections,
-    /// Discover: the last 90 days' releases from the person's artists.
+    /// Home and Discover: the last 90 days' releases from the person's artists.
     NewFromYourArtists,
     /// Discover: albums missing from artists the person plays and the
     /// library collects.
@@ -77,6 +77,8 @@ pub enum SectionKey {
     SoundBench,
     /// Home: library albums with a round birthday this year.
     Anniversaries,
+    /// Home: library albums ordered by release year, newest first.
+    LatestReleases,
 }
 
 impl SectionKey {
@@ -136,8 +138,6 @@ impl SectionZone {
 pub enum Requires {
     /// A linked ListenBrainz account.
     Listenbrainz,
-    /// A linked Last.fm account.
-    Lastfm,
     /// The library.
     Library,
     /// Sound analysis, switched on by an admin.
@@ -149,7 +149,6 @@ impl Requires {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Listenbrainz => "listenbrainz",
-            Self::Lastfm => "lastfm",
             Self::Library => "library",
             Self::SoundAnalysis => "sound_analysis",
         }
@@ -329,6 +328,14 @@ pub const SECTIONS: &[SectionDef] = &[
         B::Library,
     ),
     home(
+        K::NewFromYourArtists,
+        Z::ForYou,
+        "New from your artists",
+        "New music from artists you play, own or follow.",
+        None,
+        B::Personal,
+    ),
+    home(
         K::GenreList,
         Z::BrowseGenres,
         "Browse Genres",
@@ -357,6 +364,14 @@ pub const SECTIONS: &[SectionDef] = &[
         Z::YourLibrary,
         "Library Albums",
         "A shelf of albums from your library.",
+        Some(Requires::Library),
+        B::Library,
+    ),
+    home(
+        K::LatestReleases,
+        Z::YourLibrary,
+        "Latest Releases",
+        "Albums in your library, newest release year first.",
         Some(Requires::Library),
         B::Library,
     ),

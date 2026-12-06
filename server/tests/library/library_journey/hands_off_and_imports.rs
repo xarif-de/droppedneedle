@@ -574,24 +574,18 @@ async fn a_management_run_has_the_scan_read_what_it_wrote() {
         .apply(SelectionKind::Albums, &[&album], "retag")
         .await;
     let marked = managed.library.dirty.list();
-    // Only the supervisor's pass, which scans what is marked: no startup
-    // reconciliation and no full rescan.
-    for _ in 0..100 {
-        managed.library.scans.supervisor_tick().await;
-        if managed.library.coordinator.current().is_empty() {
-            break;
-        }
-    }
     let size = std::fs::metadata(managed.path(track))
         .expect("file stat")
         .len();
     assert_eq!(
         row(),
         ("first 1".to_owned(), size as i64),
-        "the scan read the edition's title and the new size"
+        "publish refreshed the edition's title and new size inline with no follow-up scan"
     );
-    assert_eq!(marked, vec!["music".to_owned()]);
-    assert!(managed.library.dirty.is_empty(), "the scan took the marks");
+    assert!(
+        marked.is_empty(),
+        "a cleanly settled publish leaves no dirty root mark: {marked:?}"
+    );
 
     let runs = managed.automatic_runs().len();
     managed.worker_looks().await;
@@ -1212,9 +1206,26 @@ async fn a_ttml_beside_a_track_stands_in_for_its_lrc() {
     let (_, items) = managed
         .preview_overridden(&album, "renamed", organize(true, true, true))
         .await;
+    let renamed_dest = item(&items, &tracks[0])
+        .dest_rel
+        .expect("renamed destination");
+    let expected_ttml = Path::new(&renamed_dest)
+        .with_extension("TTML")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        lrc(&items, &tracks[0]),
+        None,
+        "its .ttml renames alongside it"
+    );
     assert!(
-        lrc(&items, &tracks[0]).is_some(),
-        "renamed away from its .ttml"
+        items
+            .iter()
+            .any(|item| item.diff.sidecars.iter().any(|sidecar| {
+                sidecar.source_relative_path == "first/01.TTML"
+                    && sidecar.destination_relative_path == expected_ttml
+            })),
+        "expected first/01.TTML -> {expected_ttml} in {items:?}"
     );
 
     // With no lyrics to write (LRCLIB has no plain lyrics, and synced
@@ -1300,10 +1311,10 @@ async fn a_ttml_beside_a_track_stands_in_for_its_lrc() {
     );
 }
 
-/// A folder's sidecars travel to the folder of its first moving file, so
-/// in a flat two-disc folder split into a folder per disc, both `.ttml`
-/// files land beside the first disc's track: only that track goes without
-/// an `.lrc`, and the second disc's track gets its own.
+/// Track-stem `.ttml` sidecars follow their owning tracks across disc
+/// folders, so in a flat two-disc folder split into a folder per disc,
+/// each `.ttml` lands beside its own disc's track and neither track
+/// generates a redundant `.lrc`.
 #[tokio::test]
 async fn a_ttml_counts_only_where_the_folder_s_sidecars_go() {
     use droppedneedle_kernel::runtime_config::sections::{
@@ -1417,17 +1428,24 @@ async fn a_ttml_counts_only_where_the_folder_s_sidecars_go() {
         folder(&planned[1].0),
         "a folder per disc: {planned:?}"
     );
-    assert_eq!(planned[0].1, None, "both .ttml files land beside it");
-    assert_eq!(
-        planned[1].1.as_deref(),
-        Some(
-            Path::new(&planned[1].0)
-                .with_extension("lrc")
-                .to_string_lossy()
-                .as_ref()
-        ),
-        "its .ttml lands in the first disc's folder"
-    );
+    assert_eq!(planned[0].1, None, "disc 1 .ttml lands beside disc 1 track");
+    assert_eq!(planned[1].1, None, "disc 2 .ttml lands beside disc 2 track");
+    for (idx, (dest, _)) in planned.iter().enumerate() {
+        let src = format!("flat/0{}.ttml", idx + 1);
+        let expected_ttml = Path::new(dest)
+            .with_extension("ttml")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            items
+                .iter()
+                .any(|item| item.diff.sidecars.iter().any(|sidecar| {
+                    sidecar.source_relative_path == src
+                        && sidecar.destination_relative_path == expected_ttml
+                })),
+            "expected {src} -> {expected_ttml} in {items:?}"
+        );
+    }
 }
 
 /// An album organized while the default sidecar list had 27 patterns
@@ -3928,12 +3946,7 @@ async fn import_and_management_name_a_file_alike() {
         )
         .expect("admin row");
     let mut settings = lm::initial_settings();
-    let picard = settings
-        .profiles
-        .iter()
-        .find(|profile| profile.id == lm::PICARD_ORGANIZER_PROFILE_ID)
-        .expect("picard preset")
-        .clone();
+    let picard = lm::picard_style_organizer_profile();
     for (n, script) in scripts.iter().enumerate() {
         settings.naming_scripts.push(NamingScript {
             id: format!("script-{n}"),
@@ -4033,7 +4046,7 @@ async fn import_and_management_name_a_file_alike() {
                         ids: vec![imported.album_id.clone()],
                         catalog_filter: None,
                     },
-                    profile_id: format!("profile-{n}"),
+                    profile_id: Some(format!("profile-{n}")),
                     expected_settings_revision: lm::settings_revision(&settings),
                     expected_policy_revision: library
                         .core
@@ -4043,6 +4056,8 @@ async fn import_and_management_name_a_file_alike() {
                     target_root_id: None,
                     overrides: None,
                     include_organized: false,
+                    fetch_online: true,
+                    stale_rules_only: false,
                 },
                 "admin",
             )
@@ -4766,7 +4781,7 @@ async fn an_open_automatic_run_is_a_write_to_come() {
         .queue_automatic_management(&album);
     assert!(writes().by_itself);
     assert!(writes().pending, "queued");
-    assert!(management.automatic_next().expect("automatic step"));
+    assert!(automatic_next(&managed.library).await);
     let queued: bool = managed
         .db()
         .query_row(
@@ -4796,12 +4811,7 @@ async fn a_run_planned_after_the_stamp_writes_nothing() {
         .library
         .identification
         .queue_automatic_management(&album);
-    assert!(
-        managed
-            .management()
-            .automatic_next()
-            .expect("automatic step")
-    );
+    assert!(automatic_next(&managed.library).await);
     managed.rename_outside(&tracks, "Renamed").await;
     assert!(managed.stamped(&album));
     let bytes: Vec<String> = tracks
@@ -4844,4 +4854,1581 @@ async fn a_stamp_is_kept_where_the_folder_writes_other_albums() {
     let skipped = managed.management().automatic_skipped(10).expect("skipped");
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].reason.code, "TAKEN_OVER");
+}
+
+/// Cleanly settled `from_match` profile applies do not mark roots dirty,
+/// while cleanly settled `from_match == false` manual tag-edit jobs mark the
+/// root dirty and wake `"scan"` so re-identification runs even when the folder
+/// watcher is disabled.
+#[tokio::test]
+async fn management_marks_dirty_for_non_from_match_tag_edit_but_not_profile_apply() {
+    use droppedneedle_library::management::models::{SelectionKind, TagEditMode};
+    use droppedneedle_library::management::tag_edit::TagEditRequest;
+
+    let managed = ManagedLibrary::start("lib-dirty-from-match", |_| {}).await;
+    let (album, tracks) = managed.add_album("dirtycheck", 1).await;
+    managed.match_by_the_app(&album);
+
+    // 1) Clean `from_match == true` profile apply leaves `dirty` empty.
+    managed.library.dirty.clear(&["music".to_owned()]);
+    managed
+        .apply(SelectionKind::Albums, &[&album], "retag-clean")
+        .await;
+    assert!(
+        managed.library.dirty.is_empty(),
+        "cleanly settled from_match apply must not mark roots dirty, got {:?}",
+        managed.library.dirty.list()
+    );
+
+    // 2) Clean `from_match == false` manual tag-edit job marks the root dirty
+    //    and notifies "scan".
+    managed.library.dirty.clear(&["music".to_owned()]);
+    let scan_before = managed.library.wakeups.revision("scan");
+    let management = managed.management();
+    let edit = management
+        .create_tag_edit(
+            TagEditRequest {
+                local_track_id: tracks[0].clone(),
+                mode: TagEditMode::WriteOnce,
+                expected_settings_revision: managed.settings_revision(),
+                expected_policy_revision: managed
+                    .library
+                    .core
+                    .policy_revision()
+                    .expect("policy revision"),
+                fields: vec![("musicbrainz_release_id".to_owned(), json!(REL_2))],
+                idempotency_key: Some("edit-marks-dirty".to_owned()),
+            },
+            "admin",
+        )
+        .expect("edit preview");
+    assert!(management_step(&managed.library).await);
+    let applied = management_apply(&managed.library, &edit).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded");
+    assert!(
+        managed.library.dirty.list().contains(&"music".to_owned()),
+        "non-from_match management tag edit must mark root dirty for scan"
+    );
+    assert!(
+        managed.library.wakeups.revision("scan") > scan_before,
+        "non-from_match management tag edit must notify scan wakeup"
+    );
+}
+
+/// Granular import toggles on `TypedLibrary` survive `policy::normalize`, keep
+/// original tags untouched when `import_write_tags` is false while still
+/// recording MusicBrainz identity, skip sidecars when `import_move_sidecars` is
+/// false, and embed/write cover art when enabled.
+#[tokio::test]
+async fn import_write_tags_false_keeps_original_tags_while_recording_musicbrainz_identity() {
+    use droppedneedle_library::import::{
+        DownloadImport, ImportOrigin, ImportSource, SidecarSource,
+    };
+    use droppedneedle_library::management::enrich::Cover;
+    use droppedneedle_library::matching::{CreditedArtist, Release, ReleaseTrack};
+    use droppedneedle_library::tags::TagField;
+    use droppedneedle_library::tags::save::read_document_bytes;
+    use droppedneedle_library::test_support::ScriptedEnrichment;
+
+    // Build a valid tiny 2x2 PNG image in memory for artwork toggle checks.
+    let mut png_bytes = Vec::new();
+    let img = image::RgbImage::from_pixel(2, 2, image::Rgb([30, 120, 210]));
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png");
+
+    let scripted = Arc::new(ScriptedEnrichment {
+        cover: Some(Cover {
+            bytes: png_bytes,
+            mime: "image/png".to_owned(),
+        }),
+        ..ScriptedEnrichment::default()
+    });
+    let managed =
+        ManagedLibrary::scripted("lib-import-granular-toggles", |_| {}, scripted.clone()).await;
+
+    // 1) policy::normalize preserves all 4 granular import toggles.
+    let mut lib_settings = (**managed.library.settings.library.read().expect("lib")).clone();
+    lib_settings.import_write_tags = false;
+    lib_settings.import_embed_artwork = true;
+    lib_settings.import_external_cover = true;
+    lib_settings.import_move_sidecars = false;
+    let normalized = droppedneedle_library::policy::normalize(&lib_settings).expect("normalize");
+    assert!(!normalized.import_write_tags);
+    assert!(normalized.import_embed_artwork);
+    assert!(normalized.import_external_cover);
+    assert!(!normalized.import_move_sidecars);
+
+    managed
+        .library
+        .settings
+        .store()
+        .save_secret_blocking(normalized)
+        .expect("save toggles");
+
+    // 2) Import with `import_write_tags = false`, `import_move_sidecars = false`,
+    //    `import_embed_artwork = true`, `import_external_cover = true`.
+    let src_dir = managed.scratch.join("incoming-toggles");
+    std::fs::create_dir_all(&src_dir).expect("mkdir");
+    let src_audio = src_dir.join("01.flac");
+    std::fs::copy(fixtures_dir().join("flac_full_01.flac"), &src_audio).expect("copy audio");
+    let src_sidecar = src_dir.join("booklet.txt");
+    std::fs::write(&src_sidecar, b"liner notes").expect("write sidecar");
+    let src_bytes = std::fs::read(&src_audio).expect("read src audio");
+    let original_title = read_document_bytes(&src_audio, &src_bytes)
+        .expect("read src title")
+        .values
+        .get(&TagField::Title)
+        .cloned()
+        .unwrap_or_default();
+
+    let release = Release {
+        id: "rel-granular-1".to_owned(),
+        release_group_id: "rg-granular-1".to_owned(),
+        title: "Completely Different Release Title".to_owned(),
+        artists: vec![CreditedArtist {
+            id: "art-granular-1".to_owned(),
+            name: "Different Artist".to_owned(),
+            sort_name: Some("Artist, Different".to_owned()),
+            join: String::new(),
+            disambiguation: None,
+        }],
+        date: Some("2024".to_owned()),
+        tracks: vec![ReleaseTrack {
+            id: "rt-granular-1".to_owned(),
+            recording_id: "rec-granular-1".to_owned(),
+            title: "Completely Different Track Title".to_owned(),
+            disc: 1,
+            position: 1,
+            ..ReleaseTrack::default()
+        }],
+        ..Release::default()
+    };
+
+    let imported = tokio::task::spawn_blocking({
+        let imports = managed.library.imports.clone();
+        let release = release.clone();
+        move || {
+            imports.import_with_sidecars(
+                &DownloadImport {
+                    task_id: "task-granular-1".to_owned(),
+                    origin: ImportOrigin::Download,
+                    staging: None,
+                    release,
+                    files: vec![ImportSource {
+                        path: src_audio,
+                        track: 0,
+                        replaces: Vec::new(),
+                        set_aside: false,
+                    }],
+                    extras: Vec::new(),
+                    actor: None,
+                },
+                None,
+                &|path| std::fs::File::open(path),
+                &[SidecarSource {
+                    path: src_sidecar,
+                    rel: "booklet.txt".to_owned(),
+                }],
+            )
+        }
+    })
+    .await
+    .expect("spawn_blocking import")
+    .expect("import succeeds");
+    assert_eq!(imported.paths.len(), 1);
+    let landed = &imported.paths[0];
+
+    // Original text tags were NOT overwritten because `import_write_tags == false`.
+    let landed_bytes = std::fs::read(landed).expect("read landed bytes");
+    let landed_tags = read_document_bytes(landed, &landed_bytes).expect("read landed tags");
+    assert_eq!(
+        landed_tags
+            .values
+            .get(&TagField::Title)
+            .cloned()
+            .unwrap_or_default(),
+        original_title,
+        "import_write_tags=false must preserve original text tags"
+    );
+    // Embedded artwork WAS written because `import_embed_artwork == true`.
+    assert!(
+        !landed_tags.pictures.is_empty(),
+        "import_embed_artwork=true must embed front cover"
+    );
+    // External cover WAS written beside the track in a dedicated album folder.
+    let album_folder = landed.parent().expect("album folder");
+    assert!(
+        album_folder.join("cover.png").exists(),
+        "import_external_cover=true must write cover.png beside imported track"
+    );
+    // Sidecar was NOT moved because `import_move_sidecars == false`.
+    assert!(
+        !album_folder.join("booklet.txt").exists(),
+        "import_move_sidecars=false must not move sidecars"
+    );
+    // MusicBrainz identity WAS still recorded in SQLite.
+    let mbid: String = managed
+        .db()
+        .query_row(
+            "SELECT release_mbid FROM local_album_external_identities WHERE local_album_id = ?1",
+            [&imported.album_id],
+            |row| row.get(0),
+        )
+        .expect("album identity recorded");
+    assert_eq!(mbid, "rel-granular-1");
+}
+
+/// Importing into a root with active, current automatic management applies
+/// that root's pinned profile in a single write/move, records the managed
+/// state, and causes the automatic queue to skip with `ALREADY_MANAGED` and
+/// zero second write or move.
+#[tokio::test]
+async fn import_into_auto_managed_root_writes_and_moves_once_and_automatic_skips_already_managed() {
+    use droppedneedle_library::import::{DownloadImport, ImportOrigin, ImportSource};
+    use droppedneedle_library::matching::model::ReleaseRelations;
+    use droppedneedle_library::matching::{CreditedArtist, Release, ReleaseTrack};
+    use droppedneedle_library::tags::TagField;
+    use droppedneedle_library::tags::save::read_document_bytes;
+    use droppedneedle_library::test_support::ScriptedEnrichment;
+
+    let scripted = Arc::new(ScriptedEnrichment::default());
+    *scripted.relations.lock().expect("relations") = Some(ReleaseRelations::default());
+    let managed = ManagedLibrary::scripted(
+        "lib-import-single-pass",
+        |profile| {
+            profile.genres.enabled = false;
+            profile.artwork.embedded_enabled = false;
+            profile.artwork.external_enabled = false;
+            profile.organization.move_enabled = true;
+            profile.organization.rename_enabled = true;
+        },
+        scripted,
+    )
+    .await;
+
+    // Give the management profile a distinct naming script and activate
+    // `automatic_acquisitions: true` on `music` via preflight confirmation.
+    use droppedneedle_kernel::runtime_config::sections::LibraryManagementRootAssignment;
+    use droppedneedle_library::management::activation::{
+        ActivationConfirm, ActivationPreflightProof, ActivationPreflightRequest,
+    };
+    use droppedneedle_library::management::settings as lm;
+
+    managed.edit_settings(|settings| {
+        if let Some(script) = settings
+            .naming_scripts
+            .iter_mut()
+            .find(|script| script.id == lm::PICARD_NAMING_SCRIPT_ID)
+        {
+            script.source = "Managed/{albumartist}/{album}/{track:02d} - {title}.{ext}".to_owned();
+            script.revision = "rev-managed-single-pass".to_owned();
+        }
+    });
+    let current = managed
+        .library
+        .management_settings
+        .get_settings()
+        .expect("get settings");
+    let mut proposed = current.settings.clone();
+    proposed.root_assignments.retain(|a| a.root_id != "music");
+    proposed
+        .root_assignments
+        .push(LibraryManagementRootAssignment {
+            root_id: "music".to_owned(),
+            enabled: true,
+            profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+            automatic_scan_discovered: false,
+            automatic_acquisitions: true,
+            automatic_drop_imports: true,
+            ..LibraryManagementRootAssignment::default()
+        });
+    let policy_rev = managed
+        .library
+        .core
+        .policy_revision()
+        .expect("policy revision");
+    let management = managed.management();
+    let preflight = tokio::task::spawn_blocking({
+        let management = management.clone();
+        let proposed = proposed.clone();
+        let expected_settings_revision = current.settings_revision.clone();
+        move || {
+            management.activation_preflight(
+                ActivationPreflightRequest {
+                    root_id: "music".to_owned(),
+                    settings: proposed,
+                    expected_settings_revision,
+                    expected_policy_revision: policy_rev,
+                    sample_size: Some(5),
+                },
+                "admin",
+            )
+        }
+    })
+    .await
+    .expect("spawn_blocking preflight")
+    .expect("preflight succeeds");
+    management
+        .confirm_activation(
+            ActivationConfirm {
+                settings: proposed,
+                proofs: Vec::new(),
+                preflight_proofs: vec![ActivationPreflightProof {
+                    root_id: preflight.root_id,
+                    preflight_token: preflight.preflight_token,
+                    proposed_settings_revision: preflight.proposed_settings_revision,
+                    profile_revision: preflight.profile_revision,
+                    naming_revision: preflight.naming_revision,
+                    root_policy_revision: preflight.root_policy_revision,
+                    expires_at: Some(preflight.expires_at),
+                }],
+                expected_settings_revision: current.settings_revision,
+                confirmation: true,
+                organize_existing: false,
+            },
+            "admin",
+        )
+        .expect("confirm activation");
+
+    let src_dir = managed.scratch.join("incoming-single-pass");
+    std::fs::create_dir_all(&src_dir).expect("mkdir");
+    let src_audio = src_dir.join("01.flac");
+    std::fs::copy(fixtures_dir().join("flac_full_01.flac"), &src_audio).expect("copy audio");
+
+    let release = Release {
+        id: "rel-single-pass-1".to_owned(),
+        release_group_id: "rg-single-pass-1".to_owned(),
+        title: "Single Pass Album".to_owned(),
+        artists: vec![CreditedArtist {
+            id: "art-single-pass-1".to_owned(),
+            name: "Single Pass Artist".to_owned(),
+            sort_name: Some("Artist, Single Pass".to_owned()),
+            join: String::new(),
+            disambiguation: None,
+        }],
+        date: Some("2025".to_owned()),
+        tracks: vec![ReleaseTrack {
+            id: "rt-single-pass-1".to_owned(),
+            recording_id: "rec-single-pass-1".to_owned(),
+            title: "First Track".to_owned(),
+            disc: 1,
+            position: 1,
+            ..ReleaseTrack::default()
+        }],
+        ..Release::default()
+    };
+
+    let imported = tokio::task::spawn_blocking({
+        let imports = managed.library.imports.clone();
+        move || {
+            imports.import_download(&DownloadImport {
+                task_id: "task-single-pass-1".to_owned(),
+                origin: ImportOrigin::Download,
+                staging: None,
+                release,
+                files: vec![ImportSource {
+                    path: src_audio,
+                    track: 0,
+                    replaces: Vec::new(),
+                    set_aside: false,
+                }],
+                extras: Vec::new(),
+                actor: Some("non-existent-actor".to_owned()),
+            })
+        }
+    })
+    .await
+    .expect("spawn_blocking single-pass import")
+    .expect("single-pass import succeeds");
+    assert_eq!(imported.paths.len(), 1);
+    let landed = &imported.paths[0];
+    let rel = landed
+        .strip_prefix(&managed.music)
+        .expect("under music root")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_eq!(
+        rel, "Managed/Single Pass Artist/Single Pass Album/01 - First Track.flac",
+        "single-pass import must place file directly using the root's pinned management profile"
+    );
+    let landed_bytes = std::fs::read(landed).expect("read landed bytes");
+    let tags = read_document_bytes(landed, &landed_bytes).expect("read landed tags");
+    assert_eq!(
+        tags.values
+            .get(&TagField::Title)
+            .cloned()
+            .unwrap_or_default(),
+        vec!["First Track".to_owned()]
+    );
+    let sha_after_import = file_sha256(landed);
+    let runs_before_tick = managed.automatic_runs().len();
+
+    // Let the automatic worker tick look at the imported album: it must see
+    // ALREADY_MANAGED and spawn ZERO second apply job or file rewrite.
+    managed.look(&imported.album_id).await;
+    assert_eq!(
+        managed.automatic_runs().len(),
+        runs_before_tick,
+        "automatic worker must not start a second apply job after single-pass import"
+    );
+    assert_eq!(
+        managed.count(&format!(
+            "SELECT COUNT(*) FROM library_management_automatic_queue \
+             WHERE local_album_id = '{}'",
+            imported.album_id
+        )),
+        0,
+        "album must be cleared from automatic queue as ALREADY_MANAGED"
+    );
+    assert!(landed.exists(), "file stayed at its single-pass path");
+    assert_eq!(
+        file_sha256(landed),
+        sha_after_import,
+        "file was not rewritten a second time"
+    );
+    assert_eq!(
+        managed.count(
+            "SELECT COUNT(*) FROM library_operation_jobs j \
+             JOIN library_management_job_snapshots s ON s.job_id = j.id \
+             WHERE s.mode = 'automatic_apply' AND j.state = 'succeeded' \
+             AND j.requested_by_user_id IS NULL"
+        ),
+        1,
+        "single-pass import must record its completed job with requested_by_user_id = NULL even when actor is not a user id"
+    );
+}
+
+/// When a single-pass auto-managed import has `use_edition_cover = true` and a
+/// cover sidecar is moved from the download folder, single-pass defers the
+/// managed mark so automatic management follows up to replace the sidecar with
+/// the edition cover.
+#[tokio::test]
+async fn single_pass_import_with_use_edition_cover_and_cover_sidecar_defers_to_automatic() {
+    use droppedneedle_kernel::runtime_config::sections::LibraryManagementRootAssignment;
+    use droppedneedle_library::import::{
+        DownloadImport, ImportOrigin, ImportSource, SidecarSource,
+    };
+    use droppedneedle_library::management::activation::{
+        ActivationConfirm, ActivationPreflightProof, ActivationPreflightRequest,
+    };
+    use droppedneedle_library::management::enrich::Cover;
+    use droppedneedle_library::management::settings as lm;
+    use droppedneedle_library::matching::model::ReleaseRelations;
+    use droppedneedle_library::matching::{CreditedArtist, Release, ReleaseTrack};
+    use droppedneedle_library::test_support::ScriptedEnrichment;
+
+    // Distinct red 4x4 PNG for the scripted edition cover.
+    let mut edition_png = Vec::new();
+    let img = image::RgbImage::from_pixel(4, 4, image::Rgb([220, 20, 40]));
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut edition_png),
+            image::ImageFormat::Png,
+        )
+        .expect("encode edition png");
+
+    // Distinct blue 4x4 PNG for the incoming download sidecar cover.
+    let mut sidecar_png = Vec::new();
+    let img_sidecar = image::RgbImage::from_pixel(4, 4, image::Rgb([20, 60, 220]));
+    image::DynamicImage::ImageRgb8(img_sidecar)
+        .write_to(
+            &mut std::io::Cursor::new(&mut sidecar_png),
+            image::ImageFormat::Png,
+        )
+        .expect("encode sidecar png");
+
+    let scripted = Arc::new(ScriptedEnrichment {
+        cover: Some(Cover {
+            bytes: edition_png.clone(),
+            mime: "image/png".to_owned(),
+        }),
+        ..ScriptedEnrichment::default()
+    });
+    *scripted.edition.lock().expect("edition") = Some(Ok(Some(Cover {
+        bytes: edition_png.clone(),
+        mime: "image/png".to_owned(),
+    })));
+    *scripted.relations.lock().expect("relations") = Some(ReleaseRelations::default());
+
+    let managed = ManagedLibrary::scripted(
+        "lib-import-edition-cover-sidecar",
+        |profile| {
+            profile.genres.enabled = false;
+            profile.artwork.embedded_enabled = false;
+            profile.artwork.external_enabled = true;
+            profile.artwork.use_edition_cover = true;
+            profile.organization.move_enabled = true;
+            profile.organization.rename_enabled = true;
+            profile.organization.move_sidecars = true;
+        },
+        scripted,
+    )
+    .await;
+
+    let current = managed
+        .library
+        .management_settings
+        .get_settings()
+        .expect("get settings");
+    let mut proposed = current.settings.clone();
+    proposed.root_assignments.retain(|a| a.root_id != "music");
+    proposed
+        .root_assignments
+        .push(LibraryManagementRootAssignment {
+            root_id: "music".to_owned(),
+            enabled: true,
+            profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+            automatic_scan_discovered: false,
+            automatic_acquisitions: true,
+            automatic_drop_imports: true,
+            ..LibraryManagementRootAssignment::default()
+        });
+    let policy_rev = managed
+        .library
+        .core
+        .policy_revision()
+        .expect("policy revision");
+    let management = managed.management();
+    let preflight = tokio::task::spawn_blocking({
+        let management = management.clone();
+        let proposed = proposed.clone();
+        let expected_settings_revision = current.settings_revision.clone();
+        move || {
+            management.activation_preflight(
+                ActivationPreflightRequest {
+                    root_id: "music".to_owned(),
+                    settings: proposed,
+                    expected_settings_revision,
+                    expected_policy_revision: policy_rev,
+                    sample_size: Some(5),
+                },
+                "admin",
+            )
+        }
+    })
+    .await
+    .expect("spawn_blocking preflight")
+    .expect("preflight succeeds");
+    management
+        .confirm_activation(
+            ActivationConfirm {
+                settings: proposed,
+                proofs: Vec::new(),
+                preflight_proofs: vec![ActivationPreflightProof {
+                    root_id: preflight.root_id,
+                    preflight_token: preflight.preflight_token,
+                    proposed_settings_revision: preflight.proposed_settings_revision,
+                    profile_revision: preflight.profile_revision,
+                    naming_revision: preflight.naming_revision,
+                    root_policy_revision: preflight.root_policy_revision,
+                    expires_at: Some(preflight.expires_at),
+                }],
+                expected_settings_revision: current.settings_revision,
+                confirmation: true,
+                organize_existing: false,
+            },
+            "admin",
+        )
+        .expect("confirm activation");
+
+    let src_dir = managed.scratch.join("incoming-edition-cover-sidecar");
+    std::fs::create_dir_all(&src_dir).expect("mkdir");
+    let src_audio = src_dir.join("01.flac");
+    std::fs::copy(fixtures_dir().join("flac_full_01.flac"), &src_audio).expect("copy audio");
+    let src_cover = src_dir.join("cover.png");
+    std::fs::write(&src_cover, &sidecar_png).expect("write cover sidecar");
+
+    let release = Release {
+        id: "rel-edition-cover-sidecar-1".to_owned(),
+        release_group_id: "rg-edition-cover-sidecar-1".to_owned(),
+        title: "Edition Cover Album".to_owned(),
+        artists: vec![CreditedArtist {
+            id: "art-edition-cover-1".to_owned(),
+            name: "Edition Cover Artist".to_owned(),
+            sort_name: Some("Artist, Edition Cover".to_owned()),
+            join: String::new(),
+            disambiguation: None,
+        }],
+        date: Some("2025".to_owned()),
+        tracks: vec![ReleaseTrack {
+            id: "rt-edition-cover-1".to_owned(),
+            recording_id: "rec-edition-cover-1".to_owned(),
+            title: "First Track".to_owned(),
+            disc: 1,
+            position: 1,
+            ..ReleaseTrack::default()
+        }],
+        ..Release::default()
+    };
+
+    let imported = tokio::task::spawn_blocking({
+        let imports = managed.library.imports.clone();
+        move || {
+            imports.import_with_sidecars(
+                &DownloadImport {
+                    task_id: "task-edition-cover-sidecar-1".to_owned(),
+                    origin: ImportOrigin::Download,
+                    staging: None,
+                    release,
+                    files: vec![ImportSource {
+                        path: src_audio,
+                        track: 0,
+                        replaces: Vec::new(),
+                        set_aside: false,
+                    }],
+                    extras: Vec::new(),
+                    actor: Some("non-existent-actor".to_owned()),
+                },
+                None,
+                &|path| std::fs::File::open(path),
+                &[SidecarSource {
+                    path: src_cover,
+                    rel: "cover.png".to_owned(),
+                }],
+            )
+        }
+    })
+    .await
+    .expect("spawn_blocking import")
+    .expect("import succeeds");
+
+    // Single-pass must NOT have marked the album managed yet because the moved
+    // cover.png sidecar prevented replacing with the edition cover in-band.
+    assert_eq!(
+        managed.count(
+            "SELECT COUNT(*) FROM library_operation_jobs j \
+             JOIN library_management_job_snapshots s ON s.job_id = j.id \
+             WHERE s.mode = 'automatic_apply' AND j.state = 'succeeded'"
+        ),
+        0,
+        "single-pass must defer to automatic management when use_edition_cover is blocked by a moved cover sidecar"
+    );
+
+    // Let automatic management follow up and replace cover.png with the edition cover.
+    managed.look(&imported.album_id).await;
+    while management_step(&managed.library).await {}
+    let album_folder = imported.paths[0].parent().expect("album folder");
+    let final_cover = std::fs::read(album_folder.join("cover.png")).expect("read final cover");
+    assert_ne!(
+        final_cover, sidecar_png,
+        "automatic follow-up must replace the moved sidecar with the edition cover"
+    );
+}
+
+/// Pure ID3v2.3 MP3 carrying split dates (`TYER`/`TDAT`/`TIME`), `TORY`,
+/// `TXXX:ARTISTSORT`, `IPLS` (musician performer + named producer),
+/// `TCON=(24)`, `TSRC="US1/US2"`, and `CUSTOM_KEEP`, matched to a 3-album-artist
+/// release. Preview warns with the multi-value ID3v2.4 upgrade note; Apply
+/// upgrades to ID3v2.4 with NUL-separated `ALBUMARTISTS` and MBIDs, preserves
+/// audio and `CUSTOM_KEEP`, and links all 3 separate artists; Undo and Baseline
+/// Restore Originals both succeed cleanly in ID3v2.4 with no `TMCL`/`TIPL`
+/// performer duplication.
+#[tokio::test]
+async fn organizing_pure_v23_multi_artist_mp3_upgrades_to_v24_and_links_artists() {
+    use crate::library_tags::{
+        id3_frames, id3_people, id3_text_values, id3_txxx_values, id3v23_raw, mp3_audio_tail,
+    };
+    use droppedneedle_library::management::models::{Eligibility, Selection, SelectionKind};
+    use droppedneedle_library::management::restore::RestoreRequest;
+    use droppedneedle_library::matching::CreditedArtist;
+    use droppedneedle_library::tags::read_fields;
+
+    let u1 = "10000000-0000-4000-8000-0000000000a1";
+    let u2 = "10000000-0000-4000-8000-0000000000a2";
+    let u3 = "10000000-0000-4000-8000-0000000000a3";
+    let latin1 = |parts: &[&str]| -> Vec<u8> {
+        let mut p = vec![0u8];
+        p.extend_from_slice(parts.join("\0").as_bytes());
+        p
+    };
+
+    let managed = ManagedLibrary::start("lib-pure-v23-multi", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+    })
+    .await;
+
+    let audio =
+        mp3_audio_tail(&std::fs::read(fixtures_dir().join("management_full.mp3")).expect("read"))
+            .to_vec();
+    let ipls = latin1(&["piano", "Alan Menken", "producer", "Howard Ashman"]);
+    let mut raw = id3v23_raw(&[
+        ("TIT2", &latin1(&["Arabian Nights"])),
+        ("TPE1", &latin1(&["Alan Menken"])),
+        ("TALB", &latin1(&["Aladdin"])),
+        ("TPE2", &latin1(&["Alan Menken, Howard Ashman & Tim Rice"])),
+        ("TRCK", &latin1(&["1/1"])),
+        ("TYER", &latin1(&["1992"])),
+        ("TDAT", &latin1(&["2511"])),
+        ("TIME", &latin1(&["1230"])),
+        ("TORY", &latin1(&["1992"])),
+        ("TXXX", &latin1(&["ARTISTSORT", "Menken, Alan"])),
+        ("IPLS", &ipls),
+        ("TCON", &latin1(&["(24)"])),
+        ("TSRC", &latin1(&["US1/US2"])),
+        ("TXXX", &latin1(&["CUSTOM_KEEP", "opaque local value"])),
+    ]);
+    raw.extend_from_slice(&audio);
+
+    let rel = "aladdin/01.mp3".to_owned();
+    let dest = managed.music.join(&rel);
+    std::fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&dest, &raw).expect("pure v2.3 written");
+    assert!(
+        droppedneedle_library::tags::save::id3_lands_as_v23(track_file(&dest)).expect("v23 check")
+    );
+
+    let album_artists = vec![
+        CreditedArtist {
+            id: u1.to_owned(),
+            name: "Alan Menken".to_owned(),
+            sort_name: Some("Menken, Alan".to_owned()),
+            join: ", ".to_owned(),
+            disambiguation: None,
+        },
+        CreditedArtist {
+            id: u2.to_owned(),
+            name: "Howard Ashman".to_owned(),
+            sort_name: Some("Ashman, Howard".to_owned()),
+            join: " & ".to_owned(),
+            disambiguation: None,
+        },
+        CreditedArtist {
+            id: u3.to_owned(),
+            name: "Tim Rice".to_owned(),
+            sort_name: Some("Rice, Tim".to_owned()),
+            join: String::new(),
+            disambiguation: None,
+        },
+    ];
+    let (album, tracks) = managed
+        .index_album(0, std::slice::from_ref(&rel), |release| {
+            release.original_date = Some("1992-11-25".to_owned());
+            release.date = Some("1992-11-25".to_owned());
+            release.artists = album_artists.clone();
+            for track in &mut release.tracks {
+                track.artists = vec![album_artists[0].clone()];
+            }
+        })
+        .await;
+
+    let file = || managed.path(&tracks[0]);
+    let original = read_fields(track_file(&file())).expect("original fields read");
+    assert_eq!(id3_frames(&file()).0, 3);
+
+    let assert_v24_preserved = |what: &str| {
+        assert_eq!(id3_frames(&file()).0, 4, "{what}");
+        let bytes = std::fs::read(file()).expect("file reads");
+        assert_eq!(mp3_audio_tail(&bytes), audio, "{what}: audio");
+        assert_eq!(
+            id3_txxx_values(&file(), "CUSTOM_KEEP"),
+            vec!["opaque local value".to_owned()],
+            "{what}: CUSTOM_KEEP"
+        );
+        assert_eq!(
+            id3_text_values(&file(), "TCON"),
+            vec!["(24)".to_owned()],
+            "{what}: TCON"
+        );
+    };
+    let assert_no_performer_duplication = |what: &str| {
+        let tmcl = id3_people(&file(), "TMCL");
+        let tipl = id3_people(&file(), "TIPL");
+        let piano_count = tmcl
+            .iter()
+            .chain(&tipl)
+            .filter(|(role, name)| role == "piano" && name == "Alan Menken")
+            .count();
+        assert_eq!(
+            piano_count, 1,
+            "{what}: musician performer must not duplicate across TMCL ({tmcl:?}) and TIPL ({tipl:?})"
+        );
+        let producer_count = tipl
+            .iter()
+            .filter(|(role, name)| role == "producer" && name == "Howard Ashman")
+            .count();
+        assert_eq!(producer_count, 1, "{what}: producer in TIPL ({tipl:?})");
+    };
+
+    // Preview warns that the pure ID3v2.3 file upgrades to ID3v2.4.
+    let (handle, items) = managed
+        .preview(SelectionKind::Albums, &[&album], "pure-v23-multi")
+        .await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].eligibility,
+        Eligibility::Warning,
+        "{:?}",
+        items[0].facts
+    );
+    assert!(
+        items[0].facts.warnings.iter().any(|w| w
+            == "This write saves tags with multiple values, which only ID3v2.4 can keep \
+                separate, so the file is saved as ID3v2.4."),
+        "{:?}",
+        items[0].facts.warnings
+    );
+
+    // Apply upgrades to ID3v2.4 with separate ALBUMARTISTS + MBIDs.
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded", "{:?}", applied.job);
+    assert_v24_preserved("applied");
+    assert_no_performer_duplication("applied");
+    assert_eq!(
+        id3_txxx_values(&file(), "ALBUMARTISTS"),
+        vec![
+            "Alan Menken".to_owned(),
+            "Howard Ashman".to_owned(),
+            "Tim Rice".to_owned(),
+        ]
+    );
+    assert_eq!(
+        id3_txxx_values(&file(), "MusicBrainz Album Artist Id"),
+        vec![u1.to_owned(), u2.to_owned(), u3.to_owned()]
+    );
+    assert_eq!(
+        id3_text_values(&file(), "TDOR"),
+        vec!["1992-11-25".to_owned()]
+    );
+
+    // Catalog album credits split to 3 separate linked artists (zero slash-joined rows).
+    managed
+        .library
+        .identify_store
+        .sweep_artist_links()
+        .expect("artist link sweep");
+    assert_eq!(
+        managed.count(&format!(
+            "SELECT COUNT(*) FROM local_album_artists WHERE local_album_id = '{album}'"
+        )),
+        3
+    );
+    assert_eq!(
+        managed.count(&format!(
+            "SELECT COUNT(*) FROM local_album_artists c \
+             JOIN local_artist_external_identities e ON e.local_artist_id = c.local_artist_id \
+             WHERE c.local_album_id = '{album}' \
+               AND e.provider = 'musicbrainz' \
+               AND e.provider_artist_id IN ('{u1}', '{u2}', '{u3}')"
+        )),
+        3,
+        "all 3 album artists must be linked to MusicBrainz"
+    );
+    assert_eq!(
+        managed.count("SELECT COUNT(*) FROM local_artists WHERE display_name LIKE '%/%'"),
+        0,
+        "no slash-joined Local-only artist row may exist"
+    );
+
+    // Undo restores all original field values cleanly in ID3v2.4.
+    let management = managed.management();
+    let detail = management.detail(&handle.job_id).expect("detail");
+    let undo = management
+        .undo_preview(
+            &handle.job_id,
+            detail.job.row_revision,
+            "undo-pure-v23",
+            "admin",
+        )
+        .expect("undo preview");
+    assert!(
+        management_step(&managed.library).await,
+        "undo planning runs"
+    );
+    let undone = management_apply(&managed.library, &undo).await;
+    assert_eq!(undone.job.state.as_str(), "succeeded", "{:?}", undone.job);
+    assert_eq!(
+        read_fields(track_file(&file())).expect("undone fields read"),
+        original,
+        "undone"
+    );
+    assert_v24_preserved("undone");
+    assert_no_performer_duplication("undone");
+
+    // Re-apply, then Baseline Restore Originals succeeds cleanly in ID3v2.4.
+    let (again, _) = managed
+        .preview(SelectionKind::Albums, &[&album], "pure-v23-again")
+        .await;
+    let applied_again = management_apply(&managed.library, &again).await;
+    assert_eq!(applied_again.job.state.as_str(), "succeeded");
+
+    let restore = management
+        .create_restore_preview(
+            RestoreRequest {
+                selection: Selection {
+                    kind: SelectionKind::Albums,
+                    ids: vec![album.clone()],
+                    catalog_filter: None,
+                },
+                expected_settings_revision: managed.settings_revision(),
+                expected_policy_revision: managed
+                    .library
+                    .core
+                    .policy_revision()
+                    .expect("policy revision"),
+                idempotency_key: "restore-pure-v23".to_owned(),
+            },
+            "admin",
+        )
+        .expect("restore preview");
+    assert!(
+        management_step(&managed.library).await,
+        "restore planning runs"
+    );
+    let restored = management_apply(&managed.library, &restore).await;
+    assert_eq!(
+        restored.job.state.as_str(),
+        "succeeded",
+        "{:?}",
+        restored.job.terminal_code
+    );
+    assert_eq!(
+        read_fields(track_file(&file())).expect("restored fields read"),
+        original,
+        "restored"
+    );
+    assert_v24_preserved("restored");
+    assert_no_performer_duplication("restored");
+}
+
+/// Re-organizing a pure ID3v2.3 MP3 that already holds slash-joined
+/// `ALBUMARTISTS` and `MusicBrainz Album Artist Id` heals its tags into
+/// ID3v2.4 NUL-separated values in a single pass, with zero changes on Pass 2.
+#[tokio::test]
+async fn organizing_already_slashed_v23_mp3_heals_tags_to_v24() {
+    use crate::library_tags::{id3_frames, id3_txxx_values, id3v23_raw, mp3_audio_tail};
+    use droppedneedle_library::management::models::{Eligibility, SelectionKind};
+    use droppedneedle_library::matching::CreditedArtist;
+
+    let u1 = "20000000-0000-4000-8000-000000000001";
+    let u2 = "20000000-0000-4000-8000-000000000002";
+    let u3 = "20000000-0000-4000-8000-000000000003";
+    let latin1 = |parts: &[&str]| -> Vec<u8> {
+        let mut p = vec![0u8];
+        p.extend_from_slice(parts.join("\0").as_bytes());
+        p
+    };
+
+    let managed = ManagedLibrary::start("lib-slashed-v23-heal", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+    })
+    .await;
+
+    let audio =
+        mp3_audio_tail(&std::fs::read(fixtures_dir().join("management_full.mp3")).expect("read"))
+            .to_vec();
+    let mut raw = id3v23_raw(&[
+        ("TIT2", &latin1(&["Arabian Nights"])),
+        ("TPE1", &latin1(&["Alan Menken"])),
+        ("TALB", &latin1(&["Aladdin"])),
+        ("TPE2", &latin1(&["Alan Menken, Howard Ashman & Tim Rice"])),
+        ("TRCK", &latin1(&["1/1"])),
+        ("TYER", &latin1(&["1992"])),
+        (
+            "TXXX",
+            &latin1(&["ALBUMARTISTS", "Alan Menken/Howard Ashman/Tim Rice"]),
+        ),
+        (
+            "TXXX",
+            &latin1(&["MusicBrainz Album Artist Id", &format!("{u1}/{u2}/{u3}")]),
+        ),
+    ]);
+    raw.extend_from_slice(&audio);
+
+    let rel = "slashed/01.mp3".to_owned();
+    let dest = managed.music.join(&rel);
+    std::fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&dest, &raw).expect("slashed v2.3 written");
+
+    let album_artists = vec![
+        CreditedArtist {
+            id: u1.to_owned(),
+            name: "Alan Menken".to_owned(),
+            sort_name: None,
+            join: ", ".to_owned(),
+            disambiguation: None,
+        },
+        CreditedArtist {
+            id: u2.to_owned(),
+            name: "Howard Ashman".to_owned(),
+            sort_name: None,
+            join: " & ".to_owned(),
+            disambiguation: None,
+        },
+        CreditedArtist {
+            id: u3.to_owned(),
+            name: "Tim Rice".to_owned(),
+            sort_name: None,
+            join: String::new(),
+            disambiguation: None,
+        },
+    ];
+    let (album, tracks) = managed
+        .index_album(0, std::slice::from_ref(&rel), |release| {
+            release.date = Some("1992".to_owned());
+            release.artists = album_artists.clone();
+            for track in &mut release.tracks {
+                track.artists = vec![album_artists[0].clone()];
+            }
+        })
+        .await;
+
+    let (handle, items) = managed
+        .preview(SelectionKind::Albums, &[&album], "heal-pass-1")
+        .await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].eligibility,
+        Eligibility::Warning,
+        "{:?}",
+        items[0].facts
+    );
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded");
+
+    let file = managed.path(&tracks[0]);
+    assert_eq!(id3_frames(&file).0, 4);
+    assert_eq!(
+        id3_txxx_values(&file, "ALBUMARTISTS"),
+        vec![
+            "Alan Menken".to_owned(),
+            "Howard Ashman".to_owned(),
+            "Tim Rice".to_owned(),
+        ]
+    );
+    assert_eq!(
+        id3_txxx_values(&file, "MusicBrainz Album Artist Id"),
+        vec![u1.to_owned(), u2.to_owned(), u3.to_owned()]
+    );
+
+    // Pass 2 finds nothing left to change.
+    let (_, pass2) = managed
+        .preview(SelectionKind::Albums, &[&album], "heal-pass-2")
+        .await;
+    assert!(
+        !pass2[0].diff.tags_changed,
+        "pass 2 must have zero tag churn: {:?}",
+        pass2[0].diff.field_mutations
+    );
+}
+
+/// A pure ID3v2.3 MP3 with an EOF ID3v1 trailer and `normalize_tags: true`
+/// surfaces the ID3v2.4 upgrade preview warning on multi-valued edits, restores
+/// the exact original raw bytes on Undo, and blocks cleanly at preview when a
+/// `LINK` frame is present.
+#[tokio::test]
+async fn organizing_pure_v23_with_trailer_and_normalize_tags_warns_and_refuses_link() {
+    use crate::library_tags::{id3_frames, id3_txxx_values, id3v23_raw, mp3_audio_tail};
+    use droppedneedle_library::management::models::{Eligibility, SelectionKind};
+    use droppedneedle_library::matching::CreditedArtist;
+
+    let u1 = "30000000-0000-4000-8000-000000000001";
+    let u2 = "30000000-0000-4000-8000-000000000002";
+    let latin1 = |parts: &[&str]| -> Vec<u8> {
+        let mut p = vec![0u8];
+        p.extend_from_slice(parts.join("\0").as_bytes());
+        p
+    };
+
+    let managed = ManagedLibrary::start("lib-norm-v23-multi", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+        profile.metadata.normalize_tags = true;
+    })
+    .await;
+
+    let audio =
+        mp3_audio_tail(&std::fs::read(fixtures_dir().join("management_full.mp3")).expect("read"))
+            .to_vec();
+    let mut id3v1 = vec![0u8; 128];
+    id3v1[0..3].copy_from_slice(b"TAG");
+
+    let build_v23_with_trailer = |extra_link: bool| -> Vec<u8> {
+        let link = b"TIT2https://example.invalid/\0ref".to_vec();
+        let mut frames: Vec<(&str, Vec<u8>)> = vec![
+            ("TIT2", latin1(&["Track One"])),
+            ("TPE1", latin1(&["Artist A & Artist B"])),
+            ("TALB", latin1(&["Trailer Album"])),
+            ("TPE2", latin1(&["Artist A & Artist B"])),
+            ("TRCK", latin1(&["1/1"])),
+            ("TYER", latin1(&["2020"])),
+        ];
+        if extra_link {
+            frames.push(("LINK", link));
+        }
+        let refs: Vec<(&str, &[u8])> = frames.iter().map(|(id, p)| (*id, p.as_slice())).collect();
+        let mut bytes = id3v23_raw(&refs);
+        bytes.extend_from_slice(&audio);
+        bytes.extend_from_slice(&id3v1);
+        bytes
+    };
+
+    let two_artists = vec![
+        CreditedArtist {
+            id: u1.to_owned(),
+            name: "Artist A".to_owned(),
+            sort_name: None,
+            join: " & ".to_owned(),
+            disambiguation: None,
+        },
+        CreditedArtist {
+            id: u2.to_owned(),
+            name: "Artist B".to_owned(),
+            sort_name: None,
+            join: String::new(),
+            disambiguation: None,
+        },
+    ];
+
+    // 1. Clean pure v2.3 + ID3v1 trailer: preview warns about v2.4 upgrade,
+    // Apply upgrades to v2.4, and Undo restores exact original raw bytes.
+    let original_bytes = build_v23_with_trailer(false);
+    let rel1 = "trailer-ok/01.mp3".to_owned();
+    let path1 = managed.music.join(&rel1);
+    std::fs::create_dir_all(path1.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&path1, &original_bytes).expect("written");
+
+    let (album1, tracks1) = managed
+        .index_album(0, std::slice::from_ref(&rel1), |release| {
+            release.artists = two_artists.clone();
+            for track in &mut release.tracks {
+                track.artists = two_artists.clone();
+            }
+        })
+        .await;
+
+    let (handle, items) = managed
+        .preview(SelectionKind::Albums, &[&album1], "norm-multi-ok")
+        .await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].eligibility,
+        Eligibility::Warning,
+        "{:?}",
+        items[0].facts
+    );
+    assert!(
+        items[0].facts.warnings.iter().any(|w| w
+            == "This write saves tags with multiple values, which only ID3v2.4 can keep \
+                separate, so the file is saved as ID3v2.4."),
+        "{:?}",
+        items[0].facts.warnings
+    );
+
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded", "{:?}", applied.job);
+    let file1 = managed.path(&tracks1[0]);
+    assert_eq!(id3_frames(&file1).0, 4);
+    assert_eq!(
+        id3_txxx_values(&file1, "ALBUMARTISTS"),
+        vec!["Artist A".to_owned(), "Artist B".to_owned()]
+    );
+
+    let management = managed.management();
+    let detail = management.detail(&handle.job_id).expect("detail");
+    let undo = management
+        .undo_preview(
+            &handle.job_id,
+            detail.job.row_revision,
+            "undo-norm",
+            "admin",
+        )
+        .expect("undo preview");
+    assert!(
+        management_step(&managed.library).await,
+        "undo planning runs"
+    );
+    let undone = management_apply(&managed.library, &undo).await;
+    assert_eq!(undone.job.state.as_str(), "succeeded", "{:?}", undone.job);
+    assert_eq!(
+        std::fs::read(&file1).expect("read restored"),
+        original_bytes,
+        "Undo must restore exact original v2.3 + ID3v1 trailer bytes"
+    );
+
+    // 2. Pure v2.3 + ID3v1 trailer + LINK frame: blocks at preview instead of failing mid-Apply.
+    let managed_link = ManagedLibrary::start("lib-norm-v23-multi-link", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+        profile.metadata.normalize_tags = true;
+    })
+    .await;
+    let link_bytes = build_v23_with_trailer(true);
+    let rel2 = "trailer-link/01.mp3".to_owned();
+    let path2 = managed_link.music.join(&rel2);
+    std::fs::create_dir_all(path2.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&path2, &link_bytes).expect("written");
+
+    let (album2, _) = managed_link
+        .index_album(0, std::slice::from_ref(&rel2), |release| {
+            release.artists = two_artists.clone();
+            for track in &mut release.tracks {
+                track.artists = two_artists.clone();
+            }
+        })
+        .await;
+
+    let (_, link_items) = managed_link
+        .preview(SelectionKind::Albums, &[&album2], "norm-multi-link")
+        .await;
+    assert_eq!(link_items.len(), 1);
+    assert_eq!(
+        link_items[0].eligibility,
+        Eligibility::Blocked,
+        "{:?}",
+        link_items[0].facts
+    );
+    let reason = link_items[0].reason().expect("blocked reason");
+    assert!(reason.message.contains("LINK"), "{reason:?}");
+    assert_eq!(
+        std::fs::read(&path2).expect("read untouched"),
+        link_bytes,
+        "blocked LINK file must remain untouched on disk"
+    );
+
+    // 3. Mixed ID3v2.3 (existing multi-valued TXXX) + EOF ID3v1 trailer +
+    // `normalize_tags: true`: `id3_lands_as_v23` is false, yet preview still
+    // warns on the v2.4 upgrade and blocks cleanly when a LINK frame is present.
+    let build_mixed_v23_with_trailer = |extra_link: bool| -> Vec<u8> {
+        let link = b"TIT2https://example.invalid/\0ref".to_vec();
+        let mut frames: Vec<(&str, Vec<u8>)> = vec![
+            ("TIT2", latin1(&["Track One"])),
+            ("TPE1", latin1(&["Artist A & Artist B"])),
+            ("TALB", latin1(&["Trailer Album"])),
+            ("TPE2", latin1(&["Artist A & Artist B"])),
+            ("TRCK", latin1(&["1/1"])),
+            ("TYER", latin1(&["2020"])),
+            ("TXXX", latin1(&["ARTISTS", "Artist A", "Artist B"])),
+        ];
+        if extra_link {
+            frames.push(("LINK", link));
+        }
+        let refs: Vec<(&str, &[u8])> = frames.iter().map(|(id, p)| (*id, p.as_slice())).collect();
+        let mut bytes = id3v23_raw(&refs);
+        bytes.extend_from_slice(&audio);
+        bytes.extend_from_slice(&id3v1);
+        bytes
+    };
+
+    let managed_mixed = ManagedLibrary::start("lib-norm-mixed-v23-ok", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+        profile.metadata.normalize_tags = true;
+    })
+    .await;
+    let mixed_bytes = build_mixed_v23_with_trailer(false);
+    let rel3 = "trailer-mixed-ok/01.mp3".to_owned();
+    let path3 = managed_mixed.music.join(&rel3);
+    std::fs::create_dir_all(path3.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&path3, &mixed_bytes).expect("written");
+    assert!(
+        !droppedneedle_library::tags::save::id3_lands_as_v23(track_file(&path3))
+            .expect("mixed v23 check")
+    );
+    let (album3, tracks3) = managed_mixed
+        .index_album(0, std::slice::from_ref(&rel3), |release| {
+            release.artists = two_artists.clone();
+            for track in &mut release.tracks {
+                track.artists = two_artists.clone();
+            }
+        })
+        .await;
+    let (mixed_handle, mixed_items) = managed_mixed
+        .preview(SelectionKind::Albums, &[&album3], "norm-mixed-ok")
+        .await;
+    assert_eq!(mixed_items.len(), 1);
+    assert_eq!(
+        mixed_items[0].eligibility,
+        Eligibility::Warning,
+        "{:?}",
+        mixed_items[0].facts
+    );
+    assert!(
+        mixed_items[0].facts.warnings.iter().any(|w| w
+            == "Its ID3v2.3 tag holds tags with multiple values, which only ID3v2.4 can keep \
+                separate, so it is saved as ID3v2.4."),
+        "{:?}",
+        mixed_items[0].facts.warnings
+    );
+    let mixed_applied = management_apply(&managed_mixed.library, &mixed_handle).await;
+    assert_eq!(
+        mixed_applied.job.state.as_str(),
+        "succeeded",
+        "{:?}",
+        mixed_applied.job
+    );
+    assert_eq!(id3_frames(&managed_mixed.path(&tracks3[0])).0, 4);
+
+    let managed_mixed_link = ManagedLibrary::start("lib-norm-mixed-v23-link", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+        profile.metadata.normalize_tags = true;
+    })
+    .await;
+    let mixed_link_bytes = build_mixed_v23_with_trailer(true);
+    let rel4 = "trailer-mixed-link/01.mp3".to_owned();
+    let path4 = managed_mixed_link.music.join(&rel4);
+    std::fs::create_dir_all(path4.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&path4, &mixed_link_bytes).expect("written");
+    let (album4, _) = managed_mixed_link
+        .index_album(0, std::slice::from_ref(&rel4), |release| {
+            release.artists = two_artists.clone();
+            for track in &mut release.tracks {
+                track.artists = two_artists.clone();
+            }
+        })
+        .await;
+    let (_, mixed_link_items) = managed_mixed_link
+        .preview(SelectionKind::Albums, &[&album4], "norm-mixed-link")
+        .await;
+    assert_eq!(mixed_link_items.len(), 1);
+    assert_eq!(
+        mixed_link_items[0].eligibility,
+        Eligibility::Blocked,
+        "{:?}",
+        mixed_link_items[0].facts
+    );
+    let mixed_reason = mixed_link_items[0].reason().expect("blocked reason");
+    assert!(mixed_reason.message.contains("LINK"), "{mixed_reason:?}");
+    assert_eq!(
+        std::fs::read(&path4).expect("read untouched"),
+        mixed_link_bytes,
+        "blocked mixed-v2.3 LINK file must remain untouched on disk"
+    );
+}
+
+/// Edit Tags setting multi-valued `album_artists` and `genre` on a pure ID3v2.3
+/// MP3 surfaces the ID3v2.4 upgrade warning at preview, applies cleanly as
+/// ID3v2.4, and refuses cleanly at preview on a `LINK` frame.
+#[tokio::test]
+async fn edit_tags_multi_value_on_pure_v23_warns_applies_and_refuses_link() {
+    use crate::library_tags::{
+        id3_frames, id3_text_values, id3_txxx_values, id3v23_raw, mp3_audio_tail,
+    };
+    use droppedneedle_library::management::models::{Eligibility, ManagementError, TagEditMode};
+    use droppedneedle_library::management::tag_edit::TagEditRequest;
+
+    let latin1 = |parts: &[&str]| -> Vec<u8> {
+        let mut p = vec![0u8];
+        p.extend_from_slice(parts.join("\0").as_bytes());
+        p
+    };
+    let managed = ManagedLibrary::start("lib-edit-tags-v23", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+    })
+    .await;
+
+    let audio =
+        mp3_audio_tail(&std::fs::read(fixtures_dir().join("management_full.mp3")).expect("read"))
+            .to_vec();
+
+    // 1. Clean pure ID3v2.3 MP3: Edit Tags warns and upgrades to ID3v2.4.
+    let mut clean_raw = id3v23_raw(&[
+        ("TIT2", &latin1(&["Song One"])),
+        ("TPE1", &latin1(&["Solo Artist"])),
+        ("TALB", &latin1(&["Edit Album"])),
+        ("TPE2", &latin1(&["Solo Artist"])),
+        ("TRCK", &latin1(&["1/1"])),
+        ("TYER", &latin1(&["2021"])),
+    ]);
+    clean_raw.extend_from_slice(&audio);
+    let rel1 = "edit-ok/01.mp3".to_owned();
+    let path1 = managed.music.join(&rel1);
+    std::fs::create_dir_all(path1.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&path1, &clean_raw).expect("written");
+    let (_, tracks1) = managed
+        .index_album(0, std::slice::from_ref(&rel1), |_| {})
+        .await;
+
+    let management = managed.management();
+    let policy = managed
+        .library
+        .core
+        .policy_revision()
+        .expect("policy revision");
+    let edit_handle = management
+        .create_tag_edit(
+            TagEditRequest {
+                local_track_id: tracks1[0].clone(),
+                mode: TagEditMode::WriteOnce,
+                expected_settings_revision: managed.settings_revision(),
+                expected_policy_revision: policy.clone(),
+                fields: vec![
+                    (
+                        "album_artists".to_owned(),
+                        serde_json::json!(["Alan Menken", "Howard Ashman"]),
+                    ),
+                    (
+                        "genre".to_owned(),
+                        serde_json::json!(["Soundtrack", "Musical"]),
+                    ),
+                ],
+                idempotency_key: Some("edit-tags-v23-ok".to_owned()),
+            },
+            "admin",
+        )
+        .expect("tag edit preview created");
+    assert!(
+        management_step(&managed.library).await,
+        "edit planning runs"
+    );
+    let items = management
+        .items(&edit_handle.job_id, -1, 100, &Default::default())
+        .expect("items")
+        .items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].eligibility,
+        Eligibility::Warning,
+        "{:?}",
+        items[0].facts
+    );
+    assert!(
+        items[0].facts.warnings.iter().any(|w| w
+            == "This write saves tags with multiple values, which only ID3v2.4 can keep \
+                separate, so the file is saved as ID3v2.4."),
+        "{:?}",
+        items[0].facts.warnings
+    );
+
+    let applied = management_apply(&managed.library, &edit_handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded", "{:?}", applied.job);
+    let file1 = managed.path(&tracks1[0]);
+    assert_eq!(id3_frames(&file1).0, 4);
+    assert_eq!(
+        id3_txxx_values(&file1, "ALBUMARTISTS"),
+        vec!["Alan Menken".to_owned(), "Howard Ashman".to_owned()]
+    );
+    assert_eq!(
+        id3_text_values(&file1, "TCON"),
+        vec!["Soundtrack".to_owned(), "Musical".to_owned()]
+    );
+
+    // 2. Pure ID3v2.3 MP3 with a LINK frame: Edit Tags refuses at preview and
+    // refuses direct apply with Conflict, leaving the file untouched.
+    let managed_link = ManagedLibrary::start("lib-edit-tags-v23-link", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.organization.move_enabled = false;
+        profile.organization.rename_enabled = false;
+    })
+    .await;
+    let link = b"TIT2https://example.invalid/\0ref".to_vec();
+    let mut link_raw = id3v23_raw(&[
+        ("TIT2", &latin1(&["Song Two"])),
+        ("TPE1", &latin1(&["Link Artist"])),
+        ("TALB", &latin1(&["Link Album"])),
+        ("TPE2", &latin1(&["Link Artist"])),
+        ("TRCK", &latin1(&["1/1"])),
+        ("TYER", &latin1(&["2021"])),
+        ("LINK", &link),
+    ]);
+    link_raw.extend_from_slice(&audio);
+    let rel2 = "edit-link/01.mp3".to_owned();
+    let path2 = managed_link.music.join(&rel2);
+    std::fs::create_dir_all(path2.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&path2, &link_raw).expect("written");
+    let (_, tracks2) = managed_link
+        .index_album(0, std::slice::from_ref(&rel2), |_| {})
+        .await;
+
+    let management_link = managed_link.management();
+    let policy_link = managed_link
+        .library
+        .core
+        .policy_revision()
+        .expect("policy revision");
+    let link_preview = management_link
+        .create_tag_edit(
+            TagEditRequest {
+                local_track_id: tracks2[0].clone(),
+                mode: TagEditMode::WriteOnce,
+                expected_settings_revision: managed_link.settings_revision(),
+                expected_policy_revision: policy_link.clone(),
+                fields: vec![(
+                    "album_artists".to_owned(),
+                    serde_json::json!(["Alan Menken", "Howard Ashman"]),
+                )],
+                idempotency_key: Some("edit-tags-v23-link-preview".to_owned()),
+            },
+            "admin",
+        )
+        .expect("link preview created");
+    assert!(
+        management_step(&managed_link.library).await,
+        "link planning runs"
+    );
+    let link_items = management_link
+        .items(&link_preview.job_id, -1, 100, &Default::default())
+        .expect("items")
+        .items;
+    assert_eq!(link_items.len(), 1);
+    assert_eq!(
+        link_items[0].eligibility,
+        Eligibility::Blocked,
+        "{:?}",
+        link_items[0].facts
+    );
+    assert!(
+        link_items[0]
+            .reason()
+            .expect("blocked reason")
+            .message
+            .contains("LINK")
+    );
+
+    let immediate = management_link.submit_tag_edit(
+        TagEditRequest {
+            local_track_id: tracks2[0].clone(),
+            mode: TagEditMode::WriteOnce,
+            expected_settings_revision: managed_link.settings_revision(),
+            expected_policy_revision: policy_link,
+            fields: vec![(
+                "album_artists".to_owned(),
+                serde_json::json!(["Alan Menken", "Howard Ashman"]),
+            )],
+            idempotency_key: Some("edit-tags-v23-link-direct".to_owned()),
+        },
+        true,
+        "admin",
+    );
+    match immediate {
+        Err(ManagementError::Conflict(message)) => {
+            assert!(message.contains("LINK"), "{message}");
+        }
+        other => panic!("expected Conflict naming LINK, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(&path2).expect("read untouched"),
+        link_raw,
+        "LINK file must stay untouched"
+    );
 }

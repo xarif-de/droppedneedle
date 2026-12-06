@@ -1405,10 +1405,12 @@ async fn a_write_the_plugin_gave_up_on_never_lands_and_spends_nothing() {
     host.update_settings("toy", true, HashMap::new()).unwrap();
     let (reached, at_place) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
+    let reached = std::sync::Mutex::new(reached);
+    let released = std::sync::Mutex::new(released);
     library.publishing.set_publish_hooks(
         Some(Box::new(move |_: &Path| {
-            let _ = reached.send(());
-            let _ = released.recv();
+            let _ = reached.lock().unwrap().send(());
+            let _ = released.lock().unwrap().recv();
         })),
         None,
     );
@@ -1584,10 +1586,12 @@ async fn a_held_library_refuses_late_and_over_allowance_writes() {
     host.update_settings("toy", true, HashMap::new()).unwrap();
     let (reached, at_place) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
+    let reached = std::sync::Mutex::new(reached);
+    let released = std::sync::Mutex::new(released);
     library.publishing.set_publish_hooks(
         Some(Box::new(move |_: &Path| {
-            let _ = reached.send(());
-            let _ = released.recv();
+            let _ = reached.lock().unwrap().send(());
+            let _ = released.lock().unwrap().recv();
         })),
         None,
     );
@@ -1829,7 +1833,6 @@ async fn a_plugin_that_runs_late_is_asked_again_and_a_whole_answer_is_kept() {
         Upstream::new(
             Arc::new(providers),
             Arc::new(RecordedMusicBrainz),
-            users.deps.clone(),
             crate::common::listening_store(&users.platform),
         ),
         LocalCatalog::new(rig.platform.db.clone()),

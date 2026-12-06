@@ -92,7 +92,7 @@ fn a_bundle_round_trips() {
         .expect("golden profile exports");
     assert_eq!(
         bundle.bundle_hash,
-        "eda6d9cac2c5edc7ba5ddb0027afc78fdc14e656c998ad207153c418d000efb7"
+        "87107295267311f95d15600f4aa04435820544de7c94f92d2016af5891b0d1a4"
     );
     assert_eq!(
         bundle.document,
@@ -157,7 +157,7 @@ fn the_preset_migration_adds_ttml_only_to_an_unedited_sidecar_list() {
     settings.profiles[1].organization.sidecar_patterns = edited.clone();
 
     migrate_presets(&mut settings);
-    assert_eq!(settings.preset_catalog_version, 2);
+    assert_eq!(settings.preset_catalog_version, 3);
     let lists: Vec<&Vec<String>> = settings
         .profiles
         .iter()
@@ -286,6 +286,8 @@ fn a_section_from_before_removed_options_keeps_its_activation() {
             "constrained_genres_primary_only": false
         });
         profile["genres"]["maximum_ancestry_depth"] = json!(2);
+        profile["genres"]["lastfm_minimum_weight"] = json!(25);
+        profile["genres"]["lastfm_whitelist_only"] = json!(false);
         merge(
             &mut profile["organization"],
             json!({"source_cleanup": "keep", "remove_empty_directories": false}),
@@ -303,6 +305,7 @@ fn a_section_from_before_removed_options_keeps_its_activation() {
     }
 
     let mut settings = initial_settings();
+    settings.profiles.push(lm::picard_style_organizer_profile());
     let picard = settings
         .profiles
         .iter_mut()
@@ -415,13 +418,21 @@ fn a_section_from_before_removed_options_keeps_its_activation() {
         )
         .expect("the section is stored");
     assert_eq!(read.settings.recycle_bin_path, "/recycle");
-    for removed in ["file_behavior", "approved_only", "variations"] {
+    for removed in [
+        "file_behavior",
+        "approved_only",
+        "variations",
+        "lastfm_minimum_weight",
+        "lastfm_whitelist_only",
+    ] {
         assert!(!stored.contains(removed), "{removed} is written back out");
     }
 
     // A field entry no version names, on fresh settings: the read drops it
     // and writes the section back without it, and what was read saves.
-    let mut management = serde_json::to_value(initial_settings()).expect("serializes");
+    let mut base = initial_settings();
+    base.profiles.push(lm::picard_style_organizer_profile());
+    let mut management = serde_json::to_value(base).expect("serializes");
     let fresh_picard = management["profiles"]
         .as_array_mut()
         .expect("profiles")
@@ -466,6 +477,131 @@ fn a_section_from_before_removed_options_keeps_its_activation() {
         .flat_map(|profile| &profile.metadata.fields)
         .any(|field| field.field == "album_mood");
     assert!(!has_unknown);
+}
+
+/// Removing Last.fm as a genre source keeps activated folders stale when
+/// genres are enabled and their profile listed `"lastfm"`, auto-repins
+/// when genres are disabled, never backfills an emptied source list, and
+/// still rejects unknown genre source names.
+#[test]
+fn lastfm_genre_source_retirement_keeps_affected_folders_stale() {
+    use droppedneedle_kernel::runtime_config::sections::{
+        GenreManagementSettings, GenreSource, LibraryManagement, LibraryManagementRootAssignment,
+    };
+    use droppedneedle_library::management::settings::{
+        self as lm, PICARD_ORGANIZER_PROFILE_ID, initial_settings,
+    };
+    use droppedneedle_library::policy::stable_hash;
+    use serde_json::{Value, json};
+
+    let build_doc = |genres_enabled: bool, stored_sources: Value| {
+        let mut settings = initial_settings();
+        settings.profiles.push(lm::picard_style_organizer_profile());
+        let picard = settings
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == PICARD_ORGANIZER_PROFILE_ID)
+            .expect("picard profile");
+        picard.enrichment.lyrics.preserve_existing = true;
+        picard.identity.automatic_edition_acceptance_enabled = true;
+        picard.genres.enabled = genres_enabled;
+        let assignment = LibraryManagementRootAssignment {
+            root_id: "music".to_owned(),
+            profile_id: Some(PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+            enabled: true,
+            automatic_scan_discovered: true,
+            ..LibraryManagementRootAssignment::default()
+        };
+        let effective = lm::pin_profile(&settings, &assignment).expect("profile pins");
+        let (standard, multi_disc) =
+            lm::pin_naming_scripts(&settings, &effective).expect("scripts pin");
+
+        let mut before = serde_json::to_value(&effective).expect("serializes");
+        before["genres"]["sources"] = stored_sources.clone();
+        before["genres"]["lastfm_minimum_weight"] = json!(15);
+        before["genres"]["lastfm_whitelist_only"] = json!(false);
+        before
+            .as_object_mut()
+            .expect("an object")
+            .remove("revision");
+
+        let mut document = serde_json::to_value(&settings).expect("serializes");
+        for profile in document["profiles"].as_array_mut().expect("profiles") {
+            if profile["id"] == PICARD_ORGANIZER_PROFILE_ID {
+                profile["genres"]["sources"] = stored_sources.clone();
+                profile["genres"]["lastfm_minimum_weight"] = json!(15);
+                profile["genres"]["lastfm_whitelist_only"] = json!(false);
+            }
+        }
+        let stored_assignment = LibraryManagementRootAssignment {
+            activation_profile_revision: Some(stable_hash(&before)),
+            activation_naming_policy_revision: Some(lm::naming_policy_revision(
+                &standard,
+                multi_disc.as_ref(),
+            )),
+            activation_policy_revision: Some("policy".to_owned()),
+            activation_preview_token: Some("token".to_owned()),
+            activation_preview_hash: Some("hash".to_owned()),
+            activation_confirmed_at: Some(1.0),
+            ..assignment
+        };
+        document["root_assignments"] = json!([stored_assignment]);
+        document
+    };
+
+    // 1. Enabled genres listing ["musicbrainz", "lastfm"]: drops "lastfm", stays stale.
+    let mut mixed: LibraryManagement =
+        serde_json::from_value(build_doc(true, json!(["musicbrainz", "lastfm"])))
+            .expect("stored section with lastfm decodes");
+    lm::complete_fields(&mut mixed);
+    let picard = mixed
+        .profiles
+        .iter()
+        .find(|profile| profile.id == PICARD_ORGANIZER_PROFILE_ID)
+        .expect("picard profile");
+    assert_eq!(picard.genres.sources, vec![GenreSource::Musicbrainz]);
+    assert!(
+        !lm::activation_is_current(&mixed, &mixed.root_assignments[0], "policy"),
+        "enabled genres with lastfm must stay stale"
+    );
+
+    // 2. Enabled genres listing ONLY ["lastfm"]: decodes to empty (no auto-backfill), stays stale.
+    let mut lastfm_only: LibraryManagement =
+        serde_json::from_value(build_doc(true, json!(["lastfm"])))
+            .expect("stored section with only lastfm decodes");
+    lm::complete_fields(&mut lastfm_only);
+    let picard_only = lastfm_only
+        .profiles
+        .iter()
+        .find(|profile| profile.id == PICARD_ORGANIZER_PROFILE_ID)
+        .expect("picard profile");
+    assert!(
+        picard_only.genres.sources.is_empty(),
+        "must not auto-backfill sources when lastfm was the only entry"
+    );
+    assert!(
+        !lm::activation_is_current(&lastfm_only, &lastfm_only.root_assignments[0], "policy"),
+        "enabled genres with only lastfm must stay stale"
+    );
+
+    // 3. Disabled genres listing ["musicbrainz", "lastfm"]: auto-repins cleanly.
+    let mut disabled: LibraryManagement =
+        serde_json::from_value(build_doc(false, json!(["musicbrainz", "lastfm"])))
+            .expect("stored section with disabled genres decodes");
+    lm::complete_fields(&mut disabled);
+    assert!(
+        lm::activation_is_current(&disabled, &disabled.root_assignments[0], "policy"),
+        "disabled genres do not change writes and must auto-repin"
+    );
+
+    // 4. Unknown genre source strings still fail deserialization.
+    let invalid = serde_json::from_value::<GenreManagementSettings>(json!({
+        "sources": ["musicbrainz", "not_a_real_source"]
+    }));
+    assert!(
+        invalid.is_err(),
+        "non-lastfm unknown genre source must still be rejected"
+    );
 }
 
 /// An old `config.json`'s recycle bin settings reach Library Management.
@@ -683,7 +819,7 @@ async fn profile_export_preview_import_round_trip() {
     // First read seeds the presets.
     let (status, seeded) = call("GET", base.to_owned(), None).await;
     assert_eq!(status, StatusCode::OK, "{seeded}");
-    assert_eq!(seeded["profiles"].as_array().map(Vec::len), Some(2));
+    assert_eq!(seeded["profiles"].as_array().map(Vec::len), Some(4));
     let revision = seeded["settings_revision"]
         .as_str()
         .expect("revision")
@@ -859,6 +995,7 @@ mod fields {
     /// the version 4 preset left them.
     fn stored(fields: Vec<ManagedField>, preserve: &[&str]) -> LibraryManagement {
         let mut settings = lm::initial_settings();
+        settings.profiles.push(lm::picard_style_organizer_profile());
         let picard = settings
             .profiles
             .iter_mut()
@@ -1053,7 +1190,9 @@ mod fields {
             field.clear_when_canonical_missing |= field.field == "comment";
         }
         lm::normalize(&mut settings).expect("valid");
-        let mut expected = modes(&lm::initial_settings());
+        let mut fresh = lm::initial_settings();
+        fresh.profiles.push(lm::picard_style_organizer_profile());
+        let mut expected = modes(&fresh);
         for name in [
             "title_sort",
             "album_sort",
@@ -1264,6 +1403,7 @@ mod fields {
     /// ticked or not.
     fn without_other_role_fields(other: bool) -> LibraryManagement {
         let mut settings = lm::initial_settings();
+        settings.profiles.push(lm::picard_style_organizer_profile());
         let picard = settings
             .profiles
             .iter_mut()
@@ -1848,4 +1988,71 @@ fn operational_retention_prunes_expired_metadata_snapshots_in_chunks() {
     let report = prune_operational_history(&db, now_ms).unwrap();
     assert_eq!(report.expired_metadata_snapshots, 0);
     assert_eq!(report.total(), 0);
+}
+
+#[test]
+fn unconfirmed_automatic_widening_returns_activation_confirmation_required() {
+    use axum::http::StatusCode;
+    use droppedneedle_kernel::error::ApiError;
+    use droppedneedle_kernel::runtime_config::secret_sections::{
+        IdentificationPolicy, LibraryRoot, TypedLibrary,
+    };
+    use droppedneedle_kernel::runtime_config::sections::LibraryManagementRootAssignment;
+    use droppedneedle_kernel::runtime_config::settings_error::{
+        ACTIVATION_CONFIRMATION_REQUIRED, SettingsError,
+    };
+    use droppedneedle_kernel::runtime_config::{ConfigStore, Crypto};
+    use droppedneedle_library::management::settings::initial_settings;
+    use droppedneedle_library::management::settings::service::LibraryManagementService;
+    use std::sync::Arc;
+
+    let dir = common::ScratchDir::new("management-activation-code");
+    let music_dir = dir.join("music");
+    std::fs::create_dir_all(&music_dir).expect("music dir");
+    let library = TypedLibrary {
+        library_roots: vec![LibraryRoot {
+            id: "root-music".to_owned(),
+            label: "Music".to_owned(),
+            path: music_dir.to_string_lossy().into_owned(),
+            policy: IdentificationPolicy::Automatic,
+            rules: Vec::new(),
+        }],
+        ..TypedLibrary::default()
+    };
+    let management = initial_settings();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({
+            "library_settings": library,
+            "library_management": management
+        })
+        .to_string(),
+    )
+    .expect("config writes");
+
+    let store = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[9u8; 32]).expect("key"))
+            .expect("store opens"),
+    );
+    let service = LibraryManagementService::new(store);
+    let read = service.get_settings().expect("settings read");
+
+    let mut proposed = read.settings;
+    proposed.root_assignments = vec![LibraryManagementRootAssignment {
+        root_id: "root-music".to_owned(),
+        enabled: true,
+        automatic_acquisitions: true,
+        ..LibraryManagementRootAssignment::default()
+    }];
+
+    let err = service
+        .save_settings(proposed, &read.settings_revision)
+        .expect_err("unconfirmed automatic widening must be refused");
+    assert!(
+        matches!(err, SettingsError::ActivationConfirmationRequired { .. }),
+        "expected ActivationConfirmationRequired, got {err:?}"
+    );
+    let api_error = ApiError::from(err);
+    assert_eq!(api_error.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(api_error.code(), ACTIVATION_CONFIRMATION_REQUIRED);
 }

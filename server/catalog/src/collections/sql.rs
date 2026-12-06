@@ -28,6 +28,33 @@ macro_rules! not_app_kept {
     };
 }
 
+/// The cover of the entry over an alias. One with none stored that plays
+/// from the library takes its album's own art, else its album's release
+/// group's cover, as a new entry from the library does: an import before
+/// that took a cover only from the album's own art. `import_entry` in
+/// `service/playlists.rs` stores the same rule for new entries; the tile
+/// reads (`LIST_COVERS`, `PLAYLIST_COVERS`) use stored covers only.
+macro_rules! library_entry_cover {
+    ($entry:literal) => {
+        concat!(
+            "COALESCE(NULLIF(",
+            $entry,
+            ".cover_url, ''), (SELECT CASE WHEN w.local_album_id IS NOT NULL \
+             THEN '/api/v3/library/albums/' || t.local_album_id || '/artwork?size=250&v=' \
+             || w.version WHEN trim(ae.release_group_mbid) != '' \
+             THEN '/api/v3/covers/release-group/' || lower(trim(ae.release_group_mbid)) \
+             || '?size=250' END FROM local_tracks t \
+             LEFT JOIN local_album_artwork w ON w.local_album_id = t.local_album_id \
+             AND w.source IN ('folder', 'embedded') \
+             LEFT JOIN local_album_external_identities ae \
+             ON ae.local_album_id = t.local_album_id AND ae.provider = 'musicbrainz' \
+             WHERE t.id = ",
+            $entry,
+            ".library_file_id))"
+        )
+    };
+}
+
 /// The playlist over an alias is one the app made for its owner: the Weekly
 /// Mix, a list on rotation or a list Discover keeps for their apps. Their
 /// songs are not the person's own choice.
@@ -46,6 +73,17 @@ macro_rules! made_by_app {
 pub(crate) use {made_by_app, not_app_kept};
 
 droppedneedle_kernel::sql! {
+    fragment SMART_PLAYLIST_COLUMNS = "SELECT id, name, min_rating FROM catalog_smart_playlists WHERE user_id = ?1";
+    pub(super) LIST_SMART = SMART_PLAYLIST_COLUMNS + " ORDER BY name COLLATE NOCASE, id";
+    pub(super) GET_SMART = SMART_PLAYLIST_COLUMNS + " AND id = ?2";
+    pub(super) row SmartPlaylistRow for [LIST_SMART, GET_SMART] {
+        id: String, name: String, min_rating: u8,
+    }
+    pub(super) COUNT_SMART = "SELECT COUNT(*) FROM catalog_smart_playlists WHERE user_id = ?1";
+    pub(super) INSERT_SMART = "INSERT INTO catalog_smart_playlists (user_id, id, name, min_rating) VALUES (?1, ?2, ?3, ?4)";
+    pub(super) UPDATE_SMART = "UPDATE catalog_smart_playlists SET name = ?3, min_rating = ?4 WHERE user_id = ?1 AND id = ?2";
+    pub(super) DELETE_SMART = "DELETE FROM catalog_smart_playlists WHERE user_id = ?1 AND id = ?2";
+
     /// The caller may read the playlist: it is theirs, it is public, or it
     /// is shared with them.
     fragment READABLE = "(COALESCE(p.user_id = ?1, 0) OR p.is_public != 0 \
@@ -77,7 +115,7 @@ droppedneedle_kernel::sql! {
           WHERE m.playlist_id = p.id AND m.user_id = ?1), \
          EXISTS (SELECT 1 FROM catalog_playlist_members m WHERE m.playlist_id = p.id), \
          CASE WHEN " + (listed_user!("u")) + " THEN u.display_name END, \
-         r.idea, r.decade, r.pinned";
+         r.idea, r.decade, r.pinned, r.last_live_at";
     /// The tables a playlist row is read from. A list on rotation has its
     /// row in `catalog_rotation_lists`.
     fragment PLAYLIST_FROM = " FROM catalog_playlists p \
@@ -88,7 +126,9 @@ droppedneedle_kernel::sql! {
     fragment BY_NAME = " ORDER BY p.name COLLATE NOCASE, p.id";
     /// One entry, in `PlaylistTrack`'s mapper order.
     fragment TRACK_COLUMNS = "SELECT id, position, track_name, artist_name, album_name, \
-         album_id, artist_id, track_source_id, cover_url, source_type, available_sources, \
+         album_id, artist_id, track_source_id, "
+        + (library_entry_cover!("catalog_playlist_tracks"))
+        + ", source_type, available_sources, \
          format, track_number, disc_number, duration_ms / 1000.0, created_at / 1000, \
          plex_rating_key, library_file_id, recording_mbid FROM catalog_playlist_tracks";
 
@@ -398,6 +438,19 @@ droppedneedle_kernel::sql! {
          album_artist, album_kind, album_tracks) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT (playlist_id, source_song_id) DO NOTHING";
+    /// Give entry `?1` the ISRC `?2` its source gives, while it has none:
+    /// entries written before playlists kept ISRCs have none.
+    pub(super) FILL_ENTRY_ISRC = "UPDATE catalog_playlist_tracks SET isrc = ?2 \
+         WHERE id = ?1 AND isrc IS NULL AND ?2 IS NOT NULL";
+    /// [`FILL_ENTRY_ISRC`] for the entry of playlist `?1`'s source song
+    /// `?2`, with ISRC `?3`.
+    pub(super) FILL_SOURCE_ISRC = "UPDATE catalog_playlist_tracks SET isrc = ?3 \
+         WHERE isrc IS NULL AND ?3 IS NOT NULL AND id = (SELECT entry_id \
+         FROM catalog_playlist_source_songs WHERE playlist_id = ?1 AND source_song_id = ?2)";
+    /// Playlist `?1`'s source song `?2`, not followed up, is looked for at
+    /// the next pass.
+    pub(super) LOOK_NOW = "UPDATE catalog_playlist_source_songs SET look_again_at = NULL \
+         WHERE playlist_id = ?1 AND source_song_id = ?2 AND followed_up_at IS NULL";
     /// Whether playlist `?1` took source song `?2` before.
     pub(super) SOURCE_SONG_SEEN = "SELECT 1 FROM catalog_playlist_source_songs \
          WHERE playlist_id = ?1 AND source_song_id = ?2";
@@ -498,12 +551,13 @@ droppedneedle_kernel::sql! {
     pub(super) OPEN_SOURCE_ENTRIES = "SELECT entry_id FROM catalog_playlist_source_songs \
          WHERE playlist_id = ?1 AND followed_up_at IS NULL AND entry_id IS NOT NULL \
          AND (look_again_at IS NULL OR look_again_at <= ?2)";
-    /// Give entry `?2` of playlist `?1`, still on release group `?3` with
-    /// no file and no source, the artist's own album `?4`: its cover `?5`,
+    /// Give entry `?2` of playlist `?1`, still on release group `?3` (or on
+    /// none, when `?3` is NULL) with no file and no source, the artist's own
+    /// album `?4`: its cover `?5`,
     /// its title `?6` and, when known, the recording `?7` on it.
     pub(super) MOVE_TO_OWN_ALBUM = "UPDATE catalog_playlist_tracks SET album_id = ?4, \
          cover_url = ?5, album_name = ?6, recording_mbid = ?7 \
-         WHERE id = ?2 AND playlist_id = ?1 AND lower(album_id) = ?3 AND source_type = '' \
+         WHERE id = ?2 AND playlist_id = ?1 AND lower(album_id) IS ?3 AND source_type = '' \
          AND library_file_id IS NULL";
     /// Playlist `?1`'s source song `?2` was moved off the source's filing.
     pub(super) PICK_OWN_ALBUM = "UPDATE catalog_playlist_source_songs \
@@ -617,6 +671,74 @@ droppedneedle_kernel::sql! {
          ON CONFLICT DO UPDATE SET can_edit = excluded.can_edit";
     /// Take user `?2` off playlist `?1`.
     pub(super) LEAVE = "DELETE FROM catalog_playlist_members WHERE playlist_id = ?1 AND user_id = ?2";
+    /// User `?1`'s playlist folders, in their order: placed first by
+    /// `sort_order`, then by name.
+    pub(super) FOLDERS = "SELECT id, name, parent_id, sort_order FROM catalog_playlist_folders \
+         WHERE user_id = ?1 ORDER BY sort_order IS NULL, sort_order, name, id";
+    /// One playlist folder.
+    pub(super) row FolderColumns for [FOLDERS] {
+        id: String,
+        name: String,
+        parent_id: Option<String>,
+        sort_order: Option<i64>,
+    }
+    /// User `?1`'s placements of the playlists they may still read: a
+    /// placement of one they can no longer read is not shown.
+    pub(super) PLACEMENTS = "SELECT pl.playlist_id AS playlist_id, pl.folder_id AS folder_id, \
+         pl.sort_order AS sort_order FROM catalog_playlist_placements pl \
+         JOIN catalog_playlists p ON p.id = pl.playlist_id \
+         WHERE pl.user_id = ?1 AND " + READABLE + " \
+         ORDER BY pl.sort_order IS NULL, pl.sort_order, pl.placed_at, pl.playlist_id";
+    /// One placement of a playlist in a folder, or at the top.
+    pub(super) row PlacementColumns for [PLACEMENTS] {
+        playlist_id: String,
+        folder_id: Option<String>,
+        sort_order: Option<i64>,
+    }
+    /// Whether folder `?2` is user `?1`'s.
+    pub(super) OWN_FOLDER = "SELECT EXISTS (SELECT 1 FROM catalog_playlist_folders \
+         WHERE id = ?2 AND user_id = ?1)";
+    /// Whether user `?1` may read playlist `?2`.
+    pub(super) READABLE_PLAYLIST = "SELECT EXISTS (SELECT 1 FROM catalog_playlists p \
+         WHERE p.id = ?2 AND " + READABLE + ")";
+    /// One past the highest `sort_order` among user `?1`'s items in folder
+    /// `?2` (the top when NULL), folders and placements alike.
+    pub(super) NEXT_SORT_ORDER = "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM ( \
+         SELECT sort_order FROM catalog_playlist_folders WHERE user_id = ?1 AND parent_id IS ?2 \
+         UNION ALL SELECT sort_order FROM catalog_playlist_placements \
+         WHERE user_id = ?1 AND folder_id IS ?2)";
+    /// Make folder `?1` for user `?2`, in folder `?3` (the top when NULL),
+    /// named `?4`, at `?5` among its siblings, made at `?6`, milliseconds.
+    pub(super) INSERT_FOLDER = "INSERT INTO catalog_playlist_folders \
+         (id, user_id, parent_id, name, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    /// Rename user `?1`'s folder `?2` to `?3`.
+    pub(super) RENAME_FOLDER = "UPDATE catalog_playlist_folders SET name = ?3 \
+         WHERE id = ?2 AND user_id = ?1";
+    /// Move user `?1`'s folder `?2` into folder `?3` (the top when NULL).
+    pub(super) MOVE_FOLDER = "UPDATE catalog_playlist_folders SET parent_id = ?3 \
+         WHERE id = ?2 AND user_id = ?1";
+    /// Whether folder `?1` is folder `?2` or one of the folders holding it:
+    /// moving `?1` into `?2` would put it inside itself.
+    pub(super) FOLDER_HOLDS = "WITH RECURSIVE up(id) AS (SELECT ?2 \
+         UNION SELECT f.parent_id FROM catalog_playlist_folders f JOIN up ON f.id = up.id \
+         WHERE f.parent_id IS NOT NULL) SELECT EXISTS (SELECT 1 FROM up WHERE id = ?1)";
+    /// Give user `?1`'s folder `?2`'s child folders its own parent.
+    pub(super) LIFT_CHILD_FOLDERS = "UPDATE catalog_playlist_folders SET parent_id = \
+         (SELECT parent_id FROM catalog_playlist_folders WHERE id = ?2) \
+         WHERE parent_id = ?2 AND user_id = ?1";
+    /// Delete user `?1`'s folder `?2`; its placements go with it.
+    pub(super) DELETE_FOLDER = "DELETE FROM catalog_playlist_folders WHERE id = ?2 AND user_id = ?1";
+    /// Place user `?1`'s playlist `?2` in folder `?3` (the top when NULL) at
+    /// `?4`, placed at `?5`, milliseconds.
+    pub(super) PLACE = "INSERT INTO catalog_playlist_placements \
+         (user_id, playlist_id, folder_id, sort_order, placed_at) VALUES (?1, ?2, ?3, ?4, ?5)";
+    /// The place of user `?1`'s playlist `?2` in folder `?3`, when it is
+    /// there.
+    pub(super) OWN_PLACEMENT = "SELECT sort_order FROM catalog_playlist_placements \
+         WHERE user_id = ?1 AND playlist_id = ?2 AND folder_id IS ?3";
+    /// Take user `?1`'s playlist `?2` out of every folder.
+    pub(super) UNPLACE_ALL = "DELETE FROM catalog_playlist_placements \
+         WHERE user_id = ?1 AND playlist_id = ?2";
     /// Store or replace one playlist's uploaded cover.
     pub(super) UPSERT_COVER = "INSERT INTO catalog_playlist_covers (playlist_id, content_type, image, \
          updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (playlist_id) DO UPDATE SET \
@@ -728,13 +850,18 @@ droppedneedle_kernel::sql! {
     family RELEASE_COUNT = release_count;
     /// One page of release sightings, in `ReleaseRow`'s mapper order.
     family RELEASE_PAGE = release_page;
-    /// Releases not yet owned, discovered after user `?1`'s seen marker.
+    /// Releases not yet owned, already out on or before `?2` (`YYYY-MM-DD`,
+    /// or undated), and either discovered after user `?1`'s seen marker or
+    /// released on a day after that marker.
     pub(super) UNSEEN_RELEASES = "SELECT COUNT(*) FROM acquire_new_release_feed n \
          JOIN acquire_followed_artists f \
          ON f.artist_mbid_lower = n.artist_mbid_lower AND f.user_id = ?1 \
+         LEFT JOIN catalog_new_release_seen_marks s ON s.user_id = ?1 \
          WHERE NOT EXISTS (" + OWNERS + ") \
-         AND n.discovered_at > COALESCE( \
-         (SELECT seen_at FROM catalog_new_release_seen_marks WHERE user_id = ?1), 0)";
+         AND (n.first_release_date IS NULL OR n.first_release_date <= ?2) \
+         AND (n.discovered_at > COALESCE(s.seen_at, 0) \
+              OR (s.seen_at IS NOT NULL \
+                  AND n.first_release_date > date(s.seen_at / 1000, 'unixepoch')))";
     /// Move a user's seen marker.
     pub(super) MARK_SEEN = "INSERT INTO catalog_new_release_seen_marks (user_id, seen_at) \
          VALUES (?1, ?2) ON CONFLICT (user_id) DO UPDATE SET seen_at = excluded.seen_at";
@@ -768,8 +895,8 @@ pub(super) fn ratings(ids: ListLen) -> String {
 }
 
 /// The rows a release list reads. The user binds first, then with `since`
-/// a date and a discovery time: a release dated on or after the date or,
-/// undated, discovered at or after the time.
+/// a `from..=to` date range (`YYYY-MM-DD`) and a discovery time: a release
+/// dated within the range or, undated, discovered at or after the time.
 fn release_from(owned_too: bool, since: bool) -> String {
     let mut from = "FROM acquire_new_release_feed n JOIN acquire_followed_artists f \
          ON f.artist_mbid_lower = n.artist_mbid_lower AND f.user_id = ? WHERE 1 = 1"
@@ -779,7 +906,7 @@ fn release_from(owned_too: bool, since: bool) -> String {
     }
     if since {
         from.push_str(
-            " AND (n.first_release_date >= ? \
+            " AND ((n.first_release_date >= ? AND n.first_release_date <= ?) \
              OR (n.first_release_date IS NULL AND n.discovered_at >= ?))",
         );
     }
@@ -824,8 +951,14 @@ pub(super) fn mark_play(tracks: MarkTracks, played: bool) -> String {
              AND id NOT IN (SELECT alias FROM local_track_aliases)"
         }
         MarkTracks::AlbumArtist => {
-            "SELECT t.id FROM local_tracks t JOIN local_albums a ON a.id = t.local_album_id \
-             WHERE +t.availability = 'indexed' AND a.album_artist_id = ?3"
+            "SELECT t.id FROM ( \
+             SELECT la.id AS id FROM local_albums la WHERE la.album_artist_id = ?3 \
+             UNION \
+             SELECT laa.local_album_id AS id FROM local_album_artists laa \
+             WHERE laa.local_artist_id = ?3) owned \
+             JOIN local_albums a ON a.id = owned.id \
+             JOIN local_tracks t ON t.local_album_id = a.id \
+             WHERE +t.availability = 'indexed' AND +a.retired_into_album_id IS NULL"
         }
     };
     let (values, update) = if played {
@@ -877,7 +1010,7 @@ mod plan_tests {
         )
         .await
         .unwrap();
-        let (covers_plan, membership_plan) = runtime
+        let (covers_plan, membership_plan, mark_artist_plan) = runtime
             .db()
             .read("test.plan.collections", |conn| {
                 let covers = explain(conn, LIST_COVERS.text(), &[&"u1", &4_i64]);
@@ -886,7 +1019,12 @@ mod plan_tests {
                     MEMBERSHIP.text(),
                     &[&"u1", &r#"[["Song","Artist","Album"]]"#],
                 );
-                Ok::<_, droppedneedle_kernel::db::DbError>((covers, membership))
+                let mark_artist = explain(
+                    conn,
+                    &mark_play(MarkTracks::AlbumArtist, true),
+                    &[&"u1", &1000_i64, &"a1"],
+                );
+                Ok::<_, droppedneedle_kernel::db::DbError>((covers, membership, mark_artist))
             })
             .await
             .unwrap();
@@ -899,6 +1037,15 @@ mod plan_tests {
             !membership_plan.contains("SCAN t")
                 && !membership_plan.contains("SCAN catalog_playlist_tracks"),
             "MEMBERSHIP must drive catalog_playlist_tracks by readable playlist_id:\n{membership_plan}"
+        );
+        assert!(
+            !mark_artist_plan.contains("SCAN local_tracks")
+                && !mark_artist_plan.contains("SCAN t")
+                && !mark_artist_plan.contains("SCAN local_albums")
+                && !mark_artist_plan.contains("SCAN a")
+                && !mark_artist_plan.contains("SCAN la")
+                && !mark_artist_plan.contains("SCAN laa"),
+            "mark_play(AlbumArtist) must stay index-driven without scanning albums or tracks:\n{mark_artist_plan}"
         );
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

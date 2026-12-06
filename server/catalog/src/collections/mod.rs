@@ -18,6 +18,7 @@ pub mod models;
 pub mod remote_import;
 pub mod rotation;
 pub mod service;
+pub mod smart_playlists;
 pub(crate) mod sql;
 pub mod state;
 pub mod store;
@@ -64,6 +65,9 @@ pub fn routes() -> Routes<CollectionsState> {
         .user(routes!(set_visibility_handler))
         .user(routes!(list_members_handler, set_members_handler))
         .user(routes!(leave_playlist_handler))
+        .user(routes!(list_folders_handler, create_folder_handler))
+        .user(routes!(update_folder_handler, delete_folder_handler))
+        .user(routes!(move_playlist_handler))
         .user(routes!(add_tracks_handler))
         .user(routes!(remove_tracks_handler))
         .user(routes!(reorder_track_handler))

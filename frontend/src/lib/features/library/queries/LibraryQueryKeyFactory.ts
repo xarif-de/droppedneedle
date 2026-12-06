@@ -7,6 +7,7 @@ type Schemas = components['schemas'];
 
 // A long list's params, without its cursor: a list's pages share one key.
 export interface LibraryV3AlbumsParams {
+	missingTracks?: boolean;
 	limit: number;
 	sort?: Schemas['AlbumListSort'];
 	order?: Schemas['ListOrder'];
@@ -47,6 +48,8 @@ export interface LibraryV3ArtistsParams {
 	ratingMode?: Schemas['RatingMode'];
 	/** Only the caller's favourites; without a sort, the newest first. */
 	favorites?: boolean;
+	/** The caller's play figures for each artist on a page; the letters route reads none. */
+	includePlayStats?: boolean;
 }
 
 export interface LibraryV3TracksParams {

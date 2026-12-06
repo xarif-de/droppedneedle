@@ -7,6 +7,7 @@ import { createAppMutation, myAppearanceChanged } from '$lib/queries/effects';
 import { PERSIST } from '$lib/queries/persistedCache';
 import { setQueryDataWithPersister } from '$lib/queries/QueryClient';
 import { authStore } from '$lib/stores/authStore.svelte';
+import type { TrackPopularityFlames } from '$lib/media/trackPopularity';
 
 type Schemas = components['schemas'];
 export type MyAppearance = Schemas['MyAppearance'];
@@ -52,6 +53,14 @@ export const getMyAppearanceQuery = () =>
 		};
 	});
 
+/**
+ * Which flames album pages show. A copy saved in the browser before the
+ * choice existed lacks it and reads as the default.
+ */
+export function trackPopularityFlames(appearance: MyAppearance | undefined): TrackPopularityFlames {
+	return appearance?.track_popularity_flames ?? 'all';
+}
+
 export const getMyCssSavesQuery = (enabled: () => boolean = () => true) =>
 	createQuery(() => ({
 		queryKey: AppearanceQueryKeyFactory.cssSaves(authStore.user?.id),
@@ -61,21 +70,21 @@ export const getMyCssSavesQuery = (enabled: () => boolean = () => true) =>
 
 async function keepAnswer(userId: string | undefined, answer: MyAppearance): Promise<void> {
 	if (!userId || authStore.user?.id !== userId) return;
-	const { theme, custom_css, sidebar_expanded, site, stored } = answer;
+	const { theme, custom_css, sidebar_expanded, track_popularity_flames, site, stored } = answer;
 	await setQueryDataWithPersister(AppearanceQueryKeyFactory.mine(userId), {
 		theme,
 		custom_css,
 		sidebar_expanded,
+		track_popularity_flames,
 		site,
 		stored
 	});
 }
 
 /**
- * Save the caller's theme, desktop sidebar state or CSS. Send only the fields
- * that changed. A save first cancels the account's answer still on its way, so
- * that answer cannot land after the save. `timeoutMs` sets a deadline for the
- * request.
+ * Save the caller's appearance. Send only the fields that changed. A save
+ * first cancels the account's answer still on its way, so that answer cannot
+ * land after the save. `timeoutMs` sets a deadline for the request.
  */
 export const createSaveAppearanceMutation = (timeoutMs?: number) => {
 	const client = useQueryClient();

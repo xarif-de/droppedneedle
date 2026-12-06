@@ -11,6 +11,7 @@ describe('LibraryFilterMenu.svelte', () => {
 		await expect.element(page.getByText('Your rating')).toBeVisible();
 		expect(page.getByText('Formats').elements()).toHaveLength(0);
 		expect(page.getByRole('radiogroup', { name: 'Track filter mode' }).elements()).toHaveLength(0);
+		expect(page.getByRole('checkbox', { name: 'Missing tracks' }).elements()).toHaveLength(0);
 	});
 
 	it('turns each category around with its own direction', async () => {
@@ -71,5 +72,63 @@ describe('LibraryFilterMenu.svelte', () => {
 		expect(onMinTracks).toHaveBeenLastCalledWith(1, 'atLeast');
 		expect(onFormats).toHaveBeenLastCalledWith([], 'with');
 		expect(onRating).toHaveBeenLastCalledWith(0, 'atLeast');
+	});
+
+	it('toggles favourites only, counts it when active, and uses batched onReset when provided', async () => {
+		const onMinTracks = vi.fn();
+		const onRating = vi.fn();
+		const onFavoritesOnly = vi.fn();
+		const onReset = vi.fn();
+		render(LibraryFilterMenu, {
+			minTracks: 3,
+			onMinTracks,
+			rating: 4,
+			onRating,
+			favoritesOnly: true,
+			onFavoritesOnly,
+			onReset
+		});
+
+		const button = page.getByRole('button', { name: /Filter/ });
+		await expect.element(button).toHaveTextContent('3');
+		await button.click();
+
+		const toggle = page.getByRole('checkbox', { name: 'Favourites only' });
+		await expect.element(toggle).toBeChecked();
+		await toggle.click();
+		expect(onFavoritesOnly).toHaveBeenLastCalledWith(false);
+
+		await page.getByRole('button', { name: 'Reset' }).click();
+		expect(onReset).toHaveBeenCalledTimes(1);
+		expect(onMinTracks).not.toHaveBeenCalled();
+		expect(onRating).not.toHaveBeenCalled();
+	});
+
+	it('counts Missing tracks with the other filters and lets albums reset in one action', async () => {
+		const onMissingTracks = vi.fn();
+		const onFormats = vi.fn();
+		const onReset = vi.fn();
+		render(LibraryFilterMenu, {
+			formatCounts: [{ format: 'flac', album_count: 4 }],
+			formats: ['flac'],
+			onFormats,
+			missingTracks: true,
+			onMissingTracks,
+			onReset
+		});
+		const button = page.getByRole('button', { name: /FLAC/ });
+		await expect.element(button).toHaveTextContent('2');
+		await button.click();
+
+		const missing = page.getByRole('checkbox', { name: 'Missing tracks' });
+		await expect.element(missing).toBeChecked();
+		await missing.click();
+		expect(onMissingTracks).toHaveBeenLastCalledWith(false);
+		expect(onFormats).not.toHaveBeenCalled();
+
+		await page.getByRole('button', { name: 'Reset' }).click();
+		expect(onReset).toHaveBeenCalledOnce();
+		expect(onMissingTracks).toHaveBeenCalledOnce();
+		expect(onFormats).not.toHaveBeenCalled();
 	});
 });

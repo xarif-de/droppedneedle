@@ -458,13 +458,12 @@ async fn a_translating_profile_writes_english_artist_names() {
                 crate::library_tags::vorbis_values(&file, "ALBUMARTISTS"),
                 owned(&["Ryūichi Sakamoto", "Shiro Takatani"])
             );
-        } else if file == managed.path(&tracks[2]) {
-            // ID3v2.3 holds the list as one "/"-joined value.
-            assert_eq!(
-                id3_user_values(&file, "ALBUMARTISTS"),
-                vec![owned(&["Ryūichi Sakamoto/Shiro Takatani"])]
-            );
         } else if name.ends_with(".mp3") {
+            assert_eq!(
+                crate::library_tags::id3_frames(&file).0,
+                4,
+                "{name}: multi-valued album artists upgrade pure v2.3 to ID3v2.4"
+            );
             assert_eq!(
                 id3_user_values(&file, "ALBUMARTISTS"),
                 vec![owned(&["Ryūichi Sakamoto", "Shiro Takatani"])]
@@ -532,25 +531,16 @@ async fn a_translating_profile_writes_english_artist_names() {
                 expected_row_revision: undo_detail.job.row_revision,
                 idempotency_key: "names-undo-apply".to_owned(),
                 confirmation: true,
+                selection: None,
             },
             "admin",
         )
         .expect("undo queued");
     assert!(management_step(&managed.library).await, "undo runs");
-    // ID3v2.3 puts a list back as one "/"-joined value.
-    let joined = |tags: &std::collections::BTreeMap<TagField, Vec<String>>| {
-        tags.iter()
-            .map(|(field, values)| (*field, values.join("/")))
-            .collect::<Vec<_>>()
-    };
+    // Every format (including the upgraded MP3) restores exact separate values.
     for (path, tags) in &before {
         let restored = read_fields(track_file(path)).expect("restored file reads");
-        assert_eq!(
-            joined(&restored),
-            joined(tags),
-            "{} is back",
-            path.display()
-        );
+        assert_eq!(&restored, tags, "{} is back", path.display());
     }
 }
 
@@ -1928,7 +1918,7 @@ async fn a_file_matched_by_hand_counts_as_its_track() {
     fields.remove("settings_revision");
     fields.insert(
         "default_profile_id".to_owned(),
-        json!(droppedneedle_library::management::settings::PICARD_ORGANIZER_PROFILE_ID),
+        json!(droppedneedle_library::management::settings::TAG_FILES_ONLY_PROFILE_ID),
     );
     let (status, body) = app
         .call(
@@ -3649,18 +3639,6 @@ impl droppedneedle_library::management::enrich::EnrichmentPort for FlakyGenres {
             .map(GenreAnswer::Genres)
             .ok_or_else(|| "ListenBrainz is down".to_owned());
         Box::pin(async move { answer })
-    }
-
-    fn lastfm_genres<'a>(
-        &'a self,
-        artist: &'a str,
-        album: &'a str,
-        background: bool,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Result<droppedneedle_library::management::enrich::GenreAnswer, String>,
-    > {
-        self.scripted.lastfm_genres(artist, album, background)
     }
 
     fn lyrics<'a>(

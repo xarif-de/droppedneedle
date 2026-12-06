@@ -4,8 +4,11 @@
 // is written in parentheses.
 #![allow(unused_parens, clippy::double_parens)]
 
+use droppedneedle_kernel::db::time::Millis;
 use droppedneedle_library::corrections::continuation::CURRENT_TRACK;
 use droppedneedle_library::recording_mbid;
+
+use super::forwarding::Service;
 
 droppedneedle_kernel::sql! {
     /// The track a local id names now, with its recording and the release
@@ -45,23 +48,25 @@ droppedneedle_kernel::sql! {
          duration_ms, played_at FROM library_play_history WHERE id = ?1";
     /// One user's listening preferences.
     pub(super) PREFS = "SELECT scrobble_to_lastfm, scrobble_to_listenbrainz, \
-         navidrome_handles_external_scrobbles, primary_music_source, \
-         now_playing_visibility, auto_request_personal_mix \
+         navidrome_handles_external_scrobbles, \
+         now_playing_visibility, auto_request_personal_mix, \
+         year_review_include_listens \
          FROM user_listening_prefs WHERE user_id = ?1";
     /// Store one user's whole preferences row.
     pub(super) SAVE_PREFS = "INSERT INTO user_listening_prefs \
          (user_id, scrobble_to_lastfm, scrobble_to_listenbrainz, \
-          navidrome_handles_external_scrobbles, primary_music_source, \
-          now_playing_visibility, updated_at, auto_request_personal_mix) \
+          navidrome_handles_external_scrobbles, \
+          now_playing_visibility, updated_at, auto_request_personal_mix, \
+          year_review_include_listens) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT (user_id) DO UPDATE SET \
           scrobble_to_lastfm = excluded.scrobble_to_lastfm, \
           scrobble_to_listenbrainz = excluded.scrobble_to_listenbrainz, \
           navidrome_handles_external_scrobbles = excluded.navidrome_handles_external_scrobbles, \
-          primary_music_source = excluded.primary_music_source, \
           now_playing_visibility = excluded.now_playing_visibility, \
           updated_at = excluded.updated_at, \
-          auto_request_personal_mix = excluded.auto_request_personal_mix";
+          auto_request_personal_mix = excluded.auto_request_personal_mix, \
+          year_review_include_listens = excluded.year_review_include_listens";
     /// The stored document of one user's link to one service, and whether
     /// the link is enabled.
     pub(super) CONNECTION = "SELECT connection_data, enabled FROM user_connections \
@@ -79,4 +84,74 @@ droppedneedle_kernel::sql! {
     /// Up to 500 playback events that ended before `?1` (unix ms).
     pub(super) PRUNE_OLD_EVENTS_CHUNK = "DELETE FROM media_playback_events \
          WHERE id IN (SELECT id FROM media_playback_events WHERE ended_at < ?1 LIMIT 500)";
+    /// Retarget playback events from continued track `?1` to `?2`.
+    pub(super) RETARGET_EVENT_TRACK = "UPDATE media_playback_events \
+         SET local_track_id = ?2 WHERE local_track_id = ?1";
+    /// Detach playback events for forgotten track ids (`?1`, JSON array),
+    /// preserving the event rows.
+    pub(super) DETACH_EVENT_TRACKS = "UPDATE media_playback_events \
+         SET local_track_id = NULL \
+         WHERE local_track_id IN (SELECT value FROM json_each(?1))";
+    /// Record a delivered scrobble and clear any stored delivery error.
+    pub(super) RECORD_SCROBBLE_SUCCESS = "INSERT INTO media_scrobble_status \
+         (user_id, service, last_scrobbled_at, last_error_code, last_error_at, updated_at) \
+         VALUES (?1, ?2, ?3, NULL, NULL, ?3) \
+         ON CONFLICT (user_id, service) DO UPDATE SET \
+          last_scrobbled_at = excluded.last_scrobbled_at, \
+          last_error_code = NULL, \
+          last_error_at = NULL, \
+          updated_at = excluded.updated_at";
+    /// Record a service-level scrobble delivery error, keeping any prior
+    /// `last_scrobbled_at`.
+    pub(super) RECORD_SCROBBLE_ERROR = "INSERT INTO media_scrobble_status \
+         (user_id, service, last_scrobbled_at, last_error_code, last_error_at, updated_at) \
+         VALUES (?1, ?2, NULL, ?3, ?4, ?4) \
+         ON CONFLICT (user_id, service) DO UPDATE SET \
+          last_error_code = excluded.last_error_code, \
+          last_error_at = excluded.last_error_at, \
+          updated_at = excluded.updated_at";
+    /// Clear a stored scrobble error when the user reconnects a service.
+    pub(super) CLEAR_SCROBBLE_ERROR = "UPDATE media_scrobble_status \
+         SET last_error_code = NULL, last_error_at = NULL, updated_at = ?3 \
+         WHERE user_id = ?1 AND service = ?2";
+    /// Drop a user's stored scrobble health row for one service on disconnect.
+    pub(super) DELETE_SCROBBLE_STATUS = "DELETE FROM media_scrobble_status \
+         WHERE user_id = ?1 AND service = ?2";
+    /// One user's stored scrobble delivery health rows.
+    pub(super) SCROBBLE_STATUS_ROWS = "SELECT service, last_scrobbled_at, \
+         last_error_code, last_error_at \
+         FROM media_scrobble_status WHERE user_id = ?1";
+    /// One stored scrobble delivery health row.
+    pub(super) row ScrobbleStatusRow for [SCROBBLE_STATUS_ROWS] {
+        service: Service,
+        last_scrobbled_at: Option<Millis>,
+        last_error_code: Option<String>,
+        last_error_at: Option<Millis>,
+    }
+    /// Live queued or running scrobble jobs for one user, grouped by job kind.
+    pub(super) SCROBBLE_WAITING_COUNTS = "SELECT j.kind AS kind, COUNT(*) AS waiting \
+         FROM durable_jobs j \
+         JOIN library_play_history p ON p.id = j.idempotency_key \
+         WHERE j.state IN ('queued', 'running') \
+           AND j.kind IN ('scrobble.lastfm', 'scrobble.listenbrainz') \
+           AND p.user_id = ?1 \
+         GROUP BY j.kind";
+    /// Count of waiting scrobble jobs for one service kind.
+    pub(super) row WaitingCountRow for [SCROBBLE_WAITING_COUNTS] {
+        kind: String,
+        waiting: i64,
+    }
+    /// One user's Last.fm and ListenBrainz connection rows with link timestamps.
+    pub(super) CONNECTION_META = "SELECT service, connection_data, enabled, \
+         created_at, updated_at \
+         FROM user_connections \
+         WHERE user_id = ?1 AND service IN ('lastfm', 'listenbrainz')";
+    /// One scrobble service connection row with its timestamps.
+    pub(super) row ConnectionMetaRow for [CONNECTION_META] {
+        service: Service,
+        connection_data: String,
+        enabled: bool,
+        created_at: Millis,
+        updated_at: Millis,
+    }
 }

@@ -22,7 +22,12 @@ function settings(warnings: string[]): RouteData<'GET /api/v3/settings/library'>
 		staging_path: '',
 		naming_script: '',
 		acoustid_api_key: '',
+		acoustid_user_key: '',
 		enabled: true,
+		import_write_tags: true,
+		import_embed_artwork: false,
+		import_external_cover: false,
+		import_move_sidecars: true,
 		actions_applied: [],
 		affected_scope_ids: [],
 		policy_revision: 'r1',
@@ -64,5 +69,38 @@ describe('the library folders card', () => {
 		await expect.element(page.getByText('Local library', { exact: true })).toBeVisible();
 		await expect.element(page.getByText(OVERLAP)).not.toBeInTheDocument();
 		await expect.element(page.getByText(MISSING)).not.toBeInTheDocument();
+	});
+
+	it('renders the four granular import toggles with their saved values', async () => {
+		fakeApi(routes([]));
+		await renderWithQuery(SettingsLibraryCard, {});
+
+		await expect
+			.element(page.getByRole('checkbox', { name: 'Write tags on import' }))
+			.toBeChecked();
+		await expect
+			.element(page.getByRole('checkbox', { name: 'Embed cover art on import' }))
+			.not.toBeChecked();
+		await expect
+			.element(page.getByRole('checkbox', { name: 'Save cover image beside tracks' }))
+			.not.toBeChecked();
+		await expect
+			.element(page.getByRole('checkbox', { name: 'Move sidecar files on import' }))
+			.toBeChecked();
+	});
+
+	it('renders both AcoustID key fields and accepts values', async () => {
+		fakeApi(routes([]));
+		await renderWithQuery(SettingsLibraryCard, {});
+
+		const appKey = page.getByLabelText('AcoustID application key', { exact: true });
+		const userKey = page.getByLabelText('AcoustID user key', { exact: true });
+		await expect.element(appKey).toBeVisible();
+		await expect.element(userKey).toBeVisible();
+
+		await appKey.fill('app-key-123');
+		await userKey.fill('user-key-456');
+		await expect.element(appKey).toHaveValue('app-key-123');
+		await expect.element(userKey).toHaveValue('user-key-456');
 	});
 });

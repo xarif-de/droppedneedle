@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiError, fakeApi, type FakeRequest } from '$lib/test/api';
 import { queryClient } from '$lib/queries/QueryClient';
 import { renderWithQuery } from '$lib/test/render';
-import type { ScrobblePreferences } from '$lib/features/profile/queries/scrobble-preferences.svelte';
+import type {
+	ScrobblePreferences,
+	ScrobbleStatus
+} from '$lib/features/profile/queries/scrobble-preferences.svelte';
 import type { IntegrationStatus } from '$lib/features/home/queries/home.svelte';
 import type { ListeningHistory } from '$lib/features/profile/queries/listening-history.svelte';
 import type { DiscoverPrefs } from '$lib/features/discover/queries/week.svelte';
@@ -20,7 +23,6 @@ const prefs: ScrobblePreferences = {
 	scrobble_to_lastfm: false,
 	scrobble_to_listenbrainz: false,
 	navidrome_handles_external_scrobbles: true,
-	primary_music_source: 'listenbrainz',
 	now_playing_visibility: 'full',
 	auto_request_personal_mix: false
 };
@@ -47,6 +49,11 @@ const discoverPrefs: DiscoverPrefs = {
 const linkedAs = (username: string) => ({
 	connections: [{ service: 'listenbrainz', enabled: true, username }]
 });
+
+const emptyStatus: ScrobbleStatus = {
+	lastfm: { last_scrobbled_at: null, waiting: 0, issue: null },
+	listenbrainz: { last_scrobbled_at: null, waiting: 0, issue: null }
+};
 
 const integrations = (lastfm: boolean, listenbrainz = true): IntegrationStatus => ({
 	download_client: false,
@@ -114,7 +121,7 @@ describe('Last.fm link on the profile', () => {
 	it('says Last.fm is off instead of offering Connect while the admin left it off', async () => {
 		fakeApi({
 			'GET /api/v3/me/connections': { connections: [] },
-			'GET /api/v3/me/scrobble-preferences': { ...prefs, primary_music_source: 'lastfm' },
+			'GET /api/v3/me/scrobble-preferences': prefs,
 			'GET /api/v3/home/integration-status': integrations(false),
 			'GET /api/v3/discover/prefs': discoverPrefs,
 			'GET /api/v3/me/listening-history': nothing
@@ -122,17 +129,14 @@ describe('Last.fm link on the profile', () => {
 		await renderWithQuery(ScrobblingDiscoveryCard, { navidromeEnabled: false });
 
 		await expect.element(page.getByText('Last.fm is off on this server.')).toBeVisible();
+		await expect.element(page.getByText('Scrobbling and Now Playing')).toBeVisible();
 		// Only ListenBrainz's Connect is left.
 		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
 		expect(page.getByRole('button', { name: 'Connect' }).elements()).toHaveLength(1);
 
-		// The rows below follow the switch: no scrobbling, and Home and
-		// Discover follow ListenBrainz.
+		// Scrobbling is disabled while off, and there is no Primary source picker.
 		await expect.element(page.getByText('Off on this server.', { exact: true })).toBeVisible();
-		await expect.element(page.getByRole('button', { name: 'Last.fm', exact: true })).toBeDisabled();
-		await expect
-			.element(page.getByRole('button', { name: 'ListenBrainz', exact: true }))
-			.toHaveAttribute('aria-pressed', 'true');
+		await expect.element(page.getByText('Primary source')).not.toBeInTheDocument();
 	});
 
 	it('asks for the user’s own key pair when no key pair is set up', async () => {
@@ -155,6 +159,14 @@ describe('Last.fm link on the profile', () => {
 		await expect.element(connectLastFm).toBeVisible();
 		await connectLastFm.click();
 		await expect.element(page.getByLabelText('Last.fm API key')).toBeVisible();
+		await expect
+			.element(
+				page.getByText(
+					'Existing keys scrobble free; creating a new key requires Last.fm Pro once.',
+					{ exact: false }
+				)
+			)
+			.toBeVisible();
 	});
 });
 
@@ -308,6 +320,7 @@ describe('Listening history on the profile', () => {
 		fakeApi({
 			'GET /api/v3/me/connections': linkedAs('ada'),
 			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': emptyStatus,
 			'GET /api/v3/home/integration-status': integrations(true),
 			'GET /api/v3/discover/prefs': discoverPrefs,
 			'GET /api/v3/me/listening-history': {
@@ -326,6 +339,7 @@ describe('Listening history on the profile', () => {
 		fakeApi({
 			'GET /api/v3/me/connections': linkedAs('ada'),
 			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': emptyStatus,
 			'GET /api/v3/home/integration-status': integrations(true),
 			'GET /api/v3/discover/prefs': discoverPrefs,
 			'GET /api/v3/me/listening-history': {
@@ -352,6 +366,7 @@ describe('Listening history on the profile', () => {
 		const api = fakeApi({
 			'GET /api/v3/me/connections': linkedAs('ada'),
 			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': emptyStatus,
 			'GET /api/v3/home/integration-status': integrations(true),
 			'GET /api/v3/discover/prefs': discoverPrefs,
 			'GET /api/v3/me/listening-history': () =>
@@ -382,6 +397,7 @@ describe('Listening history on the profile', () => {
 		const api = fakeApi({
 			'GET /api/v3/me/connections': linkedAs('ada'),
 			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': emptyStatus,
 			'GET /api/v3/home/integration-status': integrations(true, true),
 			'GET /api/v3/discover/prefs': discoverPrefs,
 			'GET /api/v3/me/listening-history': () =>
@@ -413,6 +429,7 @@ describe('Listening history on the profile', () => {
 		fakeApi({
 			'GET /api/v3/me/connections': linkedAs('ada'),
 			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': emptyStatus,
 			'GET /api/v3/home/integration-status': integrations(true, false),
 			'GET /api/v3/discover/prefs': discoverPrefs,
 			'GET /api/v3/me/listening-history': nothing
@@ -516,5 +533,185 @@ describe('Listening history on the profile', () => {
 
 		await expect.element(page.getByText("Couldn't check your history.")).toBeVisible();
 		await expect.element(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+	});
+
+	it('links to the ListenBrainz Last.fm importer when no history is imported yet', async () => {
+		fakeApi({
+			'GET /api/v3/me/connections': { connections: [] },
+			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/home/integration-status': integrations(false, true),
+			'GET /api/v3/discover/prefs': discoverPrefs,
+			'GET /api/v3/me/listening-history': nothing
+		});
+		await renderWithQuery(ScrobblingDiscoveryCard, { navidromeEnabled: false });
+
+		await expect.element(page.getByText('Coming from Last.fm?')).toBeVisible();
+		const importLink = page.getByRole('link', { name: 'Import it into ListenBrainz first' });
+		await expect.element(importLink).toBeVisible();
+		await expect
+			.element(importLink)
+			.toHaveAttribute('href', 'https://listenbrainz.org/settings/import/');
+		await expect.element(importLink).toHaveAttribute('target', '_blank');
+		await expect.element(importLink).toHaveAttribute('rel', 'noopener noreferrer');
+	});
+
+	it('also shows the Last.fm importer hint when listening history was forgotten', async () => {
+		fakeApi({
+			'GET /api/v3/me/connections': { connections: [] },
+			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/home/integration-status': integrations(false, true),
+			'GET /api/v3/discover/prefs': discoverPrefs,
+			'GET /api/v3/me/listening-history': {
+				...nothing,
+				state: 'forgotten'
+			}
+		});
+		await renderWithQuery(ScrobblingDiscoveryCard, { navidromeEnabled: false });
+
+		await expect.element(page.getByText('Coming from Last.fm?')).toBeVisible();
+		await expect
+			.element(page.getByRole('link', { name: 'Import it into ListenBrainz first' }))
+			.toBeVisible();
+	});
+
+	it('hides the Last.fm importer hint once listening history has a state', async () => {
+		fakeApi({
+			'GET /api/v3/me/connections': linkedAs('ada'),
+			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': emptyStatus,
+			'GET /api/v3/home/integration-status': integrations(false, true),
+			'GET /api/v3/discover/prefs': discoverPrefs,
+			'GET /api/v3/me/listening-history': {
+				...nothing,
+				state: 'current',
+				source: 'export',
+				account: 'ada',
+				imported_listens: 120
+			}
+		});
+		await renderWithQuery(ScrobblingDiscoveryCard, { navidromeEnabled: false });
+
+		await expect.element(page.getByText('120 listens from ListenBrainz')).toBeVisible();
+		await expect.element(page.getByText('Coming from Last.fm?')).not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('link', { name: 'Import it into ListenBrainz first' }))
+			.not.toBeInTheDocument();
+	});
+});
+
+describe('Scrobble health on the profile', () => {
+	const bothLinked = {
+		connections: [
+			{ service: 'listenbrainz', enabled: true, username: 'ada' },
+			{ service: 'lastfm', enabled: true, username: 'ada_lfm' }
+		]
+	};
+
+	it('shows last scrobbled time when healthy and retrying count when waiting', async () => {
+		fakeApi({
+			'GET /api/v3/me/connections': bothLinked,
+			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': {
+				lastfm: {
+					last_scrobbled_at: Math.floor(Date.now() / 1000) - 5 * 60 - 10,
+					waiting: 0,
+					issue: null
+				},
+				listenbrainz: {
+					last_scrobbled_at: null,
+					waiting: 3,
+					issue: 'retrying'
+				}
+			},
+			'GET /api/v3/home/integration-status': integrations(true, true),
+			'GET /api/v3/discover/prefs': discoverPrefs,
+			'GET /api/v3/me/listening-history': nothing
+		});
+		await renderWithQuery(ScrobblingDiscoveryCard, { navidromeEnabled: false });
+
+		await expect.element(page.getByText('Last scrobbled 5 minutes ago')).toBeVisible();
+		await expect.element(page.getByText('3 scrobbles waiting · retrying')).toBeVisible();
+	});
+
+	it('warns with a warning dot when sessions or tokens are rejected', async () => {
+		fakeApi({
+			'GET /api/v3/me/connections': bothLinked,
+			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': {
+				lastfm: {
+					last_scrobbled_at: null,
+					waiting: 0,
+					issue: 'session_disconnected'
+				},
+				listenbrainz: {
+					last_scrobbled_at: null,
+					waiting: 0,
+					issue: 'session_disconnected'
+				}
+			},
+			'GET /api/v3/home/integration-status': integrations(true, true),
+			'GET /api/v3/discover/prefs': discoverPrefs,
+			'GET /api/v3/me/listening-history': nothing
+		});
+		const { container } = await renderWithQuery(ScrobblingDiscoveryCard, {
+			navidromeEnabled: false
+		});
+
+		await expect
+			.element(page.getByText('Session disconnected · reconnect to scrobble'))
+			.toBeVisible();
+		await expect.element(page.getByText('Token rejected · reconnect to scrobble')).toBeVisible();
+		expect(container.querySelectorAll('.status-warning')).toHaveLength(2);
+	});
+
+	it('warns when Last.fm rejects the server API key with waiting scrobbles', async () => {
+		fakeApi({
+			'GET /api/v3/me/connections': bothLinked,
+			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': {
+				lastfm: {
+					last_scrobbled_at: null,
+					waiting: 2,
+					issue: 'server_key_rejected'
+				},
+				listenbrainz: {
+					last_scrobbled_at: null,
+					waiting: 0,
+					issue: null
+				}
+			},
+			'GET /api/v3/home/integration-status': integrations(true, true),
+			'GET /api/v3/discover/prefs': discoverPrefs,
+			'GET /api/v3/me/listening-history': nothing
+		});
+		const { container } = await renderWithQuery(ScrobblingDiscoveryCard, {
+			navidromeEnabled: false
+		});
+
+		await expect
+			.element(page.getByText('2 scrobbles waiting · server API key rejected'))
+			.toBeVisible();
+		expect(container.querySelectorAll('.status-warning')).toHaveLength(1);
+		expect(container.querySelectorAll('.status-success')).toHaveLength(1);
+	});
+
+	it('stays quiet when newly linked with no scrobbles or issues yet', async () => {
+		fakeApi({
+			'GET /api/v3/me/connections': bothLinked,
+			'GET /api/v3/me/scrobble-preferences': prefs,
+			'GET /api/v3/me/scrobble-status': emptyStatus,
+			'GET /api/v3/home/integration-status': integrations(true, true),
+			'GET /api/v3/discover/prefs': discoverPrefs,
+			'GET /api/v3/me/listening-history': nothing
+		});
+		const { container } = await renderWithQuery(ScrobblingDiscoveryCard, {
+			navidromeEnabled: false
+		});
+
+		await expect.element(page.getByText('@ada', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('Last scrobbled')).not.toBeInTheDocument();
+		await expect.element(page.getByText('waiting')).not.toBeInTheDocument();
+		expect(container.querySelectorAll('.status-warning')).toHaveLength(0);
+		expect(container.querySelectorAll('.status-success')).toHaveLength(2);
 	});
 });

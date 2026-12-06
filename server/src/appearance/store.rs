@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use rusqlite::{OptionalExtension as _, params};
 
-use super::ThemeChoice;
 use super::sql::{self, AppearanceRow, CssSaveRow};
+use super::{ThemeChoice, TrackPopularityFlames};
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::db::time::Millis;
 use droppedneedle_kernel::db::{Db, DbError, Lane};
@@ -26,6 +26,8 @@ pub struct Stored {
     pub css_saved_at: Option<i64>,
     /// Whether the desktop sidebar stays expanded.
     pub sidebar_expanded: bool,
+    /// Which flames their album pages show.
+    pub track_popularity_flames: TrackPopularityFlames,
 }
 
 impl Default for Stored {
@@ -36,6 +38,7 @@ impl Default for Stored {
             enabled: true,
             css_saved_at: None,
             sidebar_expanded: false,
+            track_popularity_flames: TrackPopularityFlames::default(),
         }
     }
 }
@@ -48,6 +51,7 @@ impl From<AppearanceRow> for Stored {
             enabled: row.custom_css_enabled,
             css_saved_at: row.css_saved_at.map(|at| at.0),
             sidebar_expanded: row.sidebar_expanded,
+            track_popularity_flames: row.track_popularity_flames,
         }
     }
 }
@@ -63,6 +67,8 @@ pub struct Change {
     pub enabled: Option<bool>,
     /// Whether the desktop sidebar stays expanded.
     pub sidebar_expanded: Option<bool>,
+    /// Which flames album pages show.
+    pub track_popularity_flames: Option<TrackPopularityFlames>,
 }
 
 /// What a write found.
@@ -147,6 +153,9 @@ impl AppearanceStore {
                 if let Some(sidebar_expanded) = change.sidebar_expanded {
                     next.sidebar_expanded = sidebar_expanded;
                 }
+                if let Some(flames) = change.track_popularity_flames {
+                    next.track_popularity_flames = flames;
+                }
                 if let Some(css) = change.css
                     && css != next.css
                 {
@@ -166,7 +175,8 @@ impl AppearanceStore {
                         next.enabled,
                         next.css_saved_at.map(Millis),
                         next.sidebar_expanded,
-                        Millis(now)
+                        Millis(now),
+                        next.track_popularity_flames
                     ],
                 )?;
                 Ok(Written::Saved(next))

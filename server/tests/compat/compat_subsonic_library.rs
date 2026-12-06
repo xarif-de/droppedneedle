@@ -549,6 +549,69 @@ async fn similar_songs_take_a_song_or_album_id() {
     rig.stop().await;
 }
 
+/// An album's release types in every list that names it, not only in
+/// `getAlbum`: the type most of its tracks carry, lowercased, plus
+/// "compilation" for a compilation, and "album" when no track names one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn album_lists_name_the_release_type_of_their_tracks() {
+    let rig = CompatApp::start("compat-sub-release-types").await;
+    rig.app
+        .seed(
+            "UPDATE local_tracks SET release_type = ' EP ' WHERE title = 'Airbag'; \
+             UPDATE local_tracks SET release_type = 'ep' WHERE title = 'Paranoid Android'; \
+             UPDATE local_tracks SET release_type = 'Single' WHERE title = 'Teardrop'; \
+             UPDATE local_tracks SET release_type = 'Soundtrack' WHERE title = 'Song A'; \
+             UPDATE local_tracks SET release_type = '  ' WHERE title = 'One'",
+        )
+        .await;
+    let client = Client::player(&rig);
+    let ids = Ids::read(&client).await;
+    let expected = [
+        ("OK Computer", json!(["ep"])),
+        ("Mezzanine", json!(["single"])),
+        ("Now Thats Music", json!(["soundtrack", "compilation"])),
+        ("Achtung Baby", json!(["album"])),
+        ("望厚", json!(["album"])),
+    ];
+    let types_in = |albums: &Value, name: &str| named(albums, "name", name)["releaseTypes"].clone();
+
+    let listed = client
+        .ok(
+            "getAlbumList2",
+            &[("type", "alphabeticalByName"), ("size", "50")],
+        )
+        .await;
+    let searched = client
+        .ok(
+            "search3",
+            &[("query", ""), ("albumCount", "50"), ("songCount", "0")],
+        )
+        .await;
+    for (name, types) in &expected {
+        assert_eq!(
+            &types_in(&listed["albumList2"]["album"], name),
+            types,
+            "list {name}"
+        );
+        assert_eq!(
+            &types_in(&searched["searchResult3"]["album"], name),
+            types,
+            "search {name}"
+        );
+        let album = client.ok("getAlbum", &[("id", &ids.album(name))]).await;
+        assert_eq!(&album["album"]["releaseTypes"], types, "getAlbum {name}");
+    }
+    let artist = client
+        .ok("getArtist", &[("id", &ids.artist("Radiohead"))])
+        .await;
+    assert_eq!(
+        types_in(&artist["artist"]["album"], "OK Computer"),
+        json!(["ep"]),
+        "getArtist"
+    );
+    rig.stop().await;
+}
+
 /// The library's six tracks planted around Airbag, at these angles: their
 /// distances from it are 0.0038, 0.0055, 0.0152 and 0.0219, and Paranoid
 /// Android, at 60 degrees, is past the cut-off. 桃源へ is left out of
@@ -1244,16 +1307,27 @@ async fn response_shapes() {
     assert_eq!(index_letter("Los Lobos"), 'L');
     assert_eq!(index_letter("ユキ"), 'ユ');
 
-    // lastModified is a change counter: only its echo means unchanged.
+    // lastModified is when the library last changed, in milliseconds, as
+    // apps read it (#696). Only its echo means unchanged, and a change to the
+    // library moves it on.
     let indexes = client.ok("getIndexes", &[]).await;
-    let revision = indexes["indexes"]["lastModified"].to_string();
-    let earlier = (revision.parse::<i64>().expect("revision") - 1).to_string();
+    let changed_at = indexes["indexes"]["lastModified"]
+        .as_i64()
+        .expect("lastModified");
+    assert!(changed_at > 1_700_000_000_000, "a time: {changed_at}");
+    assert_eq!(
+        client.ok("getArtists", &[]).await["artists"]["lastModified"],
+        changed_at,
+        "both answers say the same"
+    );
+    let earlier = (changed_at - 1).to_string();
+    let echoed = changed_at.to_string();
     let unchanged = client
-        .get("getIndexes", &[("ifModifiedSince", &revision)])
+        .get("getIndexes", &[("ifModifiedSince", &echoed)])
         .await
         .text();
     assert!(
-        unchanged.contains(&format!("lastModified=\"{revision}\""))
+        unchanged.contains(&format!("lastModified=\"{changed_at}\""))
             && !unchanged.contains("<index "),
         "{unchanged}"
     );
@@ -1262,6 +1336,13 @@ async fn response_shapes() {
         .await
         .text();
     assert!(changed.contains("<index "), "{changed}");
+    rig.app
+        .seed("UPDATE library_catalog_revision SET value = value + 1".to_owned())
+        .await;
+    let moved = client.ok("getIndexes", &[]).await["indexes"]["lastModified"]
+        .as_i64()
+        .expect("lastModified");
+    assert!(moved > changed_at, "{moved} after {changed_at}");
 
     // What the calls below read: a playlist with two songs and an entry
     // with no library file, a star, a song playing, a queue and a bookmark.
@@ -2223,10 +2304,54 @@ async fn transcode_decision_needs_a_json_post_for_an_existing_song() {
         .await;
     assert_eq!(stream.body, rig.file("airbag"));
 
+    // Symfonium sends empty audioCodecs/protocols and maxAudioChannels: 0 for
+    // "no limit", and protocol matching is case-insensitive.
+    let symfonium_direct = br#"{"name":"Symfonium","platform":"Android","maxAudioBitrate":0,
+        "directPlayProfiles":[{"containers":["flac"],"audioCodecs":[],"protocols":[],"maxAudioChannels":0}]}"#;
+    let text = client
+        .post(
+            "getTranscodeDecision",
+            &song,
+            "application/json",
+            symfonium_direct,
+        )
+        .await
+        .text();
+    assert!(text.contains("canDirectPlay=\"true\""), "{text}");
+    let params = regex::Regex::new("transcodeParams=\"([^\"]+)\"")
+        .expect("pattern")
+        .captures(&text)
+        .unwrap_or_else(|| panic!("no transcodeParams: {text}"))[1]
+        .to_owned();
+    let stream = client
+        .get(
+            "getTranscodeStream",
+            &[
+                ("mediaId", &airbag),
+                ("mediaType", "song"),
+                ("transcodeParams", &params),
+            ],
+        )
+        .await;
+    assert_eq!(stream.body, rig.file("airbag"));
+
+    let upper_http = br#"{"name":"Symfonium","platform":"Android","maxAudioBitrate":0,
+        "directPlayProfiles":[{"containers":["flac"],"audioCodecs":[],"protocols":["HTTP"],"maxAudioChannels":0}]}"#;
+    let text = client
+        .post(
+            "getTranscodeDecision",
+            &song,
+            "application/json",
+            upper_http,
+        )
+        .await
+        .text();
+    assert!(text.contains("canDirectPlay=\"true\""), "{text}");
+
     /// Query pairs, content type, body and a needle the answer carries.
     type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a [u8], &'a str);
     let minimal = br#"{"name":"x","platform":"y"}"#;
-    let cases: [Case; 4] = [
+    let cases: [Case; 7] = [
         (
             &song,
             "application/x-www-form-urlencoded",
@@ -2238,6 +2363,24 @@ async fn transcode_decision_needs_a_json_post_for_an_existing_song() {
             "application/json",
             br#"{"name":"x","platform":"y","bogus":1}"#,
             "code=\"10\"",
+        ),
+        (
+            &song,
+            "application/json",
+            br#"{"name":"x","platform":"y","directPlayProfiles":[{"containers":["flac"],"maxAudioChannels":-1}]}"#,
+            "Invalid direct-play profile",
+        ),
+        (
+            &song,
+            "application/json",
+            br#"{"name":"x","platform":"y","transcodingProfiles":[{"container":"mp3","audioCodec":"mp3","protocol":"http","maxAudioChannels":129}]}"#,
+            "Invalid transcoding profile",
+        ),
+        (
+            &song,
+            "application/json",
+            br#"{"name":"x","platform":"y","directPlayProfiles":[{"containers":["flac"],"protocols":["ftp"]}]}"#,
+            "Invalid direct-play profile",
         ),
         (
             &[("mediaId", airbag.as_str()), ("mediaType", "podcast")],
@@ -2398,7 +2541,22 @@ async fn mutations_persist() {
     let admin = Client::admin(&rig).await;
     let user = admin.get("getUser", &[("username", "x")]).await;
     assert!(
-        user.text().contains("adminRole=\"true\""),
+        user.text().contains("adminRole=\"true\"") && user.text().contains("shareRole=\"false\""),
+        "{}",
+        user.text()
+    );
+    // shareRole says whether the caller may share: on once shares are on,
+    // and never for a plain user.
+    rig.set_connect_apps(json!({"shares_enabled": true})).await;
+    let user = admin.get("getUser", &[("username", "x")]).await;
+    assert!(
+        user.text().contains("shareRole=\"true\""),
+        "{}",
+        user.text()
+    );
+    let user = client.get("getUser", &[("username", "x")]).await;
+    assert!(
+        user.text().contains("shareRole=\"false\""),
         "{}",
         user.text()
     );
@@ -2526,6 +2684,101 @@ async fn transcoding_streams() {
     ];
     let stream = client.get("getTranscodeStream", &signed).await;
     assert_eq!(stream.text(), "ffmpeg stand-in: mp3 320k\n");
+
+    // Give the synthetic FLAC fixture a realistic bitrate so Symfonium's
+    // bitrate cap triggers transcoding while uncapped direct-plays it.
+    rig.app
+        .seed_with(
+            "UPDATE local_tracks SET bit_rate = 900 WHERE relative_path = ?1",
+            ["Radiohead/OK Computer/01 Airbag.flac"],
+        )
+        .await;
+
+    let symfonium_opus = br#"{"name":"Symfonium","platform":"Android","maxAudioBitrate":128000,
+        "directPlayProfiles":[{"containers":["flac","mp3","ogg","opus"],"audioCodecs":[],"protocols":[],"maxAudioChannels":0}],
+        "transcodingProfiles":[{"container":"ogg","audioCodec":"opus","protocol":"http","maxAudioChannels":0}]}"#;
+    let text = client
+        .post(
+            "getTranscodeDecision",
+            &song,
+            "application/json",
+            symfonium_opus,
+        )
+        .await
+        .text();
+    for needle in [
+        "canDirectPlay=\"false\"",
+        "canTranscode=\"true\"",
+        "container=\"ogg\"",
+        "codec=\"opus\"",
+        "audioChannels=\"2\"",
+        "audioBitrate=\"128000\"",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let opus_params = regex::Regex::new("transcodeParams=\"([^\"]+)\"")
+        .expect("pattern")
+        .captures(&text)
+        .unwrap_or_else(|| panic!("no transcodeParams: {text}"))[1]
+        .to_owned();
+    let opus_stream = client
+        .get(
+            "getTranscodeStream",
+            &[
+                ("mediaId", airbag.as_str()),
+                ("mediaType", "song"),
+                ("transcodeParams", opus_params.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(
+        (opus_stream.status, opus_stream.content_type()),
+        (StatusCode::OK, "audio/ogg")
+    );
+    assert_eq!(opus_stream.text(), "ffmpeg stand-in: ogg 128k\n");
+
+    let symfonium_mp3 = br#"{"name":"Symfonium","platform":"Android","maxAudioBitrate":192000,
+        "directPlayProfiles":[{"containers":["flac","mp3"],"audioCodecs":[],"protocols":[],"maxAudioChannels":0}],
+        "transcodingProfiles":[{"container":"mp3","audioCodec":"mp3","protocol":"HTTP","maxAudioChannels":0}]}"#;
+    let text = client
+        .post(
+            "getTranscodeDecision",
+            &song,
+            "application/json",
+            symfonium_mp3,
+        )
+        .await
+        .text();
+    for needle in [
+        "canDirectPlay=\"false\"",
+        "canTranscode=\"true\"",
+        "container=\"mp3\"",
+        "codec=\"mp3\"",
+        "audioChannels=\"2\"",
+        "audioBitrate=\"192000\"",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let mp3_params = regex::Regex::new("transcodeParams=\"([^\"]+)\"")
+        .expect("pattern")
+        .captures(&text)
+        .unwrap_or_else(|| panic!("no transcodeParams: {text}"))[1]
+        .to_owned();
+    let mp3_stream = client
+        .get(
+            "getTranscodeStream",
+            &[
+                ("mediaId", airbag.as_str()),
+                ("mediaType", "song"),
+                ("transcodeParams", mp3_params.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(
+        (mp3_stream.status, mp3_stream.content_type()),
+        (StatusCode::OK, "audio/mpeg")
+    );
+    assert_eq!(mp3_stream.text(), "ffmpeg stand-in: mp3 192k\n");
 
     rig.set_connect_apps(json!({"transcoding_enabled": false}))
         .await;
@@ -2968,4 +3221,377 @@ async fn a_busy_playlist_create_writes_nothing_and_asking_again_makes_one() {
     assert_eq!(rows(), (1, 1), "asking again made one playlist");
     drop(router);
     scope.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_and_download_honour_etag_if_match_if_range_and_non_ascii() {
+    use axum::body::Body;
+    use axum::http::{HeaderValue, Request, header};
+
+    let rig = CompatApp::transcoding("compat-sub-etag").await;
+    let client = Client::player(&rig);
+    let ids = Ids::read(&client).await;
+    let one = ids.song("One");
+    let file = rig.file("one");
+
+    let sub_uri = |endpoint: &str, extra: &[(&str, &str)]| {
+        let mut pairs = vec![("id", one.as_str())];
+        pairs.extend_from_slice(extra);
+        uri(endpoint, &client.signed(&pairs))
+    };
+    let send_req = |req: Request<Body>| {
+        let app = &rig.app;
+        async move {
+            let response = app.request(req).await;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body reads")
+                .to_vec();
+            (status, headers, bytes)
+        }
+    };
+
+    // 1) Direct stream and download both return strong ETag.
+    let direct_uri = sub_uri("stream", &[("format", "raw")]);
+    let download_uri = sub_uri("download", &[]);
+    let (status, headers, body) = send_req(
+        Request::builder()
+            .method("GET")
+            .uri(&direct_uri)
+            .header("host", "test.local")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, file);
+    let etag = headers
+        .get(header::ETAG)
+        .expect("ETag present on Subsonic stream")
+        .to_str()
+        .expect("ascii etag")
+        .to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+
+    // 2) Matching If-Match -> 200; mismatched -> 412; multi-header -> 200; non-ASCII -> 412 (fail closed!).
+    for uri in [&direct_uri, &download_uri] {
+        let ok = send_req(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", "test.local")
+                .header(header::IF_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ok.0, StatusCode::OK, "{uri}");
+
+        let stale = send_req(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", "test.local")
+                .header(header::IF_MATCH, "\"stale\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(stale.0, StatusCode::PRECONDITION_FAILED, "{uri}");
+
+        let multi = send_req(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", "test.local")
+                .header(header::IF_MATCH, "\"other\"")
+                .header(header::IF_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(multi.0, StatusCode::OK, "multi If-Match on {uri}");
+
+        let non_ascii = send_req(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("host", "test.local")
+                .header(
+                    header::IF_MATCH,
+                    HeaderValue::from_bytes(b"\"\xff\"").unwrap(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            non_ascii.0,
+            StatusCode::PRECONDITION_FAILED,
+            "non-ASCII If-Match must fail closed (412) on {uri}"
+        );
+    }
+
+    // 3) Matching If-Range + Range -> 206; mismatched or non-ASCII If-Range + Range -> 200 full body.
+    let ranged = send_req(
+        Request::builder()
+            .method("GET")
+            .uri(&direct_uri)
+            .header("host", "test.local")
+            .header(header::RANGE, "bytes=0-3")
+            .header(header::IF_RANGE, &etag)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ranged.0, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ranged.2, &file[..4]);
+
+    let mismatch_range = send_req(
+        Request::builder()
+            .method("GET")
+            .uri(&direct_uri)
+            .header("host", "test.local")
+            .header(header::RANGE, "bytes=0-3")
+            .header(header::IF_RANGE, "\"stale\"")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(mismatch_range.0, StatusCode::OK);
+    assert_eq!(mismatch_range.2, file);
+
+    let non_ascii_range = send_req(
+        Request::builder()
+            .method("GET")
+            .uri(&direct_uri)
+            .header("host", "test.local")
+            .header(header::RANGE, "bytes=0-3")
+            .header(
+                header::IF_RANGE,
+                HeaderValue::from_bytes(b"\"\xff\"").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        non_ascii_range.0,
+        StatusCode::OK,
+        "non-ASCII If-Range must fail closed to 200 full body"
+    );
+    assert_eq!(non_ascii_range.2, file);
+
+    // 4) Transcoded Subsonic stream: If-Match: * -> 200; specific tag -> 412.
+    let transcode_uri = sub_uri("stream", &[("format", "opus")]);
+    let star = send_req(
+        Request::builder()
+            .method("GET")
+            .uri(&transcode_uri)
+            .header("host", "test.local")
+            .header(header::IF_MATCH, "*")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(star.0, StatusCode::OK);
+
+    let tagged = send_req(
+        Request::builder()
+            .method("GET")
+            .uri(&transcode_uri)
+            .header("host", "test.local")
+            .header(header::IF_MATCH, "\"any-tag\"")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(tagged.0, StatusCode::PRECONDITION_FAILED);
+
+    rig.stop().await;
+}
+
+/// Multi-album-artist ownership and credits in Subsonic / OpenSubsonic:
+/// co-album-artists appear in `getArtists` / `search3`, `getArtist` lists the
+/// joint album under each co-album-artist, and `getAlbum`, `getAlbumList2`,
+/// `getSong` and `getMusicDirectory` expose the full joint display string and
+/// deduplicated `artists` / `albumArtists` arrays with local encoded IDs and
+/// optional MusicBrainz IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_album_artist_ownership_and_credits_in_subsonic() {
+    const HOWARD_MBID: &str = "11111111-2222-4333-8444-555555555555";
+    let rig = CompatApp::unscanned("subsonic-multi-album-artist").await;
+    rig.app
+        .seed(&format!(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES
+                 ('alan', 'Alan Menken', 'alan menken', 'person', 1000, 1000),
+                 ('howard', 'Howard Ashman', 'howard ashman', 'person', 1100, 1100),
+                 ('tim', 'Tim Rice', 'tim rice', 'person', 1200, 1200),
+                 ('robin', 'Robin Williams', 'robin williams', 'person', 1300, 1300);
+             INSERT INTO local_artist_external_identities
+                 (local_artist_id, provider, provider_artist_id, decision_source, selected_at)
+                 VALUES ('howard', 'musicbrainz', '{HOWARD_MBID}', 'manual', 1100);
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_name, album_artist_name_folded, album_artist_id, year,
+                 grouping_source, created_at, updated_at) VALUES
+                 ('al-joint', 'r1', 'g-joint', 'Aladdin', 'aladdin',
+                  'Alan Menken, Howard Ashman & Tim Rice', 'alan menken, howard ashman & tim rice',
+                  'alan', 1992, 'automatic', 1000, 1000);
+             INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) VALUES
+                 ('al-joint', 0, 'alan', 'main'),
+                 ('al-joint', 1, 'howard', 'main'),
+                 ('al-joint', 2, 'tim', 'main'),
+                 ('al-joint', 3, 'howard', 'main');
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash,
+                 file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name,
+                 artist_name_folded, album_title, album_title_folded, album_artist_name,
+                 album_artist_name_folded, disc_number, track_number, year, duration_seconds,
+                 file_format, availability, ingest_source, imported_at, membership_source) VALUES
+                 ('tj1', 'al-joint', 'r1', '/m/01.flac', '01.flac', 'hj1', 4000000, 1, 'sj1',
+                  'Friend Like Me', 'friend like me', 'Robin Williams', 'robin williams',
+                  'Aladdin', 'aladdin', 'Alan Menken, Howard Ashman & Tim Rice',
+                  'alan menken, howard ashman & tim rice', 1, 1, 1992, 148.0, 'flac', 'indexed',
+                  'scan', 1000, 'automatic');
+             INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) VALUES
+                 ('tj1', 0, 'robin', 'main'),
+                 ('tj1', 1, 'howard', 'main');"
+        ))
+        .await;
+
+    let client = Client::player(&rig);
+
+    // 1) getArtists and search3 list all 3 album artists (not track-only guest Robin) with albumCount = 1.
+    let artists_resp = client.ok("getArtists", &[]).await;
+    let artists: Vec<Value> = artists_resp["artists"]["index"]
+        .as_array()
+        .expect("index")
+        .iter()
+        .flat_map(|idx| idx["artist"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let names: Vec<&str> = artists
+        .iter()
+        .map(|a| a["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, ["Alan Menken", "Howard Ashman", "Tim Rice"]);
+    for a in &artists {
+        assert_eq!(a["albumCount"], 1, "{a}");
+    }
+    let alan_id = id_of(&artists[0]);
+    let howard_id = id_of(&artists[1]);
+    let tim_id = id_of(&artists[2]);
+
+    let search_all = client
+        .ok(
+            "search3",
+            &[("query", ""), ("artistCount", "50"), ("albumCount", "50")],
+        )
+        .await;
+    let search_names: Vec<&str> = search_all["searchResult3"]["artist"]
+        .as_array()
+        .expect("search artists")
+        .iter()
+        .map(|a| a["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(search_names, ["Alan Menken", "Howard Ashman", "Tim Rice"]);
+
+    // 2) getArtist returns the joint album for position 1 (Howard) and position 2 (Tim).
+    let mut album_id = String::new();
+    for (label, id) in [("howard", &howard_id), ("tim", &tim_id)] {
+        let artist = client.ok("getArtist", &[("id", id)]).await;
+        assert_eq!(artist["artist"]["albumCount"], 1, "{label}: {artist}");
+        let albums = artist["artist"]["album"].as_array().expect("artist albums");
+        assert_eq!(albums.len(), 1, "{label}: {artist}");
+        assert_eq!(albums[0]["name"], "Aladdin");
+        assert_eq!(
+            albums[0]["displayArtist"],
+            "Alan Menken, Howard Ashman & Tim Rice"
+        );
+        album_id = id_of(&albums[0]);
+    }
+
+    let check_artist_credits = |list: &Value, context: &str| {
+        let arr = list
+            .as_array()
+            .unwrap_or_else(|| panic!("{context}: {list}"));
+        assert_eq!(
+            arr.len(),
+            3,
+            "{context} should have 3 deduplicated album artists: {list}"
+        );
+        assert_eq!(arr[0]["id"], alan_id, "{context} pos 0 id");
+        assert_eq!(arr[0]["name"], "Alan Menken", "{context} pos 0 name");
+        assert!(
+            arr[0].get("musicBrainzId").is_none(),
+            "{context} pos 0 unlinked mbid"
+        );
+
+        assert_eq!(arr[1]["id"], howard_id, "{context} pos 1 local encoded id");
+        assert_eq!(arr[1]["name"], "Howard Ashman", "{context} pos 1 name");
+        assert_eq!(
+            arr[1]["musicBrainzId"], HOWARD_MBID,
+            "{context} pos 1 linked mbid"
+        );
+
+        assert_eq!(arr[2]["id"], tim_id, "{context} pos 2 id");
+        assert_eq!(arr[2]["name"], "Tim Rice", "{context} pos 2 name");
+        assert!(
+            arr[2].get("musicBrainzId").is_none(),
+            "{context} pos 2 unlinked mbid"
+        );
+    };
+
+    // 3) getAlbum and getAlbumList2 emit full joint displayArtist and all 3 artists; songs emit albumArtists.
+    let album_resp = client.ok("getAlbum", &[("id", &album_id)]).await;
+    let album = &album_resp["album"];
+    assert_eq!(
+        album["displayArtist"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    assert_eq!(album["artistId"], alan_id);
+    check_artist_credits(&album["artists"], "getAlbum.artists");
+
+    let songs = album["song"].as_array().expect("album songs");
+    assert_eq!(songs.len(), 1);
+    let song_id = id_of(&songs[0]);
+    assert_eq!(
+        songs[0]["displayAlbumArtist"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    check_artist_credits(&songs[0]["albumArtists"], "getAlbum.song.albumArtists");
+
+    let song_resp = client.ok("getSong", &[("id", &song_id)]).await;
+    assert_eq!(
+        song_resp["song"]["displayAlbumArtist"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    check_artist_credits(&song_resp["song"]["albumArtists"], "getSong.albumArtists");
+
+    let list_resp = client
+        .ok("getAlbumList2", &[("type", "alphabeticalByName")])
+        .await;
+    let listed = list_resp["albumList2"]["album"].as_array().expect("albums");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0]["displayArtist"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    check_artist_credits(&listed[0]["artists"], "getAlbumList2.artists");
+
+    // 4) Directory view (to_album_child) also carries all 3 artists for co-album-artist Howard.
+    let dir_resp = client.ok("getMusicDirectory", &[("id", &howard_id)]).await;
+    let children = dir_resp["directory"]["child"].as_array().expect("children");
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        children[0]["displayArtist"],
+        "Alan Menken, Howard Ashman & Tim Rice"
+    );
+    check_artist_credits(&children[0]["artists"], "getMusicDirectory.artists");
+    check_artist_credits(
+        &children[0]["albumArtists"],
+        "getMusicDirectory.albumArtists",
+    );
+
+    rig.stop().await;
 }

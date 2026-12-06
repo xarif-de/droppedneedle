@@ -1,7 +1,9 @@
 <!--
 	The edition's tracks beside the person's files, in the edition's order.
 	A track a file is another version of is one row with both lengths; files
-	the edition has no place for follow. Rows stack on a phone.
+	the edition has no place for follow. Rows stack on a phone. A video
+	disc's tracks are listed dimmed under a heading that says they are not
+	counted, and are never missing.
 	On the album's own edition a curator can match a file the edition did
 	not place to a track no file holds, and undo a match made that way until
 	DroppedNeedle writes the file. A track the server suggests for a file is
@@ -11,10 +13,13 @@
 	import { tick } from 'svelte';
 	import { Check, Undo2 } from 'lucide-svelte';
 	import { ApiError } from '$lib/api/errors';
+	import type { components } from '$lib/api/v3/openapi';
 	import AsyncButton from '$lib/ui/AsyncButton.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import SelectField from '$lib/ui/SelectField.svelte';
 	import type { EditionPlan } from '$lib/features/library/queries/EditionQueries.svelte';
+
+	type TrackDiffView = components['schemas']['TrackDiffView'];
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
 	import { formatDuration } from '$lib/utils/formatting';
@@ -41,6 +46,8 @@
 
 	interface Props {
 		plan: EditionPlan;
+		/** Optional per-track diff detail from candidate scoring. */
+		trackDiffs?: TrackDiffView[];
 		/** A curator on the album's own MusicBrainz edition: files can be matched by hand. */
 		canMatch?: boolean;
 		/** The app picked the edition, so a match makes it the person's. */
@@ -57,11 +64,18 @@
 		onunmatch?: (trackId: string) => Promise<void>;
 	}
 
-	let { plan, canMatch = false, appPicked = false, onmatch, onunmatch }: Props = $props();
+	let {
+		plan,
+		trackDiffs = [],
+		canMatch = false,
+		appPicked = false,
+		onmatch,
+		onunmatch
+	}: Props = $props();
 
 	const lineId = $props.id();
 
-	type RowState = 'fits' | 'missing' | 'version' | 'extra' | 'second';
+	type RowState = 'fits' | 'missing' | 'video' | 'version' | 'extra' | 'second';
 	interface Side {
 		title: string;
 		length: number | null | undefined;
@@ -69,6 +83,8 @@
 	interface CompareRow {
 		key: string;
 		at: string;
+		/** The edition disc the row's track is on; none for a file the edition has no place for. */
+		disc: number | null;
 		edition: Side | null;
 		file: Side | null;
 		state: RowState;
@@ -83,7 +99,7 @@
 		suggested: string | null;
 	}
 
-	const CHIPS: Record<Exclude<RowState, 'fits' | 'missing'>, string> = {
+	const CHIPS: Record<Exclude<RowState, 'fits' | 'missing' | 'video'>, string> = {
 		version: 'Another version',
 		extra: 'Not on this edition',
 		second: 'Second copy'
@@ -91,6 +107,10 @@
 
 	const spot = (disc: number | null | undefined, position: number | null | undefined) =>
 		`${disc}.${position}`;
+
+	const videoFormat = $derived(
+		new Map(plan.edition.video_discs.map((disc) => [disc.disc_number, disc.format]))
+	);
 
 	const rows = $derived.by((): CompareRow[] => {
 		const files = new Map(plan.files.map((file) => [file.local_track_id, file]));
@@ -105,6 +125,7 @@
 			const row = {
 				key: track.release_track_mbid,
 				at,
+				disc: track.disc_number,
 				edition,
 				releaseTrack: track.release_track_mbid
 			};
@@ -137,7 +158,7 @@
 			return {
 				...row,
 				file: null,
-				state: 'missing',
+				state: videoFormat.has(track.disc_number) ? 'video' : 'missing',
 				fileId: null,
 				byHand: false,
 				written: false,
@@ -149,6 +170,7 @@
 			out.push({
 				key: file.local_track_id,
 				at: '',
+				disc: null,
 				edition: null,
 				file: { title: file.title, length: file.length_ms },
 				state: file.fate === 'extra' ? 'extra' : 'second',
@@ -200,6 +222,7 @@
 
 	let picking = $state<string | null>(null);
 	let pick = $state('');
+	let showAllTracks = $state(false);
 	let errors = $state<Record<string, string>>({});
 	// What "Match as suggested" did, when it stopped part way.
 	let batch = $state<string | null>(null);
@@ -212,12 +235,71 @@
 	// Where focus goes once the plan read after a match or an undo shows it.
 	let focusAfter = $state<{ fileId: string; placed: boolean } | null>(null);
 
+	const diffByTrackId = $derived(new Map(trackDiffs.map((diff) => [diff.local_track_id, diff])));
+
+	function isCleanMatch(row: CompareRow): boolean {
+		if (row.state !== 'fits' || row.byHand) return false;
+		if (row.edition && row.file) {
+			if (row.edition.title.trim().toLowerCase() !== row.file.title.trim().toLowerCase()) {
+				return false;
+			}
+			if (
+				row.edition.length != null &&
+				row.file.length != null &&
+				Math.abs(row.edition.length - row.file.length) > 2000
+			) {
+				return false;
+			}
+		}
+		if (row.fileId) {
+			const diff = diffByTrackId.get(row.fileId);
+			if (diff) {
+				if (diff.duration_delta_secs != null && Math.abs(diff.duration_delta_secs) > 2) {
+					return false;
+				}
+				if (diff.pair_distance != null && diff.pair_distance > 0.05) return false;
+			}
+		}
+		return true;
+	}
+
+	const cleanMatchCount = $derived(rows.filter(isCleanMatch).length);
+	const minorDiffCount = $derived(
+		rows.filter((row) => row.state === 'fits' && !isCleanMatch(row)).length
+	);
+	// A video disc's tracks are never counted, so never unmatched.
+	const unmatchedDiffCount = $derived(
+		rows.filter((row) => row.state !== 'fits' && row.state !== 'video').length
+	);
+	const diffRowCount = $derived(minorDiffCount + unmatchedDiffCount);
+	const canCollapseClean = $derived(cleanMatchCount > 0 && diffRowCount > 0);
+	const visibleRows = $derived(
+		canCollapseClean && !showAllTracks ? rows.filter((row) => !isCleanMatch(row)) : rows
+	);
+	const collapseSummary = $derived.by(() => {
+		const exactLabel = `${cleanMatchCount} ${cleanMatchCount === 1 ? 'track matches' : 'tracks match'} exactly`;
+		if (unmatchedDiffCount === 0) {
+			return showAllTracks
+				? `${exactLabel} · ${minorDiffCount} with minor title or length differences`
+				: `${exactLabel} · showing ${minorDiffCount} with minor title or length differences`;
+		}
+		if (minorDiffCount === 0) {
+			return showAllTracks
+				? `${exactLabel} · ${unmatchedDiffCount} unmatched`
+				: `${exactLabel} · showing ${unmatchedDiffCount} unmatched`;
+		}
+		return showAllTracks
+			? `${exactLabel} · ${minorDiffCount} with minor differences · ${unmatchedDiffCount} unmatched`
+			: `${exactLabel} · showing ${diffRowCount} with differences or unmatched`;
+	});
+
 	// Another edition starts clean. A plan read again for the same edition
 	// keeps the open picker and each row's message.
 	const release = $derived(plan.release_mbid);
 	$effect(() => {
 		void release;
 		picking = null;
+		showAllTracks = false;
 		errors = {};
 		batch = null;
 		focusAfter = null;
@@ -349,6 +431,14 @@
 		{#if batch}<p class="text-sm text-error" role="alert">{batch}</p>{/if}
 	</div>
 {/if}
+{#if canCollapseClean}
+	<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+		<span>{collapseSummary}</span>
+		<Button variant="ghost" size="xs" onclick={() => (showAllTracks = !showAllTracks)}>
+			{showAllTracks ? 'Show differences only' : `Show all ${rows.length} tracks`}
+		</Button>
+	</div>
+{/if}
 <div
 	class="rounded-box border border-base-content/10"
 	role="table"
@@ -363,29 +453,47 @@
 		<span role="columnheader">Your file</span>
 		<span role="columnheader"><span class="sr-only">How it fits</span></span>
 	</div>
-	{#each rows as row (row.key)}
+	{#each visibleRows as row, index (row.key)}
 		{@const title = row.file?.title ?? ''}
+		{@const differs = !isCleanMatch(row)}
+		{@const video = row.disc === null ? undefined : videoFormat.get(row.disc)}
+		{#if video && visibleRows[index - 1]?.disc !== row.disc}
+			<div class="border-b border-base-content/5 px-3 pt-3 pb-1.5" role="row">
+				<span
+					class="font-mono text-xs font-bold tracking-[0.18em] text-muted uppercase"
+					role="cell"
+				>
+					Disc {row.disc} · {video} · not counted
+				</span>
+			</div>
+		{/if}
 		<div
 			bind:this={rowEls[row.key]}
 			tabindex="-1"
 			class="grid scroll-mb-20 grid-cols-[2.5rem_minmax(0,1fr)] gap-x-3 gap-y-0.5 border-b border-base-content/5 px-3 py-2 text-sm last:border-b-0 md:grid-cols-[3rem_minmax(0,1fr)_minmax(0,1fr)_8.5rem] md:items-center {row.state ===
 			'missing'
 				? 'bg-warning/10'
-				: ''}"
+				: ''} {row.state === 'video' ? 'text-muted' : ''}"
 			role="row"
 		>
 			<span class="text-muted tabular-nums" role="cell">{row.at}</span>
 			<span class="min-w-0" role="cell">
 				{#if row.edition}
 					<span class="break-words">{row.edition.title}</span>
-					<span class="ml-1 text-muted tabular-nums">{formatDuration(row.edition.length)}</span>
+					<span class="ml-1 whitespace-nowrap text-muted tabular-nums">
+						{formatDuration(row.edition.length)}
+					</span>
 				{/if}
 			</span>
 			<span class="col-start-2 min-w-0 md:col-start-auto" role="cell">
 				{#if row.file}
-					<span class="text-muted md:hidden">Your file:</span>
-					<span class="break-words">{row.file.title}</span>
-					<span class="ml-1 text-muted tabular-nums">{formatDuration(row.file.length)}</span>
+					<span class="mr-1 font-mono text-xs text-muted md:hidden">Your file:</span>
+					<span class="break-words {differs ? 'font-mono text-xs text-base-content/80' : ''}">
+						{row.file.title}
+					</span>
+					<span class="ml-1 whitespace-nowrap text-muted tabular-nums">
+						{formatDuration(row.file.length)}
+					</span>
 					{#if canMatch}
 						{@const suggestion = freeTrack(row.suggested)}
 						{#if suggestion}
@@ -394,7 +502,7 @@
 							</span>
 						{/if}
 					{/if}
-				{:else}
+				{:else if row.state === 'missing'}
 					<span class="font-medium">Missing</span>
 				{/if}
 			</span>
@@ -406,7 +514,7 @@
 							{MATCHED_BY_HAND}
 						</span>
 					{/if}
-				{:else if row.state !== 'missing'}
+				{:else if row.state !== 'missing' && row.state !== 'video'}
 					<span class="badge badge-sm {row.state === 'version' ? 'badge-warning' : 'badge-ghost'}">
 						{CHIPS[row.state]}
 					</span>
@@ -419,7 +527,7 @@
 							<p class="text-xs text-muted">
 								{#if authStore.isAdmin}{MATCH_WRITTEN_PARTS[0]}<a
 										class="link"
-										href={withBasePath('/library/management/history')}
+										href={withBasePath('/library/management?tab=activity')}
 									>
 										{MATCH_WRITTEN_PARTS[1]}
 									</a>{MATCH_WRITTEN_PARTS[2]}{:else}{MATCH_WRITTEN}{/if}

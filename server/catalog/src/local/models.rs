@@ -47,6 +47,10 @@ pub struct AlbumView {
     /// tags give; a guess the files' tags contradict counts by its tags.
     /// `None` when neither tells.
     pub expected_track_count: Option<u64>,
+    /// How many tracks of its edition the copy is missing, as its album
+    /// page's plan counts them; only on the missing-tracks list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unowned_count: Option<usize>,
     /// Summed streamable-track duration, seconds.
     pub total_duration_seconds: f64,
     /// Summed streamable-track size, bytes.
@@ -102,6 +106,7 @@ impl From<(AlbumRecord, bool, bool)> for AlbumView {
             guess_contradicted: album.guess_contradicted,
             track_count: album.track_count,
             expected_track_count: None,
+            unowned_count: None,
             total_duration_seconds: album.total_duration_seconds,
             total_size_bytes: album.total_size_bytes,
             format: album.format,
@@ -156,6 +161,8 @@ pub struct AlbumDetailView {
     pub listing_revision: i64,
     /// The album's pending identification review, if any.
     pub pending_review_id: Option<String>,
+    /// True when automatic rescans leave this album's track grouping fixed.
+    pub grouping_locked: bool,
     /// True when the album has no files and can be forgotten by an admin.
     pub can_forget: bool,
 }
@@ -209,6 +216,8 @@ pub enum ArtistListSort {
     AlbumCount,
     /// Albums the artist appears on without leading.
     AppearanceCount,
+    /// The caller's plays filed under the artist.
+    MyPlays,
     /// First import time.
     DateAdded,
 }
@@ -395,6 +404,9 @@ pub struct LetterIndex {
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct AlbumQuery {
+    /// Only copies whose accepted edition has tracks no file holds, read
+    /// from the release documents on file.
+    pub missing_tracks: Option<bool>,
     /// Default `name`.
     pub sort: Option<AlbumListSort>,
     /// Default `asc`.
@@ -520,6 +532,20 @@ pub struct ArtistPage {
     pub contributor_total: u64,
     /// Pass as `after` for the next page; absent on the last page.
     pub next: Option<String>,
+    /// The caller's plays filed under each artist on this page, keyed by
+    /// artist ID: with `include_play_stats`, or sorted by `my_plays`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_stats: Option<HashMap<String, PlayStatView>>,
+}
+
+/// Whether a list page carries the caller's play figures.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct PlayStatsQuery {
+    /// Include the caller's play count and most recent play time for each
+    /// item on this page.
+    #[serde(default)]
+    pub include_play_stats: bool,
 }
 
 /// Artist list filters and order.
@@ -677,15 +703,15 @@ pub struct TrackListPage {
     pub next: Option<String>,
     /// The caller's listening history, keyed by track ID, when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub play_stats: Option<HashMap<String, TrackPlayStat>>,
+    pub play_stats: Option<HashMap<String, PlayStatView>>,
 }
 
-/// One listener's recorded plays of a local track.
+/// One listener's recorded plays of a local track or artist.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct TrackPlayStat {
-    /// Number of plays, including zero for an unplayed track.
+pub struct PlayStatView {
+    /// Number of plays, including zero for an unplayed item.
     pub play_count: u64,
-    /// Time of the most recent play in Unix seconds, or null for an unplayed track.
+    /// Time of the most recent play in Unix seconds, or null for an unplayed item.
     pub last_played: Option<f64>,
 }
 
@@ -832,8 +858,13 @@ pub struct SuggestionTrack {
     pub artist_id: Option<String>,
     /// Owning local album id.
     pub album_id: String,
+    /// Linked release group of the owning album, when identified.
+    pub release_group_mbid: Option<String>,
     /// True when the owning album has a folder image or an embedded picture.
     pub cover_available: bool,
+    /// The owning album's `art_missing`: true when the server knows its
+    /// cover routes answer "no art". False means ask.
+    pub art_missing: bool,
     /// Container or codec label.
     pub format: String,
     /// Release year, when known.
@@ -858,9 +889,10 @@ pub enum SuggestionReason {
     SameEra,
 }
 
-/// A library track with why it was suggested.
-impl From<(TrackRecord, SuggestionReason)> for SuggestionTrack {
-    fn from((track, reason): (TrackRecord, SuggestionReason)) -> Self {
+/// A library track with why it was suggested and whether its album's
+/// cover routes answer "no art".
+impl From<(TrackRecord, SuggestionReason, bool)> for SuggestionTrack {
+    fn from((track, reason, art_missing): (TrackRecord, SuggestionReason, bool)) -> Self {
         Self {
             track_id: track.id,
             title: track.title,
@@ -868,7 +900,9 @@ impl From<(TrackRecord, SuggestionReason)> for SuggestionTrack {
             artist_name: track.artist_name,
             artist_id: track.artist_id,
             album_id: track.album_id,
+            release_group_mbid: track.release_group_mbid,
             cover_available: track.cover_available,
+            art_missing,
             format: track.format,
             year: track.year,
             duration_seconds: track.duration_seconds,

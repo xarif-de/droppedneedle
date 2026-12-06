@@ -29,7 +29,6 @@ use droppedneedle::settings::verify::{
 };
 use droppedneedle::settings::wiring::SettingsSetup;
 use droppedneedle_auth::federated::settings::InstallIds;
-use droppedneedle_auth::sqlite::{AuthDb, LastFmLinks};
 use droppedneedle_auth::users::roles::{Role, SessionKind};
 use droppedneedle_kernel::db::{DbError, Lane};
 use droppedneedle_kernel::runtime_config::effects::Effect;
@@ -310,13 +309,13 @@ async fn section_saves_mask_and_check_revisions() {
 
     let (service, effects, _scratch) = scratch_service();
     let body: Masked<AdvancedSettings> = serde_json::from_value(json!({
-        "discover_queue_lastfm_mbid_max_lookups": 15,
-        "discover_blend_listening_services": false,
+        "request_history_retention_days": 90,
+        "audiodb_enabled": false,
         "audiodb_api_key": "audiodb-secret",
     }))
     .expect("decodes");
     let echoed = service.save_masked(body).await.expect("saves");
-    assert_eq!(echoed.discover_queue_lastfm_mbid_max_lookups, 15);
+    assert_eq!(echoed.request_history_retention_days, 90);
     assert_eq!(echoed.audiodb_api_key.expose(), SECRET_MASK);
     assert!(effects.calls().is_empty(), "a save clears no cache");
 
@@ -324,7 +323,7 @@ async fn section_saves_mask_and_check_revisions() {
         .store
         .get_raw::<AdvancedSettings>()
         .expect("raw reads");
-    assert_eq!(stored.discover_queue_lastfm_mbid_max_lookups, 15);
+    assert_eq!(stored.request_history_retention_days, 90);
     assert_eq!(stored.audiodb_api_key.expose(), "audiodb-secret");
 
     // The echo re-saves cleanly: the mask keeps the stored key, the row is
@@ -339,7 +338,7 @@ async fn section_saves_mask_and_check_revisions() {
         .expect("raw reads");
     assert_eq!(stored.audiodb_api_key.expose(), "audiodb-secret");
 
-    assert!(!stored.discover_blend_listening_services);
+    assert!(!stored.audiodb_enabled);
 
     // A row saved while the old deck's tuning was still a setting reads,
     // the fields nothing reads any more left out.
@@ -347,7 +346,10 @@ async fn section_saves_mask_and_check_revisions() {
         .store
         .replace_stored_for_test(
             AdvancedSettings::KEY,
-            r#"{"discover_queue_lastfm_mbid_max_lookups": 9, "discover_queue_size": 9,
+            r#"{"request_history_retention_days": 45,
+                "discover_queue_lastfm_mbid_max_lookups": 9,
+                "discover_blend_listening_services": false,
+                "discover_queue_size": 9,
                 "discover_queue_auto_generate": false, "discover_queue_warm_cycle_build": false,
                 "discover_queue_seed_artists": 3,
                 "discover_queue_wildcard_slots": 2, "discover_queue_similar_artists_limit": 15,
@@ -359,7 +361,7 @@ async fn section_saves_mask_and_check_revisions() {
         .store
         .get_raw::<AdvancedSettings>()
         .expect("an old row reads");
-    assert_eq!(stored.discover_queue_lastfm_mbid_max_lookups, 9);
+    assert_eq!(stored.request_history_retention_days, 45);
 
     // Library settings: the advanced saves above recorded no effect, so the
     // library save's effects are all the recorder holds.
@@ -389,7 +391,10 @@ async fn section_saves_mask_and_check_revisions() {
     let saved = service
         .save_library(
             request(
-                json!({"acoustid_api_key": "acoustid-secret"}),
+                json!({
+                    "acoustid_api_key": "acoustid-secret",
+                    "acoustid_user_key": "acoustid-user-secret",
+                }),
                 &view.policy_revision,
             ),
             false,
@@ -397,6 +402,7 @@ async fn section_saves_mask_and_check_revisions() {
         .await
         .expect("saves");
     assert_eq!(saved.settings.acoustid_api_key.expose(), SECRET_MASK);
+    assert_eq!(saved.settings.acoustid_user_key.expose(), SECRET_MASK);
     assert_eq!(
         effects.calls(),
         [Effect::RefreshLibraryRoots],
@@ -404,6 +410,27 @@ async fn section_saves_mask_and_check_revisions() {
     );
     let stored = service.store.get_raw::<TypedLibrary>().expect("raw reads");
     assert_eq!(stored.acoustid_api_key.expose(), "acoustid-secret");
+    assert_eq!(stored.acoustid_user_key.expose(), "acoustid-user-secret");
+
+    // Re-saving with the application key masked keeps it while updating the user key.
+    let updated = service
+        .save_library(
+            request(
+                json!({
+                    "acoustid_api_key": SECRET_MASK,
+                    "acoustid_user_key": "acoustid-user-next",
+                }),
+                &saved.policy_revision,
+            ),
+            false,
+        )
+        .await
+        .expect("re-saves with mask");
+    assert_eq!(updated.settings.acoustid_api_key.expose(), SECRET_MASK);
+    assert_eq!(updated.settings.acoustid_user_key.expose(), SECRET_MASK);
+    let stored = service.store.get_raw::<TypedLibrary>().expect("raw reads");
+    assert_eq!(stored.acoustid_api_key.expose(), "acoustid-secret");
+    assert_eq!(stored.acoustid_user_key.expose(), "acoustid-user-next");
 }
 
 /// A switch saved for a Discover section that has since gone reads as no
@@ -431,11 +458,9 @@ async fn a_switch_for_a_section_that_has_gone_never_fails_a_save() {
     let prefs = SectionPrefs::new(
         db.clone(),
         rig.platform.clock.clone(),
-        LastFmLinks::new(&AuthDb::new(&db, rig.platform.clock.clone())),
         crate::common::bundles::queue_app_lists_at(&rig.platform),
     );
     let masters = Masters {
-        lastfm: false,
         listenbrainz: true,
         sound_analysis: false,
     };
@@ -476,6 +501,41 @@ async fn a_switch_for_a_section_that_has_gone_never_fails_a_save() {
     );
 }
 
+/// A Home card's switch saves and reads back like a section's.
+#[tokio::test]
+async fn a_home_card_switch_saves_and_reads_back() {
+    let rig = AuthRig::new("home-card-prefs").await;
+    let ada = rig.seed_user("ada", Role::User).await;
+    let prefs = SectionPrefs::new(
+        rig.platform.db.clone(),
+        rig.platform.clock.clone(),
+        crate::common::bundles::queue_app_lists_at(&rig.platform),
+    );
+    let masters = Masters {
+        listenbrainz: true,
+        sound_analysis: false,
+    };
+    let update = SectionPrefsUpdate {
+        page: SectionPage::Home,
+        sections: vec![SectionPrefUpdateItem {
+            key: "your_music_card".to_owned(),
+            enabled: false,
+        }],
+    };
+    section_prefs::save_page(&prefs, &ada.id, &update, masters)
+        .await
+        .expect("the card's switch saves");
+    let home = section_prefs::page(&prefs, &ada.id, SectionPage::Home, masters)
+        .await
+        .expect("Home's switches read");
+    let off: Vec<&str> = home
+        .iter()
+        .filter(|item| !item.enabled)
+        .map(|item| item.key.as_str())
+        .collect();
+    assert_eq!(off, ["your_music_card"]);
+}
+
 /// By ear follows the sound analysis switch in the section settings: turned
 /// off while analysis is off, and there to switch while it is on.
 #[tokio::test]
@@ -486,7 +546,6 @@ async fn the_sound_bench_is_turned_off_while_sound_analysis_is() {
     let prefs = SectionPrefs::new(
         db.clone(),
         rig.platform.clock.clone(),
-        LastFmLinks::new(&AuthDb::new(&db, rig.platform.clock.clone())),
         crate::common::bundles::queue_app_lists_at(&rig.platform),
     );
     let bench = |sound_analysis| {
@@ -494,7 +553,6 @@ async fn the_sound_bench_is_turned_off_while_sound_analysis_is() {
         let user = &user.id;
         async move {
             let masters = Masters {
-                lastfm: false,
                 listenbrainz: true,
                 sound_analysis,
             };
@@ -765,6 +823,143 @@ async fn lyrics_lookup_on_by_default_off_stays_off() {
     let (status, read) = call(rig.admin_app(), "GET", "/api/v3/settings/lyrics", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(read["enabled"], false);
+}
+
+/// Saving Plex settings requires a valid http/https URL and a non-blank
+/// resolved token whenever Plex login is enabled, and rejects malformed
+/// non-empty URLs even when login is off.
+#[tokio::test]
+async fn plex_settings_validate_url_and_resolved_token() {
+    use droppedneedle_kernel::runtime_config::secret_sections::PlexConnection;
+
+    let rig = Rig::open(true).await;
+
+    let put = |body: Value| call(rig.admin_app(), "PUT", "/api/v3/settings/plex", Some(body));
+
+    // login_enabled: true with blank plex_url -> 400 on plex_url.
+    for blank in ["", "   "] {
+        let (status, body) = put(json!({
+            "plex_url": blank,
+            "plex_token": "live-token",
+            "enabled": false,
+            "login_enabled": true,
+            "music_library_ids": [],
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {body}");
+        assert_eq!(body["error"]["details"]["field"], "plex_url", "{body}");
+    }
+
+    // Malformed plex_url -> 400 on plex_url (both with login_enabled true and false).
+    for malformed in [
+        "ftp://plex:32400",
+        "HTTP://plex:32400",
+        "http://@plex:32400",
+        "http://user:pass@plex:32400",
+        "http://plex:32400?x=1",
+        "http://plex:32400#f",
+        "http://plex:32400\nfoo",
+    ] {
+        for login_enabled in [true, false] {
+            let (status, body) = put(json!({
+                "plex_url": malformed,
+                "plex_token": "live-token",
+                "enabled": false,
+                "login_enabled": login_enabled,
+                "music_library_ids": [],
+            }))
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{malformed:?} (login={login_enabled}): {body}"
+            );
+            assert_eq!(body["error"]["details"]["field"], "plex_url", "{body}");
+        }
+    }
+
+    // login_enabled: true with valid URL and empty, unbacked-mask, or whitespace token -> 400 on plex_token.
+    for bad_token in ["", SECRET_MASK, "   "] {
+        let (status, body) = put(json!({
+            "plex_url": "http://plex:32400",
+            "plex_token": bad_token,
+            "enabled": false,
+            "login_enabled": true,
+            "music_library_ids": [],
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_token:?}: {body}");
+        assert_eq!(body["error"]["details"]["field"], "plex_token", "{body}");
+    }
+
+    // Previously stored whitespace-only token + SECRET_MASK + login_enabled: true -> 400 on plex_token.
+    let (status, saved_ws) = put(json!({
+        "plex_url": "http://plex:32400",
+        "plex_token": "   ",
+        "enabled": false,
+        "login_enabled": false,
+        "music_library_ids": [],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved_ws}");
+    assert_eq!(saved_ws["plex_token"], SECRET_MASK);
+
+    let (status, body) = put(json!({
+        "plex_url": "http://plex:32400",
+        "plex_token": SECRET_MASK,
+        "enabled": false,
+        "login_enabled": true,
+        "music_library_ids": [],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["details"]["field"], "plex_token", "{body}");
+
+    // Stored valid token + SECRET_MASK + valid URL + login_enabled: true -> 200 OK (mask keeps).
+    let (status, saved) = put(json!({
+        "plex_url": "http://plex:32400/",
+        "plex_token": "live-plex-token",
+        "enabled": false,
+        "login_enabled": false,
+        "music_library_ids": [],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["plex_token"], SECRET_MASK);
+    assert_eq!(saved["plex_url"], "http://plex:32400");
+
+    let (status, enabled) = put(json!({
+        "plex_url": "http://plex:32400",
+        "plex_token": SECRET_MASK,
+        "enabled": false,
+        "login_enabled": true,
+        "music_library_ids": [],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["login_enabled"], true);
+    assert_eq!(enabled["plex_token"], SECRET_MASK);
+    let stored = rig
+        .settings
+        .service()
+        .store
+        .get_raw::<PlexConnection>()
+        .expect("raw plex reads");
+    assert_eq!(stored.plex_token.expose(), "live-plex-token");
+
+    // Clearing URL and token while turning login_enabled off -> 200 OK.
+    let (status, cleared) = put(json!({
+        "plex_url": "",
+        "plex_token": "",
+        "enabled": false,
+        "login_enabled": false,
+        "music_library_ids": [],
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["login_enabled"], false);
+    assert_eq!(cleared["plex_url"], "");
+    assert_eq!(cleared["plex_token"], "");
 }
 
 /// The BrainzMash ceremony runs over HTTP: stage, consent, verify the
@@ -1183,11 +1378,19 @@ async fn live_probes_answer_honest_verdicts() {
         "a blank key sends nothing"
     );
 
+    let key_only = probes.lastfm("lfm-key", "").await;
+    assert!(!key_only.valid, "lastfm key without secret");
+    assert_eq!(
+        key_only.message,
+        "The API key works. Add the shared secret."
+    );
+
     let good = probes.lastfm("lfm-key", "lfm-secret").await;
     assert!(good.valid, "{}", good.message);
-    assert_eq!(good.message, "Connected to Last.fm.");
+    assert_eq!(good.message, "Connected to Last.fm for scrobbling.");
 
     for (key, secret, message) in [
+        ("wrong", "", "Last.fm says the API key is invalid."),
         (
             "wrong",
             "lfm-secret",
@@ -1211,11 +1414,13 @@ async fn live_probes_answer_honest_verdicts() {
 }
 
 /// A Last.fm stand-in that knows one key pair and counts its requests.
-/// Error bodies follow Last.fm's envelope as recorded live on 2026-10-26
-/// (tests/fixtures/lastfm/invalid_key.json: a 403 with error 10). Codes
-/// 13 (invalid method signature) and 26 (suspended key) are taken from
-/// https://www.last.fm/api/errorcodes and were not provoked live; they are
-/// assumed to come in the same envelope and status.
+/// Error bodies and statuses follow live probes against
+/// `ws.audioscrobbler.com/2.0/` on 2026-10-26 and 2026-12-01:
+/// - `auth.getToken` checks only `api_key` (200 with a token, 403 error 10 on
+///   bad key) and ignores `api_sig`;
+/// - `auth.getSession` with an unissued token checks `api_key` (403 error 10),
+///   then `api_sig` (400 error 13), then the token (403 error 4);
+/// - code 26 (suspended key) is from https://www.last.fm/api/errorcodes.
 fn lastfm_stub(hits: Arc<std::sync::atomic::AtomicUsize>) -> Router {
     use axum::Json;
     use axum::extract::Query;
@@ -1225,23 +1430,25 @@ fn lastfm_stub(hits: Arc<std::sync::atomic::AtomicUsize>) -> Router {
         let hits = Arc::clone(&hits);
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
-            let refuse = |code: i64, message: &str| {
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": code, "message": message})),
-                )
-                    .into_response()
+            let refuse = |status: StatusCode, code: i64, message: &str| {
+                (status, Json(json!({"error": code, "message": message}))).into_response()
             };
             match query.get("api_key").map(String::as_str) {
                 Some("lfm-key") => {}
-                Some("lfm-suspended") => return refuse(26, "Suspended API key"),
-                _ => return refuse(10, "Invalid API key - You must be granted a valid key"),
+                Some("lfm-suspended") => {
+                    return refuse(StatusCode::FORBIDDEN, 26, "Suspended API key");
+                }
+                _ => {
+                    return refuse(
+                        StatusCode::FORBIDDEN,
+                        10,
+                        "Invalid API key - You must be granted a valid key",
+                    );
+                }
             }
             match query.get("method").map(String::as_str) {
-                Some("chart.getTopArtists") => {
-                    Json(json!({"artists": {"artist": []}})).into_response()
-                }
-                Some("auth.getToken") => {
+                Some("auth.getToken") => Json(json!({"token": "lfm-token"})).into_response(),
+                Some("auth.getSession") => {
                     let unsigned: Vec<(String, String)> = query
                         .iter()
                         .filter(|(key, _)| *key != "api_sig")
@@ -1249,13 +1456,21 @@ fn lastfm_stub(hits: Arc<std::sync::atomic::AtomicUsize>) -> Router {
                         .collect();
                     let expected =
                         droppedneedle_providers::lastfm::api_sig(&unsigned, "lfm-secret");
-                    if query.get("api_sig") == Some(&expected) {
-                        Json(json!({"token": "lfm-token"})).into_response()
+                    if query.get("api_sig") != Some(&expected) {
+                        refuse(
+                            StatusCode::BAD_REQUEST,
+                            13,
+                            "Invalid method signature supplied",
+                        )
                     } else {
-                        refuse(13, "Invalid method signature supplied")
+                        refuse(
+                            StatusCode::FORBIDDEN,
+                            4,
+                            "Unauthorized Token - This token has not been issued",
+                        )
                     }
                 }
-                _ => refuse(3, "Invalid Method"),
+                _ => refuse(StatusCode::FORBIDDEN, 33, "Pro Required"),
             }
         }
     };
