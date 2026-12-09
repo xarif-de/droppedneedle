@@ -1336,6 +1336,8 @@ enum Exception {
     HonestUnavailable,
     /// Revokes the caller's own session; the pass signs in again after it.
     SignsOut,
+    /// Device sessions only: the passes' sign-in sessions get exactly 403.
+    DeviceOnly,
 }
 
 /// The operations the document alone cannot drive. Each applies in every
@@ -1430,6 +1432,12 @@ const EXCEPTIONS: &[(&str, &str, Exception, &str)] = &[
         "/api/v3/auth/logout-all",
         Exception::SignsOut,
         "it revokes the pass's own session by design",
+    ),
+    (
+        "POST",
+        "/api/v3/auth/sessions/current/renew",
+        Exception::DeviceOnly,
+        "only a device session renews itself; the passes sign in",
     ),
 ];
 
@@ -1648,6 +1656,18 @@ async fn credentialed_pass(matrix: &MatrixApp, operations: &[Operation], caller:
                         "{who} {method} {uri}: {body}"
                     );
                 }
+            }
+            Expect::Admitted if matches!(exception, Some(Exception::DeviceOnly)) => {
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{who} {method} {uri} must 403 for a sign-in session, got {status}: {body}"
+                );
+                assert_eq!(
+                    error_code(&body),
+                    "FORBIDDEN",
+                    "{who} {method} {uri}: {body}"
+                );
             }
             Expect::Admitted => {
                 assert!(

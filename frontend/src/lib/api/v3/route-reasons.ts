@@ -16,6 +16,11 @@ export const ROUTE_REASONS: readonly { method: string; path: string; reason: str
 		path: '/api/v3/library/play-totals',
 		reason: 'an admin music client can read aggregate counts for known library IDs'
 	},
+	{
+		method: 'POST',
+		path: '/api/v3/auth/sessions/current/renew',
+		reason: 'a device session renews its own token'
+	},
 	{ method: 'GET', path: '/api/v3/wrapped/server', reason: 'key-gated API for outside tools' },
 	{ method: 'GET', path: '/api/v3/wrapped/users', reason: 'key-gated API for outside tools' },
 	{
