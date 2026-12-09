@@ -143,6 +143,7 @@ mod tests {
             "/api/v3/admin/api-keys/{id}",
             "/api/v3/auth/sessions",
             "/api/v3/auth/device-sessions",
+            "/api/v3/auth/sessions/current/renew",
             "/api/v3/auth/logout-all",
             "/api/v3/auth/app-connect/authorize",
             "/api/v3/me/password",

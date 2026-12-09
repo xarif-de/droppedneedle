@@ -1610,6 +1610,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/auth/sessions/current/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renew the calling device session: a new token for the same session,
+         *     valid for a full lifetime from now. The presented token stops working.
+         *     Device sessions only.
+         */
+        post: operations["renew_device_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/auth/sessions/{id}": {
         parameters: {
             query?: never;
@@ -27849,6 +27870,21 @@ export interface components {
             /** @description All live sessions, current first. */
             sessions: components["schemas"]["SessionView"][];
         };
+        /**
+         * @description A renewed companion session: same id, new token, new expiry. The raw
+         *     token appears here once, and the one it replaces no longer works.
+         */
+        SessionRenewal: {
+            /**
+             * Format: int64
+             * @description Absolute expiry, unix seconds.
+             */
+            expires_at: number;
+            /** @description Session id, unchanged. */
+            id: string;
+            /** @description Raw Bearer token. Shown once. */
+            token: string;
+        };
         /** @description One session row for the sessions UI. */
         SessionView: {
             /**
@@ -34495,6 +34531,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SessionListResponse"];
+                };
+            };
+        };
+    };
+    renew_device_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Renewed token (raw value shown once) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionRenewal"];
                 };
             };
         };
