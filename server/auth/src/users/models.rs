@@ -264,6 +264,18 @@ pub struct DeviceSessionResponse {
     pub expires_at: i64,
 }
 
+/// A renewed companion session: same id, new token, new expiry. The raw
+/// token appears here once, and the one it replaces no longer works.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct SessionRenewal {
+    /// Session id, unchanged.
+    pub id: String,
+    /// Raw Bearer token. Shown once.
+    pub token: String,
+    /// Absolute expiry, unix seconds.
+    pub expires_at: i64,
+}
+
 /// Admin user creation.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AdminUserCreate {

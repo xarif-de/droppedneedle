@@ -392,6 +392,89 @@ async fn sessions_reject_unknown_revoked_and_expired_tokens() {
 }
 
 #[tokio::test]
+async fn only_the_owners_live_companion_session_renews() {
+    let fx = fixture("session-renew").await;
+    for (id, name) in [("user-1", "ada"), ("user-2", "bob")] {
+        fx.auth
+            .users
+            .insert(user_row(id, name, Role::User))
+            .await
+            .unwrap();
+    }
+    let companion = |id: &str, token: &str, at: i64| SessionRecord {
+        kind: SessionKind::Companion,
+        label: Some("Phone".to_owned()),
+        ..session_row(id, "user-1", token, at)
+    };
+    let sessions = &fx.auth.sessions;
+    for record in [
+        companion("device", "device-token", TEST_NOW),
+        companion("revoked", "revoked-token", TEST_NOW),
+        session_row("browser", "user-1", "browser-token", TEST_NOW),
+    ] {
+        sessions.seed(record).await.unwrap();
+    }
+    assert!(sessions.revoke_scoped("user-1", "revoked").await.unwrap());
+    // Seeded last: an insert sweeps rows already expired at its issue time.
+    let long_ago = TEST_NOW - 2 * tokens::SESSION_MAX_AGE_SECS;
+    sessions
+        .seed(companion("expired", "expired-token", long_ago))
+        .await
+        .unwrap();
+
+    let later = TEST_NOW + 100;
+    let renew = |user: &'static str, id: &'static str| async move {
+        sessions
+            .renew_companion(
+                user,
+                id,
+                &tokens::hash_token(&format!("{id}-renewed")),
+                later,
+                tokens::expires_at(later),
+            )
+            .await
+    };
+    for (user, id) in [
+        ("user-2", "device"),
+        ("user-1", "browser"),
+        ("user-1", "revoked"),
+        ("user-1", "expired"),
+        ("user-1", "unknown"),
+    ] {
+        assert!(!renew(user, id).await.unwrap(), "{user} {id}");
+    }
+    assert!(renew("user-1", "device").await.unwrap());
+
+    assert!(
+        sessions
+            .lookup_valid(&tokens::hash_token("device-token"), later)
+            .await
+            .unwrap()
+            .is_none(),
+        "the old token stops at once"
+    );
+    let renewed = sessions
+        .lookup_valid(&tokens::hash_token("device-renewed"), later)
+        .await
+        .unwrap()
+        .expect("the new token verifies")
+        .record;
+    assert_eq!(renewed.id, "device");
+    assert_eq!(renewed.kind, SessionKind::Companion);
+    assert_eq!(renewed.label.as_deref(), Some("Phone"));
+    assert_eq!(renewed.issued_at, TEST_NOW);
+    assert_eq!(renewed.expires_at, tokens::expires_at(later));
+    assert!(
+        sessions
+            .lookup_valid(&tokens::hash_token("browser-token"), later)
+            .await
+            .unwrap()
+            .is_some(),
+        "a refused renewal changes nothing"
+    );
+}
+
+#[tokio::test]
 async fn logins_sweep_dead_token_rows() {
     let fx = fixture("token-sweep").await;
     fx.auth

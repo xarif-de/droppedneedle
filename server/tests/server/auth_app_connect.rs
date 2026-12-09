@@ -760,6 +760,124 @@ async fn journey_app_connect_device_session() {
     assert_eq!(me(manual).await.0, StatusCode::OK);
 }
 
+/// One request carrying `bearer` as its Authorization header.
+async fn with_bearer(app: &Router, method: &str, uri: &str, bearer: &str) -> (StatusCode, Value) {
+    let (status, body, _) = send(
+        app.clone(),
+        method,
+        uri,
+        &[("authorization", bearer)],
+        Payload::None,
+    )
+    .await;
+    (status, body)
+}
+
+/// A device session renews itself in place: a new token for the same
+/// session, valid for a full lifetime from now, while the old token stops
+/// working at once. Sign-in sessions cannot renew, and a revoked session
+/// stays ended.
+#[tokio::test]
+async fn device_sessions_renew_in_place() {
+    const RENEW: &str = "/api/v3/auth/sessions/current/renew";
+    const TEN_DAYS_SECS: i64 = 10 * 24 * 60 * 60;
+    let (e2e, clock) = E2e::with_manual_clock("native-app-connect-renew").await;
+    let app = e2e.router();
+    let (owner, session) = setup_admin(app.clone(), "owner", "owner-password-1234", "cookie").await;
+    let cookie = format!("droppedneedle_sid={}", session.as_str().unwrap());
+    let browser = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+    e2e.store.save_blocking(native_apps(&[CLIENT])).unwrap();
+    let device = native_bearer(&app, &browser, CLIENT).await;
+
+    let (status, listed) = with_bearer(&app, "GET", "/api/v3/auth/sessions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let before = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["current"] == true)
+        .unwrap()
+        .clone();
+    assert_eq!(before["kind"], "companion");
+
+    clock.advance(TEN_DAYS_SECS * 1000);
+    let (status, renewed) = with_bearer(&app, "POST", RENEW, &device).await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    assert_eq!(renewed["id"], before["id"]);
+    assert_eq!(
+        renewed["expires_at"].as_i64().unwrap() - before["expires_at"].as_i64().unwrap(),
+        TEN_DAYS_SECS,
+        "a full lifetime from the renewal"
+    );
+    let token = renewed["token"].as_str().unwrap();
+    let fresh = format!("Bearer {token}");
+    assert_ne!(fresh, device);
+
+    assert_eq!(
+        with_bearer(&app, "GET", "/api/v3/me", &device).await.0,
+        StatusCode::UNAUTHORIZED,
+        "the old token stops at once"
+    );
+    let (status, me) = with_bearer(&app, "GET", "/api/v3/me", &fresh).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["id"], owner["id"]);
+    assert_eq!(
+        with_bearer(&app, "POST", RENEW, &device).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // The same session row: id, kind, label and start kept, expiry moved.
+    let (_, listed) = with_bearer(&app, "GET", "/api/v3/auth/sessions", &fresh).await;
+    let after = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["current"] == true)
+        .unwrap()
+        .clone();
+    for field in ["id", "kind", "label", "created_at"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(after["expires_at"], renewed["expires_at"]);
+
+    // A device token minted by hand renews too.
+    let (status, minted, _) = send(
+        app.clone(),
+        "POST",
+        "/api/v3/auth/device-sessions",
+        &browser,
+        Payload::Json(json!({"label": "script"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{minted}");
+    let script = format!("Bearer {}", minted["token"].as_str().unwrap());
+    let (status, body) = with_bearer(&app, "POST", RENEW, &script).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], minted["id"]);
+
+    // Sign-in sessions cannot renew, by cookie or by bearer.
+    let (status, _, _) = send(app.clone(), "POST", RENEW, &browser, Payload::None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, signed_in, _) = login(app.clone(), "owner", "owner-password-1234", "bearer").await;
+    assert_eq!(status, StatusCode::OK, "{signed_in}");
+    let standard = format!("Bearer {}", signed_in["token"].as_str().unwrap());
+    let (status, body) = with_bearer(&app, "POST", RENEW, &standard).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Revoking the renewed session ends it; it cannot renew back.
+    let uri = format!("/api/v3/auth/sessions/{}", after["id"].as_str().unwrap());
+    let (status, _, _) = send(app.clone(), "DELETE", &uri, &browser, Payload::None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        with_bearer(&app, "POST", RENEW, &fresh).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        with_bearer(&app, "GET", "/api/v3/me", &fresh).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 #[tokio::test]
 async fn app_connect_consent_is_bound_to_the_registered_kind() {
     let rig = Rig::new("app-connect-credential-kind").await;
