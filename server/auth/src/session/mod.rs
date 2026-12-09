@@ -31,7 +31,12 @@
 //!   `X-Api-Key`, then `Authorization: Bearer`, then cookie (fail-closed, no
 //!   fallthrough).
 //! - Lifetimes are absolute (30 days). Sliding refresh is rejected: absolute
-//!   lifetimes are predictable and testable, and they match v2.
+//!   lifetimes are predictable and testable, and they match v2. A device
+//!   (companion) session may renew itself explicitly
+//!   (`POST /api/v3/auth/sessions/current/renew`): a new token replaces the
+//!   presented one and a new absolute lifetime starts, so an app in regular
+//!   use never needs another browser sign-in, while an unused, lost or
+//!   revoked token still ends.
 //! - The `__Host-` cookie prefix is rejected: it forbids non-`/` paths and
 //!   requires `Secure`, both incompatible with base-path serving and plain-HTTP
 //!   LAN installs. The base-path-scoped `Path` plus auto-`Secure` is the policy.
