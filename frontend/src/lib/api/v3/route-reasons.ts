@@ -10,6 +10,11 @@ export const ROUTE_REASONS: readonly { method: string; path: string; reason: str
 		path: '/api/v3/auth/device-sessions',
 		reason: 'sign-in for devices and scripts'
 	},
+	{
+		method: 'POST',
+		path: '/api/v3/auth/sessions/current/renew',
+		reason: 'a device session renews its own token'
+	},
 	{ method: 'GET', path: '/api/v3/wrapped/server', reason: 'key-gated API for outside tools' },
 	{ method: 'GET', path: '/api/v3/wrapped/users', reason: 'key-gated API for outside tools' },
 	{

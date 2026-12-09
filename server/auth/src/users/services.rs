@@ -16,9 +16,10 @@ use super::models::{
     AppPasswordView, CreateApiKeyRequest, CreateApiKeyResponse, DeviceSessionMint,
     DeviceSessionResponse, LastFmConnection, LastFmSessionResponse, LastFmTokenResponse,
     LocalCredential, PasswordReset, ProfileResponse, RecoveryCode, RecoveryCodeResponse,
-    SessionListResponse, SessionView, UserDirectoryResponse, UserRecord, UserResponse,
+    SessionListResponse, SessionRenewal, SessionView, UserDirectoryResponse, UserRecord,
+    UserResponse,
 };
-use super::roles::{Admin, Principal, Role};
+use super::roles::{Admin, Principal, Role, SessionKind};
 use super::stores::{LastFmError, LastFmKeys, RoleChange, StoreError, UserDeletion};
 use super::{UsersDeps, clock_now};
 use crate::app_connect::Redeemed;
@@ -565,6 +566,48 @@ pub async fn mint_device_session(
         label,
         token,
         expires_at: row.expires_at,
+    })
+}
+
+/// POST /auth/sessions/current/renew: rotate the caller's own companion
+/// session in place. A new token replaces the presented one, which stops
+/// working at once, and the session lasts a full lifetime from now; its id,
+/// label and issue time stay, so revoking it and the session list work as
+/// before. Lifetimes stay absolute: only a device that still holds a live
+/// token gets a new one. Standard sessions and API keys cannot renew (403).
+pub async fn renew_device_session(
+    deps: &UsersDeps,
+    caller: &Principal,
+) -> Result<SessionRenewal, UsersError> {
+    if caller.api_key_id().is_some() || caller.session_kind() != SessionKind::Companion {
+        return Err(UsersError::Forbidden {
+            message: "Only device sessions can be renewed".to_owned(),
+        });
+    }
+    let token = fresh_secret()?;
+    let now = clock_now(deps);
+    let expires_at = tokens::expires_at(now);
+    let renewed = deps
+        .sessions
+        .renew_companion(
+            caller.user_id(),
+            caller.session_id(),
+            &tokens::hash_token(&token),
+            now,
+            expires_at,
+        )
+        .await
+        .map_err(store_internal)?;
+    if !renewed {
+        // Revoked or expired since the session gate let it in.
+        return Err(UsersError::Unauthorized {
+            message: "Authentication required".to_owned(),
+        });
+    }
+    Ok(SessionRenewal {
+        id: caller.session_id().to_owned(),
+        token,
+        expires_at,
     })
 }
 

@@ -146,6 +146,7 @@ where
         .user(routes!(list_sessions))
         .user(routes!(revoke_session))
         .user(routes!(mint_device_session))
+        .user(routes!(renew_device_session))
         .user(routes!(logout_all))
         .user(routes!(list_app_passwords, create_app_password))
         .user(routes!(revoke_app_password))
