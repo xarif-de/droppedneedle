@@ -346,6 +346,44 @@ impl Sessions {
         Ok(changed > 0)
     }
 
+    /// Rotate one live companion session of the user in place: the new
+    /// token hash replaces the old one, so the old token stops working at
+    /// once, and the session expires at `expires_at`. Id, label, kind and
+    /// issue time stay. False for a standard, revoked, expired, unknown or
+    /// foreign session.
+    pub async fn renew_companion(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        token_hash: &str,
+        now_unix: i64,
+        expires_at: i64,
+    ) -> Result<bool, StoreError> {
+        let (user_id, session_id, token_hash) = (
+            user_id.to_owned(),
+            session_id.to_owned(),
+            token_hash.to_owned(),
+        );
+        let changed: usize = self
+            .db
+            .lane()
+            .write(Lane::Foreground, "auth.sessions.renew", move |tx| {
+                Ok(tx.execute(
+                    sql::RENEW_COMPANION.text(),
+                    rusqlite::params![
+                        token_hash,
+                        secs_to_ms(expires_at),
+                        session_id,
+                        user_id,
+                        secs_to_ms(now_unix)
+                    ],
+                )?)
+            })
+            .await
+            .map_err(store_error)?;
+        Ok(changed > 0)
+    }
+
     /// Revoke every session of one user. Returns the revoked count.
     pub async fn revoke_all_for_user(&self, user_id: &str) -> Result<u64, StoreError> {
         let user_id = user_id.to_owned();

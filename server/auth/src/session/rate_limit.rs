@@ -251,6 +251,10 @@ pub const RATE_CLASSES: &[(PathMatch, RateClass)] = &[
         class("device-sessions", 2.0, 5),
     ),
     (
+        PathMatch::Exact("/api/v3/auth/sessions/current/renew"),
+        class("session-renew", 2.0, 5),
+    ),
+    (
         PathMatch::Exact("/api/v3/admin/api-keys"),
         class("api-keys", 2.0, 5),
     ),
