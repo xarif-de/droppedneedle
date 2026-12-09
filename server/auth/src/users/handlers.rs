@@ -25,7 +25,7 @@ use super::models::{
     ImportUsersRequest, ImportUsersResponse, LastFmConfiguredResponse, LastFmCredentialsSet,
     LastFmSessionExchange, LastFmSessionResponse, LastFmTokenResponse, LocalPasswordSet,
     PasswordChange, PasswordReset, ProfileResponse, RecoveryCodeResponse, RoleUpdate,
-    SessionListResponse, UserDirectoryResponse, UserResponse, UsernameUpdate,
+    SessionListResponse, SessionRenewal, UserDirectoryResponse, UserResponse, UsernameUpdate,
 };
 use super::roles::{Admin, Role, User};
 use super::services::{self, LastFmLinkError};
@@ -329,6 +329,25 @@ pub async fn mint_device_session(
     services::mint_device_session(&deps, &caller, &body)
         .await
         .map(|minted| (StatusCode::CREATED, Json(minted)))
+        .map_err(ApiError::from)
+}
+
+/// Renew the calling device session: a new token for the same session,
+/// valid for a full lifetime from now. The presented token stops working.
+/// Device sessions only.
+#[utoipa::path(
+    post,
+    tag = "users",
+    path = "/api/v3/auth/sessions/current/renew",
+    responses((status = 200, description = "Renewed token (raw value shown once)", body = SessionRenewal))
+)]
+pub async fn renew_device_session(
+    State(deps): State<UsersDeps>,
+    User(caller): User,
+) -> Result<Json<SessionRenewal>, ApiError> {
+    services::renew_device_session(&deps, &caller)
+        .await
+        .map(Json)
         .map_err(ApiError::from)
 }
 
