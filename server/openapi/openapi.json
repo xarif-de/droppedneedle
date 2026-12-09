@@ -4812,6 +4812,34 @@
         ]
       }
     },
+    "/api/v3/auth/sessions/current/renew": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Renew the calling device session: a new token for the same session,\nvalid for a full lifetime from now. The presented token stops working.\nDevice sessions only.",
+        "operationId": "renew_device_session",
+        "responses": {
+          "200": {
+            "description": "Renewed token (raw value shown once)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRenewal"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v3/auth/sessions/{id}": {
       "delete": {
         "tags": [
@@ -78891,6 +78919,30 @@
               "$ref": "#/components/schemas/SessionView"
             },
             "description": "All live sessions, current first."
+          }
+        }
+      },
+      "SessionRenewal": {
+        "type": "object",
+        "description": "A renewed companion session: same id, new token, new expiry. The raw\ntoken appears here once, and the one it replaces no longer works.",
+        "required": [
+          "id",
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Absolute expiry, unix seconds."
+          },
+          "id": {
+            "type": "string",
+            "description": "Session id, unchanged."
+          },
+          "token": {
+            "type": "string",
+            "description": "Raw Bearer token. Shown once."
           }
         }
       },
