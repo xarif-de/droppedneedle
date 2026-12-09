@@ -423,6 +423,7 @@ async fn scopes_and_csrf_exemption() {
         ("POST", "/api/v3/admin/api-keys"),
         ("GET", "/api/v3/auth/sessions"),
         ("POST", "/api/v3/auth/device-sessions"),
+        ("POST", "/api/v3/auth/sessions/current/renew"),
         ("POST", "/api/v3/auth/logout-all"),
         ("GET", "/api/v3/admin/users"),
         ("GET", "/api/v3/admin/app-passwords"),
