@@ -272,6 +272,11 @@ droppedneedle_kernel::sql! {
     /// Revoke live sessions approved in-app by one session of the same account.
     pub(super) REVOKE_APPROVED_CHILDREN = "UPDATE auth_tokens SET revoked = 1 \
         WHERE user_id = ?1 AND approved_by = ?2 AND revoked = 0";
+    /// Give one live companion session of one account a new token hash
+    /// (?1) and expiry (?2, milliseconds), if it is still unexpired at ?5.
+    pub(super) RENEW_COMPANION = "UPDATE auth_tokens SET token_hash = ?1, expires_at = ?2 \
+        WHERE id = ?3 AND user_id = ?4 AND session_kind = 'companion' AND revoked = 0 \
+        AND expires_at > ?5";
     /// Revoke every live session of one account.
     pub(super) REVOKE_LIVE_USER_SESSIONS = "UPDATE auth_tokens SET revoked = 1 \
         WHERE user_id = ?1 AND revoked = 0";
