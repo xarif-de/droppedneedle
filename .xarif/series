@@ -9,3 +9,4 @@ ci-package-mirror base=9be625dd37aa3e15aa644ff99ce54478e68c02ae pr=local
 renewable-device-sessions base=0191ade4f938cbad810f982692f5cf65b551e182 pr=local
 upgrades-never-add-tracks base=0191ade4f938cbad810f982692f5cf65b551e182 pr=upgrades-never-add-tracks pr-after=2026-12-17
 reread-moved-times base=0191ade4f938cbad810f982692f5cf65b551e182 pr=reread-moved-times pr-after=2026-12-17
+video-discs-never-lacking base=0191ade4f938cbad810f982692f5cf65b551e182 pr=video-discs-never-lacking pr-after=2026-12-17
