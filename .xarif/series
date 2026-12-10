@@ -7,3 +7,4 @@ metabrainz-rates base=29b4113715aabcd0203926fdbeb9b454fac2fe5e pr=local
 no-404-for-missing-art-and-unserved-subsonic base=0191ade4f938cbad810f982692f5cf65b551e182 pr=local
 ci-package-mirror base=9be625dd37aa3e15aa644ff99ce54478e68c02ae pr=local
 renewable-device-sessions base=0191ade4f938cbad810f982692f5cf65b551e182 pr=local
+upgrades-never-add-tracks base=0191ade4f938cbad810f982692f5cf65b551e182 pr=upgrades-never-add-tracks pr-after=2026-12-17
