@@ -10,3 +10,5 @@ renewable-device-sessions base=0191ade4f938cbad810f982692f5cf65b551e182 pr=local
 upgrades-never-add-tracks base=0191ade4f938cbad810f982692f5cf65b551e182 pr=upgrades-never-add-tracks pr-after=2026-12-17
 reread-moved-times base=0191ade4f938cbad810f982692f5cf65b551e182 pr=reread-moved-times pr-after=2026-12-17
 video-discs-never-lacking base=0191ade4f938cbad810f982692f5cf65b551e182 pr=video-discs-never-lacking pr-after=2026-12-17
+unsynchronised-id3-tags base=0191ade4f938cbad810f982692f5cf65b551e182 pr=unsynchronised-id3-tags pr-after=2026-12-21
+tag-refusals-are-not-corrupt base=0191ade4f938cbad810f982692f5cf65b551e182 pr=tag-refusals-are-not-corrupt pr-after=2026-12-21
