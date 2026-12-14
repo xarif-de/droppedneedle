@@ -6,3 +6,5 @@ topic renewable-device-sessions 0856fb764ad22c8211984c2a5077c815d28972bb
 topic upgrades-never-add-tracks 56d504ddf32a1485e20531a1b38e9f4450180880
 topic reread-moved-times 8bddfdab0ca624864a52eb02c6e8002456220252
 topic video-discs-never-lacking 80b6c49400cbe917967010691bf05b8f889f9163
+topic unsynchronised-id3-tags ad68924d64e9c9e50a11e1bd3ec020afdc2474af
+topic tag-refusals-are-not-corrupt edfc0782ae2a0ea7e4a8607c62f93089f328be20

@@ -102,7 +102,10 @@ fn defer_import_failure(failure: ImportFailure) -> Deferred {
             deferred(Reason::JournalUnreadable, format!("database busy: {cause}"))
         }
         ImportFailure::AlreadyInLibrary(detail) => deferred(Reason::NoAlbumMatch, detail),
-        ImportFailure::TagRefused(detail) => deferred(Reason::Corrupt, detail),
+        // The tag writer could not keep a file's tags safely: the audio is
+        // fine and our side could not take it, so it waits for a retry and
+        // counts against no source.
+        ImportFailure::TagRefused(detail) => deferred(Reason::LocalFault, detail),
     }
 }
 
@@ -779,13 +782,15 @@ fn measured_seconds(header: &droppedneedle_library::tags::read::HeaderInfo) -> O
 mod tests {
     use super::*;
 
+    /// A tag the writer refuses says nothing about the audio: the import
+    /// is held on our side, never reported as damaged files of the source.
     #[test]
-    fn tag_refused_is_corrupt_permanent_not_local_fault() {
+    fn tag_refused_is_a_local_fault_not_corrupt() {
         let deferred = defer_import_failure(ImportFailure::TagRefused(
             "duplicate conflicting TCON frames".to_owned(),
         ));
-        assert_eq!(deferred.reason, Reason::Corrupt);
-        assert_ne!(deferred.reason, Reason::LocalFault);
+        assert_eq!(deferred.reason, Reason::LocalFault);
+        assert!(!deferred.reason.against_source());
         assert_eq!(deferred.detail, "duplicate conflicting TCON frames");
         assert!(!deferred.outage);
     }
