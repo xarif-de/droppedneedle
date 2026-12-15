@@ -2129,7 +2129,8 @@ fn with_unreadable(detail: Option<String>, unreadable: usize) -> Option<String> 
 /// Every file of an item waiting for `reason`: its audio, its samples as
 /// samples, and in the import folder its unreadable files as unreadable (an
 /// upload ignores files that do not read; in the import folder they are the
-/// person's own and wait for them). The item waits with them.
+/// person's own and wait for them). The item waits with them, its audio
+/// held for `reason` as a held file stores it (see [`Reason::held`]).
 fn all_waiting(
     landing: &Landing,
     from_folder: bool,
@@ -2141,7 +2142,7 @@ fn all_waiting(
     let fates: Vec<Fate> = landing
         .audio
         .iter()
-        .map(|file| Fate::held(file.path.clone(), reason, &detail))
+        .map(|file| Fate::held(file.path.clone(), reason.held(), &detail))
         .chain(
             landing
                 .samples
@@ -2205,10 +2206,11 @@ async fn batch_origin(
 /// Why an item waits when the library put its whole import off: the
 /// reason its files are held for, the specifics, and what the caller is
 /// told. A library that changed under the import twice keeps the
-/// publisher's words.
+/// publisher's words, and a tag refusal the writer's.
 fn put_off(deferred: intake::Deferred) -> (Reason, Option<String>, Reason) {
     let (reason, specifics) = match deferred.reason {
         Reason::LibraryChanged => (Reason::LibraryChanged, Some(deferred.detail)),
+        Reason::TagsUnsupported => (Reason::TagsUnsupported, Some(deferred.detail)),
         Reason::NamingScriptFailed => (Reason::NamingScriptFailed, None),
         Reason::LibraryFolderMissing => (Reason::LibraryFolderMissing, Some(deferred.detail)),
         Reason::LibraryOff => (Reason::LibraryOff, None),
