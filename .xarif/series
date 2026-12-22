@@ -1,0 +1,15 @@
+# Patch topics in stacking order: <topic> base=<upstream sha> pr=<user-fork branch>|local [pr-after=YYYY-MM-DD] [guard=<table>.<column>,…]
+# Each topic is the ref refs/xarif/patch/<topic> (.xarif/pr.sh get/save); fork-sync rebases them onto the target in this order.
+# pr=local: our own policy (rates, CI package mirror build args, lockfile security updates ahead of the next release, no 404 for misses behind our WAF: upstream declined status changes in #614, device sessions that renew themselves: upstream chose absolute lifetimes without refresh), never sent upstream.
+# A PR topic is ported onto upstream main for its PR by hand (the PR branch has another base): never `pr.sh push` it over the PR head.
+# pr-after: meant for upstream, held back until that day — measured in production first, and upstream may solve it meanwhile.
+metabrainz-rates base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
+no-404-for-missing-art-and-unserved-subsonic base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
+ci-package-mirror base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
+security-updates base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
+renewable-device-sessions base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
+upgrades-never-add-tracks base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=upgrades-never-add-tracks
+reread-moved-times base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=reread-moved-times
+video-discs-never-lacking base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=video-discs-never-lacking
+unsynchronised-id3-tags base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=unsynchronised-id3-tags
+tag-refusals-are-not-corrupt base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=tag-refusals-are-not-corrupt
