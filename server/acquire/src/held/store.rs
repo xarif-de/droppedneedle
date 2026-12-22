@@ -1070,7 +1070,9 @@ mod tests {
             .collect();
         let library: Vec<&str> = Reason::ALL
             .iter()
-            .filter(|reason| reason.kind() == crate::reason::ReasonKind::Library)
+            .filter(|reason| {
+                reason.kind() == crate::reason::ReasonKind::Library && Reason::HELD.contains(reason)
+            })
             .map(|reason| reason.code())
             .collect();
         assert_eq!(listed, library);

@@ -2176,7 +2176,8 @@ fn with_unreadable(detail: Option<String>, unreadable: usize) -> Option<String> 
 /// Every file of an item waiting for `reason`: its audio, its samples as
 /// samples, and in the import folder its unreadable files as unreadable (an
 /// upload ignores files that do not read; in the import folder they are the
-/// person's own and wait for them). The item waits with them.
+/// person's own and wait for them). The item waits with them, its audio
+/// held for `reason` as a held file stores it (see [`Reason::held`]).
 fn all_waiting(
     landing: &Landing,
     from_folder: bool,
@@ -2188,7 +2189,7 @@ fn all_waiting(
     let fates: Vec<Fate> = landing
         .audio
         .iter()
-        .map(|file| Fate::held_file(file, reason, &detail))
+        .map(|file| Fate::held_file(file, reason.held(), &detail))
         .chain(
             landing
                 .samples
@@ -2252,7 +2253,7 @@ async fn batch_origin(
 /// Why an item waits when the library put its whole import off: the
 /// reason its files are held for, the specifics, and what the caller is
 /// told. A library that changed under the import twice keeps the
-/// publisher's words.
+/// publisher's words, and a tag refusal the writer's cause.
 fn put_off(deferred: intake::Deferred) -> (Reason, Option<String>, Reason) {
     let (reason, specifics) = match deferred.reason {
         Reason::LibraryChanged => (Reason::LibraryChanged, Some(deferred.detail)),
@@ -2260,7 +2261,15 @@ fn put_off(deferred: intake::Deferred) -> (Reason, Option<String>, Reason) {
         Reason::LibraryFolderMissing => (Reason::LibraryFolderMissing, Some(deferred.detail)),
         Reason::LibraryOff => (Reason::LibraryOff, None),
         Reason::AcoustidUnavailable => (Reason::AcoustidUnavailable, None),
-        Reason::Corrupt => (Reason::Corrupt, None),
+        // The writer's sentence starts with the name of its temporary file,
+        // which means nothing to a person: keep the cause behind it.
+        Reason::TagsUnsupported => {
+            let cause = match deferred.detail.split_once("': ") {
+                Some((_, cause)) => cause.to_owned(),
+                None => deferred.detail,
+            };
+            (Reason::TagsUnsupported, Some(cause))
+        }
         _ => (Reason::LibraryUnavailable, None),
     };
     let told = match deferred.reason {
@@ -2451,14 +2460,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn put_off_preserves_corrupt_without_leaking_temp_path() {
+    fn put_off_says_why_the_tags_were_refused_without_leaking_temp_path() {
         let (reason, specifics, told) = put_off(intake::Deferred {
-            reason: Reason::Corrupt,
+            reason: Reason::TagsUnsupported,
             detail: "tag write refused for '.droppedneedle-management-1.tmp.flac': no byte inventory possible: comment 'COMMENT' is not UTF-8".to_owned(),
             outage: false,
         });
-        assert_eq!(reason, Reason::Corrupt);
-        assert_eq!(specifics, None);
-        assert_eq!(told, Reason::Corrupt);
+        assert_eq!(reason, Reason::TagsUnsupported);
+        assert_eq!(
+            specifics.as_deref(),
+            Some("no byte inventory possible: comment 'COMMENT' is not UTF-8")
+        );
+        assert_eq!(told, Reason::TagsUnsupported);
     }
 }
