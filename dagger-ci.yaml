@@ -178,8 +178,11 @@ fork:
         - corepack enable && corepack install
         - pnpm install --frozen-lockfile
         # eslint runs type-aware rules (eslint.config.js projectService), 664 s single-threaded in
-        # sync PR #165; --concurrency (ESLint >= 9.34) lints in worker threads, no cache involved
-        - pnpm run lint --concurrency=4
+        # sync PR #165; --concurrency (ESLint >= 9.34) lints in worker threads, no cache involved.
+        # 2, not 4: every worker loads the whole TypeScript program. v3.5.0 on arm64: off 2.0 GiB /
+        # 452 s, 2 workers 3.8 GiB / 223 s; 4 workers filled the 12 GiB dind (anon 11.6 GiB, 50 %
+        # memory stall for 13 min) and dagger lost the sessions of two jobs (run 28315, 2026-12-22).
+        - pnpm run lint --concurrency=2
         - pnpm run format:check
         - pnpm run check
         # --retry.count=1: a test that fails and then passes is reported as flaky, not red. A flaky
