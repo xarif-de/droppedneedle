@@ -1,0 +1,16 @@
+# Patch topics in stacking order: <topic> base=<upstream sha> pr=<user-fork branch>|local [pr-after=YYYY-MM-DD] [guard=<table>.<column>,…]
+# Each topic is the ref refs/xarif/patch/<topic> (.xarif/pr.sh get/save); fork-sync rebases them onto the target in this order.
+# pr=local: our own policy (rates, CI package mirror build args, lockfile security updates ahead of the next release, no 404 for misses behind our WAF: upstream declined status changes in #614, device sessions that renew themselves: upstream chose absolute lifetimes without refresh), never sent upstream.
+# A PR topic is ported onto upstream main for its PR by hand (the PR branch has another base): never `pr.sh push` it over the PR head.
+# pr-after: meant for upstream, held back until that day — measured in production first, and upstream may solve it meanwhile.
+metabrainz-rates base=c16e16fb6a3e136d0c7b1a22f0c8696e5f70fe53 pr=local
+no-404-for-missing-art-and-unserved-subsonic base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=local
+ci-package-mirror base=cff48e87c59e6fe60633d3aeeb726334c74df785 pr=local
+security-updates base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=local
+renewable-device-sessions base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=local
+upgrades-never-add-tracks base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=upgrades-never-add-tracks pr-after=2026-12-17
+reread-moved-times base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=reread-moved-times pr-after=2026-12-17
+video-discs-never-lacking base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=video-discs-never-lacking pr-after=2026-12-17
+unsynchronised-id3-tags base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=unsynchronised-id3-tags pr-after=2026-12-21
+tag-refusals-are-not-corrupt base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=tag-refusals-are-not-corrupt pr-after=2026-12-21
+toggle-section-spec-deflake base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=local
