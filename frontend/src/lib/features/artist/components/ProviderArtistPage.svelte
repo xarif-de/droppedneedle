@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { profileHref } from '$lib/features/settings/state/settingsPages';
 	import { goto } from '$app/navigation';
 	import { ApiError } from '$lib/api/errors';
 	import { useDiscoverActivity } from '$lib/features/discover/queries/DiscoverDemand.svelte';
@@ -34,6 +35,7 @@
 	import { libraryStore } from '$lib/stores/library';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import {
+		fetchArtistDiscography,
 		getArtistReleasesInfiniteQuery,
 		getArtistTopAlbumsQuery,
 		getArtistTopSongsQuery,
@@ -45,7 +47,8 @@
 	} from '$lib/features/artist/queries/ArtistQueries.svelte';
 	import {
 		discographyDownloadStore,
-		type DiscographyRelease
+		toDiscographyReleases,
+		type DiscographyReleaseKind
 	} from '$lib/features/downloads/state/discographyDownload.svelte';
 	import {
 		CircleAlert,
@@ -54,13 +57,13 @@
 		ExternalLink,
 		FingerprintPattern,
 		ListMusic,
-		ListPlus,
 		Play,
 		Radio,
 		RefreshCw,
 		Shuffle
 	} from 'lucide-svelte';
 	import { startRadio } from '$lib/features/player/playback/launchRadio';
+	import { queueMenuItems } from '$lib/features/player/state/queueMenu';
 	import {
 		SCROBBLING_PLACE,
 		listeningSourceNotice
@@ -258,17 +261,25 @@
 		).length
 	);
 
-	function openDownloadModal(sectionReleases: ReleaseGroup[], type?: string) {
+	async function openDownloadModal(initialKind?: DiscographyReleaseKind) {
 		if (!artist) return;
-		const items: DiscographyRelease[] = sectionReleases.map((r) => ({
-			id: r.id,
-			title: r.title,
-			type: type ?? r.type ?? 'Album',
-			year: r.year,
-			in_library: libraryStore.isInLibrary(r.id) || r.in_library,
-			requested: r.requested || libraryStore.isRequested(r.id)
-		}));
-		discographyDownloadStore.show(artist.name, data.artistId, items);
+		const artistId = data.artistId;
+		const warming = releasesQuery.data?.pages[0]?.warming === true;
+		if (!hasMoreReleases && !warming) {
+			discographyDownloadStore.show(artist.name, artistId, toDiscographyReleases(releases), {
+				initialKind
+			});
+			return;
+		}
+		const token = discographyDownloadStore.showLoading(artist.name, artistId, initialKind);
+		try {
+			const full = await fetchArtistDiscography(artistId);
+			discographyDownloadStore.setLoaded(token, toDiscographyReleases(full), full.warming);
+		} catch (err) {
+			const message =
+				err instanceof Error && err.message ? err.message : 'Failed to load full discography';
+			discographyDownloadStore.setError(token, message);
+		}
 	}
 
 	// Playing everything the library holds of the artist, from one source.
@@ -297,6 +308,7 @@
 			year: album.year,
 			type: kind,
 			in_library: true,
+			place: album.place,
 			requested: false
 		};
 	}
@@ -310,14 +322,17 @@
 					albumPlayback.shuffle();
 				}
 			},
-			{
-				label: 'Add to Queue',
-				icon: ListPlus,
-				onclick: () => {
+			...queueMenuItems(
+				() => {
 					targetAlbum(album, kind);
-					void albumPlayback.addToQueue();
+					return albumPlayback.queueItems();
+				},
+				{
+					endOnly: true,
+					library: playSource.selected === 'local',
+					say: (_next, count) => albumPlayback.said(count)
 				}
-			},
+			),
 			{
 				label: 'Add to Playlist',
 				icon: ListMusic,
@@ -348,11 +363,12 @@
 		];
 		if (canPlayAll) {
 			items.push(
-				{
-					label: 'Add All to Queue',
-					icon: ListPlus,
-					onclick: () => void allPlayback.addToQueue()
-				},
+				...queueMenuItems(allPlayback.queueItems, {
+					all: true,
+					endOnly: true,
+					library: playSource.selected === 'local',
+					say: (_next, count) => allPlayback.said(count)
+				}),
 				{
 					label: 'Add All to Playlist',
 					icon: CirclePlus,
@@ -360,11 +376,13 @@
 				}
 			);
 		}
-		if (downloadableReleaseCount > 0) {
+		if (downloadableReleaseCount > 0 || hasMoreReleases) {
 			items.push({
-				label: `Download Discography (${downloadableReleaseCount})`,
+				label: hasMoreReleases
+					? 'Download Discography'
+					: `Download Discography (${downloadableReleaseCount})`,
 				icon: Download,
-				onclick: () => openDownloadModal(allReleases)
+				onclick: () => void openDownloadModal()
 			});
 		}
 		if (artist?.in_library) {
@@ -670,7 +688,7 @@
 							<span>
 								{sourceNoticeParts[0]}{#if sourceNoticeParts.length > 1}<a
 										class="link font-semibold"
-										href={withBasePath('/profile#scrobbling')}
+										href={profileHref('my-listenbrainz')}
 									>
 										{SCROBBLING_PLACE}
 									</a>{sourceNoticeParts[1]}{/if}
@@ -733,7 +751,7 @@
 					totalCount={sourceTotalCount}
 					onrequest={handleRequest}
 					onremoved={handleReleaseRemoved}
-					ondownloadall={openDownloadModal}
+					ondownloadall={(kind) => void openDownloadModal(kind)}
 					onloadmore={handleLoadMoreReleases}
 				/>
 			{/if}

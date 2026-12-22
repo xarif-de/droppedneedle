@@ -33,16 +33,17 @@ use droppedneedle_kernel::error::ApiError;
 use droppedneedle_kernel::extract::ValidJson;
 use droppedneedle_kernel::runtime_config::Masked;
 use droppedneedle_kernel::runtime_config::secret_sections::{
-    EventsSettings, JellyfinConnection, LastFmSettings, NavidromeConnection, NewznabIndexer,
-    NzbgetConnection, OidcConnection, PlexConnection, ProwlarrConnection, SabnzbdConnection,
-    SlskdConnection, YouTubeConnection,
+    EventSource, EventsSettings, JellyfinConnection, LastFmSettings, NavidromeConnection,
+    NewznabIndexer, NzbgetConnection, OidcConnection, PlexConnection, ProwlarrConnection,
+    SabnzbdConnection, SlskdConnection, YouTubeConnection,
 };
 use droppedneedle_kernel::runtime_config::sections::{
     DeemixConnection, DownloadPolicy, LibraryScanSchedule, SecuritySettings, SoundAnalysisSettings,
     listenbrainz_reads_on,
 };
 use droppedneedle_library::management::script_preview::{
-    self, ScriptPreviewRequest, ScriptPreviewResponse,
+    self, NamingRulesPreviewRequest, NamingRulesPreviewResponse, ScriptPreviewRequest,
+    ScriptPreviewResponse,
 };
 use droppedneedle_library::management::settings::{ActivationHealth, ChangeImpact, PresetDiff};
 use droppedneedle_library::settings_models::{
@@ -266,6 +267,28 @@ pub async fn preview_library_script(
     ValidJson(body): ValidJson<ScriptPreviewRequest>,
 ) -> JsonResult<ScriptPreviewResponse> {
     script_preview::preview(&body)
+        .map(Json)
+        .map_err(|error| ApiError::invalid_input(error.to_string()))
+}
+
+/// Preview candidate Library Management naming scripts and conditional path
+/// rules across the built-in release-type examples. Nothing is saved; script
+/// and rule faults answer in the 200 body.
+#[utoipa::path(
+    post,
+    tag = "settings",
+    path = "/api/v3/settings/library/naming-rules-preview",
+    request_body = NamingRulesPreviewRequest,
+    responses(
+        (status = 200, description = "Preview across example release types", body = NamingRulesPreviewResponse),
+        (status = 400, description = "Too many rules, oversized script, or invalid compatibility settings")
+    )
+)]
+pub async fn preview_library_naming_rules(
+    _caller: Admin,
+    ValidJson(body): ValidJson<NamingRulesPreviewRequest>,
+) -> JsonResult<NamingRulesPreviewResponse> {
+    script_preview::preview_naming_rules(&body)
         .map(Json)
         .map_err(|error| ApiError::invalid_input(error.to_string()))
 }
@@ -545,43 +568,28 @@ pub async fn verify_youtube(
         .map_err(ApiError::from)
 }
 
-/// Test the submitted Ticketmaster key (a masked key tests the stored one).
+/// Test the submitted key of one live-events source (a masked key tests
+/// the stored one).
 #[utoipa::path(
     post,
     tag = "settings",
-    path = "/api/v3/settings/events/test-ticketmaster",
+    path = "/api/v3/settings/events/test/{source}",
+    params(("source" = EventSource, Path, description = "Events source")),
     request_body = EventsSettings,
     responses((status = 200, description = "Verify verdict", body = VerifyConnectionResponse))
 )]
-pub async fn test_ticketmaster(
+pub async fn test_events_source(
     State(settings): State<SettingsSetup>,
     _caller: Admin,
+    Path(source): Path<String>,
     ValidJson(body): ValidJson<Masked<EventsSettings>>,
 ) -> JsonResult<VerifyConnectionResponse> {
+    let source = source
+        .parse::<EventSource>()
+        .map_err(|()| ApiError::invalid_input("Unknown live events source."))?;
     settings
         .service()
-        .verify_ticketmaster(body)
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
-}
-
-/// Test the submitted Skiddle key (a masked key tests the stored one).
-#[utoipa::path(
-    post,
-    tag = "settings",
-    path = "/api/v3/settings/events/test-skiddle",
-    request_body = EventsSettings,
-    responses((status = 200, description = "Verify verdict", body = VerifyConnectionResponse))
-)]
-pub async fn test_skiddle(
-    State(settings): State<SettingsSetup>,
-    _caller: Admin,
-    ValidJson(body): ValidJson<Masked<EventsSettings>>,
-) -> JsonResult<VerifyConnectionResponse> {
-    settings
-        .service()
-        .verify_skiddle(body)
+        .verify_events_source(source, body)
         .await
         .map(Json)
         .map_err(ApiError::from)
@@ -1333,7 +1341,7 @@ pub async fn import_library_management_profile(
 
 // --- section prefs (per-user) ------------------------------------------------------
 
-/// Read the caller's section visibility prefs (all three pages).
+/// Read the caller's section visibility prefs (Discover and the sidebar).
 #[utoipa::path(
     get,
     tag = "settings",

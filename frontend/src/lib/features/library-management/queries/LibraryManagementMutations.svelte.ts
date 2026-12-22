@@ -1,5 +1,10 @@
 import { v3 } from '$lib/api/v3/endpoint';
-import { catalogChanged, createAppMutation, libraryPlacementChanged } from '$lib/queries/effects';
+import {
+	catalogChanged,
+	createAppMutation,
+	libraryOperationsChanged,
+	libraryPlacementChanged
+} from '$lib/queries/effects';
 import { authStore } from '$lib/stores/authStore.svelte';
 
 import { api } from '$lib/api/client';
@@ -19,7 +24,6 @@ import type {
 	LibraryManagementBaselineRestorePreviewRequest,
 	LibraryManagementDirectOrganizeRequest,
 	LibraryManagementDirectOrganizeResponse,
-	LibraryManagementDuplicateResolutionPreviewRequest,
 	LibraryManagementDiscardRequest,
 	LibraryManagementPreviewCreateRequest,
 	LibraryManagementPreviewCreatedResponse,
@@ -37,7 +41,6 @@ import type {
 	LibraryManagementSettingsUpdateRequest,
 	LibraryManagementTagEditPreviewRequest,
 	LibraryManagementTagEditResponse,
-	LibraryManagementUndoPreviewRequest,
 	LibraryManagementUndoRequest,
 	LibraryManagementUndoResponse
 } from './types';
@@ -186,15 +189,6 @@ export const createLibraryManagementPreviewMutation = (options?: { silent?: bool
 		}
 	}));
 
-export const createLibraryManagementTagEditPreviewMutation = () =>
-	createAppMutation(() => ({
-		mutationFn: (request: LibraryManagementTagEditPreviewRequest) =>
-			api.v3.POST(v3('/api/v3/library/management/tag-edit-previews'), request),
-		effects: catalog,
-		onSuccess: showQueued('Tag edit preview queued'),
-		onError: showActionError('Could not queue the tag edit preview')
-	}));
-
 export const createApplyLibraryManagementPreviewMutation = (options?: { silent?: boolean }) =>
 	createAppMutation(() => ({
 		mutationFn: async (input: {
@@ -254,6 +248,23 @@ export const createReplanFailedManagementJobMutation = () =>
 		effects: catalog,
 		onSuccess: showQueued('Retry preview queued for failed albums'),
 		onError: showActionError('Could not prepare a retry for failed albums')
+	}));
+
+// A fresh preview of only the albums a run left blocked, opened for review.
+export const createReplanBlockedManagementOperationMutation = () =>
+	createAppMutation(() => ({
+		mutationFn: (input: {
+			jobId: string;
+			request: LibraryManagementReplanFailedRequest;
+		}): Promise<LibraryManagementPreviewCreatedResponse> =>
+			api.v3.POST(
+				v3('/api/v3/library/management/operations/{job_id}/replan-blocked', {
+					path: { job_id: input.jobId }
+				}),
+				input.request
+			),
+		effects: catalog,
+		onError: showActionError('Could not review the blocked albums')
 	}));
 
 export const createDirectOrganizeMutation = (options?: { silent?: boolean }) =>
@@ -365,23 +376,6 @@ export const createDiscardLibraryManagementPreviewMutation = () =>
 		}
 	}));
 
-export const createLibraryManagementUndoPreviewMutation = () =>
-	createAppMutation(() => ({
-		mutationFn: (input: {
-			jobId: string;
-			request: LibraryManagementUndoPreviewRequest;
-		}): Promise<LibraryManagementPreviewCreatedResponse> =>
-			api.v3.POST(
-				v3('/api/v3/library/management/operations/{job_id}/undo-preview', {
-					path: { job_id: input.jobId }
-				}),
-				input.request
-			),
-		effects: catalog,
-		onSuccess: showQueued('Undo preview queued'),
-		onError: showActionError('Could not queue the undo preview')
-	}));
-
 export const createLibraryManagementBaselineRestorePreviewMutation = () =>
 	createAppMutation(() => ({
 		mutationFn: (request: LibraryManagementBaselineRestorePreviewRequest) =>
@@ -389,15 +383,6 @@ export const createLibraryManagementBaselineRestorePreviewMutation = () =>
 		effects: catalog,
 		onSuccess: showQueued('Baseline restore preview queued'),
 		onError: showActionError('Could not queue the baseline restore preview')
-	}));
-
-export const createLibraryManagementDuplicateResolutionMutation = () =>
-	createAppMutation(() => ({
-		mutationFn: (request: LibraryManagementDuplicateResolutionPreviewRequest) =>
-			api.v3.POST(v3('/api/v3/library/management/duplicate-resolution-previews'), request),
-		effects: catalog,
-		onSuccess: showQueued('Duplicate resolution preview queued'),
-		onError: showActionError('Could not queue the duplicate resolution preview')
 	}));
 
 export const createPreviewLibraryManagementBaselinePurgeMutation = () =>
@@ -417,12 +402,13 @@ export const createPurgeLibraryManagementBaselinesMutation = () =>
 
 export const createResolveLibraryManagementImportBundleMutation = () =>
 	createAppMutation(() => ({
-		effects: () => [],
-		mutationFn: (input: { bundleId: string }) =>
+		effects: () => [libraryOperationsChanged()],
+		mutationFn: (input: { bundleId: string; keepCurrentFiles?: boolean }) =>
 			api.v3.POST(
 				v3('/api/v3/library/management/recovery/import-bundles/{bundle_id}/resolve', {
 					path: { bundle_id: input.bundleId }
-				})
+				}),
+				{ keep_current_files: input.keepCurrentFiles ?? false }
 			)
 	}));
 
@@ -455,12 +441,11 @@ export const createHandBackLibraryAlbumMutation = () =>
 	}));
 
 // Hands back every album the app stepped back from. The server works
-// through them in the background.
+// through them in the background. Its confirm shows a refusal.
 export const createHandBackAllLibraryAlbumsMutation = () =>
 	createAppMutation(() => ({
 		mutationFn: () => api.v3.POST(v3('/api/v3/library/management/hand-back')),
-		effects: catalog,
-		onError: showActionError('Could not hand these albums back')
+		effects: catalog
 	}));
 
 export const createControlLibraryManagementOperationMutation = (

@@ -524,7 +524,7 @@ fn slice_bounds(len: usize, start: i64, end: Option<i64>) -> (usize, usize) {
     (from, to.max(from))
 }
 
-fn title_case(text: &str) -> String {
+pub(crate) fn title_case(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut previous_cased = false;
@@ -1019,9 +1019,11 @@ fn fit_component_with_extension(
     }
 }
 
+/// Transliterate before the bad-character pass so nothing a fold makes reaches
+/// the disk unchecked.
 fn clean_component(component: &str, compat: &PathCompatibilitySettings, last: bool) -> String {
     let replacement = compat.separator_replacement.as_str();
-    let mut cleaned = sanitize_value(&normalize(component, compat.unicode_normalization), compat);
+    let mut cleaned = normalize(component, compat.unicode_normalization);
     if compat.replace_non_ascii {
         let folded = ascii_fold(&cleaned);
         cleaned = if folded.is_empty() {
@@ -1030,6 +1032,7 @@ fn clean_component(component: &str, compat: &PathCompatibilitySettings, last: bo
             folded
         };
     }
+    cleaned = sanitize_value(&cleaned, compat);
     if compat.replace_spaces_with_underscores {
         cleaned = cleaned.replace(' ', "_");
     }
@@ -1133,7 +1136,17 @@ fn render_compiled_text(
     variables: &Variables,
     compat: &PathCompatibilitySettings,
 ) -> Result<String, ScriptFault> {
-    let mut budget = Budget::default();
+    render_compiled_text_with_budget(segments, variables, compat, &mut Budget::default())
+}
+
+/// Render an already-compiled naming template into uncleaned path text using
+/// a caller-supplied [`Budget`].
+pub(crate) fn render_compiled_text_with_budget(
+    segments: &[Segment],
+    variables: &Variables,
+    compat: &PathCompatibilitySettings,
+    budget: &mut Budget,
+) -> Result<String, ScriptFault> {
     let mut rendered = String::new();
     for segment in segments {
         let text = match segment {
@@ -1167,7 +1180,7 @@ fn render_compiled_text(
                     }
                 }
             }
-            Segment::Expression(expr) => evaluate(expr, variables, &mut budget)?.text(),
+            Segment::Expression(expr) => evaluate(expr, variables, budget)?.text(),
         };
         rendered.push_str(&sanitize_value(&text, compat));
     }
@@ -1212,7 +1225,7 @@ pub(crate) fn check_path_limits(
     Ok(())
 }
 
-fn finish_path(
+pub(crate) fn finish_path(
     rendered: &str,
     compat: &PathCompatibilitySettings,
     root: &str,
@@ -1799,6 +1812,45 @@ mod tests {
         )
         .expect("interior empty segment collapses");
         assert_eq!(collapsed, "AC_DC/Back in Black/01 - Hells Bells.flac");
+
+        let look_alikes = vars(&[
+            ("albumartist", Value::Text("AC／DC".into())),
+            ("album", Value::Text("Who？".into())),
+            ("track", Value::Int(1)),
+            ("title", Value::Text("Ultra★Star\u{2028}".into())),
+            ("ext", Value::Text("flac".into())),
+        ]);
+        let template = "{albumartist}/{album}/{track:02d} - {title}.{ext}";
+        let transliterating_windows = PathCompatibilitySettings {
+            replace_non_ascii: true,
+            ..PathCompatibilitySettings::default()
+        };
+        assert_eq!(
+            render_path(template, &look_alikes, &transliterating_windows, "/music")
+                .expect("look-alikes render"),
+            "AC_DC/Who_/01 - Ultra_Star_.flac"
+        );
+        let transliterating_unix = PathCompatibilitySettings {
+            windows_compatible: false,
+            ..transliterating_windows.clone()
+        };
+        assert_eq!(
+            render_path(template, &look_alikes, &transliterating_unix, "/music")
+                .expect("look-alikes render on unix"),
+            "AC_DC/Who?/01 - Ultra*Star_.flac"
+        );
+        let plain_ascii = vars(&[
+            ("albumartist", Value::Text("AC/DC".into())),
+            ("album", Value::Text("Who?".into())),
+            ("track", Value::Int(1)),
+            ("title", Value::Text("Ultra*Star".into())),
+            ("ext", Value::Text("flac".into())),
+        ]);
+        assert_eq!(
+            render_path(template, &plain_ascii, &transliterating_windows, "/music")
+                .expect("plain ASCII renders"),
+            "AC_DC/Who_/01 - Ultra_Star.flac"
+        );
 
         assert!(
             render_path(

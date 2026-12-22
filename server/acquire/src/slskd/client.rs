@@ -48,7 +48,7 @@ fn segment(value: &str) -> Result<&str, ClientError> {
 /// How much a search may gather before slskd calls it complete
 /// (`responseLimit`, `fileLimit`). slskd 0.26.2 (Soulseek.NET 10.0.2)
 /// defaults to 250 responses and 25,000 files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SearchLimits {
     /// Peer responses.
     pub responses: u32,
@@ -172,17 +172,28 @@ impl<T: SlskdHttp> SlskdClient<T> {
         let reply = self
             .with_rate_limit_retry(|| self.http.post(&path, body.clone()))
             .await?;
-        // Once its checks of the request pass, slskd answers a failed
-        // enqueue with 500 and the exception's text. An offline peer reads
-        // "User <name> appears to be offline", and so does a peer on slskd's
-        // blacklist, which is passed over the same way
-        // (`TransfersController.EnqueueAsync`, slskd 0.26.2, and #882's log).
-        if reply.status == 500
-            && String::from_utf8_lossy(&reply.body).contains("appears to be offline")
-        {
-            return Err(ClientError::PeerOffline {
-                service: Service::Slskd,
-            });
+        // Once its checks of the request pass, slskd answers a failed enqueue
+        // with 500 and the exception's text (`TransfersController.EnqueueAsync`,
+        // slskd 0.26.2 / Soulseek.NET 10.0.2, and #882's log). Exclude
+        // client/server-level outages first so a disconnected slskd instance
+        // is never misclassified as offline peers.
+        if reply.status == 500 {
+            let lower = String::from_utf8_lossy(&reply.body).to_ascii_lowercase();
+            let client_outage = lower.contains("server connection")
+                || lower.contains("soulseek")
+                || lower.contains("logged in")
+                || lower.contains("client is not connected");
+            let peer_error = lower.contains("appears to be offline")
+                || lower.contains("user is offline")
+                || lower.contains("peer is not connected")
+                || lower.contains("user is not connected")
+                || lower.contains("transfer rejected")
+                || lower.contains("blacklisted");
+            if !client_outage && peer_error {
+                return Err(ClientError::PeerOffline {
+                    service: Service::Slskd,
+                });
+            }
         }
         Self::check_logged_in(&reply)?;
         Self::decode(&reply)
@@ -194,6 +205,25 @@ impl<T: SlskdHttp> SlskdClient<T> {
         let path = ["transfers", "downloads", segment(username)?];
         let reply = self
             .with_rate_limit_retry(|| self.http.get(&path, &[]))
+            .await?;
+        if reply.status == 404 {
+            return Ok(Vec::new());
+        }
+        Self::check(&reply)?;
+        let payload: SlskdUserTransfers = Self::decode(&reply)?;
+        Ok(payload.into_transfers())
+    }
+
+    /// GET /api/v0/transfers/downloads/{username}?includeRemoved=true,
+    /// flattened to transfers (including records slskd auto-removed on
+    /// completion). A 404 means "no such user bucket" and yields an empty list.
+    pub async fn get_downloads_including_removed(
+        &self,
+        username: &str,
+    ) -> Result<Vec<SlskdTransfer>, ClientError> {
+        let path = ["transfers", "downloads", segment(username)?];
+        let reply = self
+            .with_rate_limit_retry(|| self.http.get(&path, &[("includeRemoved", "true")]))
             .await?;
         if reply.status == 404 {
             return Ok(Vec::new());

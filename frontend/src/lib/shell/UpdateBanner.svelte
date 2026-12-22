@@ -1,11 +1,11 @@
 <script lang="ts">
+	import { settingsHref } from '$lib/features/settings/state/settingsPages';
 	import { serviceStatusStore } from '$lib/stores/serviceStatus';
 	import { fromStore } from 'svelte/store';
 	import { PersistedState } from 'runed';
 	import { CircleArrowUp, X } from 'lucide-svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { outsideLink } from '$lib/ui/outsideLink';
-	import { withBasePath } from '$lib/utils/basePath';
 	import Button from '$lib/ui/Button.svelte';
 	import IconButton from '$lib/ui/IconButton.svelte';
 
@@ -14,8 +14,10 @@
 		latestVersion: string | null;
 		/** The release's GitHub page, where non-admins read the details. */
 		releaseUrl: string | null;
+		/** True when the available update is a prerelease (beta/rc). */
+		isPrerelease?: boolean;
 	}
-	let { updateAvailable, latestVersion, releaseUrl }: Props = $props();
+	let { updateAvailable, latestVersion, releaseUrl, isPrerelease = false }: Props = $props();
 
 	const status = fromStore(serviceStatusStore);
 
@@ -50,13 +52,17 @@
 		>
 			<CircleArrowUp class="h-4 w-4 shrink-0 text-info" />
 			<span>
-				A new version of DroppedNeedle is available
+				{#if isPrerelease}
+					A new beta version of DroppedNeedle is available
+				{:else}
+					A new version of DroppedNeedle is available
+				{/if}
 				{#if latestVersion}
 					<span class="font-semibold">({latestVersion})</span>
 				{/if}
 			</span>
 			{#if authStore.isAdmin}
-				<Button variant="info" size="xs" href={withBasePath('/settings?tab=about')}>Details</Button>
+				<Button variant="info" size="xs" href={settingsHref('version')}>Details</Button>
 			{:else if releaseLink}
 				<Button
 					variant="info"

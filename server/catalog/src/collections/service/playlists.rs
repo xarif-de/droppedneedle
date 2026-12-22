@@ -19,7 +19,7 @@ use crate::collections::error::CollectionsError;
 use crate::collections::import;
 use crate::collections::models::{
     AddTracksBody, AddTracksResponse, CheckTracksBody, CheckTracksResponse, CoverUploadBody,
-    CreatePlaylistBody, ExportFormat, ImportPlaylistBody, ImportPlaylistResponse,
+    CreatePlaylistBody, ExportFormat, HeldCopy, ImportPlaylistBody, ImportPlaylistResponse,
     ImportUnmatchedReason as Reason, MembersResponse, PlaylistDetail, PlaylistKind,
     PlaylistListItem, PlaylistListResponse, PlaylistSummary, PlaylistTrack, RedactedPlaylist,
     ResolveSourcesResponse, RotationInfo, TrackInput, UpdatePlaylistBody, UpdateTrackBody,
@@ -32,6 +32,7 @@ use crate::collections::store::playlists::{
 };
 use crate::collections::{discover_lists, rotation};
 use crate::local::player::PlayerTrack;
+use crate::local::view::LibraryView;
 use crate::metadata::clean_recording;
 use droppedneedle_kernel::playlist_files::{self, Entry};
 
@@ -255,6 +256,14 @@ pub(super) fn rotation_read_only() -> CollectionsError {
     }
 }
 
+/// The 403 for songs a person whose library is restricted may not play,
+/// added to someone else's playlist.
+fn unplayable_songs() -> CollectionsError {
+    CollectionsError::Forbidden {
+        message: "You can only add songs you can play to someone else's playlist".to_owned(),
+    }
+}
+
 /// The 403 for a change to a list Discover keeps for its owner's apps.
 fn discover_list_read_only() -> CollectionsError {
     CollectionsError::Forbidden {
@@ -345,33 +354,22 @@ fn kept_entry(entry: &import::ParsedEntry) -> NewEntry {
 }
 
 /// The playlist entry for one matched library track: the file's names, its
-/// album's artwork when the album has some, else its release group's cover,
+/// album's preferred artwork when it has a cover source,
 /// its local id and its recording id, as a local track the web UI adds.
-/// A playlist read fills the same cover for an entry stored without one
-/// (`library_entry_cover!` in `collections/sql.rs`).
+/// A playlist read resolves the same cover from the linked file
+/// (`PLAYLIST_ENTRY_COVER` in `collections/sql.rs`).
 pub(in crate::collections) fn import_entry(track: &PlayerTrack) -> NewEntry {
-    let group = track
+    let linked = track
         .release_group_mbid
         .as_deref()
-        .map(str::trim)
-        .filter(|group| !group.is_empty());
-    let cover_url = if track.cover_available {
-        let version = track
-            .art_version
-            .map(|version| format!("&v={version}"))
-            .unwrap_or_default();
-        Some(format!(
-            "/api/v3/library/albums/{}/artwork?size=250{version}",
-            track.album_id
-        ))
-    } else {
-        group.map(|group| {
-            format!(
-                "/api/v3/covers/release-group/{}?size=250",
-                group.to_ascii_lowercase()
-            )
-        })
-    };
+        .is_some_and(|group| !group.trim().is_empty());
+    let cover_url = (track.cover_available || linked).then(|| {
+        crate::artwork::covers::preferred_album_cover_url(
+            &track.album_id,
+            250,
+            track.cover_available.then_some(track.art_version).flatten(),
+        )
+    });
     NewEntry {
         track_name: track.title.clone(),
         artist_name: track.artist_name.clone(),
@@ -431,6 +429,7 @@ impl CollectionsService<'_> {
     ) -> Result<T, CollectionsError> {
         match written {
             Written::Done(value) => Ok(value),
+            Written::Refused => Err(unplayable_songs()),
             Written::Missing => {
                 self.require_owner(user_id, playlist_id).await?;
                 if rotation::store::idea_of(&self.state.db, user_id, playlist_id)
@@ -464,6 +463,7 @@ impl CollectionsService<'_> {
     ) -> Result<T, CollectionsError> {
         match written {
             Written::Done(value) => Ok(value),
+            Written::Refused => Err(unplayable_songs()),
             Written::Missing => match self
                 .playlists()
                 .visible_to(user_id)
@@ -661,17 +661,23 @@ impl CollectionsService<'_> {
     /// has no owner; it lets them read nothing more.
     pub async fn get_playlist(
         &self,
-        user_id: &str,
-        admin: bool,
+        caller: &Principal,
         playlist_id: &str,
     ) -> Result<PlaylistDetail, CollectionsError> {
+        let user_id = caller.user_id();
         let row = self.readable_playlist(user_id, playlist_id).await?;
         let tracks = self
             .playlists()
             .visible_to(user_id)
-            .tracks(playlist_id)
+            .tracks_placed(&LibraryView::mine(caller), playlist_id)
             .await?;
-        Ok(detail(&row, user_id, admin, self.state.db.now_ms(), tracks))
+        Ok(detail(
+            &row,
+            user_id,
+            caller.is_admin(),
+            self.state.db.now_ms(),
+            tracks,
+        ))
     }
 
     /// The stub the caller's list shows for a playlist they may not read.
@@ -797,7 +803,7 @@ impl CollectionsService<'_> {
         let tracks = self
             .state
             .items
-            .tracks_by_ids(&ids)
+            .tracks_by_ids(&LibraryView::everything(), &ids)
             .await
             .map_err(library_error)?;
         let by_id: HashMap<String, PlayerTrack> = tracks
@@ -891,7 +897,7 @@ impl CollectionsService<'_> {
     /// lists carry is refused: a person never makes one of those.
     pub async fn create_playlist(
         &self,
-        user_id: &str,
+        caller: &Principal,
         body: &CreatePlaylistBody,
     ) -> Result<PlaylistDetail, CollectionsError> {
         if body.source_ref.as_deref().is_some_and(|source| {
@@ -902,23 +908,24 @@ impl CollectionsService<'_> {
             });
         }
         let id = self
-            .create_named(user_id, &body.name, body.source_ref.as_deref())
+            .create_named(caller.user_id(), &body.name, body.source_ref.as_deref())
             .await?;
-        self.get_playlist(user_id, false, &id).await
+        self.get_playlist(caller, &id).await
     }
 
     /// Rename a playlist. A missing name leaves it unchanged.
     pub async fn update_playlist(
         &self,
-        user_id: &str,
+        caller: &Principal,
         playlist_id: &str,
         body: &UpdatePlaylistBody,
     ) -> Result<PlaylistDetail, CollectionsError> {
+        let user_id = caller.user_id();
         match body.name.as_deref() {
             Some(name) => self.rename(user_id, playlist_id, name).await?,
             None => self.require_owner(user_id, playlist_id).await?,
         }
-        self.get_playlist(user_id, false, playlist_id).await
+        self.get_playlist(caller, playlist_id).await
     }
 
     /// Rename a playlist, reading nothing back.
@@ -1226,15 +1233,44 @@ impl CollectionsService<'_> {
                 album_name: &query.album_name,
             })
             .collect::<Vec<_>>();
+        let copies = body
+            .tracks
+            .iter()
+            .map(|query| match query.local_track_id.as_deref() {
+                Some(file) => (Some(file), None),
+                None => (
+                    None,
+                    query.recording_mbid.as_deref().and_then(clean_recording),
+                ),
+            })
+            .collect::<Vec<_>>();
         let mut membership = (0..asked.len())
             .map(|index| (index.to_string(), Vec::new()))
             .collect::<HashMap<_, _>>();
-        for (index, playlist_id) in self.playlists().visible_to(user_id).holding(&asked).await? {
+        let (exact, held) = self
+            .playlists()
+            .visible_to(user_id)
+            .holding(&asked, &copies)
+            .await?;
+        for (index, playlist_id) in exact {
             if let Some(holding) = membership.get_mut(&index.to_string()) {
                 holding.push(playlist_id);
             }
         }
-        Ok(CheckTracksResponse { membership })
+        let mut other_copies = HashMap::<String, Vec<HeldCopy>>::new();
+        for row in held {
+            other_copies
+                .entry(row.idx.to_string())
+                .or_default()
+                .push(HeldCopy {
+                    playlist_id: row.playlist_id,
+                    album_title: row.album_title,
+                });
+        }
+        Ok(CheckTracksResponse {
+            membership,
+            other_copies,
+        })
     }
 
     /// Link every playlist's entries to the library copies it now holds,

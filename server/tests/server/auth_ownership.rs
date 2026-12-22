@@ -116,6 +116,15 @@ enum Owned {
     Share,
     /// A playlist folder, which only its owner sees or changes.
     PlaylistFolder,
+    /// A personal custom card and its per-user KV state.
+    CustomCard,
+    /// A Jam: its host's, with a guest who joined and whose song waits.
+    Jam,
+    /// A named snapshot of the owner's custom CSS.
+    CssTheme,
+    /// A CSS theme its owner has shared: every signed-in person reads,
+    /// applies and forks it, so the other user is admitted, not refused.
+    SharedCssTheme,
 }
 
 const ADMITTED: u16 = 0;
@@ -504,6 +513,110 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         404,
         404,
     ),
+    // Personal custom cards and their KV state: unseen by other users and admins.
+    (
+        Owned::CustomCard,
+        "GET",
+        "/api/v3/custom-cards/{card_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::CustomCard,
+        "GET",
+        "/api/v3/custom-cards/{card_id}/export",
+        404,
+        404,
+    ),
+    (
+        Owned::CustomCard,
+        "PUT",
+        "/api/v3/custom-cards/{card_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::CustomCard,
+        "GET",
+        "/api/v3/custom-cards/{card_id}/state",
+        404,
+        404,
+    ),
+    (
+        Owned::CustomCard,
+        "PUT",
+        "/api/v3/custom-cards/{card_id}/state/{key}",
+        404,
+        404,
+    ),
+    (
+        Owned::CustomCard,
+        "DELETE",
+        "/api/v3/custom-cards/{card_id}/state/{key}",
+        404,
+        404,
+    ),
+    (
+        Owned::CustomCard,
+        "DELETE",
+        "/api/v3/custom-cards/{card_id}/state",
+        404,
+        404,
+    ),
+    (
+        Owned::CustomCard,
+        "DELETE",
+        "/api/v3/custom-cards/{card_id}",
+        404,
+        404,
+    ),
+    // CSS themes: own-only; another person's id answers 404 to everyone else.
+    (
+        Owned::CssTheme,
+        "GET",
+        "/api/v3/me/appearance/css-themes/{theme_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::CssTheme,
+        "PUT",
+        "/api/v3/me/appearance/css-themes/{theme_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::CssTheme,
+        "POST",
+        "/api/v3/me/appearance/css-themes/{theme_id}/apply",
+        404,
+        404,
+    ),
+    (
+        Owned::CssTheme,
+        "DELETE",
+        "/api/v3/me/appearance/css-themes/{theme_id}",
+        404,
+        404,
+    ),
+    // Shared CSS themes by id: admitted for every signed-in person, owner,
+    // other user and admin alike; the appearance journey pins the 404 a
+    // private, disabled or unknown id answers on these paths, and that the
+    // shared list itself holds only other people's themes.
+    (
+        Owned::SharedCssTheme,
+        "POST",
+        "/api/v3/me/appearance/shared-css-themes/{theme_id}/apply",
+        ADMITTED,
+        ADMITTED,
+    ),
+    (
+        Owned::SharedCssTheme,
+        "POST",
+        "/api/v3/me/appearance/shared-css-themes/{theme_id}/fork",
+        ADMITTED,
+        ADMITTED,
+    ),
     (
         Owned::Session,
         "DELETE",
@@ -702,6 +815,21 @@ const PATH_ID_ROWS: &[(Owned, &str, &str, u16, u16)] = &[
         404,
         ADMITTED,
     ),
+    // Nobody outside a Jam reaches it, admins included.
+    (
+        Owned::Jam,
+        "POST",
+        "/api/v3/jam/people/{person_id}",
+        404,
+        404,
+    ),
+    (
+        Owned::Jam,
+        "DELETE",
+        "/api/v3/jam/people/{person_id}",
+        404,
+        404,
+    ),
 ];
 
 /// Caller-keyed operations with a path parameter that names no user: each
@@ -723,6 +851,13 @@ const CALLER_KEYED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/v3/discover/stated-artists/{artist_mbid}"),
     ("PUT", "/api/v3/library/albums/{album_id}/looks-wrong"),
     ("GET", "/api/v3/me/year-in-review/{year}"),
+    ("GET", "/api/v3/me/layouts/{page}"),
+    ("PUT", "/api/v3/me/layouts/{page}"),
+    ("DELETE", "/api/v3/me/layouts/{page}"),
+    ("GET", "/api/v3/me/layouts/{page}/inherited"),
+    ("PUT", "/api/v3/me/connections/scrobble-servers/{id}"),
+    ("PATCH", "/api/v3/me/connections/scrobble-servers/{id}"),
+    ("DELETE", "/api/v3/me/connections/scrobble-servers/{id}"),
 ];
 
 /// Operations that take a user-owned id in the body, each driven by
@@ -732,6 +867,11 @@ const BODY_ID_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/v3/held/recheck"),
     ("POST", "/api/v3/held/bulk"),
     ("POST", "/api/v3/discover/playlist-suggestions"),
+    ("PUT", "/api/v3/me/layouts/{page}"),
+    ("DELETE", "/api/v3/jam/songs"),
+    ("POST", "/api/v3/jam/songs/place"),
+    ("PUT", "/api/v3/jam/playing"),
+    ("POST", "/api/v3/jam/playing/ask"),
 ];
 
 /// Resource families whose reads (GET and HEAD) hold nothing one user
@@ -785,6 +925,16 @@ const PLUGIN_ROUTE: &str = "a plugin's own route: the plugin checks its caller";
 
 /// Writes under an exempt family that hold nothing one user owns.
 const EXACT_EXEMPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "POST",
+        "/api/v3/jam/invites/{jam_id}",
+        "only the invitee answers it; the Jam journey checks it",
+    ),
+    (
+        "DELETE",
+        "/api/v3/jam/invites/{jam_id}",
+        "only the invitee answers it; the Jam journey checks it",
+    ),
     (
         "DELETE",
         "/api/v3/playlists/{playlist_id}/members/me",
@@ -971,6 +1121,11 @@ const EXACT_EXEMPTIONS: &[(&str, &str, &str)] = &[
     ),
     ("PUT", "/api/v3/youtube/link/{album_id}", SHARED_LINK),
     ("DELETE", "/api/v3/youtube/link/{album_id}", SHARED_LINK),
+    (
+        "GET",
+        "/api/v3/custom-cards/feeds/{slug}/data",
+        "an admin-configured shared feed; card_feeds tests that allow_members = 0 answers 404 to non-admins",
+    ),
 ];
 
 /// The document's user and curator operations, as (method, path).
@@ -1090,9 +1245,13 @@ fn track() -> Value {
 fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
     let id = |name: &str| ids.get(name).cloned().unwrap_or_default();
     match (method, template) {
-        ("PUT", "/api/v3/smart-playlists/{playlist_id}") => {
-            Some(json!({"name":"Changed", "min_rating": 3}))
-        }
+        ("PUT", "/api/v3/smart-playlists/{playlist_id}") => Some(json!({
+            "name": "Changed",
+            "rule_group": {
+                "match": "all",
+                "rules": [{"field": "rating", "op": "at_least", "value": 3}]
+            }
+        })),
         ("PUT", "/api/v3/playlists/{playlist_id}") => Some(json!({"name": "Renamed"})),
         ("POST", "/api/v3/playlists/{playlist_id}/cover") => {
             Some(json!({"content_type": "image/png", "image_base64": OTHER_PNG}))
@@ -1107,6 +1266,27 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
         ("PUT", "/api/v3/playlists/{playlist_id}/members") => Some(json!({"user_ids": []})),
         ("PUT", "/api/v3/playlists/{playlist_id}/folder") => Some(json!({"folder_id": null})),
         ("PATCH", "/api/v3/playlist-folders/{folder_id}") => Some(json!({"name": "Renamed"})),
+        ("PUT", "/api/v3/custom-cards/{card_id}") => Some(json!({
+            "expected_revision": 1,
+            "title": "Renamed card",
+            "description": "Updated copy",
+            "stock": "bordered",
+            "default_width": "half",
+            "default_rows": 1,
+            "definition": {
+                "kind": "visual",
+                "version": 1,
+                "sources": [],
+                "bands": [{
+                    "id": "b1",
+                    "ratio": "1",
+                    "columns": [{"blocks": [{"id": "k1", "kind": "headline", "text": "Changed"}]}]
+                }]
+            }
+        })),
+        ("PUT", "/api/v3/custom-cards/{card_id}/state/{key}") => {
+            Some(json!({"value": {"count": 2}}))
+        }
         ("PUT", "/api/v3/playlists/{playlist_id}/sync") => Some(json!({"enabled": true})),
         ("PUT", "/api/v3/playlists/{playlist_id}/rotation") => Some(json!({"pinned": true})),
         ("PATCH", "/api/v3/playlists/{playlist_id}/visibility") => {
@@ -1134,6 +1314,13 @@ fn body(method: &str, template: &str, ids: &Ids) -> Option<Value> {
             "expected_row_revision": 0,
             "idempotency_key": format!("undo-{}", id("job_id")),
         })),
+        ("POST", "/api/v3/me/appearance/shared-css-themes/{theme_id}/fork") => {
+            // A name of the caller's own, so the owner's fork of their own
+            // shared theme is not refused for reusing the original's name.
+            let theme_id = id("theme_id");
+            let stamp: String = theme_id.chars().take(8).collect();
+            Some(json!({"name": format!("Forked {stamp}")}))
+        }
         ("POST" | "PUT" | "PATCH", _) => Some(json!({})),
         _ => None,
     }
@@ -1149,7 +1336,13 @@ async fn seed(app: &TestApp, kind: Owned, owner: &Who, n: u32) -> Ids {
                 owner,
                 "POST",
                 "/api/v3/smart-playlists",
-                Some(json!({"name":format!("Stars {n}"),"min_rating":5})),
+                Some(json!({
+                    "name": format!("Stars {n}"),
+                    "rule_group": {
+                        "match": "all",
+                        "rules": [{"field": "rating", "op": "at_least", "value": 5}]
+                    }
+                })),
             )
             .await;
             assert_eq!(status, StatusCode::CREATED, "{playlist}");
@@ -1225,6 +1418,48 @@ async fn seed(app: &TestApp, kind: Owned, owner: &Who, n: u32) -> Ids {
                 batch["id"].as_str().expect("batch id").to_owned(),
             );
         }
+        Owned::Jam => {
+            app.seed(format!(
+                "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, \
+                 updated_at) VALUES ('jam-artist-{n}', 'Someone', 'someone', 'person', 0, 0); \
+                 INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+                 album_artist_id, grouping_source, created_at, updated_at) VALUES \
+                 ('jam-album-{n}', 'root-1', 'g-jam-{n}', 'Something', 'something', \
+                 'jam-artist-{n}', 'manual', 0, 0); \
+                 INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+                 path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+                 album_title, album_title_folded, file_format, ingest_source, imported_at, \
+                 membership_source, availability) VALUES ('jam-track-{n}', 'jam-album-{n}', \
+                 'root-1', '/music/J/{n}.flac', 'J/{n}.flac', 'h-jam-{n}', 4096, 0, 's', 'One', \
+                 'one', 'Something', 'something', 'flac', 'scan', 0, 'automatic', 'indexed');"
+            ))
+            .await;
+            let track = format!("jam-track-{n}");
+            let guest = user(app, &format!("jamguest{n}")).await;
+            app.seed_with(
+                "UPDATE auth_users SET display_name_chosen = 1 WHERE id = ?1",
+                [guest.id.as_str()],
+            )
+            .await;
+            // A host has one Jam, so one seeded before goes.
+            call(app, owner, "DELETE", "/api/v3/jam", None).await;
+            let start = json!({
+                "track_ids": [track, track], "player": "desk", "position_ms": 0,
+                "is_playing": true, "user_ids": [guest.id],
+            });
+            let (status, jam) = call(app, owner, "POST", "/api/v3/jam", Some(start)).await;
+            assert_eq!(status, StatusCode::CREATED, "{jam}");
+            let invite = format!("/api/v3/jam/invites/{}", jam["id"].as_str().expect("id"));
+            let (status, body) = call(app, &guest, "POST", &invite, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let ask = Some(json!({"track_ids": [track]}));
+            let (status, asked) = call(app, &guest, "POST", "/api/v3/jam/songs", ask).await;
+            assert_eq!(status, StatusCode::OK, "{asked}");
+            ids.insert("person_id", jam["people"][1]["id"].to_string());
+            ids.insert("playing", jam["queue"][0].to_string());
+            ids.insert("next", jam["queue"][1].to_string());
+            ids.insert("waiting", asked["waiting"][0].to_string());
+        }
         Owned::PlaylistFolder => {
             let name = format!("Folder {n}");
             let (status, made) = call(
@@ -1245,6 +1480,83 @@ async fn seed(app: &TestApp, kind: Owned, owner: &Who, n: u32) -> Ids {
                 .expect("folder id")
                 .to_owned();
             ids.insert("folder_id", folder_id);
+        }
+        Owned::CustomCard => {
+            let (status, card) = call(
+                app,
+                owner,
+                "POST",
+                "/api/v3/custom-cards",
+                Some(json!({
+                    "kind": "visual",
+                    "title": format!("Card {n}"),
+                    "description": "Personal note",
+                    "stock": "plain",
+                    "default_width": "half",
+                    "default_rows": 1,
+                    "definition": {
+                        "kind": "visual",
+                        "version": 1,
+                        "sources": [],
+                        "bands": [{
+                            "id": "b1",
+                            "ratio": "1",
+                            "columns": [{"blocks": [{"id": "k1", "kind": "headline", "text": "Hello"}]}]
+                        }]
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{card}");
+            let card_id = card["id"].as_str().expect("card id").to_owned();
+            let (status, saved_state) = call(
+                app,
+                owner,
+                "PUT",
+                &format!("/api/v3/custom-cards/{card_id}/state/pref"),
+                Some(json!({"value": {"count": 1}})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{saved_state}");
+            ids.insert("card_id", card_id);
+            ids.insert("key", "pref".to_owned());
+        }
+        Owned::CssTheme => {
+            let (status, theme) = call(
+                app,
+                owner,
+                "POST",
+                "/api/v3/me/appearance/css-themes",
+                Some(json!({"name": format!("Theme {n}"), "css": "a { color: red; }"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{theme}");
+            ids.insert(
+                "theme_id",
+                theme["id"].as_str().expect("theme id").to_owned(),
+            );
+        }
+        Owned::SharedCssTheme => {
+            let (status, theme) = call(
+                app,
+                owner,
+                "POST",
+                "/api/v3/me/appearance/css-themes",
+                Some(json!({"name": format!("Theme {n}"), "css": "a { color: red; }"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{theme}");
+            let theme_id = theme["id"].as_str().expect("theme id").to_owned();
+            let (status, shared) = call(
+                app,
+                owner,
+                "PUT",
+                &format!("/api/v3/me/appearance/css-themes/{theme_id}"),
+                Some(json!({"visibility": "shared"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{shared}");
+            ids.insert("theme_id", theme_id);
         }
         Owned::Share => {
             let id = 5000 + n;
@@ -1592,6 +1904,18 @@ async fn look(app: &TestApp, kind: Owned, owner: &Who, ids: &Ids) -> Value {
         Owned::AppPassword => read("/api/v3/me/app-passwords".to_owned()).await,
         Owned::Share => read("/api/v3/me/shares".to_owned()).await["shares"].clone(),
         Owned::PlaylistFolder => read("/api/v3/playlist-folders".to_owned()).await,
+        Owned::Jam => {
+            let mut mine = read("/api/v3/jam".to_owned()).await;
+            mine["jam"]["now_ms"].take();
+            mine
+        }
+        Owned::CustomCard => json!([
+            read(fill("/api/v3/custom-cards/{card_id}", ids)).await,
+            read(fill("/api/v3/custom-cards/{card_id}/state", ids)).await,
+        ]),
+        Owned::CssTheme | Owned::SharedCssTheme => {
+            read(fill("/api/v3/me/appearance/css-themes/{theme_id}", ids)).await
+        }
         Owned::Session => {
             let sessions = read("/api/v3/auth/sessions".to_owned()).await;
             json!(
@@ -1758,6 +2082,10 @@ async fn another_users_resources_stay_out_of_reach() {
         Owned::TagWrite,
         Owned::Share,
         Owned::PlaylistFolder,
+        Owned::CustomCard,
+        Owned::Jam,
+        Owned::CssTheme,
+        Owned::SharedCssTheme,
     ];
     let mut wrong = Vec::new();
     for (n, kind) in (0u32..).step_by(2).zip(families) {
@@ -1866,6 +2194,54 @@ async fn caller_keyed_state_stays_with_its_caller() {
              '/music/S/one.flac', 'S/one.flac', 'h-own', 4096, 0, 's', 'One', 'one', \
              'Something', 'something', 'flac', 'scan', 0, 'automatic', 'indexed');",
         ).await;
+    // A adds the album from the server to her library: it is hers now,
+    // and stays hers through a later switch to an own library.
+    let (status, body) = call(
+        &app,
+        &ada,
+        "POST",
+        "/api/v3/me/library/albums",
+        Some(json!({"album_ids": ["own-album"]})),
+    )
+    .await;
+    ok(status, &body, "A adds the album to her library");
+    assert_eq!(
+        body["albums"],
+        json!([{"id": "own-album", "place": "yours", "local_album_id": "own-album"}])
+    );
+    // B adds it too. A's Remove and her Add again touch only her own row.
+    let albums = json!({"album_ids": ["own-album"]});
+    let path = "/api/v3/me/library/albums";
+    let (status, body) = call(&app, &bob, "POST", path, Some(albums.clone())).await;
+    ok(status, &body, "B adds the album to his library");
+    let (status, body) = call(&app, &ada, "DELETE", path, Some(albums.clone())).await;
+    ok(status, &body, "A takes the album out");
+    let holders = app
+        .seed_tx({
+            let (ada, bob) = (ada.id.clone(), bob.id.clone());
+            move |tx| {
+                tx.prepare(
+                    "SELECT user_id, state FROM library_user_albums \
+                     WHERE local_album_id = 'own-album' AND user_id IN (?1, ?2) ORDER BY 1",
+                )
+                .and_then(|mut read| {
+                    read.query_map([&ada, &bob], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .expect("rows")
+            }
+        })
+        .await;
+    let mut expected = vec![
+        (ada.id.clone(), "removed".to_owned()),
+        (bob.id.clone(), "added".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(holders, expected, "A's Remove leaves B's row alone");
+    let (status, body) = call(&app, &ada, "POST", path, Some(albums)).await;
+    ok(status, &body, "A adds the album again");
     for (kind, id, list) in [
         ("artist", "own-artist", "artists"),
         ("album", "own-album", "albums"),
@@ -2479,6 +2855,45 @@ async fn caller_keyed_state_stays_with_its_caller() {
         );
     }
 
+    // A's link to an admin-listed scrobble server stays A's: B's roster
+    // sees it unlinked, and B's switch or unlink answers 404 and leaves it.
+    app.seed(format!(
+        "INSERT INTO media_scrobblers (id, name, base_url, enabled, created_at, updated_at) \
+         VALUES ('s-own', 'Koito', 'https://koito.example', 1, 0, 0); \
+         INSERT INTO media_scrobbler_links \
+         (user_id, scrobbler_id, token_sealed, enabled, confirmed, created_at, updated_at) \
+         VALUES ('{id}', 's-own', 'v3:token', 1, 0, 0, 0)",
+        id = ada.id
+    ))
+    .await;
+    let roster = "/api/v3/me/connections/scrobble-servers";
+    let (status, body) = call(&app, &ada, "GET", roster, None).await;
+    ok(status, &body, "A reads their scrobble server roster");
+    assert_eq!(body[0]["linked"], json!(true), "{body}");
+    let (status, body) = call(&app, &bob, "GET", roster, None).await;
+    ok(status, &body, "B reads their scrobble server roster");
+    assert_eq!(body[0]["linked"], json!(false), "{body}");
+    let server = "/api/v3/me/connections/scrobble-servers/s-own";
+    let (status, body) = call(
+        &app,
+        &bob,
+        "PATCH",
+        server,
+        Some(json!({ "scrobbling": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = call(&app, &bob, "DELETE", server, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = call(&app, &ada, "GET", roster, None).await;
+    ok(status, &body, "A reads their scrobble server roster again");
+    assert_eq!(body[0]["linked"], json!(true), "B changed A's link: {body}");
+    assert_eq!(
+        body[0]["scrobbling"],
+        json!(true),
+        "B changed A's link: {body}"
+    );
+
     // Forgetting takes the caller's history only: B's forget and an
     // admin's leave A's pick and listens, and A's takes them.
     let forget = "/api/v3/discover/history";
@@ -2651,8 +3066,8 @@ async fn caller_keyed_state_stays_with_its_caller() {
     let (status, body) = call(&app, &bob, "GET", connection, None).await;
     ok(status, &body, "B reads the shared account");
     assert_eq!(
-        body["account_mode"],
-        json!("shared"),
+        (body["link"].clone(), body["account_label"].clone()),
+        (json!("none"), json!("Shared Navidrome account")),
         "B is not on the shared account: {body}"
     );
     assert!(
@@ -2693,6 +3108,62 @@ async fn caller_keyed_state_stays_with_its_caller() {
     let (status, body) = call(&app, &ada, "GET", saves, None).await;
     ok(status, &body, "A lists its CSS saves");
     assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+
+    // Page layouts: A's personal layout stays isolated from B's reads, writes and resets.
+    let layout_uri = "/api/v3/me/layouts/home";
+    let adas_layout = json!({
+        "expected_revision": 0,
+        "document": {
+            "version": 1,
+            "show_year_in_review": false,
+            "items": [
+                {"kind": "builtin", "id": "bi_your_music_card", "widget": "your_music_card", "width": "full"}
+            ],
+            "hidden": [
+                "import_card", "now_playing_card", "popular_albums", "trending_artists",
+                "discover_preview_card", "weekly_exploration", "your_top_albums",
+                "recently_played", "recently_added", "new_from_your_artists", "genre_list",
+                "favorite_artists", "library_artists", "library_albums", "latest_releases",
+                "anniversaries"
+            ]
+        }
+    });
+    let (status, body) = call(&app, &ada, "PUT", layout_uri, Some(adas_layout)).await;
+    ok(status, &body, "A saves a home layout");
+    let (status, body) = call(&app, &bob, "GET", layout_uri, None).await;
+    ok(status, &body, "B reads its home layout");
+    assert_eq!(
+        body["has_personal_layout"],
+        json!(false),
+        "B sees A's layout: {body}"
+    );
+    assert_eq!(
+        body["document"]["show_year_in_review"],
+        json!(true),
+        "{body}"
+    );
+    let inherited = "/api/v3/me/layouts/home/inherited";
+    let (status, body) = call(&app, &ada, "GET", inherited, None).await;
+    ok(status, &body, "A reads the layout it inherits");
+    assert_eq!(
+        body["document"]["show_year_in_review"],
+        json!(true),
+        "A's own layout came back as its inherited one: {body}"
+    );
+    let (status, body) = call(&app, &bob, "DELETE", layout_uri, None).await;
+    ok(status, &body, "B resets its own home layout");
+    let (status, body) = call(&app, &ada, "GET", layout_uri, None).await;
+    ok(status, &body, "A reads its home layout after B's reset");
+    assert_eq!(
+        body["has_personal_layout"],
+        json!(true),
+        "B's reset cleared A's layout: {body}"
+    );
+    assert_eq!(
+        body["document"]["show_year_in_review"],
+        json!(false),
+        "{body}"
+    );
 
     // Clearing finished watches: B's reaches only B's, an admin's everyone's.
     let ids = seed(&app, Owned::Wanted, &ada, 900).await;
@@ -2808,6 +3279,265 @@ async fn body_ids_never_reach_another_users_resources() {
     assert_eq!(status, StatusCode::NOT_FOUND, "admin: {body}");
     let (status, body) = call(&app, &ada, "POST", uri, suggest).await;
     assert!(answered(status, ADMITTED), "owner: {status} {body}");
+
+    // Pinning another user's private playlist or smart playlist in a personal layout.
+    let smart_ids = seed(&app, Owned::SmartPlaylist, &ada, 3).await;
+    let layout_uri = "/api/v3/me/layouts/home";
+    let with_private_playlist = json!({
+        "expected_revision": 0,
+        "document": {
+            "version": 1,
+            "show_year_in_review": true,
+            "items": [{
+                "kind": "custom",
+                "id": "cw_pl",
+                "width": "full",
+                "config": {"widget": "playlist_shelf", "playlist_ids": [ids["playlist_id"]]}
+            }],
+            "hidden": []
+        }
+    });
+    for who in [&bob, &admin] {
+        let (status, body) = call(
+            &app,
+            who,
+            "PUT",
+            layout_uri,
+            Some(with_private_playlist.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "private playlist in layout for {}: {body}",
+            who.username
+        );
+    }
+    let with_smart_playlist = json!({
+        "expected_revision": 0,
+        "document": {
+            "version": 1,
+            "show_year_in_review": true,
+            "items": [{
+                "kind": "custom",
+                "id": "cw_sp",
+                "width": "full",
+                "config": {"widget": "smart_playlist_shelf", "smart_playlist_ids": [smart_ids["playlist_id"]]}
+            }],
+            "hidden": []
+        }
+    });
+    for who in [&bob, &admin] {
+        let (status, body) = call(
+            &app,
+            who,
+            "PUT",
+            layout_uri,
+            Some(with_smart_playlist.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "smart playlist in layout for {}: {body}",
+            who.username
+        );
+    }
+    let (status, body) = call(&app, &ada, "PUT", layout_uri, Some(with_private_playlist)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "owner pins own private playlist: {body}"
+    );
+    let mut with_smart_rev1 = with_smart_playlist;
+    with_smart_rev1["expected_revision"] = json!(1);
+    let (status, body) = call(&app, &ada, "PUT", layout_uri, Some(with_smart_rev1)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "owner pins own smart playlist: {body}"
+    );
+
+    // Pinning another user's personal custom card in a personal layout.
+    let card_ids = seed(&app, Owned::CustomCard, &ada, 4).await;
+    let with_personal_card = json!({
+        "expected_revision": 0,
+        "document": {
+            "version": 1,
+            "show_year_in_review": true,
+            "items": [{
+                "kind": "card",
+                "id": "cc_other",
+                "card_id": card_ids["card_id"],
+                "width": "half",
+                "rows": 1
+            }],
+            "hidden": []
+        }
+    });
+    for who in [&bob, &admin] {
+        let (status, body) = call(
+            &app,
+            who,
+            "PUT",
+            layout_uri,
+            Some(with_personal_card.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "personal custom card in layout for {}: {body}",
+            who.username
+        );
+    }
+    let mut with_card_rev2 = with_personal_card;
+    with_card_rev2["expected_revision"] = json!(2);
+    let (status, body) = call(&app, &ada, "PUT", layout_uri, Some(with_card_rev2)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "owner pins own personal custom card: {body}"
+    );
+
+    // A Jam's songs are named by number. B hosts one too, so every call is
+    // theirs to make, and naming A's songs still changes nothing of A's.
+    let theirs = seed(&app, Owned::Jam, &ada, 5).await;
+    seed(&app, Owned::Jam, &bob, 6).await;
+    let before = look(&app, Owned::Jam, &ada, &theirs).await;
+    let number = |id: &str| theirs[id].parse::<i64>().expect("a number");
+    let all = [number("playing"), number("next"), number("waiting")];
+    for (method, uri, body) in [
+        ("DELETE", "/api/v3/jam/songs", json!({"song_ids": all})),
+        (
+            "POST",
+            "/api/v3/jam/songs/place",
+            json!({"song_ids": [all[2]]}),
+        ),
+        (
+            "POST",
+            "/api/v3/jam/songs/place",
+            json!({"song_ids": [all[1]], "after": all[0]}),
+        ),
+        (
+            "PUT",
+            "/api/v3/jam/playing",
+            json!({"player": "desk", "song_id": all[1], "position_ms": 0, "is_playing": true}),
+        ),
+    ] {
+        let (status, answer) = call(&app, &bob, method, uri, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {answer}");
+    }
+    let (status, answer) = call(
+        &app,
+        &bob,
+        "POST",
+        "/api/v3/jam/playing/ask",
+        Some(json!({"does": "next", "song_id": all[0]})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "POST /api/v3/jam/playing/ask: {answer}"
+    );
+    assert_eq!(
+        answer["playing"].get("asked"),
+        None,
+        "foreign song is a no-op"
+    );
+    assert_eq!(
+        look(&app, Owned::Jam, &ada, &theirs).await,
+        before,
+        "B reached A's Jam"
+    );
+    app.stop().await;
+}
+
+/// House cards are readable by every signed-in user, while their KV state stays
+/// strictly keyed by `(user_id, card_id, key)`: A's writes never show in B's
+/// reads and B's writes/clears never touch A's.
+#[tokio::test]
+async fn house_card_state_stays_isolated_per_user() {
+    let app = TestApp::start("auth-house-card-state").await;
+    let admin = Who {
+        id: String::new(),
+        username: "admin".to_owned(),
+        auth: app.login_admin().await,
+    };
+    let ada = user(&app, "ada").await;
+    let bob = user(&app, "bob").await;
+
+    let (status, created) = call(
+        &app,
+        &admin,
+        "POST",
+        "/api/v3/admin/custom-cards",
+        Some(json!({
+            "kind": "visual",
+            "title": "House board note",
+            "stock": "plain",
+            "default_width": "half",
+            "default_rows": 1,
+            "definition": {
+                "kind": "visual",
+                "version": 1,
+                "sources": [],
+                "bands": [{
+                    "id": "b1",
+                    "ratio": "1",
+                    "columns": [{"blocks": [{"id": "k1", "kind": "note", "text": "Shared"}]}]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let card_id = created["id"].as_str().expect("house card id");
+    let state_uri = format!("/api/v3/custom-cards/{card_id}/state");
+    let key_uri = format!("{state_uri}/view");
+
+    // Ada writes her own value for "view".
+    let (status, body) = call(
+        &app,
+        &ada,
+        "PUT",
+        &key_uri,
+        Some(json!({"value": "ada-compact"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Bob sees empty state on the same house card.
+    let (status, bob_state) = call(&app, &bob, "GET", &state_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{bob_state}");
+    assert_eq!(bob_state["entries"], json!({}), "B sees A's house state");
+
+    // Bob writes and then clears his own state for "view".
+    let (status, body) = call(
+        &app,
+        &bob,
+        "PUT",
+        &key_uri,
+        Some(json!({"value": "bob-expanded"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, bob_state) = call(&app, &bob, "GET", &state_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{bob_state}");
+    assert_eq!(bob_state["entries"]["view"], json!("bob-expanded"));
+
+    let (status, body) = call(&app, &bob, "DELETE", &state_uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Ada's state is completely untouched.
+    let (status, ada_state) = call(&app, &ada, "GET", &state_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{ada_state}");
+    assert_eq!(
+        ada_state["entries"]["view"],
+        json!("ada-compact"),
+        "B's write/clear altered A's house card state: {ada_state}"
+    );
     app.stop().await;
 }
 

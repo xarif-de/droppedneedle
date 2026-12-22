@@ -14,8 +14,8 @@ use std::sync::Arc;
 use droppedneedle_auth::users::UsersDeps;
 
 use crate::{
-    artwork as art, collections, discover, enrichment, local, lyrics, metadata, search, version,
-    wrapped, year, youtube,
+    artwork as art, collections, discover, enrichment, jam, local, lyrics, metadata, search,
+    version, wrapped, year, youtube,
 };
 
 /// Everything `create_app` needs to mount the catalog routes, built once.
@@ -44,6 +44,8 @@ pub struct CatalogSetup {
     pub youtube: youtube::YouTubeLinks,
     /// Each person's year in review.
     pub year: year::YearReviews,
+    /// Queues people share.
+    pub jams: jam::JamService,
 }
 
 /// What the catalog takes from the other areas, built before it.
@@ -146,6 +148,7 @@ impl CatalogSetup {
         let discover = discover::wiring::production_deps(
             discover::wiring::DiscoverInputs {
                 db: db.clone(),
+                catalog: catalog.local().clone(),
                 http: inputs.http.clone(),
                 providers: inputs.providers.clone(),
                 listening: inputs.listening.clone(),
@@ -154,6 +157,7 @@ impl CatalogSetup {
                 clock: Arc::clone(&platform.clock),
                 download_readiness,
                 warm: cover_warm,
+                covers: artwork.cache().clone(),
                 jobs,
                 remotes,
                 playback,
@@ -167,20 +171,20 @@ impl CatalogSetup {
         let covers = art::covers::CoversState::new(Arc::new(artwork.clone()));
         let version = version::VersionState::new(Arc::new(version::GitHubReleases::new(
             inputs.providers.github.clone(),
-            version::VersionInfo {
-                version: platform.config.commit_tag.clone(),
-                build_date: platform.config.build_date.clone(),
-            },
+            version::VersionInfo::new(
+                platform.config.commit_tag.clone(),
+                platform.config.build_date.clone(),
+                platform.config.release_channel,
+            ),
         )));
         let wrapped = wrapped_state(&users, settings, catalog.upstream().cache().clone(), inputs);
         let local = library_deps(
+            platform,
             catalog.local().clone(),
             catalog.clone(),
-            settings,
             enrichment.lyrics,
             library_files,
             artwork.clone(),
-            Arc::clone(&platform.clock),
         );
         // Saved links search through discover's YouTube client, so both
         // spend from one daily budget.
@@ -196,6 +200,7 @@ impl CatalogSetup {
             server_zone(platform.config.timezone.as_deref()),
             local.clone(),
         );
+        let jams = jam::JamService::new(platform, catalog.local().clone());
         let search = search::SearchDeps::new(
             search::service::SearchService::new(db.clone(), catalog.clone()),
             enrichment.search,
@@ -212,6 +217,7 @@ impl CatalogSetup {
             wrapped,
             youtube,
             year,
+            jams,
         }
     }
 
@@ -230,27 +236,32 @@ impl CatalogSetup {
 /// The library reads: the one local catalog, and tags and lyrics read
 /// from the files first, then the `online` lyrics while their switch is
 /// on. `covers` says which covers are known missing; the player apps'
-/// lyrics lookups are counted on `clock`.
+/// lyrics lookups are counted on the platform's clock, which also stamps an
+/// admin's library changes, and the people they change hear of them on its
+/// events.
 fn library_deps(
+    platform: &droppedneedle_kernel::platform::Platform,
     catalog: local::store::LocalCatalog,
     releases: metadata::Catalog,
-    settings: &droppedneedle_kernel::runtime_config::ConfigStore,
     online: Arc<dyn lyrics::OnlineLyricsSource>,
     files: droppedneedle_media::stream::local_files::LibraryFiles,
     covers: art::ArtworkService,
-    clock: Arc<dyn droppedneedle_kernel::clock::Clock>,
 ) -> local::LibraryDeps {
+    let clock = Arc::clone(&platform.clock);
     local::LibraryDeps {
         lyrics: Arc::new(lyrics::LyricsService::new(
             catalog.clone(),
             files,
             online,
-            clock,
+            Arc::clone(&clock),
         )),
         catalog,
-        upgrade_policy: settings.live(),
+        upgrade_policy: platform.settings.live(),
         covers,
         releases,
+        clock,
+        events: platform.events.clone(),
+        smart_summaries: Arc::new(collections::smart_playlists::SmartSummaryCache::new()),
     }
 }
 

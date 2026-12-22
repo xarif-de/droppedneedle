@@ -23,6 +23,12 @@ import { createEventDispatcher, EVENT_TABLE } from './dispatcher';
 import { LibraryQueryKeyFactory } from '$lib/features/library/queries/LibraryQueryKeyFactory';
 import { DownloadQueryKeyFactory } from '$lib/features/downloads/queries/DownloadQueryKeyFactory';
 import { RequestQueryKeyFactory } from '$lib/features/requests/queries/RequestQueryKeyFactory';
+import {
+	CardQueryKeyFactory,
+	HomeQueryKeyFactory,
+	JamQueryKeyFactory,
+	LayoutQueryKeyFactory
+} from '$lib/queries/featureKeys';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const contract = JSON.parse(
@@ -38,10 +44,15 @@ const contract = JSON.parse(
 
 function fakeMux() {
 	const listeners = new Map<string, Set<MuxEventListener>>();
-	const connects = new Set<(stale: boolean) => void>();
+	const connects = new Set<(stale: boolean, connectStartedAt?: number) => void>();
 	const mux: MuxEventStream = {
 		connect: () => undefined,
 		disconnect: () => undefined,
+		heartbeatAnswered: () => undefined,
+		onMissed: () => () => undefined,
+		serverBack: () => undefined,
+		onBack: () => () => undefined,
+		isRepeat: () => false,
 		on(name, listener) {
 			let set = listeners.get(name);
 			if (!set) listeners.set(name, (set = new Set()));
@@ -52,6 +63,8 @@ function fakeMux() {
 			connects.add(listener);
 			return () => connects.delete(listener);
 		},
+		hold: () => () => undefined,
+		lostAt: null,
 		isConnected: false
 	};
 	return {
@@ -60,20 +73,30 @@ function fakeMux() {
 			const event = new MessageEvent(name, { data: JSON.stringify(data) });
 			for (const listener of listeners.get(name) ?? []) listener(event);
 		},
-		open(stale = true) {
-			for (const listener of connects) listener(stale);
+		open(stale = true, connectStartedAt?: number) {
+			for (const listener of connects) listener(stale, connectStartedAt);
 		}
 	};
 }
 
-function swept(queryKey: readonly unknown[]): boolean {
-	return h.invalidate.mock.calls.some(([filter]) =>
-		filter.predicate
-			? filter.predicate({ queryKey })
-			: (filter.queryKey as unknown[]).every(
+function swept(
+	queryKey: readonly unknown[],
+	options?: { dataUpdatedAt?: number; activeOnly?: boolean }
+): boolean {
+	return h.invalidate.mock.calls.some(([filter]) => {
+		if (options?.activeOnly && filter.refetchType === 'none') return false;
+		const keyMatches = filter.queryKey
+			? (filter.queryKey as unknown[]).every(
 					(part, i) => JSON.stringify(part) === JSON.stringify(queryKey[i])
 				)
-	);
+			: true;
+		if (!keyMatches) return false;
+		if (!filter.predicate) return Boolean(filter.queryKey);
+		return filter.predicate({
+			queryKey,
+			state: options?.dataUpdatedAt !== undefined ? { dataUpdatedAt: options.dataUpdatedAt } : {}
+		});
+	});
 }
 
 const revisions = (catalog: number, operation = 1) => ({
@@ -98,14 +121,36 @@ describe('event dispatcher', () => {
 		expect(Object.keys(EVENT_TABLE).sort()).toEqual([...new Set(sent)].sort());
 	});
 
-	it('refreshes the download and request queries on downloads.changed', () => {
+	it('refreshes the download and request queries on downloads.changed without actively refetching Home', () => {
 		const { mux, emit } = fakeMux();
 		const events = createEventDispatcher(mux);
 		events.start({ userId: 'user-1', isAdmin: false });
 		emit('downloads.changed', { id: 'downloads:1' });
-		expect(swept(DownloadQueryKeyFactory.tasks('user-1'))).toBe(true);
-		expect(swept(DownloadQueryKeyFactory.activity('user-1'))).toBe(true);
-		expect(swept(RequestQueryKeyFactory.active('user-1'))).toBe(true);
+		expect(swept(DownloadQueryKeyFactory.tasks('user-1'), { activeOnly: true })).toBe(true);
+		expect(swept(DownloadQueryKeyFactory.activity('user-1'), { activeOnly: true })).toBe(true);
+		expect(swept(RequestQueryKeyFactory.active('user-1'), { activeOnly: true })).toBe(true);
+		// Slow Home/Discover views are marked stale rather than actively refetched on intermediate ticks.
+		expect(swept(HomeQueryKeyFactory.home('user-1'))).toBe(true);
+		expect(swept(HomeQueryKeyFactory.home('user-1'), { activeOnly: true })).toBe(false);
+	});
+
+	it("refreshes the caller's board and Home when an admin changes layouts", () => {
+		const { mux, emit } = fakeMux();
+		const events = createEventDispatcher(mux);
+		events.start({ userId: 'user-1', isAdmin: false });
+		emit('layout.shared_changed', { page: 'home', revision: 3 });
+		expect(swept(LayoutQueryKeyFactory.me('user-1', 'home'))).toBe(true);
+		expect(swept(HomeQueryKeyFactory.home('user-1'))).toBe(true);
+
+		h.invalidate.mockClear();
+		emit('layout.policy_changed', { mode: 'force', code_cards_policy: 'admins_only' });
+		expect(swept(LayoutQueryKeyFactory.me('user-1', 'home'))).toBe(true);
+		expect(swept(LayoutQueryKeyFactory.personalization())).toBe(true);
+		expect(swept(HomeQueryKeyFactory.home('user-1'))).toBe(true);
+		expect(swept(CardQueryKeyFactory.settings())).toBe(true);
+		expect(swept(CardQueryKeyFactory.list('user-1', 'all'))).toBe(true);
+		expect(swept(CardQueryKeyFactory.usage())).toBe(true);
+		expect(swept(CardQueryKeyFactory.detail('user-1', 'c1', 'hash1'))).toBe(false);
 	});
 
 	it('toasts once per id, through replays and restarts', () => {
@@ -125,6 +170,18 @@ describe('event dispatcher', () => {
 		events.stop();
 		emit('wanted_fulfilled', { ...notice, event_id: 'e2' });
 		expect(h.toast).toHaveBeenCalledOnce();
+	});
+
+	it("refreshes only the person's library when an admin decides their asks, and says so", () => {
+		const { mux, emit } = fakeMux();
+		const events = createEventDispatcher(mux);
+		events.start({ userId: 'user-1', isAdmin: false });
+		emit('library_changed', { event_id: 'l1', reason: 'asks_decided', added: 3, declined: 1 });
+		expect(swept(LibraryQueryKeyFactory.catalog.root('user-1'))).toBe(true);
+		expect(swept(LibraryQueryKeyFactory.catalog.root('user-2'))).toBe(false);
+		expect(h.toast).toHaveBeenCalledWith(
+			expect.objectContaining({ message: '3 of 4 albums added to your library.', type: 'success' })
+		);
 	});
 
 	it('refreshes library activity, and the admin views, when a revision moves', () => {
@@ -184,7 +241,15 @@ describe('event dispatcher', () => {
 		emit('activity.changed', { id: 'b', revisions: { scan: 'two' } });
 		expect(h.invalidate).not.toHaveBeenCalled();
 		emit('download_progress', { task_id: 't1' });
-		expect(live).toHaveBeenCalledWith({ task_id: 't1' });
+		expect(live).toHaveBeenCalledWith({ task_id: 't1' }, false);
+	});
+
+	it("refreshes an admin's personalization mode on a stale reconnect", () => {
+		const { mux, open } = fakeMux();
+		const events = createEventDispatcher(mux);
+		events.start({ userId: 'admin-1', isAdmin: true });
+		open(true);
+		expect(swept(LayoutQueryKeyFactory.personalization())).toBe(true);
 	});
 
 	it('refreshes what a hidden tab may have missed on stale reconnect, and skips when unchanged', () => {
@@ -198,7 +263,17 @@ describe('event dispatcher', () => {
 		expect(swept(['user:user-1', 'following', 'new-releases-unseen'])).toBe(true);
 		expect(swept(['user:user-1', 'wanted', 'list'])).toBe(true);
 		expect(swept(['user:user-1', 'playlists'])).toBe(true);
+		expect(swept(JamQueryKeyFactory.mine('user-1'))).toBe(true);
+		expect(swept(LayoutQueryKeyFactory.me('user-1', 'home'))).toBe(true);
+		expect(swept(LayoutQueryKeyFactory.personalization())).toBe(false);
 		expect(swept(DownloadQueryKeyFactory.searchJob('user-1', 'job-1'))).toBe(true);
 		expect(swept(LibraryQueryKeyFactory.currentRuns())).toBe(false);
+
+		// Queries updated at or after connectStartedAt are already fresher than the reconnect.
+		h.invalidate.mockClear();
+		open(true, 1000);
+		expect(swept(['user:user-1', 'wanted', 'list'], { dataUpdatedAt: 999 })).toBe(true);
+		expect(swept(['user:user-1', 'wanted', 'list'], { dataUpdatedAt: 1000 })).toBe(false);
+		expect(swept(['user:user-1', 'wanted', 'list'], { dataUpdatedAt: 1500 })).toBe(false);
 	});
 });

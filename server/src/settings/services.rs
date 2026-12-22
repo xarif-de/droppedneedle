@@ -28,13 +28,14 @@ use droppedneedle_acquire::imports::health::DeemixStatusResponse;
 use droppedneedle_acquire::probes::DeemixChecks;
 use droppedneedle_kernel::ids::IdGenerator;
 use droppedneedle_kernel::runtime_config::secret_sections::{
-    DownloadClients, EventsSettings, JellyfinConnection, NavidromeConnection, NewznabIndexer,
-    NzbgetConnection, OidcConnection, PlexConnection, ProwlarrConnection, SabnzbdConnection,
-    SlskdConnection, TypedLibrary, YouTubeConnection,
+    DownloadClients, EventSource, EventsSettings, JellyfinConnection, NavidromeConnection,
+    NewznabIndexer, NzbgetConnection, OidcConnection, PlexConnection, ProwlarrConnection,
+    SabnzbdConnection, SlskdConnection, TypedLibrary, YouTubeConnection,
 };
 use droppedneedle_kernel::runtime_config::sections::{
-    DeemixConnection, DownloadPolicy, LibraryScanSchedule, PlainSection, SecuritySettings,
-    SourcePriority, UsenetBackendSetting, validate_quality_recipe,
+    DeemixConnection, DownloadPolicy, LibraryScanSchedule, LyricsSettings, PlainSection,
+    SecuritySettings, SourcePriority, UsenetBackendSetting, normalize_lrclib_base_url,
+    validate_quality_recipe,
 };
 use droppedneedle_kernel::runtime_config::settings_error::SettingsError;
 use droppedneedle_kernel::runtime_config::{
@@ -534,26 +535,15 @@ impl SettingsService {
         Ok(verdict_response(verdict.valid, verdict.message))
     }
 
-    /// Test the submitted Ticketmaster key.
-    pub async fn verify_ticketmaster(
+    /// Test the submitted key of one live-events source.
+    pub async fn verify_events_source(
         &self,
+        source: EventSource,
         incoming: Masked<EventsSettings>,
     ) -> Result<VerifyConnectionResponse, SettingsError> {
         let resolved = self.unmask(incoming)?;
-        let verdict = self
-            .probes
-            .ticketmaster(resolved.ticketmaster_api_key.expose())
-            .await;
-        Ok(verdict_response(verdict.valid, verdict.message))
-    }
-
-    /// Test the submitted Skiddle key.
-    pub async fn verify_skiddle(
-        &self,
-        incoming: Masked<EventsSettings>,
-    ) -> Result<VerifyConnectionResponse, SettingsError> {
-        let resolved = self.unmask(incoming)?;
-        let verdict = self.probes.skiddle(resolved.skiddle_api_key.expose()).await;
+        let (_, key) = resolved.source(source);
+        let verdict = self.probes.events_source(source, key.expose()).await;
         Ok(verdict_response(verdict.valid, verdict.message))
     }
 
@@ -579,6 +569,20 @@ impl SettingsService {
         incoming: Masked<OidcConnection>,
     ) -> Result<VerifyConnectionResponse, SettingsError> {
         let verdict = self.probes.oidc(&incoming.issuer).await;
+        Ok(verdict_response(verdict.valid, verdict.message))
+    }
+
+    /// Test the submitted LRCLIB server address (blank checks `lrclib.net`).
+    pub async fn verify_lyrics(
+        &self,
+        incoming: LyricsSettings,
+    ) -> Result<VerifyConnectionResponse, SettingsError> {
+        incoming.validate().map_err(|error| self.config(error))?;
+        let base = incoming
+            .base_url
+            .as_deref()
+            .and_then(|raw| normalize_lrclib_base_url(raw).ok().flatten());
+        let verdict = self.probes.lyrics(base.as_deref()).await;
         Ok(verdict_response(verdict.valid, verdict.message))
     }
 

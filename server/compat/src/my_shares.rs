@@ -18,25 +18,14 @@ use droppedneedle_kernel::mount::{Routes, routes};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::library::CompatError;
+use crate::library::api_error;
 use crate::settings::LiveSettings;
 use crate::shared::address::{ListenerConfig, share_address};
-use crate::shares::{MAX_SHARE_TRACKS, ShareRow};
+use crate::shares::{MAX_SHARE_TRACKS, ShareKind, ShareRow};
 use crate::subsonic::ids::IdKind;
-use crate::subsonic::share::{Unshareable, clamp_expiry, role_may_share, songs_for};
+use crate::subsonic::share::{Unshareable, clamp_expiry, may_share, songs_for};
+use crate::subsonic::store::Kept;
 use crate::subsonic::store::SubsonicStore;
-
-/// What a share is made of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ShareKind {
-    /// One library song, by track id.
-    Track,
-    /// Every song of a library album, by album id.
-    Album,
-    /// Every library song of a playlist the caller may see, by playlist id.
-    Playlist,
-}
 
 /// A new share.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -105,13 +94,6 @@ impl ShareLinks {
         }
     }
 
-    /// Whether someone with `role` may make a share now. The OpenSubsonic
-    /// API's switch plays no part: web shares stand on their own.
-    fn may_share(&self, role: &str) -> bool {
-        let settings = self.settings.subsonic();
-        settings.shares_enabled && role_may_share(&settings, role)
-    }
-
     /// Each share as the web app shows it, with the library's tracks read
     /// once for all of them.
     async fn views(&self, shares: Vec<(ShareRow, Vec<String>)>) -> Result<Vec<MyShare>, ApiError> {
@@ -121,9 +103,9 @@ impl ShareLinks {
             .collect();
         let found = self
             .store
-            .get_tracks_by_file_ids(&every)
+            .get_tracks_by_file_ids(Kept::Any, &every)
             .await
-            .map_err(compat)?;
+            .map_err(api_error)?;
         let base = share_address(&self.settings, &self.listener, None);
         Ok(shares
             .into_iter()
@@ -161,14 +143,6 @@ fn store(error: StoreError) -> ApiError {
     }
 }
 
-fn compat(error: CompatError) -> ApiError {
-    match error {
-        CompatError::Busy(cause) => ApiError::unavailable(Unavailable::ServerBusy, cause),
-        CompatError::NotFound => ApiError::not_found(),
-        other => ApiError::internal(format!("share read failed: {other:?}")),
-    }
-}
-
 /// Your share links, and whether you may make one.
 #[utoipa::path(
     get,
@@ -190,9 +164,10 @@ pub async fn list_my_shares(
         .await
         .map_err(store)?;
     let shares = links.views(rows).await?;
+    let settings = links.settings.subsonic();
     Ok(Json(MyShares {
-        can_share: links.may_share(caller.role().as_str()),
-        max_days: links.settings.subsonic().share_max_days,
+        can_share: may_share(&settings, caller.role().as_str()),
+        max_days: settings.share_max_days,
         shares,
     }))
 }
@@ -217,7 +192,7 @@ pub async fn create_my_share(
     ValidJson(body): ValidJson<NewShare>,
 ) -> Result<(StatusCode, Json<MyShare>), ApiError> {
     let caller = caller.into_principal();
-    if !links.may_share(caller.role().as_str()) {
+    if !may_share(&links.settings.subsonic(), caller.role().as_str()) {
         return Err(ApiError::forbidden(
             "Share links are off, or only admins and trusted users who may download can share",
         ));
@@ -234,7 +209,7 @@ pub async fn create_my_share(
             Unshareable::TooMany => {
                 ApiError::invalid_input(format!("A share holds at most {MAX_SHARE_TRACKS} songs"))
             }
-            Unshareable::Store(error) => compat(error),
+            Unshareable::Store(error) => api_error(error),
         })?;
     let now = links.store.clock().now_ms();
     let expires = clamp_expiry(&links.settings.subsonic(), now, body.expires_at)
@@ -242,7 +217,14 @@ pub async fn create_my_share(
     let shares = links.store.shares();
     let name = shared.name.unwrap_or_default();
     let id = shares
-        .create(caller.user_id(), &name, &shared.songs, now, expires)
+        .create(
+            caller.user_id(),
+            &name,
+            shared.kind,
+            &shared.songs,
+            now,
+            expires,
+        )
         .await
         .map_err(store)?;
     let row = shares

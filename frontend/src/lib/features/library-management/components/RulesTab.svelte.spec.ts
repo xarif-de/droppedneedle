@@ -708,6 +708,54 @@ describe('RulesTab', () => {
 		await expect.element(page.getByRole('heading', { name: 'Review and turn on' })).toBeVisible();
 	});
 
+	it('leaves a folder the library no longer has out of the Sample Check and saves', async () => {
+		const initial = makeSettingsResponse();
+		// Start with embedded art off so clicking the checkbox widens the default rule set.
+		initial.profiles[1].artwork.embedded_enabled = false;
+		const music = initial.root_assignments[0];
+		// The leftover of a removed folder: automatic, with a dry run of its own.
+		initial.root_assignments = [
+			music,
+			{
+				...music,
+				root_id: 'root-gone',
+				automatic_acquisitions: true,
+				activation_confirmed_at: 1761955200
+			}
+		];
+		const impact = {
+			affected_root_ids: ['root-gone'],
+			classification: 'destructive',
+			current_settings_revision: 'set-rev-1',
+			preview_required: true,
+			proposed_settings_revision: 'prop-1',
+			reasons: [],
+			stale: false
+		};
+		let saves = 0;
+
+		fakeApi({
+			...baseHandlers(initial),
+			'POST /api/v3/settings/library-management/validate': impact,
+			'POST /api/v3/settings/library-management/impact': impact,
+			'PUT /api/v3/settings/library-management': (req) => {
+				saves += 1;
+				const body = req.body as { settings: LibraryManagementSettingsResponse };
+				return { ...initial, ...body.settings, settings_revision: 'set-rev-2' };
+			}
+		});
+
+		await renderWithQuery(RulesTab, { roots: testRoots, policyRevision: 'pol-1' });
+
+		await page.getByRole('checkbox', { name: 'Embed cover art' }).click();
+		await page.getByRole('button', { name: 'Save rules' }).click();
+
+		await expect.poll(() => saves).toBe(1);
+		await expect
+			.element(page.getByRole('heading', { name: 'Review and turn on' }))
+			.not.toBeInTheDocument();
+	});
+
 	it('keeps Rules clean after importing a rule set when there were no unsaved edits', async () => {
 		const initial = makeSettingsResponse();
 		const importedProfile = makeProfile('prof-imported', 'Imported Lossless', null);
@@ -903,7 +951,7 @@ describe('RulesTab', () => {
 		await expect.element(page.getByText('Connect a media server first')).toBeVisible();
 		await expect
 			.element(page.getByRole('link', { name: 'Settings', exact: true }))
-			.toHaveAttribute('href', expect.stringContaining('/settings?tab=jellyfin'));
+			.toHaveAttribute('href', expect.stringContaining('/settings?tab=services#jellyfin'));
 
 		setQueryDataWithPersister(statusKey, { plex: true, jellyfin: false, navidrome: false });
 		await expect.element(refresh).toBeEnabled();

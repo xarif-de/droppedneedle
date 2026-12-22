@@ -103,7 +103,7 @@ const MANIFEST: &str = "[plugin]\n\
 /// A plugin download client and its own indexer. Every search offers one
 /// release no earlier search offered, so a retry or a failover always has
 /// one left; every download is finished at once, with the files
-/// [`FixedPlugin::serve`] last named.
+/// [`FixedPlugin::serve`] last named, unless the test keeps them running.
 pub struct FixedPlugin {
     /// The host the plugin runs on, enabled.
     pub host: Arc<PluginHost>,
@@ -124,7 +124,7 @@ impl FixedPlugin {
         let host = PluginHost::new(
             platform.config.plugins_dir(),
             platform.settings.clone(),
-            Arc::new(FixedLauncher(connection.clone())),
+            Arc::new(super::plugin_fakes::SingleLauncher(connection.clone())),
             droppedneedle_plugins::wiring::tick_store(platform),
             library,
         );
@@ -152,10 +152,59 @@ impl FixedPlugin {
         *self.connection.files.lock().expect("files") = files.to_vec();
     }
 
+    /// Offer exactly these releases, each named by its title and payload, on
+    /// every later search, in place of the one new release each search
+    /// offers otherwise.
+    pub fn offer(&self, names: &[&str]) {
+        *self.connection.offers.lock().expect("offers") =
+            names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
     /// Make every later discard fail (or succeed again).
     pub fn fail_discards(&self, fail: bool) {
         self.connection.discard_fails.store(fail, Ordering::Relaxed);
     }
+
+    /// Keep every download running instead of finishing it at once, or
+    /// let them all finish again.
+    pub fn set_running(&self, running: bool) {
+        self.connection.running.store(running, Ordering::Relaxed);
+    }
+
+    /// Hold every later search for the song or album `title` until the
+    /// answered gate closes; [`Self::held`] returns once one is held.
+    pub fn hold(&self, title: &str) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.connection.hold.lock().expect("hold") = Some((title.to_owned(), gate.clone()));
+        gate
+    }
+
+    /// Wait until a search is held.
+    pub async fn held(&self) {
+        within(self.connection.held.notified()).await;
+    }
+
+    /// Wait until the task `task_id` is handed to the client.
+    pub async fn added(&self, task_id: &str) {
+        within(async {
+            while !self.adds().iter().any(|added| added == task_id) {
+                self.connection.added.notified().await;
+            }
+        })
+        .await;
+    }
+
+    /// The tasks handed to the client, in order.
+    pub fn adds(&self) -> Vec<String> {
+        self.connection.adds.lock().expect("adds").clone()
+    }
+}
+
+/// `wait`, failing the test instead of hanging when it never comes.
+async fn within<T>(wait: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("the plugin saw it in time")
 }
 
 /// Save `settings`' download policy as `change` leaves it. The worker reads
@@ -333,12 +382,8 @@ pub fn worker_with(
         journal.clone(),
         targets.clone(),
         plugins.clone(),
-        droppedneedle_acquire::test_support::deemix_wiring(
-            settings,
-            platform.clock.clone(),
-            &droppedneedle_providers::Providers::closed(),
-        )
-        .expect("deemix wiring"),
+        droppedneedle_acquire::test_support::deemix_wiring(settings, platform.clock.clone())
+            .expect("deemix wiring"),
     ));
     let worker_settings = Arc::new(WorkerSettings::new(settings, clients));
     Arc::new(DownloadWorker::new(
@@ -351,6 +396,7 @@ pub fn worker_with(
             landing,
             plugins,
             targets,
+            probe_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
         },
     ))
 }
@@ -392,8 +438,7 @@ pub async fn worker_with_newznab(
         journal.clone(),
         targets.clone(),
         plugins.clone(),
-        droppedneedle_acquire::test_support::deemix_wiring(settings, clock, &Providers::closed())
-            .expect("deemix wiring"),
+        droppedneedle_acquire::test_support::deemix_wiring(settings, clock).expect("deemix wiring"),
     ));
     let landing = Arc::new(LandingService::new(
         journal.clone(),
@@ -417,6 +462,7 @@ pub async fn worker_with_newznab(
             landing,
             plugins,
             targets,
+            probe_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
         },
     ))
 }
@@ -433,19 +479,17 @@ pub fn soulseek_peer(index: i64) -> Value {
                    "bitDepth": 16, "sampleRate": 44_100, "length": 200}]})
 }
 
-struct FixedLauncher(Arc<FixedConnection>);
-
-impl PluginLauncher for FixedLauncher {
-    fn launch(&self, _spec: LaunchSpec) -> Result<Arc<dyn PluginConnection>, String> {
-        Ok(self.0.clone())
-    }
-}
-
 #[derive(Default)]
 struct FixedConnection {
     files: Mutex<Vec<PathBuf>>,
     searches: AtomicU64,
     discard_fails: AtomicBool,
+    running: AtomicBool,
+    hold: Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
+    held: tokio::sync::Notify,
+    adds: Mutex<Vec<String>>,
+    added: tokio::sync::Notify,
+    offers: Mutex<Vec<String>>,
 }
 
 impl FixedConnection {
@@ -462,16 +506,44 @@ impl FixedConnection {
         Ok(match method {
             methods::SEARCH_ALBUM | methods::SEARCH_TRACK => {
                 let n = self.searches.fetch_add(1, Ordering::Relaxed);
-                json!([{
-                    "title": format!("Fixed release {n}"),
-                    "size_bytes": 1,
-                    "score": 1.0,
-                    "payload": format!("fixed-{n}"),
-                }])
+                let offers = self.offers.lock().expect("offers").clone();
+                if offers.is_empty() {
+                    json!([{
+                        "title": format!("Fixed release {n}"),
+                        "size_bytes": 1,
+                        "score": 1.0,
+                        "payload": format!("fixed-{n}"),
+                    }])
+                } else {
+                    Value::Array(
+                        offers
+                            .iter()
+                            .map(|name| {
+                                json!({
+                                    "title": name,
+                                    "size_bytes": 1,
+                                    "score": 1.0,
+                                    "payload": name,
+                                })
+                            })
+                            .collect(),
+                    )
+                }
             }
-            methods::ENQUEUE => json!({
-                "filenames": self.names(),
-                "job_name": params["job_name"],
+            methods::ENQUEUE => {
+                let task_id = params["task_id"].as_str().unwrap_or_default().to_owned();
+                self.adds.lock().expect("adds").push(task_id);
+                self.added.notify_one();
+                json!({
+                    "filenames": self.names(),
+                    "job_name": params["job_name"],
+                })
+            }
+            methods::STATUS if self.running.load(Ordering::Relaxed) => json!({
+                "status": "downloading",
+                "files_total": 1,
+                "files_completed": 0,
+                "bytes_downloaded": 1,
             }),
             methods::STATUS => {
                 let names = self.names();
@@ -506,7 +578,21 @@ impl PluginConnection for FixedConnection {
         params: Value,
         _timeout: Duration,
     ) -> BoxFuture<'a, Result<Value, CallError>> {
-        Box::pin(async move { self.answer(method, &params) })
+        Box::pin(async move {
+            let title = params["album_title"]
+                .as_str()
+                .or_else(|| params["track_title"].as_str());
+            let gate = self.hold.lock().expect("hold").clone().filter(|(held, _)| {
+                matches!(method, methods::SEARCH_ALBUM | methods::SEARCH_TRACK)
+                    && title == Some(held.as_str())
+            });
+            // A closed gate lets every held search go, and holds none.
+            if let Some((_, gate)) = gate.filter(|(_, gate)| !gate.is_closed()) {
+                self.held.notify_one();
+                let _ = gate.acquire().await;
+            }
+            self.answer(method, &params)
+        })
     }
 
     fn notify(&self, _method: &str, _params: Value) {}

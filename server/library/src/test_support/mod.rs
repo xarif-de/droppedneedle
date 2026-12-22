@@ -63,6 +63,7 @@ pub fn statement_files() -> Vec<StatementFile> {
         crate::management::sql::registered(),
         crate::loudness::sql::registered(),
         crate::sound::sql::registered(),
+        crate::holdings::sql::registered(),
     ]
 }
 
@@ -76,19 +77,6 @@ impl crate::settings::LibrarySettings {
 impl crate::contrib::sqlite::SqliteContributions {
     pub(crate) fn db(&self) -> &Db {
         &self.db
-    }
-}
-
-impl crate::sound::Sweep {
-    /// Whether the ONNX models are currently resident in memory.
-    #[must_use]
-    pub fn models_loaded(&self) -> bool {
-        self.models.is_some()
-    }
-
-    /// Seed already-loaded models for unload tests without decoding audio.
-    pub fn preload_models_for_test(&mut self, models: crate::sound::Models) {
-        self.models = Some(models);
     }
 }
 

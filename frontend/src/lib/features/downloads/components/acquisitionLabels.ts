@@ -81,11 +81,18 @@ export function requestStatusCopy(
 
 /**
  * Batch outcome toast copy - counts verbatim, never claims anything was queued.
- * Base: "<requested> requested, <skipped> skipped"; overflow appends
+ * Base: "<requested> requested, <skipped> skipped", led by "<added> added, "
+ * when the server already held some; overflow appends
  * ", <n> were over the batch request limit" (singular "was").
  */
-export function batchRequestCopy(requested: number, skipped: number, overflow: number): string {
-	const base = `${Math.max(0, requested)} requested, ${Math.max(0, skipped)} skipped`;
+export function batchRequestCopy(
+	requested: number,
+	skipped: number,
+	overflow: number,
+	added = 0
+): string {
+	const counts = `${Math.max(0, requested)} requested, ${Math.max(0, skipped)} skipped`;
+	const base = added > 0 ? `${added} added, ${counts}` : counts;
 	if (!Number.isFinite(overflow) || overflow <= 0) return base;
 	const verb = overflow === 1 ? 'was' : 'were';
 	return `${base}, ${overflow} ${verb} over the batch request limit`;
@@ -116,8 +123,9 @@ export const EMPTY_STATE_COPY: Record<AcquisitionEmptyState, { title: string; de
 		detail: 'The downloaded file failed verification against the advertised quality.'
 	},
 	'outside-settings': {
-		title: 'No copy your settings allow',
-		detail: 'Copies exist, but none your download settings allow. Pick a source to take one.'
+		title: 'No copy to take automatically',
+		detail:
+			'Every copy is outside your settings or too large for the album. Pick a source to take one.'
 	},
 	'held-outside-settings': {
 		title: 'Held: not in your quality settings',

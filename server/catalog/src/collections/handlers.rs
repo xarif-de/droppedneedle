@@ -33,6 +33,7 @@ use super::{
     service::CollectionsService,
     state::CollectionsState,
 };
+use crate::local::view::LibraryView;
 
 /// A plain "ok" receipt.
 fn ok(message: &str) -> StatusResponse {
@@ -81,7 +82,7 @@ pub async fn create_playlist_handler(
     ValidJson(body): ValidJson<CreatePlaylistBody>,
 ) -> HttpResult<(StatusCode, Json<PlaylistDetail>)> {
     let detail = CollectionsService::new(&state)
-        .create_playlist(caller.user_id(), &body)
+        .create_playlist(&caller, &body)
         .await?;
     Ok((StatusCode::CREATED, Json(detail)))
 }
@@ -129,10 +130,7 @@ pub async fn get_playlist_handler(
 ) -> HttpResult<Json<PlaylistDetail>> {
     let service = CollectionsService::new(&state);
     let admin = caller.is_admin();
-    match service
-        .get_playlist(caller.user_id(), admin, &playlist_id)
-        .await
-    {
+    match service.get_playlist(&caller, &playlist_id).await {
         Err(CollectionsError::NotFound) => {
             let stub = service
                 .private_stub(caller.user_id(), admin, &playlist_id)
@@ -166,7 +164,7 @@ pub async fn update_playlist_handler(
 ) -> HttpResult<Json<PlaylistDetail>> {
     Ok(Json(
         CollectionsService::new(&state)
-            .update_playlist(caller.user_id(), &playlist_id, &body)
+            .update_playlist(&caller, &playlist_id, &body)
             .await?,
     ))
 }
@@ -364,7 +362,7 @@ pub async fn leave_playlist_handler(
         (status = 200, description = "Added tracks", body = AddTracksResponse),
         (status = 400, description = "Bad request body"),
         (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Owner only"),
+        (status = 403, description = "Not the caller's to change, or a song they may not play added to someone else's playlist"),
         (status = 404, description = "Unknown playlist id"),
     )
 )]
@@ -674,7 +672,8 @@ pub async fn set_favorite_handler(
 ///
 /// Acts on the caller's own rating, the one Subsonic apps show and set.
 /// 1 to 5 stars, 0 clears. The old id of a merged item rates the item it
-/// went into, and the answer names that id.
+/// went into, and the answer names that id. A track can rate every playable
+/// copy of its verified recording at once.
 #[utoipa::path(
     put,
     path = "/api/v3/ratings/{kind}/{item_id}",
@@ -699,7 +698,13 @@ pub async fn set_rating_handler(
 ) -> HttpResult<Json<RatingStatusResponse>> {
     Ok(Json(
         CollectionsService::new(&state)
-            .rate(caller.user_id(), &kind, &item_id, body.rating)
+            .rate(
+                caller.user_id(),
+                &kind,
+                &item_id,
+                body.rating,
+                body.include_recording_copies,
+            )
             .await?,
     ))
 }
@@ -794,7 +799,7 @@ pub async fn list_recent_releases_handler(
 ) -> HttpResult<Json<NewReleaseListResponse>> {
     Ok(Json(
         CollectionsService::new(&state)
-            .recent_releases(caller.user_id(), &query)
+            .recent_releases(&LibraryView::mine(&caller), &query)
             .await?,
     ))
 }
@@ -815,7 +820,7 @@ pub async fn unseen_count_handler(
 ) -> HttpResult<Json<UnseenCountResponse>> {
     Ok(Json(
         CollectionsService::new(&state)
-            .unseen_count(caller.user_id())
+            .unseen_count(&LibraryView::mine(&caller))
             .await?,
     ))
 }
@@ -936,7 +941,7 @@ pub async fn copy_rotation_handler(
     Path(playlist_id): Path<String>,
 ) -> HttpResult<(StatusCode, Json<PlaylistDetail>)> {
     let copy = CollectionsService::new(&state)
-        .copy_rotation(caller.user_id(), &playlist_id)
+        .copy_rotation(&caller, &playlist_id)
         .await?;
     Ok((StatusCode::CREATED, Json(copy)))
 }

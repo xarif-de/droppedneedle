@@ -12,12 +12,14 @@
 
 mod decisions;
 mod edition;
+mod held_add;
 mod intake;
 mod mixes;
 mod recovery;
 mod views;
 
 pub use decisions::{BatchCancelled, Decided};
+pub(crate) use held_add::{add_any_held, add_held_albums};
 pub use intake::{FollowIntake, FollowRelease};
 pub use mixes::MixDecided;
 pub use recovery::RequestRecovery;
@@ -126,6 +128,7 @@ fn fresh_record(
     now: u64,
 ) -> RequestRecord {
     RequestRecord {
+        direct_at: None,
         key,
         kind,
         status,
@@ -265,11 +268,28 @@ impl RequestsService {
             .map_err(|error| lane_error("acquire.edition.chosen", error))
     }
 
-    /// [`Self::chosen_release`] for a row that stores no release of its
+    /// The edition a person explicitly chose (`EditionBasis::Manual`) for one
+    /// album in the library, if any. Automatic `BestFit` matches return `None`
+    /// so new requests are never silently pinned to an inferred pressing.
+    async fn chosen_manual_release(
+        &self,
+        release_group_mbid: &str,
+    ) -> Result<Option<String>, RequestsError> {
+        chosen_edition(self.library.db(), release_group_mbid)
+            .await
+            .map(|chosen| {
+                chosen
+                    .filter(|edition| edition.basis == crate::edition::EditionBasis::Manual)
+                    .map(|edition| edition.release_mbid)
+            })
+            .map_err(|error| lane_error("acquire.edition.chosen", error))
+    }
+
+    /// [`Self::chosen_manual_release`] for a row that stores no release of its
     /// own: a read failure leaves the release empty, and dispatch reads
     /// the edition again before anything is queued.
-    async fn chosen_release_or_none(&self, release_group_mbid: &str) -> Option<String> {
-        match self.chosen_release(release_group_mbid).await {
+    async fn chosen_manual_release_or_none(&self, release_group_mbid: &str) -> Option<String> {
+        match self.chosen_manual_release(release_group_mbid).await {
             Ok(chosen) => chosen,
             Err(error) => {
                 tracing::warn!(release_group_mbid, ?error, "chosen edition unreadable");
@@ -291,14 +311,17 @@ impl RequestsService {
             Ok(outcome) => outcome,
             Err(cause) => return Ok(Dispatched::Failed(cause)),
         };
-        if !self
+        let linked = self
             .store
             .link_task(kind, key, outcome.task_id(), Some(generation))
-            .await?
-            && !self.follows_task(kind, key, outcome.task_id()).await?
-        {
+            .await?;
+        if linked.is_none() && !self.follows_task(kind, key, outcome.task_id()).await? {
             cancel_started(&self.dispatch, &outcome).await;
             return Ok(Dispatched::Stale);
+        }
+        if linked == Some(true) {
+            // A song a person asked for goes first: start a pass for it now.
+            self.dispatch.journal().wake_worker();
         }
         Ok(Dispatched::Linked(outcome.task_id().to_owned()))
     }

@@ -8,18 +8,43 @@ import type { LibraryV3TracksParams } from './LibraryQueryKeyFactory';
  * Track list orders the v3 catalog serves. `hearted` is the favourites' own
  * order, the newest heart first.
  */
-export type LibraryTrackSort = 'recent' | 'title' | 'artist' | 'album' | 'random' | 'hearted';
+type NamedSort = 'title' | 'artist' | 'album';
+export type LibraryTrackSort =
+	| 'recent'
+	| 'oldest'
+	| NamedSort
+	| `${NamedSort}-desc`
+	| 'random'
+	| 'hearted'
+	| 'server-plays'
+	| 'server-plays-desc';
+const orders: Record<
+	Exclude<LibraryTrackSort, 'hearted'>,
+	Pick<LibraryV3TracksParams, 'sort' | 'order'>
+> = {
+	recent: { sort: 'date_added', order: 'desc' },
+	oldest: { sort: 'date_added', order: 'asc' },
+	title: { sort: 'title', order: 'asc' },
+	'title-desc': { sort: 'title', order: 'desc' },
+	artist: { sort: 'artist', order: 'asc' },
+	'artist-desc': { sort: 'artist', order: 'desc' },
+	album: { sort: 'album', order: 'asc' },
+	'album-desc': { sort: 'album', order: 'desc' },
+	random: { sort: 'random', order: 'asc' },
+	'server-plays': { sort: 'server_plays', order: 'asc' },
+	'server-plays-desc': { sort: 'server_plays', order: 'desc' }
+};
 
 /** One page of the track list; `next` reads the page after it. */
 export type LibraryTrackPage = Pick<
 	components['schemas']['TrackListPage'],
-	'items' | 'total' | 'next'
+	'items' | 'total' | 'next' | 'play_stats' | 'server_plays'
 >;
 
-/** The track list's format and rating filters. */
+/** The track list's format, rating and compound rule filters. */
 export type LibraryTrackFilters = Pick<
 	LibraryV3TracksParams,
-	'formats' | 'formatMode' | 'rating' | 'ratingMode'
+	'formats' | 'formatMode' | 'rating' | 'ratingMode' | 'ruleGroup' | 'view'
 >;
 
 /** The track list's params for one order and search, the cursor aside. */
@@ -32,12 +57,8 @@ export function libraryTrackParams(
 ): LibraryV3TracksParams {
 	return {
 		limit,
-		...(sort === 'hearted'
-			? {}
-			: {
-					sort: sort === 'recent' ? 'date_added' : sort,
-					order: sort === 'recent' ? 'desc' : 'asc'
-				}),
+		view: filters.view,
+		...(sort === 'hearted' ? {} : orders[sort]),
 		...(q ? { q } : {}),
 		...(filters.formats?.length
 			? {
@@ -51,6 +72,7 @@ export function libraryTrackParams(
 					...(filters.ratingMode === 'at_most' ? { ratingMode: 'at_most' as const } : {})
 				}
 			: {}),
+		...(filters.ruleGroup ? { ruleGroup: filters.ruleGroup } : {}),
 		...(favorites ? { favorites: true } : {})
 	};
 }

@@ -11,14 +11,15 @@ use super::super::ledger::{
     BeginOutcome, CancelDecision, QuotaGate, QuotaRefusal, RequestRecord, RequestStatus, Requester,
     RetryClaim,
 };
-use super::super::models::RequestKind;
+use super::super::models::{HistoryRequester, HistoryScope, RequestKind};
 use super::super::settle::{self, Fulfilled};
 use super::super::sql;
+use super::super::waits;
 use super::{lane_error, ms_from_secs, read, secs_from_ms, unknown_value};
 use crate::db::{AcquireDb, to_i64, to_u64};
 use crate::dispatch::DispatchOrigin;
 use crate::follows::FollowAsk;
-use droppedneedle_auth::Role;
+use droppedneedle_auth::Principal;
 use droppedneedle_catalog::discover::record::MadeFrom;
 use droppedneedle_kernel::db::statement::ListLen;
 
@@ -46,7 +47,7 @@ impl HistoryOrder {
 }
 
 /// Ledger key for one row.
-fn row_key(kind: RequestKind, key: &str) -> String {
+pub(crate) fn row_key(kind: RequestKind, key: &str) -> String {
     let lower = key.trim().to_lowercase();
     match kind {
         RequestKind::Album => lower,
@@ -67,6 +68,7 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRecord> {
     let origin = DispatchOrigin::parse(&origin)
         .ok_or_else(|| unknown_value(22, "request_history.origin", &origin))?;
     Ok(RequestRecord {
+        direct_at: row.get(23)?,
         origin,
         key: bare_key(&stored),
         kind: row.get(1)?,
@@ -183,7 +185,8 @@ fn is_member_tx(tx: &Transaction, stored: &str, user_id: &str) -> rusqlite::Resu
 /// Claim one generation for a record inside a write transaction. A
 /// live or cancelling row wins over the
 /// newcomer; a terminal row is replaced, and its listeners and dismissals
-/// go with it.
+/// go with it. People who were waiting on the old row keep waiting, and
+/// the new owner waits too, approved when their ask needs no admin.
 fn begin_tx(
     tx: &Transaction,
     mut record: RequestRecord,
@@ -250,6 +253,9 @@ fn begin_tx(
             record.origin.as_str(),
         ],
     )?;
+    if let Some(at) = record.direct_at {
+        tx.execute(sql::MARK_DIRECT_TRACK.text(), params![stored, at])?;
+    }
     if let Some(owner) = &record.user_id {
         tx.execute(
             sql::INSERT_OWNER.text(),
@@ -260,6 +266,13 @@ fn begin_tx(
                 record.requested_by_name,
                 made_from
             ],
+        )?;
+        waits::ask(
+            tx,
+            &stored,
+            owner,
+            record.dispatch_authorized,
+            ms_from_secs(record.requested_at),
         )?;
     }
     Ok(BeginOutcome::Won(record))
@@ -296,8 +309,9 @@ fn rearm_stopped_watch(
     Ok(())
 }
 
-/// Attach a listener to a live row, with where they asked when known.
-/// Terminal and cancelling rows refuse; the generation is untouched.
+/// Attach a listener to a live row, with where they asked when known; they
+/// wait for it from now, `approved` when an admin's grant covers their
+/// join. Terminal and cancelling rows refuse; the generation is untouched.
 fn attach_tx(
     tx: &Transaction,
     stored: &str,
@@ -305,6 +319,7 @@ fn attach_tx(
     name: Option<&str>,
     now: u64,
     made_from: Option<MadeFrom>,
+    approved: bool,
 ) -> rusqlite::Result<bool> {
     let status: Option<RequestStatus> = tx
         .query_row(sql::ROW_STATUS.text(), params![stored], |row| row.get(0))
@@ -316,6 +331,7 @@ fn attach_tx(
         sql::ATTACH_LISTENER.text(),
         params![user_id, stored, ms_from_secs(now), name, made_from],
     )?;
+    waits::ask(tx, stored, user_id, approved, ms_from_secs(now))?;
     Ok(true)
 }
 
@@ -552,7 +568,8 @@ impl RequestStore {
                         }
                         BeginOutcome::Existing(winner) => {
                             let stored = row_key(RequestKind::Album, &winner.key);
-                            if attach_tx(tx, &stored, &user_id, Some(&name), now, made_from)? {
+                            if attach_tx(tx, &stored, &user_id, Some(&name), now, made_from, false)?
+                            {
                                 tx.execute(sql::OWN_FOLLOW_ROW.text(), params![stored, user_id])?;
                                 filed.insert(winner.key);
                             }
@@ -561,7 +578,7 @@ impl RequestStore {
                 }
                 for key in joins {
                     let stored = row_key(RequestKind::Album, &key);
-                    if attach_tx(tx, &stored, &user_id, Some(&name), now, made_from)? {
+                    if attach_tx(tx, &stored, &user_id, Some(&name), now, made_from, false)? {
                         tx.execute(sql::OWN_FOLLOW_ROW.text(), params![stored, user_id])?;
                         filed.insert(key);
                     }
@@ -664,32 +681,32 @@ impl RequestStore {
             .map_err(|error| lane_error("requests.requeue_waiting", error))
     }
 
-    /// Rows waiting to start, oldest first, with their owner's role: rows
-    /// waiting for quota room or put back by a busy database. The role is
-    /// `None` for a row whose owner no longer exists; each owner's role is
-    /// read once.
+    /// Rows waiting to start, oldest first, with their owner's account:
+    /// rows waiting for quota room or put back by a busy database. The
+    /// account is `None` for a row whose owner no longer exists; each
+    /// owner's account is read once.
     pub async fn waiting_for_quota(
         &self,
-    ) -> Result<Vec<(RequestRecord, Option<Role>)>, RequestsError> {
+    ) -> Result<Vec<(RequestRecord, Option<Principal>)>, RequestsError> {
         let records = read(&self.db, "requests.waiting_for_quota", |conn| {
             read_records(conn, sql::WAITING_FOR_QUOTA.text(), [])
         })
         .await?;
-        let mut roles: HashMap<String, Option<Role>> = HashMap::new();
+        let mut accounts: HashMap<String, Option<Principal>> = HashMap::new();
         let mut out = Vec::with_capacity(records.len());
         for record in records {
-            let role = match record.user_id.as_deref() {
-                Some(owner) => match roles.get(owner) {
-                    Some(role) => *role,
+            let account = match record.user_id.as_deref() {
+                Some(owner) => match accounts.get(owner) {
+                    Some(account) => account.clone(),
                     None => {
-                        let role = self.role_of(owner).await?;
-                        roles.insert(owner.to_owned(), role);
-                        role
+                        let account = self.account_of(owner).await?;
+                        accounts.insert(owner.to_owned(), account.clone());
+                        account
                     }
                 },
                 None => None,
             };
-            out.push((record, role));
+            out.push((record, account));
         }
         Ok(out)
     }
@@ -708,19 +725,22 @@ impl RequestStore {
         .await
     }
 
-    /// One account's role, or `None` when the account does not exist.
-    pub async fn role_of(&self, user_id: &str) -> Result<Option<Role>, RequestsError> {
+    /// One account as its row has it now, as the principal work done for
+    /// it acts as, or `None` when the account does not exist.
+    pub async fn account_of(&self, user_id: &str) -> Result<Option<Principal>, RequestsError> {
         let user_id = user_id.to_owned();
-        let role: Option<String> = read(&self.db, "requests.role_of", move |conn| {
-            conn.query_row(sql::ROLE_OF.text(), params![user_id], |row| row.get(0))
-                .optional()
+        read(&self.db, "requests.account_of", move |conn| {
+            droppedneedle_library::holdings::account(conn, &user_id)
         })
-        .await?;
-        Ok(role.as_deref().map(Role::from_stored))
+        .await
     }
 
-    /// Attach a listener to a live row. Terminal
-    /// and cancelling rows refuse; the generation is untouched.
+    /// Attach a listener to a live row, a song row marked asked for by a
+    /// person at `direct_at` (ms) too, in one write; `approved` when an
+    /// admin's standing grant covers their join. Terminal and cancelling
+    /// rows refuse; the generation is untouched. Answers whether this set
+    /// the mark: a row keeps its first one.
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_requester(
         &self,
         kind: RequestKind,
@@ -728,19 +748,19 @@ impl RequestStore {
         user_id: &str,
         name: Option<String>,
         now: u64,
+        direct_at: Option<i64>,
+        approved: bool,
     ) -> Result<bool, RequestsError> {
         let stored = row_key(kind, key);
         let user_id = user_id.to_owned();
         self.db
             .write("requests.attach", move |tx| {
-                Ok(attach_tx(
-                    tx,
-                    &stored,
-                    &user_id,
-                    name.as_deref(),
-                    now,
-                    None,
-                )?)
+                let joined =
+                    attach_tx(tx, &stored, &user_id, name.as_deref(), now, None, approved)?;
+                let Some(at) = direct_at.filter(|_| joined) else {
+                    return Ok(false);
+                };
+                Ok(tx.execute(sql::MARK_DIRECT_TRACK.text(), params![stored, at])? != 0)
             })
             .await
             .map_err(|error| lane_error("requests.attach", error))
@@ -749,7 +769,9 @@ impl RequestStore {
     /// Attach a listener to a live album row with the follow its ask
     /// names and where they asked, in one write: the row's monitoring
     /// flags widen (never narrow) and the listener follows the
-    /// artist. A row that refuses the listener follows nobody.
+    /// artist; `approved` when an admin's standing grant covers their
+    /// join. A row that refuses the listener follows nobody.
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_following(
         &self,
         key: &str,
@@ -758,13 +780,22 @@ impl RequestStore {
         now: u64,
         follow: Option<FollowAsk>,
         made_from: Option<MadeFrom>,
+        approved: bool,
     ) -> Result<bool, RequestsError> {
         let stored = row_key(RequestKind::Album, key);
         let user_id = user_id.to_owned();
         let clock = self.db.clock().clone();
         self.db
             .write("requests.attach", move |tx| {
-                if !attach_tx(tx, &stored, &user_id, name.as_deref(), now, made_from)? {
+                if !attach_tx(
+                    tx,
+                    &stored,
+                    &user_id,
+                    name.as_deref(),
+                    now,
+                    made_from,
+                    approved,
+                )? {
                     return Ok(false);
                 }
                 tx.execute(sql::OWN_FOLLOW_ROW.text(), params![stored, user_id])?;
@@ -810,7 +841,8 @@ impl RequestStore {
     }
 
     /// Move one row's status behind the generation CAS (`None` skips the
-    /// guard). Answers whether the row moved.
+    /// guard). One that becomes cancelled or rejected ends
+    /// ([`waits::end_request`]). Answers whether the row moved.
     pub async fn update_status(
         &self,
         kind: RequestKind,
@@ -827,6 +859,11 @@ impl RequestStore {
                     sql::UPDATE_STATUS.text(),
                     params![stored, status, completed_at.map(ms_from_secs), expected],
                 )?;
+                if changed > 0
+                    && matches!(status, RequestStatus::Cancelled | RequestStatus::Rejected)
+                {
+                    waits::end_request(tx, &stored)?;
+                }
                 Ok(changed > 0)
             })
             .await
@@ -834,9 +871,7 @@ impl RequestStore {
     }
 
     /// Cancel one row behind the generation CAS (`None` skips the guard),
-    /// stamping `at`. An album's wanted watch stops in the same write, so
-    /// the watcher does not download it again. Answers whether the row
-    /// moved.
+    /// stamping `at`. Answers whether the row moved.
     pub async fn cancel(
         &self,
         kind: RequestKind,
@@ -844,47 +879,41 @@ impl RequestStore {
         at: u64,
         expected_generation: Option<u64>,
     ) -> Result<bool, RequestsError> {
-        let stored = row_key(kind, key);
-        let expected = guard(expected_generation);
-        self.db
-            .write("requests.cancel", move |tx| {
-                let changed = tx.execute(
-                    sql::UPDATE_STATUS.text(),
-                    params![stored, RequestStatus::Cancelled, ms_from_secs(at), expected],
-                )?;
-                if changed > 0 && kind == RequestKind::Album {
-                    tx.execute(sql::STOP_ROW_WATCH.text(), params![stored])?;
-                }
-                Ok(changed > 0)
-            })
+        let status = RequestStatus::Cancelled;
+        self.update_status(kind, key, status, Some(at), expected_generation)
             .await
-            .map_err(|error| lane_error("requests.cancel", error))
     }
 
     /// Link one row to its download task behind the generation CAS (`None`
     /// skips the guard). A task already retried links the row to its
     /// newest retry. The row reads downloading, and the task records
     /// which request it serves. A row waiting for approval, mid-cancel,
-    /// rejected or imported is not linked. Answers whether the row moved.
+    /// rejected or imported is not linked. Answers `None` when the row did
+    /// not move, else whether a person asked for it (it downloads first).
     pub async fn link_task(
         &self,
         kind: RequestKind,
         key: &str,
         task_id: &str,
         expected_generation: Option<u64>,
-    ) -> Result<bool, RequestsError> {
+    ) -> Result<Option<bool>, RequestsError> {
         let stored = row_key(kind, key);
         let task_id = task_id.to_owned();
         let expected = guard(expected_generation);
         self.db
             .write("requests.link_task", move |tx| {
                 let task_id = settle::retry_head(tx, &task_id)?;
-                let changed =
-                    tx.execute(sql::LINK_ROW.text(), params![stored, task_id, expected])?;
-                if changed > 0 {
+                let direct = tx
+                    .query_row(
+                        sql::LINK_ROW.text(),
+                        params![stored, task_id, expected],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if direct.is_some() {
                     tx.execute(sql::MARK_TASK_REQUEST.text(), params![task_id, stored])?;
                 }
-                Ok(changed > 0)
+                Ok(direct)
             })
             .await
             .map_err(|error| lane_error("requests.link_task", error))
@@ -969,6 +998,7 @@ impl RequestStore {
                 if changed == 0 {
                     return Ok(None);
                 }
+                waits::approve(tx, &stored)?;
                 Ok(load_record_tx(tx, &stored)?)
             })
             .await
@@ -1013,11 +1043,10 @@ impl RequestStore {
                         continue;
                     }
                     if approve {
+                        waits::approve(tx, &stored)?;
                         approved.extend(load_record_tx(tx, &stored)?);
                     } else {
-                        // A rejected album is not downloaded again by its
-                        // watch.
-                        tx.execute(sql::STOP_ROW_WATCH.text(), params![stored])?;
+                        waits::end_request(tx, &stored)?;
                         rejected += 1;
                     }
                 }
@@ -1051,9 +1080,8 @@ impl RequestStore {
                         to_i64(expected_generation)
                     ],
                 )?;
-                // A rejected album is not downloaded again by its watch.
-                if changed > 0 && kind == RequestKind::Album {
-                    tx.execute(sql::STOP_ROW_WATCH.text(), params![stored])?;
+                if changed > 0 {
+                    waits::end_request(tx, &stored)?;
                 }
                 Ok(changed > 0)
             })
@@ -1061,8 +1089,10 @@ impl RequestStore {
             .map_err(|error| lane_error("requests.claim_rejection", error))
     }
 
-    /// Claim a retry generation: only retryable rows move, and a non-admin
-    /// must already be a listener.
+    /// Claim a retry generation: only retryable rows move, and anyone but an
+    /// admin must already be a listener. A presser on the request asks for
+    /// it now; everyone else on it waits again. An admin's press approves
+    /// its owner.
     #[allow(clippy::too_many_arguments)]
     pub async fn claim_retry(
         &self,
@@ -1071,7 +1101,7 @@ impl RequestStore {
         user_id: &str,
         target: RequestStatus,
         dispatch_authorized: bool,
-        require_membership: bool,
+        by_admin: bool,
         requested_at: u64,
         expected_generation: u64,
     ) -> Result<RetryClaim, RequestsError> {
@@ -1087,9 +1117,10 @@ impl RequestStore {
                 let Some((status, generation)) = row else {
                     return Ok(RetryClaim::Lost);
                 };
+                let member = is_member_tx(tx, &stored, &user_id)?;
                 if !status.is_retryable()
                     || to_u64(generation) != expected_generation
-                    || (require_membership && !is_member_tx(tx, &stored, &user_id)?)
+                    || !(by_admin || member)
                 {
                     return Ok(RetryClaim::Lost);
                 }
@@ -1102,6 +1133,10 @@ impl RequestStore {
                         ms_from_secs(requested_at)
                     ],
                 )?;
+                if member {
+                    waits::ask(tx, &stored, &user_id, false, ms_from_secs(requested_at))?;
+                }
+                waits::ask_for_listeners(tx, &stored, by_admin, None)?;
                 Ok(RetryClaim::Claimed {
                     generation: to_u64(generation).saturating_add(1),
                     target_status: target,
@@ -1175,6 +1210,7 @@ impl RequestStore {
                 }
                 if record.user_id.as_deref() != Some(user_id.as_str()) {
                     tx.execute(sql::DETACH_LISTENER.text(), params![stored, user_id])?;
+                    waits::end(tx, &stored, &user_id)?;
                     return Ok(Some(CancelDecision::Detached));
                 }
                 if record.status == RequestStatus::AwaitingApproval {
@@ -1182,9 +1218,7 @@ impl RequestStore {
                         sql::CANCEL_ROW.text(),
                         params![stored, RequestStatus::Cancelled, ms_from_secs(now)],
                     )?;
-                    if kind == RequestKind::Album {
-                        tx.execute(sql::STOP_ROW_WATCH.text(), params![stored])?;
-                    }
+                    waits::end_request(tx, &stored)?;
                     return Ok(Some(CancelDecision::CancelledDirect));
                 }
                 if !record.status.is_cancellable() {
@@ -1247,12 +1281,13 @@ impl RequestStore {
             .map_err(|error| lane_error("requests.set_dispatch_authorized", error))
     }
 
-    /// Drop a row outright; its listeners and hides go with it (admin
-    /// history-clear).
+    /// Drop a row outright; its listeners, their waits and hides go with
+    /// it (admin history-clear).
     pub async fn delete(&self, kind: RequestKind, key: &str) -> Result<bool, RequestsError> {
         let stored = row_key(kind, key);
         self.db
             .write("requests.delete", move |tx| {
+                tx.execute(sql::END_ROW_WAITS.text(), params![stored])?;
                 let changed = tx.execute(sql::DELETE_ROW.text(), params![stored])?;
                 Ok(changed > 0)
             })
@@ -1260,7 +1295,8 @@ impl RequestStore {
             .map_err(|error| lane_error("requests.delete", error))
     }
 
-    /// Hide a row from one user's own history (non-admin history-clear).
+    /// Hide a row from one user's own history (non-admin history-clear):
+    /// they no longer wait for it.
     pub async fn dismiss(
         &self,
         kind: RequestKind,
@@ -1281,6 +1317,7 @@ impl RequestStore {
                     sql::DISMISS_ROW.text(),
                     params![user_id, stored, ms_from_secs(now)],
                 )?;
+                waits::end(tx, &stored, &user_id)?;
                 Ok(true)
             })
             .await
@@ -1302,24 +1339,32 @@ impl RequestStore {
 
     /// One page of history rows with the status filter and sort, plus the
     /// total row count.
-    pub async fn history(
+    pub(crate) async fn history(
         &self,
-        user_id: Option<&str>,
+        scope: HistoryScope<'_>,
         kind: Option<RequestKind>,
         status: Option<&str>,
         sort: &str,
         offset: u32,
         limit: u32,
     ) -> Result<(Vec<RequestRecord>, u32), RequestsError> {
-        let page = sql::history_page(HistoryOrder::from_param(sort));
-        let user = user_id.map(str::to_owned);
+        use sql::HistoryFilter;
+        let (user, filter) = match scope {
+            HistoryScope::All => (None, HistoryFilter::Member),
+            HistoryScope::Member(id) => (Some(id.to_owned()), HistoryFilter::Member),
+            HistoryScope::Owner(id, HistoryRequester::Mine) => {
+                (Some(id.to_owned()), HistoryFilter::Mine)
+            }
+            HistoryScope::Owner(id, HistoryRequester::Others) => {
+                (Some(id.to_owned()), HistoryFilter::Others)
+            }
+        };
+        let page = sql::history_page(HistoryOrder::from_param(sort), filter);
+        let count = sql::history_count(filter);
         let status = status.map(str::to_owned);
         let (rows, total) = read(&self.db, "requests.history", move |conn| {
-            let total: i64 = conn.query_row(
-                sql::HISTORY_COUNT.text(),
-                params![user, kind, status],
-                |row| row.get(0),
-            )?;
+            let total: i64 =
+                conn.query_row(&count, params![user, kind, status], |row| row.get(0))?;
             let rows = read_records(
                 conn,
                 &page,
@@ -1382,12 +1427,14 @@ impl RequestStore {
 
     /// Delete terminal requests settled before `cutoff` (epoch seconds),
     /// keeping any a live wanted watch still points at; their requester
-    /// and dismissal rows go with them. Returns the requests deleted.
+    /// and dismissal rows and the waits of the people on them go with
+    /// them. Returns the requests deleted.
     pub async fn prune_terminal(&self, cutoff: u64) -> Result<u64, RequestsError> {
         self.db
             .write_background("requests.prune", move |tx| {
-                let deleted =
-                    tx.execute(sql::PRUNE_TERMINAL.text(), params![ms_from_secs(cutoff)])?;
+                let cutoff = ms_from_secs(cutoff);
+                tx.execute(sql::END_PRUNED_WAITS.text(), params![cutoff])?;
+                let deleted = tx.execute(sql::PRUNE_TERMINAL.text(), params![cutoff])?;
                 Ok(u64::try_from(deleted).unwrap_or(0))
             })
             .await

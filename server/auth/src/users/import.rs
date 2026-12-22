@@ -16,7 +16,8 @@ use super::super::federated::users::{
 };
 use super::error::UsersError;
 use super::models::{
-    ImportCandidateListResponse, ImportCandidateView, ImportUsersResponse, UserRecord,
+    ImportCandidateListResponse, ImportCandidateView, ImportUsersResponse, LibrarySetting,
+    UserRecord,
 };
 use super::roles::{Admin, Role};
 use super::services::{self, MAX_DISPLAY_NAME_LEN, store_internal, user_response as render_user};
@@ -71,6 +72,13 @@ pub async fn import_users(
     directory: &dyn UserDirectory,
     provider_uids: &[String],
 ) -> Result<ImportUsersResponse, UsersError> {
+    // Every imported account starts as the new-account defaults say;
+    // defaults that do not read import nobody.
+    let defaults = deps
+        .new_accounts
+        .read()
+        .ok_or_else(|| UsersError::internal(&"new account defaults unreadable"))?;
+    let library = LibrarySetting::from_stored(defaults.library_mode, defaults.adds_need_approval);
     let users = directory.list_users().await.map_err(directory_failed)?;
     let catalog: HashMap<&str, &DirectoryUser> = users
         .iter()
@@ -85,7 +93,7 @@ pub async fn import_users(
             skipped.push(uid.clone());
             continue;
         };
-        match import_one(deps, directory.provider(), candidate).await {
+        match import_one(deps, directory.provider(), candidate, library).await {
             Ok(ImportOutcome::Imported(user)) => {
                 imported.push(render_user(deps, &user).await?);
             }
@@ -142,11 +150,12 @@ enum ImportFault {
 }
 
 /// Import one catalog entry: skip when already bound, link on email
-/// collision, else create plus pre-link.
+/// collision, else create under `library` plus pre-link.
 async fn import_one(
     deps: &UsersDeps,
     provider: &str,
     candidate: &DirectoryUser,
+    library: LibrarySetting,
 ) -> Result<ImportOutcome, ImportFault> {
     let uid = candidate.provider_uid.as_str();
 
@@ -216,6 +225,7 @@ async fn import_one(
             role: Role::User,
             created_at: clock_now(deps),
             last_login_at: None,
+            library,
         };
         match deps.users.insert(user.clone()).await {
             Ok(()) => {

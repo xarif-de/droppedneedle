@@ -187,22 +187,14 @@ pub const RATES: &[RateRow] = &[
     },
     RateRow {
         source: "itunes",
-        per_second: Rate::Fixed(0.3),
-        burst: 2,
-        max_in_flight: None,
-        verified_on: "2026-10-18",
-        basis: "Limited to approximately 20 calls per minute (subject to change).",
-        url: "https://performance-partners.apple.com/search-api",
-    },
-    RateRow {
-        source: "deezer",
-        per_second: Rate::Fixed(5.0),
+        per_second: Rate::Fixed(0.25),
         burst: 5,
         max_in_flight: None,
-        verified_on: "2026-10-18",
-        basis: "No number on the official page; a third-party copy cites 50 requests \
-                per 5 seconds. Held at half that.",
-        url: "https://developers.deezer.com/api",
+        verified_on: "2026-12-21",
+        basis: "Limited to approximately 20 calls per minute (subject to change). \
+                Burst of 5 at 0.25/s caps any 60s window at 20 calls while letting \
+                short interactive preview bursts through.",
+        url: "https://performance-partners.apple.com/search-api",
     },
     RateRow {
         source: "lrclib",
@@ -213,6 +205,16 @@ pub const RATES: &[RateRow] = &[
         basis: "No documented limit (the docs page renders empty); a volunteer service, \
                 kept at one request per second.",
         url: "https://lrclib.net/docs",
+    },
+    RateRow {
+        source: "lrclib-custom",
+        per_second: Rate::Setting,
+        burst: 1,
+        max_in_flight: Some(4),
+        verified_on: "2026-12-21",
+        basis: "Self-hosted LRCLIB server set in Settings: unpaced with at most 4 in flight \
+                and 429 cooldown. Public lrclib.net hosts use the paced lrclib row instead.",
+        url: "",
     },
     RateRow {
         source: "youtube",
@@ -310,6 +312,17 @@ pub const RATES: &[RateRow] = &[
         basis: "No documented limit: excessive requests may be limited or blocked. Kept \
                 at 1 per second.",
         url: "https://www.skiddle.com/api/",
+    },
+    RateRow {
+        source: "jambase",
+        per_second: Rate::Fixed(1.0),
+        burst: 1,
+        max_in_flight: None,
+        verified_on: "2026-12-14",
+        basis: "120 calls per minute and 3,600 per hour per key. The Developer plan \
+                includes 1,000 calls a month with billed overage; the caller budgets \
+                the month. Kept at 1 per second.",
+        url: "https://data.jambase.com/api/docs/rate-limits",
     },
     RateRow {
         source: "open-meteo",

@@ -20,6 +20,8 @@ export type Album = {
 	score?: number;
 	local_id?: string | null;
 	art_missing?: boolean;
+	/** Where it stands in the caller's library, when the source says. */
+	place?: Schemas['LibraryPlace'];
 };
 
 /** The provider behind an enrichment batch; `null` when none answered. */
@@ -61,6 +63,8 @@ export type LibraryStatusTrack = Schemas['LibraryStatusTrack'];
 
 export type LocalTrackInfo = {
 	track_file_id: string;
+	/** Server-selected cover of the track's local album, when resolved. */
+	cover_url?: string | null;
 	/** What removing this file sends back. Absent where the view offers no removal. */
 	row_revision?: Schemas['TrackView']['row_revision'];
 	title: string;
@@ -80,6 +84,8 @@ export type LocalAlbumMatch = {
 	tracks: LocalTrackInfo[];
 	total_size_bytes: number;
 	primary_format?: string | null;
+	/** The tracks whose recording is verified: only these have other copies to find. */
+	verified_track_ids?: string[];
 };
 
 /** A held file with the entry it belongs to, as an album page's track row shows it. */

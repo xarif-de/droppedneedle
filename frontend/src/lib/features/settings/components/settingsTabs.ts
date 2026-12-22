@@ -1,52 +1,84 @@
+// Each Settings page's one line and the code that draws it, loaded only when
+// the page opens. Its label, group and who may open it are in
+// `state/settingsPages.ts`; a page missing here does not compile.
 import type { Component } from 'svelte';
+import { canOpenSettingsPage, isSettingsPage, type SettingsPageId } from '../state/settingsPages';
 
-type SettingsModule = { default: Component };
-type SettingsLoader = () => Promise<SettingsModule>;
-
-// Members see only Home and Discover: the pages their Customise buttons
-// open. Every other tab is an admin's.
-const memberTabs = new Set(['home', 'discover']);
-
-export function isSettingsTabVisible(id: string, isAdmin: boolean): boolean {
-	return isAdmin || memberTabs.has(id);
+interface PageCode {
+	/** What the page is for, under its title and in the phone's list. */
+	line: string;
+	load: () => Promise<{ default: Component }>;
 }
 
-const settingsTabLoaders: Record<string, SettingsLoader> = {
-	library: () => import('./SettingsLibrary.svelte'),
-	'download-client': () => import('./SettingsDownloadClients.svelte'),
-	indexers: () => import('./SettingsIndexers.svelte'),
-	'lidarr-import': () => import('./SettingsLidarrImport.svelte'),
-	'connect-apps': () => import('./SettingsConnectApps.svelte'),
-	jellyfin: () => import('./SettingsJellyfin.svelte'),
-	navidrome: () => import('./SettingsNavidrome.svelte'),
-	plex: () => import('./SettingsPlex.svelte'),
-	youtube: () => import('./SettingsYouTube.svelte'),
-	lastfm: () => import('./SettingsLastFmApp.svelte'),
-	listenbrainz: () => import('./SettingsListenBrainz.svelte'),
-	spotify: () => import('./SettingsSpotify.svelte'),
-	events: () => import('./SettingsEvents.svelte'),
-	'get-it': () => import('./SettingsGetIt.svelte'),
-	editions: () => import('./SettingsEditions.svelte'),
-	settings: () => import('./SettingsPreferences.svelte'),
-	home: () => import('./SettingsHome.svelte'),
-	discover: () => import('./SettingsDiscover.svelte'),
-	sidebar: () => import('./SettingsSidebar.svelte'),
-	appearance: () => import('./SettingsAppearance.svelte'),
-	health: () => import('./SettingsHealth.svelte'),
-	cache: () => import('./SettingsCache.svelte'),
-	musicbrainz: () => import('./SettingsMusicBrainz.svelte'),
-	diagnostics: () => import('./SettingsDiagnostics.svelte'),
-	users: () => import('./SettingsUsers.svelte'),
-	backups: () => import('./SettingsBackups.svelte'),
-	security: () => import('./SettingsSecurity.svelte'),
-	'api-keys': () => import('./SettingsApiKeys.svelte'),
-	plugins: () => import('./SettingsPlugins.svelte'),
-	wrapped: () => import('./SettingsWrapped.svelte'),
-	advanced: () => import('./SettingsAdvanced.svelte'),
-	about: () => import('./SettingsAbout.svelte')
+export const SETTINGS_PAGE_CODE: Record<SettingsPageId, PageCode> = {
+	library: {
+		line: 'Your folders, and how new files are filed.',
+		load: () => import('./SettingsLibrary.svelte')
+	},
+	metadata: {
+		line: 'Where names, covers and lyrics come from.',
+		load: () => import('./SettingsMetadata.svelte')
+	},
+	editions: {
+		line: 'Which version of an album to pick, and which types to show.',
+		load: () => import('./SettingsEditionsTypes.svelte')
+	},
+	sources: {
+		line: 'What DroppedNeedle downloads from, and in what order.',
+		load: () => import('./SettingsSources.svelte')
+	},
+	quality: {
+		line: 'What to accept, and when to look for better.',
+		load: () => import('./SettingsQuality.svelte')
+	},
+	services: {
+		line: 'Other servers and accounts DroppedNeedle talks to.',
+		load: () => import('./SettingsServices.svelte')
+	},
+	users: {
+		line: 'Accounts, roles and limits.',
+		load: () => import('./SettingsUsers.svelte')
+	},
+	'sign-in': {
+		line: 'How people get in, and what they may take out.',
+		load: () => import('./SettingsSignIn.svelte')
+	},
+	apps: {
+		line: 'Music apps and API access.',
+		load: () => import('./SettingsApps.svelte')
+	},
+	'home-look': {
+		line: 'What everyone sees by default.',
+		load: () => import('./SettingsHomeLook.svelte')
+	},
+	health: {
+		line: 'What is wrong right now.',
+		load: () => import('./SettingsHealth.svelte')
+	},
+	backups: {
+		line: 'Copies of the database, settings included.',
+		load: () => import('./SettingsBackups.svelte')
+	},
+	storage: {
+		line: 'What is kept on disk, and for how long.',
+		load: () => import('./SettingsStorage.svelte')
+	},
+	network: {
+		line: 'For installs behind a proxy or on the internet.',
+		load: () => import('./SettingsNetwork.svelte')
+	},
+	plugins: {
+		line: 'Extra sources and webhooks.',
+		load: () => import('./SettingsPlugins.svelte')
+	},
+	about: {
+		line: 'Version and release notes.',
+		load: () => import('./SettingsAbout.svelte')
+	}
 };
+
+/** The page's component, or null when there is no such page or the person may not open it. */
 export async function loadSettingsTab(id: string, isAdmin: boolean): Promise<Component | null> {
-	if (!isSettingsTabVisible(id, isAdmin)) return null;
-	const loader = settingsTabLoaders[id];
-	return loader ? (await loader()).default : null;
+	if (!isSettingsPage(id) || !canOpenSettingsPage(id, isAdmin)) return null;
+	return (await SETTINGS_PAGE_CODE[id].load()).default;
 }

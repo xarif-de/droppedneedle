@@ -15,7 +15,7 @@ use rusqlite::{Connection, Transaction};
 
 use super::{
     error::{ChunkedError, DbError},
-    read_pool::ReadPools,
+    read_pool::{ReadPools, boxed_read, unboxed_read},
     sql,
     writer::{CancelFlag, Durable, DurableLane, Lane, WriteLane},
 };
@@ -253,20 +253,8 @@ impl Db {
         R: Send + 'static,
         E: From<DbError> + Send + 'static,
     {
-        let db = self.clone();
-        tokio::task::spawn_blocking(move || db.read_long(name, &CancelFlag::never(), op))
-            .await
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    E::from(DbError::ReadCancelled {
-                        operation: name.to_owned(),
-                    })
-                } else {
-                    E::from(DbError::ReadPanicked {
-                        operation: name.to_owned(),
-                    })
-                }
-            })?
+        let answer = self.reads.read_long_erased(name, boxed_read(op)).await?;
+        unboxed_read(name, answer)
     }
 
     /// Moves after each write that committed a changed row, so a listener
@@ -278,6 +266,15 @@ impl Db {
 
     pub(crate) fn lane_id(&self) -> super::scope::LaneId {
         self.lane.database()
+    }
+
+    /// Register a callback to run on the writer thread right after the current
+    /// write transaction commits and before the next write starts. Used to
+    /// keep in-memory state in sync with committed rows; never runs when the
+    /// write fails, rolls back, times out or panics, and is a no-op outside a
+    /// write closure on this database.
+    pub fn on_commit(&self, hook: impl FnOnce() + 'static) {
+        super::scope::on_commit(self.lane_id(), hook);
     }
 
     /// Shared post-commit topic wakeup channels for this database.

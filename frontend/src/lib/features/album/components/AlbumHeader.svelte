@@ -4,7 +4,7 @@
 	import type { AlbumView } from '$lib/features/library/queries/types';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import AlbumDownloadStatus from '$lib/features/downloads/components/AlbumDownloadStatus.svelte';
-	import { formatTotalDuration } from '$lib/utils/formatting';
+	import { formatTotalDuration, isValidMbid } from '$lib/utils/formatting';
 	import type { Snippet } from 'svelte';
 	import {
 		Check,
@@ -13,6 +13,7 @@
 		FolderCog,
 		FolderSync,
 		FolderTree,
+		Image as ImageIcon,
 		Link,
 		Play,
 		Plus,
@@ -24,7 +25,11 @@
 		TriangleAlert
 	} from 'lucide-svelte';
 	import { startRadio } from '$lib/features/player/playback/launchRadio';
-	import { createRescanAlbumMutation } from '$lib/features/library/queries/LibraryMutations.svelte';
+	import {
+		albumCoverRefreshToast,
+		createRefreshAlbumCoverMutation,
+		createRescanAlbumMutation
+	} from '$lib/features/library/queries/LibraryMutations.svelte';
 	import { createRequestUpgradeAlbumMutation } from '$lib/features/downloads/queries/UpgradeQueries.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { toastStore } from '$lib/stores/toast';
@@ -45,6 +50,10 @@
 	import FavoriteHeart from '$lib/features/library/components/FavoriteHeart.svelte';
 	import { getUnlinkedCopiesQuery } from '../queries/AlbumQueries.svelte';
 	import UnlinkedCopyNote from './UnlinkedCopyNote.svelte';
+	import AlbumPlaceActions from './AlbumPlaceActions.svelte';
+	import PlaceMark from './PlaceMark.svelte';
+	import { notMine } from '$lib/features/library/state/place';
+	import type { components } from '$lib/api/v3/openapi';
 
 	interface Props {
 		album: AlbumBasicInfo;
@@ -69,6 +78,8 @@
 		releaseGroupMbid?: string;
 		/** Local id of the active copy, used for per-copy rescan and organization actions. */
 		localAlbumId?: string;
+		/** Where the active copy stands in the caller's library, once its status is read. */
+		place?: components['schemas']['LibraryPlace'];
 		localCopies?: AlbumView[];
 		/** True when the open local copy has zero files, even when `localCopies` is filtered empty. */
 		noLocalFiles?: boolean;
@@ -129,6 +140,7 @@
 		editionCounts = null,
 		releaseGroupMbid = '',
 		localAlbumId = '',
+		place,
 		localCopies = [],
 		noLocalFiles = false,
 		onshare,
@@ -171,6 +183,7 @@
 	}
 
 	const rescan = createRescanAlbumMutation();
+	const refreshCover = createRefreshAlbumCoverMutation();
 	// With the edition's plan read, "In Library" counts the edition's tracks a
 	// file sits on: a file that sits on none reads "Unmatched files", never
 	// owned. Before the plan is there, held files are counted.
@@ -190,6 +203,21 @@
 		} catch (e) {
 			toastStore.show({
 				message: e instanceof Error ? e.message : 'Rescan failed',
+				type: 'error'
+			});
+		}
+	}
+
+	async function handleRefreshCover() {
+		try {
+			const result = await refreshCover.mutateAsync({
+				localAlbumId: localAlbumId || undefined,
+				releaseGroupMbid: releaseGroupMbid || album.musicbrainz_id
+			});
+			toastStore.show(albumCoverRefreshToast(result));
+		} catch (e) {
+			toastStore.show({
+				message: e instanceof Error ? e.message : 'Cover refresh failed.',
 				type: 'error'
 			});
 		}
@@ -229,9 +257,10 @@
 		upgradeQueued = false;
 	});
 
-	// The edition plate stays while its sheet is open, even when a choice
-	// moved the copy off this page.
-	const showPlate = $derived(localCopies.length > 0 || editionSheet.open || !!editionPick);
+	// The edition plate shows for owned copies, while its sheet is open, or for
+	// trusted users on unowned albums (showing "Any edition" lazily until pinned).
+	const requestPick = $derived(authStore.isTrusted ? editionPick : null);
+	const showPlate = $derived(localCopies.length > 0 || editionSheet.open || !!requestPick);
 
 	const owned = $derived(inLibrary || libraryInLibrary);
 	// A copy of this name with no MusicBrainz match may be this album: point
@@ -243,6 +272,14 @@
 		owned || !libraryStatusKnown ? [] : (unlinkedQuery.data?.copies ?? [])
 	);
 	const canRemove = $derived(authStore.isAdmin && (owned || isRequested));
+	// Held by the server but not in the caller's library: the place actions
+	// stand where In Library would. Until the copy's status names it, the
+	// release group's own place says which.
+	const shownPlace = $derived(place ?? album.place);
+	const otherPlace = $derived(owned && notMine(shownPlace));
+	// The copy the place actions act on: the open one, else the one the header names.
+	const placeAlbumId = $derived(localAlbumId || album.local_album_id || '');
+	let placeMenu = $state<{ items: () => MenuItem[] } | null>(null);
 
 	const facts = $derived.by(() => {
 		const list: AlbumFact[] = [];
@@ -271,6 +308,14 @@
 				icon: RefreshCw,
 				disabled: refreshing,
 				onclick: onrefresh
+			});
+		}
+		if (authStore.isAdmin && isValidMbid(releaseGroupMbid || album.musicbrainz_id)) {
+			items.push({
+				label: refreshCover.isPending ? 'Refreshing cover...' : 'Refresh cover',
+				icon: ImageIcon,
+				disabled: refreshCover.isPending,
+				onclick: () => void handleRefreshCover()
 			});
 		}
 		if (libraryInLibrary && authStore.isAdmin) {
@@ -320,8 +365,14 @@
 				onclick: () => void handleUpgrade()
 			});
 		}
+		if (placeMenu) items.push(...placeMenu.items());
 		if (canRemove) {
-			items.push({ label: 'Remove', icon: Trash2, className: 'text-error', onclick: ondelete });
+			items.push({
+				label: 'Remove from server...',
+				icon: Trash2,
+				className: 'text-error',
+				onclick: ondelete
+			});
 		}
 		if (onforget) {
 			items.push({
@@ -344,6 +395,7 @@
 >
 	{#snippet cover()}
 		<AlbumImage
+			albumId={localCopies[0]?.id}
 			mbid={album.musicbrainz_id}
 			customUrl={album.cover_url}
 			remoteUrl={album.album_thumb_url ?? null}
@@ -397,7 +449,7 @@
 			<EditionPlate
 				copies={localCopies}
 				groupMbid={releaseGroupMbid || album.musicbrainz_id}
-				request={editionPick ?? undefined}
+				request={requestPick ?? undefined}
 				{oncopychange}
 				onmerge={onorganize && localCopies.length > 1 ? () => onorganize('merge') : undefined}
 				onorganizefiles={onmanagefiles ? (targetId) => onmanagefiles(targetId) : undefined}
@@ -415,14 +467,33 @@
 				Play
 			</Button>
 		{/if}
-		{#if owned}
+		{#if otherPlace && placeAlbumId}
+			<AlbumPlaceActions
+				bind:this={placeMenu}
+				albumId={placeAlbumId}
+				title={album.title}
+				artist={album.artist_name}
+				place={shownPlace}
+			/>
+		{:else if otherPlace}
+			<PlaceMark place={shownPlace} long size="md" />
+		{:else if owned}
+			{#if placeAlbumId}
+				<AlbumPlaceActions
+					bind:this={placeMenu}
+					albumId={placeAlbumId}
+					title={album.title}
+					artist={album.artist_name}
+					place="yours"
+				/>
+			{/if}
 			{#if libraryUnmatchedOnly}
 				<StatusChip tone="error" size="md" icon={TriangleAlert}>Unmatched files only</StatusChip>
 			{:else if libraryComplete || !editionCounts}
-				<StatusChip size="md" icon={Check}>In Library</StatusChip>
+				<StatusChip tone="action" size="md" icon={Check}>In your library</StatusChip>
 			{:else}
 				<StatusChip tone="warning" size="md" icon={Check}>
-					In Library · {editionCounts.kept}/{editionCounts.total}
+					In your library · {editionCounts.kept}/{editionCounts.total}
 				</StatusChip>
 			{/if}
 			<AlbumDownloadButton
@@ -439,8 +510,10 @@
 		{:else}
 			<Button
 				variant={onplay || unlinkedCopies.length > 0 ? 'outline' : 'primary'}
+				size="md"
 				icon={Plus}
 				loading={requesting}
+				class={onplay || unlinkedCopies.length > 0 ? undefined : 'max-sm:w-full'}
 				onclick={() => onrequest()}
 			>
 				{requesting ? 'Requesting...' : 'Add to Library'}
@@ -449,6 +522,7 @@
 		{#if !inLibrary}
 			<Button
 				variant="outline"
+				size="md"
 				active={headerSampling}
 				onclick={toggleHeaderSample}
 				title="Hear 30-second samples of this album before you grab it"
@@ -466,6 +540,7 @@
 		{#if onlater && !owned}
 			<Button
 				variant="outline"
+				size="md"
 				icon={later ? Check : Clock}
 				active={later}
 				aria-pressed={later}

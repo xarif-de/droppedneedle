@@ -1,8 +1,6 @@
 <script lang="ts">
-	import type {
-		RemoteAccountMode,
-		RemotePlaylist
-	} from '$lib/features/remote-library/queries/types';
+	import { profileHref } from '$lib/features/settings/state/settingsPages';
+	import type { RemotePlaylist } from '$lib/features/remote-library/queries/types';
 	import type { Snippet } from 'svelte';
 	import {
 		ArrowRight,
@@ -16,7 +14,6 @@
 	import { reveal } from '$lib/actions/reveal';
 	import FritEdge from '$lib/ui/FritEdge.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
-	import { withBasePath } from '$lib/utils/basePath';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import Button from '$lib/ui/Button.svelte';
 
@@ -25,7 +22,8 @@
 		sourceLabel: string;
 		playlistsHref: string;
 		sourceIcon: Snippet;
-		accountMode?: RemoteAccountMode;
+		/** Read as the person's own linked account, not the shared one. */
+		ownAccount?: boolean;
 		accountLabel?: string;
 		loading?: boolean;
 		errorCode?: string;
@@ -37,12 +35,20 @@
 		sourceLabel,
 		playlistsHref,
 		sourceIcon,
-		accountMode = 'shared',
+		ownAccount = false,
 		accountLabel = `Shared ${sourceLabel} account`,
 		loading = false,
 		errorCode = '',
 		onretry
 	}: Props = $props();
+
+	// This server's row in Profile > Linked accounts.
+	const ACCOUNT_BLOCKS: Record<string, 'my-navidrome' | 'my-jellyfin' | 'my-plex'> = {
+		Navidrome: 'my-navidrome',
+		Jellyfin: 'my-jellyfin',
+		Plex: 'my-plex'
+	};
+	const accountBlock = $derived(ACCOUNT_BLOCKS[sourceLabel] ?? 'accounts');
 
 	let totalCount = $derived(playlists.length);
 	let importedCount = $derived(playlists.filter((playlist) => playlist.is_imported).length);
@@ -68,10 +74,10 @@
 		if (loading) return `Checking ${sourceLabel} playlists`;
 		if (relinkRequired) return `Reconnect ${sourceLabel} to check your playlists`;
 		if (hasError) return `Couldn't check ${sourceLabel} playlists`;
-		if (accountMode === 'shared' && totalCount > 0) {
+		if (!ownAccount && totalCount > 0) {
 			return `Playlists from the shared ${sourceLabel} account`;
 		}
-		if (accountMode === 'shared') return `No playlists found on the shared ${sourceLabel} account`;
+		if (!ownAccount) return `No playlists found on the shared ${sourceLabel} account`;
 		if (totalCount === 0) return `No ${sourceLabel} playlists found for ${accountLabel}`;
 		if (allImported)
 			return `All ${totalCount} ${sourceLabel} playlist${totalCount === 1 ? '' : 's'} imported`;
@@ -83,7 +89,7 @@
 		if (relinkRequired)
 			return `Reconnect your ${sourceLabel} account so DroppedNeedle can check its playlists.`;
 		if (hasError) return "We couldn't load playlists from this server. Your library is unaffected.";
-		if (accountMode === 'shared') return 'Link your account to see your playlists.';
+		if (!ownAccount) return 'Link your account to see your playlists.';
 		if (totalCount === 0) return `${accountLabel} is connected, but no playlists are available.`;
 		if (allImported)
 			return `Your ${sourceLabel} playlists are now private copies in DroppedNeedle.`;
@@ -141,7 +147,7 @@
 				<span>{sourceLabel}</span>
 				{#if !loading && !hasError}
 					<StatusChip size="xs">
-						{accountMode === 'linked' ? accountLabel : 'Shared account'}
+						{ownAccount ? accountLabel : 'Shared account'}
 					</StatusChip>
 				{/if}
 			</div>
@@ -169,16 +175,11 @@
 						{allImported ? 'View playlists' : 'Browse playlists'}
 					</Button>
 				{/if}
-				{#if (!hasError && (accountMode === 'shared' || totalCount === 0)) || relinkRequired}
-					<Button
-						variant="outline"
-						size="display-sm"
-						icon={Link2}
-						href={withBasePath('/profile#media-accounts')}
-					>
+				{#if (!hasError && (!ownAccount || totalCount === 0)) || relinkRequired}
+					<Button variant="outline" size="display-sm" icon={Link2} href={profileHref(accountBlock)}>
 						{relinkRequired
 							? `Reconnect ${sourceLabel}`
-							: accountMode === 'linked'
+							: ownAccount
 								? 'Manage account'
 								: 'Link your account'}
 					</Button>

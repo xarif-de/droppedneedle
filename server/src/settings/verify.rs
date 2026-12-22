@@ -19,14 +19,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use droppedneedle_acquire::usenet::queue::UsenetQueue;
+use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 
 use droppedneedle_auth::federated::settings::InstallIds;
+use droppedneedle_kernel::clock::Clock;
+use droppedneedle_kernel::runtime_config::secret_sections::EventSource;
 use droppedneedle_kernel::runtime_config::settings_error::SettingsError;
 use droppedneedle_media::remotes::connections::{ConnectionResolver, ResolvedConnection};
 use droppedneedle_media::remotes::models::SourceName;
 use droppedneedle_media::remotes::source::RemoteHandle;
+use droppedneedle_providers::jambase::JamBaseClient;
 use droppedneedle_providers::lastfm::{self, LastFmClient, LastFmCredentials};
+use droppedneedle_providers::lrclib::verify_failure;
 use droppedneedle_providers::musicbrainz::{MbSource, MusicBrainzClient};
 use droppedneedle_providers::oidc::OidcClient;
 use droppedneedle_providers::skiddle::SkiddleClient;
@@ -204,10 +209,12 @@ pub trait VerifyProbes: Send + Sync {
     fn lastfm<'a>(&'a self, key: &'a str, secret: &'a str) -> BoxFuture<'a, ProbeVerdict>;
     /// YouTube Data API key check.
     fn youtube<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ProbeVerdict>;
-    /// Ticketmaster Discovery key check.
-    fn ticketmaster<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ProbeVerdict>;
-    /// Skiddle events key check.
-    fn skiddle<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ProbeVerdict>;
+    /// Live-events source key check.
+    fn events_source<'a>(
+        &'a self,
+        source: EventSource,
+        key: &'a str,
+    ) -> BoxFuture<'a, ProbeVerdict>;
     /// slskd session health.
     fn slskd<'a>(&'a self, url: &'a str, key: &'a str) -> BoxFuture<'a, VersionVerdict>;
     /// SABnzbd version plus categories, completed dir, and the mount
@@ -237,6 +244,8 @@ pub trait VerifyProbes: Send + Sync {
     fn musicbrainz<'a>(&'a self, source: &'a MbSource) -> BoxFuture<'a, ProbeVerdict>;
     /// OIDC issuer discovery document.
     fn oidc<'a>(&'a self, issuer: &'a str) -> BoxFuture<'a, ProbeVerdict>;
+    /// LRCLIB `/api/get` probe against `base` or the default service.
+    fn lyrics<'a>(&'a self, base: Option<&'a str>) -> BoxFuture<'a, ProbeVerdict>;
 }
 
 /// Live probes over the factory's HTTP clients and the provider clients.
@@ -266,10 +275,16 @@ pub struct LiveProbes {
     pub newznab: droppedneedle_providers::newznab::NewznabIndexers,
     /// The Skiddle client.
     pub skiddle: SkiddleClient,
+    /// The JamBase client.
+    pub jambase: JamBaseClient,
     /// The OIDC client, which reads the issuer's discovery document.
     pub oidc: OidcClient,
+    /// The LRCLIB client.
+    pub lrclib: droppedneedle_providers::lrclib::LrclibClient,
     /// The install ids presented to Plex.
     install: InstallIds,
+    /// Shared kernel clock for probe clients that require one.
+    clock: Arc<dyn Clock>,
 }
 
 impl LiveProbes {
@@ -283,6 +298,7 @@ impl LiveProbes {
         public_no_redirect: reqwest::Client,
         providers: &Providers,
         install: InstallIds,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             same_host,
@@ -294,8 +310,11 @@ impl LiveProbes {
             ticketmaster: providers.ticketmaster.clone(),
             newznab: providers.newznab.clone(),
             skiddle: providers.skiddle.clone(),
+            jambase: providers.jambase.clone(),
             oidc: providers.oidc.clone(),
+            lrclib: providers.lrclib.clone(),
             install,
+            clock,
         }
     }
 
@@ -615,48 +634,43 @@ impl VerifyProbes for LiveProbes {
         })
     }
 
-    fn ticketmaster<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ProbeVerdict> {
+    fn events_source<'a>(
+        &'a self,
+        source: EventSource,
+        key: &'a str,
+    ) -> BoxFuture<'a, ProbeVerdict> {
         Box::pin(async move {
-            if key.trim().is_empty() {
+            let key = key.trim();
+            if key.is_empty() {
                 return ProbeVerdict::failed("An API key is required.");
             }
-            let checked = tokio::time::timeout(
-                PROBE_TIMEOUT,
-                self.ticketmaster
-                    .check_key(key.trim(), RequestPriority::UserInitiated),
-            )
-            .await;
-            match checked {
-                Ok(Ok(())) => ProbeVerdict::ok("Connected to Ticketmaster."),
-                Err(_) => ProbeVerdict::failed("Ticketmaster did not answer in time."),
-                Ok(Err(error)) => {
-                    ProbeVerdict::failed(asked_to_wait("Ticketmaster", &error).unwrap_or_else(
-                        || "Ticketmaster rejected the key or is unreachable.".to_owned(),
-                    ))
-                }
-            }
-        })
-    }
-
-    fn skiddle<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ProbeVerdict> {
-        Box::pin(async move {
-            if key.trim().is_empty() {
-                return ProbeVerdict::failed("An API key is required.");
-            }
-            let checked = tokio::time::timeout(
-                PROBE_TIMEOUT,
-                self.skiddle
-                    .check_key(key.trim(), RequestPriority::UserInitiated),
-            )
-            .await;
-            match checked {
-                Ok(Ok(())) => ProbeVerdict::ok("Connected to Skiddle."),
-                Err(_) => ProbeVerdict::failed("Skiddle did not answer in time."),
-                Ok(Err(error)) => {
-                    ProbeVerdict::failed(asked_to_wait("Skiddle", &error).unwrap_or_else(|| {
-                        "Skiddle rejected the key or is unreachable.".to_owned()
-                    }))
-                }
+            let (name, check) = match source {
+                EventSource::Ticketmaster => (
+                    "Ticketmaster",
+                    self.ticketmaster
+                        .check_key(key, RequestPriority::UserInitiated)
+                        .boxed(),
+                ),
+                EventSource::Jambase => (
+                    "JamBase",
+                    self.jambase
+                        .check_key(key, RequestPriority::UserInitiated)
+                        .boxed(),
+                ),
+                EventSource::Skiddle => (
+                    "Skiddle",
+                    self.skiddle
+                        .check_key(key, RequestPriority::UserInitiated)
+                        .boxed(),
+                ),
+            };
+            match tokio::time::timeout(PROBE_TIMEOUT, check).await {
+                Ok(Ok(())) => ProbeVerdict::ok(format!("Connected to {name}.")),
+                Err(_) => ProbeVerdict::failed(format!("{name} did not answer in time.")),
+                Ok(Err(error)) => ProbeVerdict::failed(
+                    asked_to_wait(name, &error)
+                        .unwrap_or_else(|| format!("{name} rejected the key or is unreachable.")),
+                ),
             }
         })
     }
@@ -683,6 +697,7 @@ impl VerifyProbes for LiveProbes {
                 key,
                 std::path::PathBuf::new(),
                 SlskdPolicy::default(),
+                self.clock.clone(),
             );
             let status = repo.health_check().await;
             VersionVerdict {
@@ -887,16 +902,26 @@ impl VerifyProbes for LiveProbes {
                 .await;
             match checked {
                 Ok(()) => ProbeVerdict::ok("Connected to MusicBrainz."),
-                Err(error) => ProbeVerdict::provider_failed(
-                    asked_to_wait("MusicBrainz", &error)
-                        .or_else(|| {
-                            status_of(&error).map(|status| {
-                                format!("MusicBrainz verification returned HTTP {status}.")
-                            })
-                        })
-                        .unwrap_or_else(|| "Could not connect to MusicBrainz.".to_owned()),
-                    error,
-                ),
+                Err(error) => {
+                    let message = asked_to_wait("MusicBrainz", &error).unwrap_or_else(|| {
+                        match &error {
+                            ProviderError::Unavailable { .. } => {
+                                "MusicBrainz didn't send an API answer. Check the URL or try again shortly."
+                                    .to_owned()
+                            }
+                            ProviderError::Payload { .. } => {
+                                "MusicBrainz sent an answer DroppedNeedle can't read. Check the URL."
+                                    .to_owned()
+                            }
+                            other => status_of(other)
+                                .map(|status| {
+                                    format!("MusicBrainz verification returned HTTP {status}.")
+                                })
+                                .unwrap_or_else(|| "Could not connect to MusicBrainz.".to_owned()),
+                        }
+                    });
+                    ProbeVerdict::provider_failed(message, error)
+                }
             }
         })
     }
@@ -940,6 +965,16 @@ impl VerifyProbes for LiveProbes {
                         .unwrap_or_else(|| "Failed to fetch OIDC discovery document.".to_owned()),
                 ),
             }
+        })
+    }
+
+    fn lyrics<'a>(&'a self, base: Option<&'a str>) -> BoxFuture<'a, ProbeVerdict> {
+        Box::pin(async move {
+            let p = RequestPriority::UserInitiated;
+            self.lrclib.verify_connection(base, p).await.map_or_else(
+                |e| ProbeVerdict::failed(verify_failure(&e)),
+                |t| ProbeVerdict::ok(format!("Connected to {t}")),
+            )
         })
     }
 }
@@ -1137,17 +1172,17 @@ async fn usenet_verdict(queue: UsenetQueue, downloads_mount: &str) -> UsenetClie
     // The submitted mount is diagnosed, not the stored one, so an unsaved
     // correction already shows the fixed verdict.
     let raw = queue.diagnose_downloads_mount().await;
-    let mount_message =
-        if raw.sampled_downloads > 0 && raw.resolvable_downloads < raw.sampled_downloads {
-            Some(format!(
-                "Only {}/{} sampled {name} download(s) resolve under {} - the mount likely \
-                 points at the wrong folder (for example a category subfolder of {name}'s \
-                 completed dir shown above).",
-                raw.resolvable_downloads, raw.sampled_downloads, downloads_mount
-            ))
-        } else {
-            None
-        };
+    let mount_message = if !raw.mount_readable {
+        Some(format!(
+            "{downloads_mount} doesn't exist or this container can't read it."
+        ))
+    } else if raw.completed_downloads > 0 && raw.sampled_downloads == 0 {
+        Some(format!(
+            "Can't check this mount yet - {name}'s recent downloads have been moved out of it."
+        ))
+    } else {
+        None
+    };
     let version = health.version.clone().unwrap_or_default();
     UsenetClientVerdict {
         valid: true,

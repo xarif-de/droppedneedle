@@ -1,6 +1,6 @@
 //! Library Management job routes: make a preview from a profile, page
 //! through its files, apply or discard it, get a new token for it, read
-//! the history and results of applied jobs, and preview an undo.
+//! the history and results of applied jobs, and undo an applied job.
 //!
 //! Every route is admin-only. Store and file work runs on a
 //! blocking thread.
@@ -48,18 +48,17 @@ pub fn routes() -> Routes<LibraryServices> {
         .admin(routes!(list_management_preview_items))
         .admin(routes!(list_management_preview_albums))
         .admin(routes!(replan_management_preview_album))
-        .admin(routes!(get_management_preview_artwork))
         .admin(routes!(discard_management_preview))
         .admin(routes!(apply_management_preview))
         .admin(routes!(reissue_management_preview))
         .admin(routes!(replan_failed_management_job))
+        .admin(routes!(replan_blocked_management_operation))
         .admin(routes!(direct_organize_management))
         .admin(routes!(preview_management_sample))
         .admin(routes!(list_management_operations))
         .admin(routes!(get_management_operation))
         .admin(routes!(list_management_operation_results))
         .admin(routes!(undo_management_operation))
-        .admin(routes!(create_management_undo_preview))
 }
 
 impl From<ManagementError> for ApiError {
@@ -179,6 +178,8 @@ pub struct ManagementJobView {
     pub settings_revision: String,
     pub catalog_revision: i64,
     pub proposed_settings_revision: Option<String>,
+    /// True for a manual cache-only preview whose uncached sources Apply looks up.
+    pub fills_in_on_apply: bool,
     pub target_root_id: Option<String>,
     /// For an undo: the operation it puts back.
     pub linked_job_id: Option<String>,
@@ -236,6 +237,7 @@ impl From<JobDetail> for ManagementJobView {
             settings_revision: detail.settings_revision,
             catalog_revision: detail.catalog_revision,
             proposed_settings_revision: detail.proposed_settings_revision,
+            fills_in_on_apply: detail.fills_in_on_apply,
             target_root_id: detail.target_root_id,
             linked_job_id: detail.linked_job_id,
             selection: detail.selection,
@@ -352,11 +354,19 @@ impl From<PlannedItem> for ManagementPlanItemView {
                     "SIDECAR_COLLISION" => "sidecar_collision",
                     _ => return None,
                 };
+                let dest_rel = if reason.code == "SIDECAR_COLLISION" {
+                    item.facts.collision_relative_path.clone()
+                } else {
+                    item.facts
+                        .collision_relative_path
+                        .clone()
+                        .or_else(|| item.dest_rel.clone())
+                };
                 Some(serde_json::json!({
                     "classification": classification,
                     "code": reason.code,
                     "destination_root_id": item.dest_root,
-                    "destination_relative_path": item.dest_rel,
+                    "destination_relative_path": dest_rel,
                     "message": reason.message,
                 }))
             })
@@ -579,6 +589,9 @@ pub struct ManagementResultsQuery {
     /// Only the files that change, or only the others; all when absent.
     #[param(inline)]
     pub scope: Option<ItemScope>,
+    /// Only files of failed albums; when true, `scope` is ignored.
+    #[serde(default)]
+    pub failed: bool,
 }
 
 /// History filters.
@@ -685,13 +698,6 @@ impl From<DirectOrganizeHandle> for ManagementDirectOrganizeResponse {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct ManagementDiscardBody {
     pub expected_operation_row_revision: i64,
-}
-
-/// Preview undoing an applied job.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct ManagementUndoPreviewBody {
-    pub expected_operation_row_revision: i64,
-    pub idempotency_key: String,
 }
 
 /// Undo an applied job directly when clean, or create an undo preview.
@@ -1023,55 +1029,6 @@ pub async fn replan_management_preview_album(
     Ok(Json(result.into()))
 }
 
-/// The cover art one planned file embeds or writes, as the preview lists
-/// it by hash.
-#[utoipa::path(
-    get,
-    tag = "library management",
-    path = "/api/v3/library/management/previews/{job_id}/items/{ordinal}/artwork/{sha256}",
-    params(
-        ("job_id" = String, Path, description = "Management job id"),
-        ("ordinal" = i64, Path, description = "Planned file ordinal"),
-        ("sha256" = String, Path, description = "Artwork hash from artwork_choices"),
-    ),
-    responses(
-        (status = 200, description = "The planned image", content_type = "image/jpeg"),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Admin role required"),
-        (status = 404, description = "Unknown job, file or artwork"),
-    )
-)]
-pub async fn get_management_preview_artwork(
-    State(management): State<Management>,
-    _caller: Admin,
-    Path((job_id, ordinal, sha256)): Path<(String, i64, String)>,
-) -> Result<axum::response::Response, ApiError> {
-    use axum::http::{HeaderValue, header};
-    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(ApiError::from(ManagementError::NotFound(
-            "That artwork is not in the preview.",
-        )));
-    }
-    let (bytes, mime) =
-        blocking(move || management.preview_artwork(&job_id, ordinal, &sha256)).await?;
-    let mut response = axum::response::Response::new(axum::body::Body::from(bytes));
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(&mime)
-            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    Ok(response)
-}
-
 /// Set a preview aside without changing any file.
 #[utoipa::path(
     post,
@@ -1158,6 +1115,36 @@ pub async fn replan_failed_management_job(
 ) -> Result<Json<ManagementPreviewCreatedResponse>, ApiError> {
     let handle = blocking(move || {
         management.replan_failed(&job_id, &body.idempotency_key, caller.user_id())
+    })
+    .await?;
+    Ok(Json(handle.into()))
+}
+
+/// Spawn a fresh editable preview containing only the live albums that were
+/// blocked or stale in a management job.
+#[utoipa::path(
+    post,
+    tag = "library management",
+    path = "/api/v3/library/management/operations/{job_id}/replan-blocked",
+    params(("job_id" = String, Path, description = "Management job id")),
+    request_body = ManagementReplanFailedBody,
+    responses(
+        (status = 200, description = "Re-plan preview queued", body = ManagementPreviewCreatedResponse),
+        (status = 400, description = "Bad body"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Admin role required"),
+        (status = 404, description = "Unknown job"),
+        (status = 409, description = "Job still running, no blocked live albums remain, or library off"),
+    )
+)]
+pub async fn replan_blocked_management_operation(
+    State(management): State<Management>,
+    caller: Admin,
+    Path(job_id): Path<String>,
+    ValidJson(body): ValidJson<ManagementReplanFailedBody>,
+) -> Result<Json<ManagementPreviewCreatedResponse>, ApiError> {
+    let handle = blocking(move || {
+        management.replan_blocked(&job_id, &body.idempotency_key, caller.user_id())
     })
     .await?;
     Ok(Json(handle.into()))
@@ -1332,7 +1319,8 @@ pub async fn list_management_operation_results(
 ) -> Result<Json<Page<ManagementResultItemView>>, ApiError> {
     let (after, limit) = ordinal_paging(query.limit, query.cursor.as_deref())?;
     let scope = query.scope;
-    let page = blocking(move || management.results(&job_id, after, limit, scope)).await?;
+    let failed = query.failed;
+    let page = blocking(move || management.results(&job_id, after, limit, scope, failed)).await?;
     Ok(Json(Page::new(
         page.items.into_iter().map(Into::into).collect(),
         page.next_after_ordinal,
@@ -1371,39 +1359,4 @@ pub async fn undo_management_operation(
     };
     let outcome = blocking(move || management.undo(&job_id, request, caller.user_id())).await?;
     Ok(Json(outcome.into()))
-}
-
-/// Preview undoing an applied operation. Apply the undo preview like any
-/// other.
-#[utoipa::path(
-    post,
-    tag = "library management",
-    path = "/api/v3/library/management/operations/{job_id}/undo-preview",
-    params(("job_id" = String, Path, description = "Management job id")),
-    request_body = ManagementUndoPreviewBody,
-    responses(
-        (status = 200, description = "Undo preview queued", body = ManagementPreviewCreatedResponse),
-        (status = 400, description = "Bad body"),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Admin role required"),
-        (status = 404, description = "Unknown job"),
-        (status = 409, description = "Not a finished apply, nothing to undo, or the library is off"),
-    )
-)]
-pub async fn create_management_undo_preview(
-    State(management): State<Management>,
-    caller: Admin,
-    Path(job_id): Path<String>,
-    ValidJson(body): ValidJson<ManagementUndoPreviewBody>,
-) -> Result<Json<ManagementPreviewCreatedResponse>, ApiError> {
-    let handle = blocking(move || {
-        management.undo_preview(
-            &job_id,
-            body.expected_operation_row_revision,
-            &body.idempotency_key,
-            caller.user_id(),
-        )
-    })
-    .await?;
-    Ok(Json(handle.into()))
 }

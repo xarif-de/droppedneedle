@@ -1,17 +1,190 @@
-//! Saved rules use live account ratings and page independently of the library size.
-use axum::http::StatusCode;
-use serde_json::json;
-use std::collections::HashSet;
+//! Saved rule-group smart playlists evaluate live account rules and page independently of library size.
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use crate::common::TestApp;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use droppedneedle_auth::{session::store::SessionKind, users::roles::Role};
+use droppedneedle_catalog::{
+    collections::smart_playlists::{self, SmartSummaryCache},
+    local::{LibraryDeps, store::LocalCatalog},
+    lyrics::LyricsService,
+};
+use droppedneedle_library::scan::coordinator::SharedResolver;
+use droppedneedle_media::stream::local_files::LibraryFiles;
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+use crate::common::{
+    TestApp,
+    auth::{AuthRig, test_principal, with_test_principal},
+    bundles::NoOnlineLyrics,
+    request_scope,
+};
 
 const BASE: &str = "/api/v3/smart-playlists";
 
+fn rating_at_least(stars: u8) -> Value {
+    json!({
+        "match": "all",
+        "rules": [{"field": "rating", "op": "at_least", "value": stars}]
+    })
+}
+
+fn rating_body(name: &str, stars: u8) -> Value {
+    json!({
+        "name": name,
+        "rule_group": rating_at_least(stars),
+        "sort": "title",
+        "order": "asc",
+        "limit": null,
+    })
+}
+
+/// All smart-playlist journeys share one boot using distinct users and clean
+/// catalog table cleanup before the 10k-track paging phase.
 #[tokio::test]
-async fn rated_tracks_page_in_stable_order_and_follow_rating_changes() {
+async fn smart_playlists_scopes_cap_metadata_and_paging() {
     let app = TestApp::start("smart-playlists").await;
-    let ada = app.login_user("ada").await;
-    let bob = app.login_user("bob").await;
+
+    phase_api_key_scopes(&app).await;
+    phase_per_user_cap(&app).await;
+    phase_batched_track_counts_and_cover_urls(&app).await;
+    phase_rule_groups_merges_limits_cache_and_corrupt_rows(&app).await;
+    phase_narrow_rules_nested_sorts_and_nsp_import(&app).await;
+    app.seed(
+        "DELETE FROM library_play_history;
+         DELETE FROM catalog_user_ratings;
+         DELETE FROM catalog_user_favorites;
+         DELETE FROM local_track_artists;
+         DELETE FROM local_track_genres;
+         DELETE FROM local_album_artwork;
+         DELETE FROM local_album_external_identities;
+         DELETE FROM local_album_artists;
+         DELETE FROM local_tracks;
+         UPDATE local_albums SET retired_into_album_id = NULL;
+         DELETE FROM local_albums;
+         DELETE FROM local_artist_aliases;
+         UPDATE local_artists SET retired_into_artist_id = NULL;
+         DELETE FROM local_artists;"
+            .to_owned(),
+    )
+    .await;
+    phase_rated_tracks_paging_and_rating_changes(&app).await;
+
+    // Saved smart playlists with no Jellyfin id yet are found by a scan of
+    // the small playlist table and a probe of the playlist-kind partial
+    // index, not a scan of every stored Jellyfin id.
+    {
+        use droppedneedle_kernel::db::statement::Declared;
+        let text = droppedneedle_compat::test_support::statement_files()
+            .into_iter()
+            .flat_map(|file| file.declared)
+            .find_map(|declared| match declared {
+                Declared::Statement(one)
+                    if one
+                        .name()
+                        .ends_with("::jellyfin::ids::sql::NEW_SMART_PLAYLISTS") =>
+                {
+                    Some(one.text())
+                }
+                _ => None,
+            })
+            .expect("NEW_SMART_PLAYLISTS is registered");
+        let plan: Vec<String> = app
+            .db()
+            .prepare(&format!("EXPLAIN QUERY PLAN {text}"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("idx_compat_jellyfin_ids_current")),
+            "NEW_SMART_PLAYLISTS must probe the playlist-kind index: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.starts_with("SCAN j")
+                    || line.starts_with("SCAN compat_jellyfin_ids")),
+            "NEW_SMART_PLAYLISTS must never scan compat_jellyfin_ids: {plan:?}"
+        );
+    }
+
+    app.stop().await;
+}
+
+async fn phase_create_keys_are_account_scoped(app: &TestApp, ada: &str, bob: &str) {
+    let ada_auth = [("authorization", ada)];
+    let bob_auth = [("authorization", bob)];
+    for bad_key in ["", "   ", "not-a-uuid"] {
+        let (status, _) = app
+            .call(
+                "POST",
+                BASE,
+                &ada_auth,
+                Some(json!({
+                    "name": "Bad key",
+                    "rule_group": rating_at_least(5),
+                    "idempotency_key": bad_key
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad key: {bad_key:?}");
+    }
+
+    let key = "ad8c9ec9-6089-4bc5-8818-fe701d38e01e";
+    let body = json!({
+        "name": "Five stars",
+        "rule_group": rating_at_least(5),
+        "sort": "title",
+        "order": "asc",
+        "limit": null,
+        "idempotency_key": key
+    });
+
+    let (left, right) = tokio::join!(
+        app.call("POST", BASE, &ada_auth, Some(body.clone())),
+        app.call("POST", BASE, &ada_auth, Some(body.clone()))
+    );
+    let statuses = [left.0, right.0];
+    assert!(
+        statuses.contains(&StatusCode::CREATED) && statuses.contains(&StatusCode::OK),
+        "expected one 201 and one 200, got {statuses:?}"
+    );
+    assert_eq!(left.1["id"], right.1["id"]);
+    assert_eq!(left.1["revision"], 1);
+
+    let (status, separate) = app.call("POST", BASE, &bob_auth, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(left.1["id"], separate["id"]);
+    let separate_id = separate["id"].as_str().unwrap();
+    let (status, _) = app
+        .call("DELETE", &format!("{BASE}/{separate_id}"), &bob_auth, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let mut changed = body.clone();
+    changed["name"] = json!("Other rule");
+    let (status, _) = app.call("POST", BASE, &ada_auth, Some(changed)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let id = left.1["id"].as_str().unwrap();
+    let (status, _) = app
+        .call("DELETE", &format!("{BASE}/{id}"), &ada_auth, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Deleted tombstone blocks resurrection within the 30-day TTL.
+    let (status, _) = app.call("POST", BASE, &ada_auth, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+async fn phase_rated_tracks_paging_and_rating_changes(app: &TestApp) {
+    let ada = app.login_user("page-ada").await;
+    let bob = app.login_user("page-bob").await;
+    phase_create_keys_are_account_scoped(app, &ada.authorization, &bob.authorization).await;
     let auth = [("authorization", ada.authorization.as_str())];
     // Equal titles throughout exercise the file-id tie breaker at every boundary.
     app.seed(
@@ -27,7 +200,8 @@ async fn rated_tracks_page_in_stable_order_and_follow_rating_changes() {
          SELECT printf('t%05d',n), 'alb','r1','/music/'||n,n,n,1,1,'s','Song','song','Album','album',
              CASE WHEN n=10002 THEN 'missing' ELSE 'indexed' END,'flac','scan',1,'automatic'
          FROM seq;",
-    ).await;
+    )
+    .await;
     app.seed_with(
         "INSERT INTO catalog_user_ratings (user_id, item_kind, item_id, rating, rated_at)
          SELECT ?1, 'track', id, 5, 1 FROM local_tracks WHERE id <> 't10001'",
@@ -42,24 +216,28 @@ async fn rated_tracks_page_in_stable_order_and_follow_rating_changes() {
     .await;
 
     for invalid in [
-        json!({"name":" ","min_rating":5}),
-        json!({"name":"Stars","min_rating":0}),
-        json!({"name":"Stars","min_rating":6}),
-        json!({"name":"Stars","min_rating":5,"unknown_rule":true}),
+        rating_body(" ", 5),
+        json!({"name":"Legacy","min_rating":5}),
+        json!({"name":"Empty","rule_group":{"match":"all","rules":[]}}),
+        json!({"name":"BadStars","rule_group":{"match":"all","rules":[{"field":"rating","op":"at_least","value":6}]}}),
+        json!({"name":"ZeroLimit","rule_group":rating_at_least(5),"limit":0}),
+        json!({"name":"HugeLimit","rule_group":rating_at_least(5),"limit":10001}),
+        json!({"name":"BadArtist","rule_group":{"match":"all","rules":[{"field":"artist","op":"is","artist_id":"does-not-exist"}]}}),
+        json!({"name":"UnknownField","rule_group":rating_at_least(5),"unknown_rule":true}),
     ] {
-        let (status, _) = app.call("POST", BASE, &auth, Some(invalid)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = app.call("POST", BASE, &auth, Some(invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
     }
+
     let (status, def) = app
-        .call(
-            "POST",
-            BASE,
-            &auth,
-            Some(json!({"name":"  Five stars  ","min_rating":5})),
-        )
+        .call("POST", BASE, &auth, Some(rating_body("  Five stars  ", 5)))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{def}");
     assert_eq!(def["name"], "Five stars");
+    assert_eq!(def["revision"], 1);
+    assert_eq!(def["sort"], "title");
+    assert_eq!(def["order"], "asc");
+    assert_eq!(def["limit"], Value::Null);
     let (status, others) = app
         .call("GET", BASE, &[("authorization", &bob.authorization)], None)
         .await;
@@ -109,16 +287,61 @@ async fn rated_tracks_page_in_stable_order_and_follow_rating_changes() {
     assert_eq!(page["items"][0]["id"], "t00002");
 
     let definition = format!("{BASE}/{}", def["id"].as_str().unwrap());
+    for bad in [0_i64, -1] {
+        for (method, body) in [("PUT", Some(rating_body("Bad rev", 4))), ("DELETE", None)] {
+            let (status, _) = app
+                .call(
+                    method,
+                    &format!("{definition}?expected_revision={bad}"),
+                    &auth,
+                    body,
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} expected_revision={bad}"
+            );
+        }
+    }
+
     let (status, changed) = app
         .call(
             "PUT",
-            &definition,
+            &format!("{definition}?expected_revision=1"),
             &auth,
-            Some(json!({"name":"Four and five", "min_rating":4})),
+            Some(rating_body("Four and five", 4)),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(changed["id"], def["id"]);
+    assert_eq!(changed["revision"], 2);
+    for (method, body) in [
+        ("PUT", Some(rating_body("Old client", 5))),
+        ("DELETE", None),
+    ] {
+        let (status, _) = app
+            .call(
+                method,
+                &format!("{definition}?expected_revision=1"),
+                &auth,
+                body.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = app
+            .call(
+                method,
+                &format!("{definition}?expected_revision=2"),
+                &[("authorization", &bob.authorization)],
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, unchanged) = app.call("GET", &definition, &auth, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unchanged, changed);
     let (status, _) = app
         .call("GET", &format!("{path}?cursor={first_cursor}"), &auth, None)
         .await;
@@ -129,45 +352,72 @@ async fn rated_tracks_page_in_stable_order_and_follow_rating_changes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["total"], 10000);
     assert_eq!(page["items"][0]["id"], "t00001");
-    app.stop().await;
+    let rev2_cursor = page["next_cursor"].as_str().unwrap();
+
+    // Editing only the name bumps revision and invalidates the previous cursor.
+    let (status, renamed) = app
+        .call(
+            "PUT",
+            &format!("{definition}?expected_revision=2"),
+            &auth,
+            Some(rating_body("Renamed", 4)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["revision"], 3);
+    let (status, _) = app
+        .call("GET", &format!("{path}?cursor={rev2_cursor}"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = app
+        .call(
+            "DELETE",
+            &format!("{definition}?expected_revision=3"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
-#[tokio::test]
-async fn per_user_cap_rejects_creating_beyond_100_rules() {
-    let app = TestApp::start("smart-playlists-cap").await;
-    let ada = app.login_user("ada").await;
-    let bob = app.login_user("bob").await;
+async fn phase_per_user_cap(app: &TestApp) {
+    let ada = app.login_user("cap-ada").await;
+    let bob = app.login_user("cap-bob").await;
     let ada_auth = [("authorization", ada.authorization.as_str())];
     let bob_auth = [("authorization", bob.authorization.as_str())];
 
     app.seed_with(
         "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 99)
-         INSERT INTO catalog_smart_playlists (id, user_id, name, min_rating)
-         SELECT printf('sp-%03d', n), ?1, printf('Rule %03d', n), 5 FROM seq;",
+         INSERT INTO catalog_smart_playlists (id, user_id, name, rules_json)
+         SELECT printf('sp-%03d', n), ?1, printf('Rule %03d', n),
+                '{\"match\":\"all\",\"rules\":[{\"field\":\"rating\",\"op\":\"at_least\",\"value\":5}]}'
+         FROM seq;",
         [&ada.user_id],
     )
     .await;
 
-    // The 100th saved rule succeeds.
+    // The 100th saved rule succeeds, and retrying its key at the cap returns it.
+    let hundredth_key = "5bdf61c2-bbf0-4b34-a8c7-e56a363eb1f0";
+    let hundredth_body = json!({
+        "name": "Rule 100",
+        "rule_group": rating_at_least(5),
+        "idempotency_key": hundredth_key
+    });
     let (status, hundredth) = app
-        .call(
-            "POST",
-            BASE,
-            &ada_auth,
-            Some(json!({"name": "Rule 100", "min_rating": 5})),
-        )
+        .call("POST", BASE, &ada_auth, Some(hundredth_body.clone()))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{hundredth}");
     let hundredth_id = hundredth["id"].as_str().unwrap();
 
+    let (status, retried) = app
+        .call("POST", BASE, &ada_auth, Some(hundredth_body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["id"], hundredth["id"]);
+
     // The 101st is rejected with 400.
     let (status, rejected) = app
-        .call(
-            "POST",
-            BASE,
-            &ada_auth,
-            Some(json!({"name": "Rule 101", "min_rating": 5})),
-        )
+        .call("POST", BASE, &ada_auth, Some(rating_body("Rule 101", 5)))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
 
@@ -177,19 +427,14 @@ async fn per_user_cap_rejects_creating_beyond_100_rules() {
             "PUT",
             &format!("{BASE}/{hundredth_id}"),
             &ada_auth,
-            Some(json!({"name": "Rule 100 edited", "min_rating": 4})),
+            Some(rating_body("Rule 100 edited", 4)),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
 
     // Another user has their own independent cap.
     let (status, bobs) = app
-        .call(
-            "POST",
-            BASE,
-            &bob_auth,
-            Some(json!({"name": "Bob rule", "min_rating": 5})),
-        )
+        .call("POST", BASE, &bob_auth, Some(rating_body("Bob rule", 5)))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{bobs}");
 
@@ -199,21 +444,12 @@ async fn per_user_cap_rejects_creating_beyond_100_rules() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, replacement) = app
-        .call(
-            "POST",
-            BASE,
-            &ada_auth,
-            Some(json!({"name": "Replacement", "min_rating": 5})),
-        )
+        .call("POST", BASE, &ada_auth, Some(rating_body("Replacement", 5)))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{replacement}");
-
-    app.stop().await;
 }
 
-#[tokio::test]
-async fn api_key_scopes_enforce_read_only_and_deny_stats_health() {
-    let app = TestApp::start("smart-playlists-api-keys").await;
+async fn phase_api_key_scopes(app: &TestApp) {
     let admin = app.login_admin().await;
     let admin_auth = [("authorization", admin.as_str())];
 
@@ -222,7 +458,7 @@ async fn api_key_scopes_enforce_read_only_and_deny_stats_health() {
             "POST",
             BASE,
             &admin_auth,
-            Some(json!({"name": "Admin rule", "min_rating": 5})),
+            Some(rating_body("Admin rule", 5)),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -264,12 +500,7 @@ async fn api_key_scopes_enforce_read_only_and_deny_stats_health() {
 
     // read_only denies POST, PUT, DELETE.
     let (status, _) = app
-        .call(
-            "POST",
-            BASE,
-            &ro_auth,
-            Some(json!({"name": "Blocked", "min_rating": 5})),
-        )
+        .call("POST", BASE, &ro_auth, Some(rating_body("Blocked", 5)))
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = app
@@ -277,7 +508,7 @@ async fn api_key_scopes_enforce_read_only_and_deny_stats_health() {
             "PUT",
             &format!("{BASE}/{id}"),
             &ro_auth,
-            Some(json!({"name": "Blocked", "min_rating": 4})),
+            Some(rating_body("Blocked", 4)),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -285,21 +516,31 @@ async fn api_key_scopes_enforce_read_only_and_deny_stats_health() {
         .call("DELETE", &format!("{BASE}/{id}"), &ro_auth, None)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = app
+        .call(
+            "POST",
+            &format!("{BASE}/import"),
+            &ro_auth,
+            Some(json!({"content": "{\"all\":[]}", "file_name": "x.nsp"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     // stats_health denies all smart playlist routes.
     for (method, path, body) in [
         ("GET", BASE.to_owned(), None),
+        ("POST", BASE.to_owned(), Some(rating_body("Blocked", 5))),
         (
             "POST",
-            BASE.to_owned(),
-            Some(json!({"name": "Blocked", "min_rating": 5})),
+            format!("{BASE}/import"),
+            Some(json!({"content": "{\"all\":[]}", "file_name": "x.nsp"})),
         ),
         ("GET", format!("{BASE}/{id}"), None),
         ("GET", format!("{BASE}/{id}/tracks"), None),
         (
             "PUT",
             format!("{BASE}/{id}"),
-            Some(json!({"name": "Blocked", "min_rating": 4})),
+            Some(rating_body("Blocked", 4)),
         ),
         ("DELETE", format!("{BASE}/{id}"), None),
     ] {
@@ -310,6 +551,1714 @@ async fn api_key_scopes_enforce_read_only_and_deny_stats_health() {
             "stats_health {method} {path}"
         );
     }
+}
 
-    app.stop().await;
+async fn phase_batched_track_counts_and_cover_urls(app: &TestApp) {
+    let ada = app.login_user("meta-ada").await;
+    let bob = app.login_user("meta-bob").await;
+    let auth = [("authorization", ada.authorization.as_str())];
+
+    app.seed(
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+         VALUES ('a1', 'Artist', 'artist', 'group', 1, 1);
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, album_artist_id,
+             grouping_source, created_at, updated_at, retired_into_album_id) VALUES
+             ('alb1', 'r1', 'g1', 'One', 'one', 'a1', 'automatic', 1, 1, NULL),
+             ('alb2', 'r1', 'g2', 'Two', 'two', 'a1', 'automatic', 1, 1, NULL),
+             ('alb3', 'r1', 'g3', 'Three', 'three', 'a1', 'automatic', 1, 1, NULL),
+             ('alb4', 'r1', 'g4', 'Four', 'four', 'a1', 'automatic', 1, 1, NULL),
+             ('alb5', 'r1', 'g5', 'Five', 'five', 'a1', 'automatic', 1, 1, NULL),
+             ('alb-noart', 'r1', 'g6', 'NoArt', 'noart', 'a1', 'automatic', 1, 1, NULL),
+             ('alb-dead-rg', 'r1', 'g8', 'DeadRg', 'deadrg', 'a1', 'automatic', 1, 1, NULL),
+             ('alb-ret', 'r1', 'g7', 'Retired', 'retired', 'a1', 'automatic', 1, 1, 'alb1');
+         INSERT INTO local_album_artwork (local_album_id, source, version, updated_at) VALUES
+             ('alb1', 'folder', 2, 1),
+             ('alb2', 'embedded', 5, 1),
+             ('alb4', 'folder', 1, 1),
+             ('alb5', 'folder', 1, 1);
+         INSERT INTO local_album_external_identities (local_album_id, provider, release_group_mbid,
+             decision_source, selected_at) VALUES
+             ('alb1', 'musicbrainz', '11111111-1111-1111-1111-111111111111', 'manual', 1),
+             ('alb3', 'musicbrainz', '33333333-3333-3333-3333-333333333333', 'manual', 1),
+             ('alb-dead-rg', 'musicbrainz', '44444444-4444-4444-4444-444444444444', 'manual', 1);
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+             album_title, album_title_folded, availability, file_format, ingest_source,
+             imported_at, membership_source) VALUES
+             ('t-dead', 'alb-dead-rg', 'r1', '/m/0', '0', 'h0', 1, 1, 's', 'AaaDead', 'aaadead', 'DeadRg', 'deadrg', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t1a', 'alb1', 'r1', '/m/1a', '1a', 'h1a', 1, 1, 's', 'Alpha', 'alpha', 'One', 'one', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t1b', 'alb1', 'r1', '/m/1b', '1b', 'h1b', 1, 1, 's', 'Beta', 'beta', 'One', 'one', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t2',  'alb2', 'r1', '/m/2',  '2',  'h2',  1, 1, 's', 'Gamma', 'gamma', 'Two', 'two', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t3',  'alb3', 'r1', '/m/3',  '3',  'h3',  1, 1, 's', 'Delta', 'delta', 'Three', 'three', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t4',  'alb4', 'r1', '/m/4',  '4',  'h4',  1, 1, 's', 'Epsilon', 'epsilon', 'Four', 'four', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t5',  'alb5', 'r1', '/m/5',  '5',  'h5',  1, 1, 's', 'Zeta', 'zeta', 'Five', 'five', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t6',  'alb-noart', 'r1', '/m/6', '6', 'h6', 1, 1, 's', 'Eta', 'eta', 'NoArt', 'noart', 'indexed', 'flac', 'scan', 1, 'automatic'),
+             ('t-miss', 'alb1', 'r1', '/m/m', 'm', 'hm', 1, 1, 's', 'Miss', 'miss', 'One', 'one', 'missing', 'flac', 'scan', 1, 'automatic'),
+             ('t-ret', 'alb-ret', 'r1', '/m/r', 'r', 'hr', 1, 1, 's', 'Ret', 'ret', 'Retired', 'retired', 'indexed', 'flac', 'scan', 1, 'automatic');",
+    )
+    .await;
+
+    // Mark alb-dead-rg's release-group cover as known missing so its dead URL
+    // is skipped and cannot steal one of the 4 collage slots.
+    app.state()
+        .catalog
+        .artwork
+        .cache()
+        .put_miss(
+            "caa:release-group:44444444-4444-4444-4444-444444444444:500",
+            3600,
+        )
+        .await;
+
+    app.seed_with(
+        "INSERT INTO catalog_user_ratings (user_id, item_kind, item_id, rating, rated_at) VALUES
+             (?1, 'track', 't-dead', 5, 1),
+             (?1, 'track', 't1a', 5, 1),
+             (?1, 'track', 't1b', 5, 1),
+             (?1, 'track', 't2', 5, 1),
+             (?1, 'track', 't6', 5, 1),
+             (?1, 'track', 't-miss', 5, 1),
+             (?1, 'track', 't-ret', 5, 1),
+             (?1, 'track', 't3', 4, 1),
+             (?1, 'track', 't4', 3, 1),
+             (?1, 'track', 't5', 3, 1),
+             (?2, 'track', 't5', 5, 1);",
+        [&ada.user_id, &bob.user_id],
+    )
+    .await;
+
+    let (status, five) = app
+        .call("POST", BASE, &auth, Some(rating_body("Five Stars", 5)))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{five}");
+    assert_eq!(
+        five["track_count"], 5,
+        "t-dead, t1a, t1b, t2, t6 only: {five}"
+    );
+    assert_eq!(
+        five["cover_urls"],
+        json!([
+            "/api/v3/covers/album/alb1?size=250&v=2",
+            "/api/v3/covers/album/alb2?size=250&v=5",
+        ]),
+        "known-missing RG cover is excluded, local artwork preferred and deduped per album: {five}"
+    );
+
+    let (status, four) = app
+        .call("POST", BASE, &auth, Some(rating_body("Four Plus", 4)))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{four}");
+    assert_eq!(four["track_count"], 6, "{four}");
+    assert_eq!(
+        four["cover_urls"],
+        json!([
+            "/api/v3/covers/album/alb1?size=250&v=2",
+            "/api/v3/covers/album/alb3?size=250",
+            "/api/v3/covers/album/alb2?size=250&v=5",
+        ]),
+        "{four}"
+    );
+
+    let (status, three) = app
+        .call("POST", BASE, &auth, Some(rating_body("Three Plus", 3)))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{three}");
+    assert_eq!(three["track_count"], 8, "{three}");
+    let three_covers = three["cover_urls"].as_array().unwrap();
+    assert_eq!(
+        three_covers.len(),
+        4,
+        "capped at 4 valid distinct covers after skipping known-missing cover: {three}"
+    );
+    assert!(
+        !three_covers
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("/alb-dead-rg?")),
+        "known-missing RG cover must not occupy any slot: {three}"
+    );
+    let unique: HashSet<&str> = three_covers.iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(unique.len(), 4);
+
+    let (status, listed) = app.call("GET", BASE, &auth, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let by_name: HashMap<&str, &serde_json::Value> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["name"].as_str().unwrap(), row))
+        .collect();
+    assert_eq!(by_name["Five Stars"]["track_count"], 5);
+    assert_eq!(by_name["Four Plus"]["track_count"], 6);
+    assert_eq!(by_name["Three Plus"]["track_count"], 8);
+    assert_eq!(
+        by_name["Three Plus"]["cover_urls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // PUT recalculates track_count & cover_urls for the updated rule_group.
+    let five_id = five["id"].as_str().unwrap();
+    let (status, updated) = app
+        .call(
+            "PUT",
+            &format!("{BASE}/{five_id}"),
+            &auth,
+            Some(rating_body("Five Stars", 4)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["track_count"], 6, "{updated}");
+    assert_eq!(updated["cover_urls"].as_array().unwrap().len(), 3);
+
+    // GET /tracks reads only the playlist definition and returns matching tracks cleanly.
+    let (status, matches) = app
+        .call("GET", &format!("{BASE}/{five_id}/tracks"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{matches}");
+    assert_eq!(matches["total"], 6, "{matches}");
+}
+
+/// Exercises rule-group smart playlist invariants:
+/// - >12 same-album tracks still yield 4 distinct album covers (no 12-track under-sampling)
+/// - `limit` clamps both summary `track_count` and multi-page `/tracks` walks (`MatchesCursor.y`)
+/// - post-save artist merges resolve via batched `CURRENT_ARTISTS` and hydrate `artist_names`
+/// - `SmartSummaryCache` invalidates on rating, favorite, artwork, and rowid-reuse mutations
+/// - `v2:` idempotency hash refuses legacy pre-0220 hashes with 409
+/// - non-owner and admin receive 404 on private smart playlists
+/// - corrupt `rules_json` row is skipped on list, 500 on direct get/tracks, repairable via PUT/DELETE
+async fn phase_rule_groups_merges_limits_cache_and_corrupt_rows(app: &TestApp) {
+    let ada = app.login_user("rg-ada").await;
+    let admin = app.login_admin().await;
+    let auth = [("authorization", ada.authorization.as_str())];
+    let admin_auth = [("authorization", admin.as_str())];
+
+    // Seed 2 artists (one will merge into the other after playlist creation),
+    // 4 albums with art (alb-big has 15 tracks alphabetically before alb-b/c/d),
+    // plus genres.
+    app.seed(
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES
+             ('art-old', 'Old Name', 'old name', 'group', 1, 1),
+             ('art-new', 'Merged Band', 'merged band', 'group', 1, 1);
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, album_artist_id,
+             grouping_source, created_at, updated_at) VALUES
+             ('rg-alb-1', 'r1', 'rg-g1', 'Big Album', 'big album', 'art-old', 'automatic', 1, 1),
+             ('rg-alb-2', 'r1', 'rg-g2', 'Second', 'second', 'art-new', 'automatic', 1, 1),
+             ('rg-alb-3', 'r1', 'rg-g3', 'Third', 'third', 'art-new', 'automatic', 1, 1),
+             ('rg-alb-4', 'r1', 'rg-g4', 'Fourth', 'fourth', 'art-new', 'automatic', 1, 1);
+         INSERT INTO local_album_artwork (local_album_id, source, version, updated_at) VALUES
+             ('rg-alb-1', 'folder', 1, 1),
+             ('rg-alb-2', 'folder', 1, 1),
+             ('rg-alb-3', 'folder', 1, 1),
+             ('rg-alb-4', 'folder', 1, 1);
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 15)
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+             album_title, album_title_folded, availability, file_format, ingest_source,
+             imported_at, membership_source)
+         SELECT printf('rg-t1-%02d', n), 'rg-alb-1', 'r1', '/rg/1/'||n, 'rg/1/'||n, 'rgh1-'||n,
+             1, 1, 's', printf('Aaa %02d', n), printf('aaa %02d', n), 'Big Album', 'big album',
+             'indexed', 'flac', 'scan', 100 + n, 'automatic'
+         FROM seq;
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+             album_title, album_title_folded, availability, file_format, ingest_source,
+             imported_at, membership_source) VALUES
+             ('rg-t2', 'rg-alb-2', 'r1', '/rg/2', 'rg/2', 'rgh2', 1, 1, 's', 'Zzz Two', 'zzz two', 'Second', 'second', 'indexed', 'flac', 'scan', 200, 'automatic'),
+             ('rg-t3', 'rg-alb-3', 'r1', '/rg/3', 'rg/3', 'rgh3', 1, 1, 's', 'Zzz Three', 'zzz three', 'Third', 'third', 'indexed', 'flac', 'scan', 201, 'automatic'),
+             ('rg-t4', 'rg-alb-4', 'r1', '/rg/4', 'rg/4', 'rgh4', 1, 1, 's', 'Zzz Four', 'zzz four', 'Fourth', 'fourth', 'indexed', 'flac', 'scan', 202, 'automatic');
+         INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role)
+         SELECT id, 0, 'art-old', 'main' FROM local_tracks WHERE id LIKE 'rg-t1-%';
+         INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) VALUES
+             ('rg-t2', 0, 'art-new', 'main'),
+             ('rg-t3', 0, 'art-new', 'main'),
+             ('rg-t4', 0, 'art-new', 'main');
+         INSERT INTO local_track_genres (local_track_id, position, name, folded_name, source)
+         SELECT id, 0, 'Shoegaze', 'shoegaze', 'local' FROM local_tracks WHERE id LIKE 'rg-t%';",
+    )
+    .await;
+
+    // 1. Seeded playlist with 15 same-album tracks first still collects all 4 distinct album covers.
+    let (status, shoegaze) = app
+        .call(
+            "POST",
+            BASE,
+            &auth,
+            Some(json!({
+                "name": "Shoegaze",
+                "rule_group": {
+                    "match": "all",
+                    "rules": [{"field": "genre", "op": "is", "value": "  Shoegaze  "}]
+                },
+                "sort": "title",
+                "order": "asc",
+                "limit": null
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{shoegaze}");
+    assert_eq!(shoegaze["track_count"], 18, "{shoegaze}");
+    assert_eq!(
+        shoegaze["cover_urls"],
+        json!([
+            "/api/v3/covers/album/rg-alb-1?size=250&v=1",
+            "/api/v3/covers/album/rg-alb-4?size=250&v=1",
+            "/api/v3/covers/album/rg-alb-3?size=250&v=1",
+            "/api/v3/covers/album/rg-alb-2?size=250&v=1",
+        ]),
+        "15 same-album tracks ahead of albums 2-4 must still yield 4 distinct covers: {shoegaze}"
+    );
+    assert_eq!(
+        shoegaze["rule_group"]["rules"][0]["value"], "Shoegaze",
+        "genre value normalized on save"
+    );
+
+    // Non-owner admin still gets 404 on Ada's private smart playlist.
+    let shoegaze_id = shoegaze["id"].as_str().unwrap();
+    let (status, _) = app
+        .call("GET", &format!("{BASE}/{shoegaze_id}"), &admin_auth, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 2. Limit clamping across pages (`date_added` desc, limit = 5, page size = 2 -> 2 + 2 + 1 = 5).
+    let (status, capped) = app
+        .call(
+            "POST",
+            BASE,
+            &auth,
+            Some(json!({
+                "name": "Latest 5 Shoegaze",
+                "rule_group": {
+                    "match": "all",
+                    "rules": [{"field": "genre", "op": "is", "value": "Shoegaze"}]
+                },
+                "sort": "date_added",
+                "order": "desc",
+                "limit": 5
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{capped}");
+    assert_eq!(capped["track_count"], 5, "{capped}");
+    assert_eq!(capped["limit"], 5);
+    assert_eq!(capped["sort"], "date_added");
+    assert_eq!(capped["order"], "desc");
+    let capped_id = capped["id"].as_str().unwrap();
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let url = match &cursor {
+            Some(c) => format!("{BASE}/{capped_id}/tracks?limit=2&cursor={c}"),
+            None => format!("{BASE}/{capped_id}/tracks?limit=2"),
+        };
+        let (status, page) = app.call("GET", &url, &auth, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], 5, "total clamped to playlist limit");
+        pages += 1;
+        for item in page["items"].as_array().unwrap() {
+            collected.push(item["id"].as_str().unwrap().to_owned());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        collected,
+        vec!["rg-t4", "rg-t3", "rg-t2", "rg-t1-15", "rg-t1-14"]
+    );
+
+    // 3. Post-save artist merge resolution via CURRENT_ARTISTS + artist_names hydration.
+    let (status, artist_pl) = app
+        .call(
+            "POST",
+            BASE,
+            &auth,
+            Some(json!({
+                "name": "Band Cuts",
+                "rule_group": {
+                    "match": "all",
+                    "rules": [{"field": "artist", "op": "is", "artist_id": "art-old"}]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{artist_pl}");
+    assert_eq!(artist_pl["track_count"], 15);
+    assert_eq!(artist_pl["artist_names"]["art-old"], "Old Name");
+    let artist_pl_id = artist_pl["id"].as_str().unwrap();
+
+    // Retire art-old into art-new and reassign art-old's tracks to art-new (as a merge does).
+    app.seed(
+        "UPDATE local_artists SET retired_into_artist_id = 'art-new' WHERE id = 'art-old';
+         INSERT INTO local_artist_aliases (alias, local_artist_id, kind, created_at)
+         VALUES ('art-old', 'art-new', 'merged_artist', 2);
+         UPDATE local_track_artists SET local_artist_id = 'art-new' WHERE local_artist_id = 'art-old';"
+            .to_owned(),
+    )
+    .await;
+
+    let (status, merged_get) = app
+        .call("GET", &format!("{BASE}/{artist_pl_id}"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{merged_get}");
+    assert_eq!(
+        merged_get["track_count"], 18,
+        "merged artist resolves to art-new's 18 tracks: {merged_get}"
+    );
+    assert_eq!(
+        merged_get["artist_names"]["art-old"], "Merged Band",
+        "artist_names hydrates stored id to live target display_name"
+    );
+    let (status, merged_tracks) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{artist_pl_id}/tracks?limit=50"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{merged_tracks}");
+    assert_eq!(merged_tracks["total"], 18);
+
+    // 3b. Saved smart playlist with a `year` range rule.
+    app.seed(
+        "UPDATE local_tracks SET year = 1998 WHERE id = 'rg-t2';
+         UPDATE local_tracks SET year = 2004 WHERE id = 'rg-t3';
+         UPDATE local_tracks SET year = 2015 WHERE id = 'rg-t4';"
+            .to_owned(),
+    )
+    .await;
+    let (status, year_pl) = app
+        .call(
+            "POST",
+            BASE,
+            &auth,
+            Some(json!({
+                "name": "Late 90s - Early 00s",
+                "rule_group": {
+                    "match": "all",
+                    "rules": [{"field": "year", "op": "between", "min": 1995, "max": 2005}]
+                },
+                "sort": "title",
+                "order": "asc"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{year_pl}");
+    assert_eq!(year_pl["track_count"], 2, "{year_pl}");
+    let year_pl_id = year_pl["id"].as_str().unwrap();
+    let (status, year_tracks) = app
+        .call("GET", &format!("{BASE}/{year_pl_id}/tracks"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{year_tracks}");
+    assert_eq!(year_tracks["total"], 2);
+    let year_ids: Vec<&str> = year_tracks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(year_ids, vec!["rg-t3", "rg-t2"]);
+
+    // 4. SmartSummaryCache invalidation on favorite, artwork version, and rating rowid-reuse mutations.
+    let (status, fav_pl) = app
+        .call(
+            "POST",
+            BASE,
+            &auth,
+            Some(json!({
+                "name": "My Favs",
+                "rule_group": {
+                    "match": "all",
+                    "rules": [{"field": "favorite", "value": true}]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{fav_pl}");
+    assert_eq!(fav_pl["track_count"], 0);
+    let fav_pl_id = fav_pl["id"].as_str().unwrap();
+
+    // Warm cache read, then insert favorite -> commit advances -> cache reflects immediately.
+    let (status, warm) = app
+        .call("GET", &format!("{BASE}/{fav_pl_id}"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(warm["track_count"], 0);
+
+    app.seed_with(
+        "INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at)
+         VALUES (?1, 'track', 'rg-t2', 10);",
+        [&ada.user_id],
+    )
+    .await;
+    let (status, after_fav) = app
+        .call("GET", &format!("{BASE}/{fav_pl_id}"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_fav["track_count"], 1);
+    assert_eq!(
+        after_fav["cover_urls"],
+        json!(["/api/v3/covers/album/rg-alb-2?size=250&v=1"])
+    );
+
+    // Artwork version bump invalidates cached cover URL immediately.
+    app.seed(
+        "UPDATE local_album_artwork SET version = 9 WHERE local_album_id = 'rg-alb-2';".to_owned(),
+    )
+    .await;
+    let (status, after_art) = app
+        .call("GET", &format!("{BASE}/{fav_pl_id}"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after_art["cover_urls"],
+        json!(["/api/v3/covers/album/rg-alb-2?size=250&v=9"])
+    );
+
+    // Rowid reuse: delete favorite row and insert a different track at the same rowid -> cache updates.
+    app.seed_with(
+        "DELETE FROM catalog_user_favorites WHERE user_id = ?1 AND item_id = 'rg-t2'",
+        [&ada.user_id],
+    )
+    .await;
+    app.seed_with(
+        "INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at)
+         VALUES (?1, 'track', 'rg-t3', 10)",
+        [&ada.user_id],
+    )
+    .await;
+    let (status, after_reuse) = app
+        .call("GET", &format!("{BASE}/{fav_pl_id}"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after_reuse["cover_urls"],
+        json!(["/api/v3/covers/album/rg-alb-3?size=250&v=1"]),
+        "rowid reuse must never serve stale cover URLs from cache"
+    );
+
+    // 5. Catalog path (complement-only `genre is_not`) counts & streams covers cleanly.
+    let (status, not_rock) = app
+        .call(
+            "POST",
+            BASE,
+            &auth,
+            Some(json!({
+                "name": "No Holiday",
+                "rule_group": {
+                    "match": "all",
+                    "rules": [{"field": "genre", "op": "is_not", "value": "Holiday"}]
+                },
+                "sort": "title",
+                "order": "asc",
+                "limit": 10
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{not_rock}");
+    assert_eq!(not_rock["track_count"], 10);
+    assert!(!not_rock["cover_urls"].as_array().unwrap().is_empty());
+
+    // 6. Legacy pre-0220 create receipt (no `v2:` prefix) returns 409 Conflict on key reuse.
+    let legacy_key = "33333333-3333-4333-8333-333333333333";
+    app.seed_with(
+        "INSERT INTO catalog_smart_playlist_creates (user_id, idempotency_key, request_hash, playlist_id, created_at)
+         VALUES (?1, ?2, 'deadbeeflegacyhash', ?3, 1000);",
+        [&ada.user_id, legacy_key, fav_pl_id],
+    )
+    .await;
+    let (status, _) = app
+        .call(
+            "POST",
+            BASE,
+            &auth,
+            Some(json!({
+                "name": "My Favs",
+                "rule_group": {"match": "all", "rules": [{"field": "favorite", "value": true}]},
+                "idempotency_key": legacy_key
+            })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "pre-0220 hash without v2: prefix must not match post-0220 create"
+    );
+
+    // 7. Corrupt rules_json row resilience: skipped on list, 500 on get/tracks, repairable/deletable.
+    app.seed_with(
+        "INSERT INTO catalog_smart_playlists (id, user_id, name, rules_json)
+         VALUES ('sp-corrupt', ?1, 'Broken', '{}');",
+        [&ada.user_id],
+    )
+    .await;
+    let (status, listed) = app.call("GET", BASE, &auth, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&fav_pl_id), "healthy playlists still list");
+    assert!(!ids.contains(&"sp-corrupt"), "corrupt row skipped in list");
+
+    let (status, _) = app
+        .call("GET", &format!("{BASE}/sp-corrupt"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, _) = app
+        .call("GET", &format!("{BASE}/sp-corrupt/tracks"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, _) = app
+        .call(
+            "DELETE",
+            &format!("{BASE}/sp-corrupt?expected_revision=1"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+async fn phase_narrow_rules_nested_sorts_and_nsp_import(app: &TestApp) {
+    app.seed(
+        "DELETE FROM library_play_history;
+         DELETE FROM catalog_user_ratings;
+         DELETE FROM catalog_user_favorites;
+         DELETE FROM local_track_artists;
+         DELETE FROM local_track_genres;
+         DELETE FROM local_album_artwork;
+         DELETE FROM local_album_external_identities;
+         DELETE FROM local_album_artists;
+         DELETE FROM local_tracks;
+         UPDATE local_albums SET retired_into_album_id = NULL;
+         DELETE FROM local_albums;
+         DELETE FROM local_artist_aliases;
+         UPDATE local_artists SET retired_into_artist_id = NULL;
+         DELETE FROM local_artists;"
+            .to_owned(),
+    )
+    .await;
+    let ada = app.login_user("rules-nested").await;
+    let auth = [("authorization", ada.authorization.as_str())];
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let day_ms = 86_400_000_i64;
+    let artists = [
+        ("nsp-art-a", "Aurora Test", "aurora test", "person"),
+        ("nsp-art-b", "Merged Band", "merged band", "person"),
+        ("nsp-art-old", "Old Name", "old name", "person"),
+        ("nsp-duo-1", "Duo Test", "duo test", "person"),
+        ("nsp-duo-2", "Duo Test", "duo test", "person"),
+        ("nsp-crowd-1", "Crowd", "crowd", "person"),
+        ("nsp-crowd-2", "Crowd", "crowd", "person"),
+        ("nsp-crowd-3", "Crowd", "crowd", "person"),
+        ("nsp-crowd-4", "Crowd", "crowd", "person"),
+        ("nsp-crowd-5", "Crowd", "crowd", "person"),
+    ];
+    let artist_values = artists
+        .iter()
+        .map(|(id, display, folded, kind)| {
+            format!("('{id}', '{display}', '{folded}', '{kind}', 1, 1)")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let albums = [
+        ("nsp-alb-1", "First", "first", "nsp-art-a", 2020),
+        ("nsp-alb-2", "Second", "second", "nsp-art-a", 2021),
+        ("nsp-alb-3", "Third", "third", "nsp-art-old", 2004),
+        ("nsp-alb-4", "Fourth", "fourth", "nsp-art-b", 1995),
+        ("nsp-alb-5", "Fifth", "fifth", "nsp-art-a", 2020),
+    ];
+    let album_values = albums
+        .iter()
+        .map(|(id, title, folded, artist, year)| {
+            format!("('{id}', 'r1', '{id}', '{title}', '{folded}', '{artist}', 'automatic', 1, 1, {year})")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let track_artist_roles = "('nsp-t3', 1, 'nsp-duo-1', 'guest'),
+         ('nsp-t5', 1, 'nsp-duo-2', 'guest'),
+         ('nsp-t6', 2, 'nsp-crowd-1', 'guest'),
+         ('nsp-t6', 3, 'nsp-crowd-2', 'guest'),
+         ('nsp-t6', 4, 'nsp-crowd-3', 'guest'),
+         ('nsp-t6', 5, 'nsp-crowd-4', 'guest'),
+         ('nsp-t6', 6, 'nsp-crowd-5', 'guest')";
+    let artwork = albums
+        .iter()
+        .map(|(id, ..)| format!("('{id}', 'folder', 1, 1)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let album_artists = [
+        ("nsp-alb-1", 0, "nsp-art-a"),
+        ("nsp-alb-2", 0, "nsp-art-a"),
+        ("nsp-alb-2", 1, "nsp-art-b"),
+        ("nsp-alb-3", 0, "nsp-art-old"),
+        ("nsp-alb-4", 0, "nsp-art-b"),
+        ("nsp-alb-5", 0, "nsp-art-a"),
+    ]
+    .iter()
+    .map(|(album, position, artist)| format!("('{album}', {position}, '{artist}', 'main')"))
+    .collect::<Vec<_>>()
+    .join(",");
+    let tracks = [
+        (
+            "nsp-t1",
+            "nsp-alb-1",
+            "Alpha",
+            "Aurora Test",
+            "First",
+            "nsp-art-a",
+            2020,
+            180.0_f64,
+            "flac",
+            "NULL",
+            now_ms - 40 * day_ms,
+        ),
+        (
+            "nsp-t2",
+            "nsp-alb-1",
+            "Beta",
+            "Aurora Test",
+            "First",
+            "nsp-art-a",
+            2020,
+            180.0,
+            "m4a",
+            "24",
+            now_ms - 50 * day_ms,
+        ),
+        (
+            "nsp-t3",
+            "nsp-alb-2",
+            "Gamma",
+            "Duo Test",
+            "Second",
+            "nsp-art-b",
+            2021,
+            180.7,
+            "m4a",
+            "NULL",
+            now_ms - 2 * day_ms,
+        ),
+        (
+            "nsp-t4",
+            "nsp-alb-3",
+            "Delta",
+            "Old Name",
+            "Third",
+            "nsp-art-old",
+            2004,
+            240.0,
+            "mp3",
+            "NULL",
+            now_ms - 5 * day_ms,
+        ),
+        (
+            "nsp-t5",
+            "nsp-alb-4",
+            "Epsilon",
+            "Duo Test",
+            "Fourth",
+            "nsp-art-b",
+            1995,
+            600.0,
+            "flac",
+            "NULL",
+            now_ms - 10 * day_ms,
+        ),
+        (
+            "nsp-t6",
+            "nsp-alb-5",
+            "Zeta",
+            "Aurora Test",
+            "Fifth",
+            "nsp-art-a",
+            2020,
+            60.0,
+            "aac",
+            "NULL",
+            now_ms - 90 * day_ms,
+        ),
+    ];
+    let track_values = tracks
+        .iter()
+        .map(
+            |(
+                id,
+                album,
+                title,
+                artist,
+                album_title,
+                _credit,
+                year,
+                duration,
+                format,
+                bit_depth,
+                imported,
+            )| {
+                let folded = title.to_ascii_lowercase();
+                format!(
+                    "('{id}', '{album}', 'r1', '/m/{id}', '{id}', 'h-{id}', 1000, 1, 's-{id}', \
+                 '{title}', '{folded}', '{artist}', '{folded}', '{album_title}', \
+                 '{album_folded}', '{artist}', '{folded}', 1, 1, {year}, {duration}, \
+                 '{format}', {bit_depth}, 'indexed', 'scan', {imported}, 'automatic')",
+                    album_folded = album_title.to_ascii_lowercase(),
+                )
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(",");
+    let track_artists = format!(
+        "{},{}",
+        tracks
+            .iter()
+            .map(|(id, _album, _title, _artist, _album_title, credit, ..)| {
+                format!("('{id}', 0, '{credit}', 'main')")
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        track_artist_roles
+    );
+    let genres = [
+        ("nsp-t1", "NspOne"),
+        ("nsp-t2", "NspTwo"),
+        ("nsp-t3", "NspOne"),
+        ("nsp-t4", "NspTwo"),
+        ("nsp-t5", "NspThree"),
+        ("nsp-t6", "NspOne"),
+    ]
+    .iter()
+    .map(|(track, genre)| {
+        format!(
+            "('{track}', 0, '{genre}', '{genre_lower}', 'local')",
+            genre_lower = genre.to_ascii_lowercase()
+        )
+    })
+    .collect::<Vec<_>>()
+    .join(",");
+    app.seed(&format!(
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES {artist_values};
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, album_artist_id, grouping_source, created_at, updated_at, year)
+         VALUES {album_values};
+         INSERT INTO local_album_artwork (local_album_id, source, version, updated_at) VALUES {artwork};
+         INSERT INTO local_album_artists (local_album_id, position, local_artist_id, role) VALUES {album_artists};
+         INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash,
+             file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name,
+             artist_name_folded, album_title, album_title_folded, album_artist_name,
+             album_artist_name_folded, disc_number, track_number, year, duration_seconds,
+             file_format, bit_depth, availability, ingest_source, imported_at, membership_source)
+         VALUES {track_values};
+         INSERT INTO local_track_artists (local_track_id, position, local_artist_id, role) VALUES {track_artists};
+         INSERT INTO local_track_genres (local_track_id, position, name, folded_name, source) VALUES {genres};"
+    ))
+    .await;
+    app.seed_with(
+        "INSERT INTO catalog_user_ratings (user_id, item_kind, item_id, rating, rated_at) VALUES
+             (?1, 'track', 'nsp-t1', 5, 1),
+             (?1, 'track', 'nsp-t2', 4, 1),
+             (?1, 'track', 'nsp-t3', 4, 2),
+             (?1, 'track', 'nsp-t4', 5, 3),
+             (?1, 'track', 'nsp-t5', 3, 4);",
+        [&ada.user_id],
+    )
+    .await;
+    app.seed_with(
+        "INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at) VALUES
+             (?1, 'track', 'nsp-t1', 1);",
+        [&ada.user_id],
+    )
+    .await;
+    let plays = [
+        ("ph-nsp-1", "nsp-t1", now_ms - 10_000),
+        ("ph-nsp-2", "nsp-t1", now_ms - 9_000),
+        ("ph-nsp-3", "nsp-t1", now_ms - 8_000),
+        ("ph-nsp-4", "nsp-t2", now_ms - 7_000),
+        ("ph-nsp-5", "nsp-t3", now_ms - 6_000),
+        ("ph-nsp-6", "nsp-t3", now_ms - 5_000),
+        ("ph-nsp-7", "nsp-t4", now_ms - 4_000),
+        ("ph-nsp-8", "nsp-t4", now_ms - 3_000),
+        ("ph-nsp-9", "nsp-t4", now_ms - 2_000),
+        ("ph-nsp-10", "nsp-t4", now_ms - 1_000),
+        ("ph-nsp-11", "nsp-t4", now_ms - 500),
+    ];
+    let play_values = plays
+        .iter()
+        .map(|(id, track, played)| {
+            let row = tracks.iter().find(|t| t.0 == *track).unwrap();
+            format!(
+                "('{id}', '{}', '{track}', '{}', '{}', 'Song', 'Artist', {played})",
+                ada.user_id, row.1, row.5
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    app.seed(&format!(
+        "INSERT INTO library_play_history
+             (id, user_id, local_track_id, local_album_id, local_artist_id, track_name, artist_name, played_at)
+         VALUES {play_values};"
+    ))
+    .await;
+
+    let create = |body: Value| {
+        let auth = [("authorization", ada.authorization.as_str())];
+        async move {
+            let (status, saved) = app.call("POST", BASE, &auth, Some(body)).await;
+            (status, saved)
+        }
+    };
+    let track_ids = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // 1. Nested CNF (all of an any group with a 0-count member) and DNF.
+    let (status, cnf) = create(json!({
+        "name": "Nested CNF",
+        "rule_group": {
+            "match": "all",
+            "rules": [{"field": "rating", "op": "at_least", "value": 4}],
+            "groups": [{"match": "any", "rules": [
+                {"field": "genre", "op": "is", "value": "NoSuchGenre"},
+                {"field": "genre", "op": "is", "value": "NspOne"}
+            ]}]
+        },
+        "sort": "title",
+        "order": "asc"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{cnf}");
+    assert_eq!(cnf["track_count"], 2, "{cnf}"); // t1, t3 (rated at least 4, genre NspOne)
+    let cnf_id = cnf["id"].as_str().unwrap();
+    let (status, cnf_tracks) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{cnf_id}/tracks?limit=50"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cnf_tracks}");
+    assert_eq!(track_ids(&cnf_tracks), vec!["nsp-t1", "nsp-t3"]);
+
+    let (status, cnf_broad) = create(json!({
+        "name": "Nested CNF only any candidate",
+        "rule_group": {
+            "match": "all",
+            "rules": [{"field": "genre", "op": "is_not", "value": "NoSuchGenre"}],
+            "groups": [{"match": "any", "rules": [
+                {"field": "genre", "op": "is", "value": "NoSuchGenre"},
+                {"field": "genre", "op": "is", "value": "NspOne"}
+            ]}]
+        },
+        "sort": "title",
+        "order": "asc"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{cnf_broad}");
+    assert_eq!(cnf_broad["track_count"], 3, "{cnf_broad}");
+    let cnf_broad_id = cnf_broad["id"].as_str().unwrap();
+    let (status, cnf_broad_tracks) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{cnf_broad_id}/tracks?limit=50"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cnf_broad_tracks}");
+    assert_eq!(
+        track_ids(&cnf_broad_tracks),
+        vec!["nsp-t1", "nsp-t3", "nsp-t6"]
+    );
+
+    let (status, dnf) = create(json!({
+        "name": "Nested DNF",
+        "rule_group": {
+            "match": "any",
+            "rules": [{"field": "artist", "op": "is", "artist_id": "nsp-art-b"}],
+            "groups": [{"match": "all", "rules": [
+                {"field": "genre", "op": "is", "value": "NspOne"},
+                {"field": "year", "op": "is", "value": 2020}
+            ]}]
+        },
+        "sort": "title",
+        "order": "asc"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dnf}");
+    assert_eq!(dnf["track_count"], 4, "{dnf}"); // t1,t6 from any group + t3,t5 artist b
+    let dnf_id = dnf["id"].as_str().unwrap();
+    let (status, dnf_tracks) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{dnf_id}/tracks?limit=50"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dnf_tracks}");
+    let mut dnf_ids = track_ids(&dnf_tracks);
+    dnf_ids.sort();
+    assert_eq!(dnf_ids, vec!["nsp-t1", "nsp-t3", "nsp-t5", "nsp-t6"]);
+    assert!(
+        dnf["rule_group"]["groups"].as_array().unwrap().len() == 1,
+        "nested group survives normalization: {dnf}"
+    );
+
+    // 2. date_added, duration inclusive edges, lossless (ALAC vs AAC), album_artist.
+    let rule_ids = |body: Value| {
+        let auth = [("authorization", ada.authorization.as_str())];
+        async move {
+            let (status, saved) = app.call("POST", BASE, &auth, Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{saved}");
+            let id = saved["id"].as_str().unwrap().to_owned();
+            let (status, page) = app
+                .call("GET", &format!("{BASE}/{id}/tracks?limit=50"), &auth, None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            (saved, track_ids(&page))
+        }
+    };
+    let (_saved, recent) = rule_ids(json!({
+        "name": "Added recently",
+        "rule_group": {"match": "all", "rules": [{"field": "date_added", "op": "in_last", "days": 30}]}
+    }))
+    .await;
+    assert_eq!(recent, vec!["nsp-t4", "nsp-t5", "nsp-t3"]);
+    let (_saved, older) = rule_ids(json!({
+        "name": "Added older",
+        "rule_group": {"match": "all", "rules": [{"field": "date_added", "op": "not_in_last", "days": 30}]}
+    }))
+    .await;
+    assert_eq!(older, vec!["nsp-t1", "nsp-t2", "nsp-t6"]);
+
+    let (_saved, at_least) = rule_ids(json!({
+        "name": "At least 180s",
+        "rule_group": {"match": "all", "rules": [{"field": "duration", "op": "at_least", "value": 180}]}
+    }))
+    .await;
+    assert_eq!(
+        at_least,
+        vec!["nsp-t1", "nsp-t2", "nsp-t4", "nsp-t5", "nsp-t3"],
+        "at_least includes 180.0, 180.7, 240 and 600 second tracks"
+    );
+    let (_saved, at_most) = rule_ids(json!({
+        "name": "At most 180s",
+        "rule_group": {"match": "all", "rules": [{"field": "duration", "op": "at_most", "value": 180}]}
+    }))
+    .await;
+    assert_eq!(
+        at_most,
+        vec!["nsp-t1", "nsp-t2", "nsp-t6"],
+        "at_most includes 60 and both exactly-180 second tracks"
+    );
+    let (_saved, between) = rule_ids(json!({
+        "name": "180 to 240s",
+        "rule_group": {"match": "all", "rules": [{"field": "duration", "op": "between", "min": 180, "max": 240}]}
+    }))
+    .await;
+    assert_eq!(
+        between,
+        vec!["nsp-t1", "nsp-t2", "nsp-t4", "nsp-t3"],
+        "inclusive duration edges include 180.7 and 240"
+    );
+
+    let (_saved, lossless) = rule_ids(json!({
+        "name": "Lossless",
+        "rule_group": {"match": "all", "rules": [{"field": "lossless", "value": true}]}
+    }))
+    .await;
+    assert_eq!(
+        lossless,
+        vec!["nsp-t1", "nsp-t2", "nsp-t5"],
+        "ALAC is lossless, AAC is not"
+    );
+    let (_saved, lossy) = rule_ids(json!({
+        "name": "Lossy",
+        "rule_group": {"match": "all", "rules": [{"field": "lossless", "value": false}]}
+    }))
+    .await;
+    assert_eq!(lossy, vec!["nsp-t4", "nsp-t3", "nsp-t6"]);
+
+    let (status, album_artist) = create(json!({
+        "name": "Album artist",
+        "rule_group": {"match": "all", "rules": [{"field": "album_artist", "op": "is", "artist_id": "nsp-art-old"}]},
+        "sort": "title",
+        "order": "asc"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{album_artist}");
+    assert_eq!(album_artist["track_count"], 1, "{album_artist}");
+    let album_artist_id = album_artist["id"].as_str().unwrap().to_owned();
+    app.seed(
+        "UPDATE local_artists SET retired_into_artist_id = 'nsp-art-b' WHERE id = 'nsp-art-old';
+         INSERT INTO local_artist_aliases (alias, local_artist_id, kind, created_at)
+         VALUES ('nsp-art-old', 'nsp-art-b', 'merged_artist', 2);
+         UPDATE local_album_artists SET local_artist_id = 'nsp-art-b' WHERE local_artist_id = 'nsp-art-old';
+         UPDATE local_albums SET album_artist_id = 'nsp-art-b' WHERE album_artist_id = 'nsp-art-old';
+         UPDATE local_track_artists SET local_artist_id = 'nsp-art-b' WHERE local_artist_id = 'nsp-art-old';"
+            .to_owned(),
+    )
+    .await;
+    let (status, merged_album_artist) = app
+        .call("GET", &format!("{BASE}/{album_artist_id}"), &auth, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{merged_album_artist}");
+    assert_eq!(
+        merged_album_artist["track_count"], 3,
+        "{merged_album_artist}"
+    );
+    assert_eq!(
+        merged_album_artist["artist_names"]["nsp-art-old"], "Merged Band",
+        "album artist ids hydrate through merges: {merged_album_artist}"
+    );
+
+    // 3. Random paging seed stability and disjoint pages.
+    let (status, random) = create(json!({
+        "name": "Random One genre",
+        "rule_group": {"match": "all", "rules": [{"field": "genre", "op": "is", "value": "NspOne"}]},
+        "sort": "random",
+        "order": "asc"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{random}");
+    let random_id = random["id"].as_str().unwrap();
+    let (status, p1a) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{random_id}/tracks?limit=1&seed=424242"),
+            &auth,
+            None,
+        )
+        .await;
+    let (status2, p1b) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{random_id}/tracks?limit=1&seed=424242"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!((status, status2), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(
+        p1a["items"], p1b["items"],
+        "same seed gives same first page"
+    );
+    let (status, seed_a) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{random_id}/tracks?limit=3&seed=424242"),
+            &auth,
+            None,
+        )
+        .await;
+    let (status2, seed_b) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{random_id}/tracks?limit=3&seed=7"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!((status, status2), (StatusCode::OK, StatusCode::OK));
+    assert_ne!(
+        track_ids(&seed_a),
+        track_ids(&seed_b),
+        "different seeds shuffle differently"
+    );
+    let mut seen = track_ids(&p1a);
+    let mut cursor = p1a["next_cursor"].as_str().map(str::to_owned);
+    while let Some(next) = cursor {
+        let (status, page) = app
+            .call(
+                "GET",
+                &format!("{BASE}/{random_id}/tracks?limit=1&cursor={next}"),
+                &auth,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        for id in track_ids(&page) {
+            assert!(
+                !seen.contains(&id),
+                "random pages are disjoint: {seen:?} {id}"
+            );
+            seen.push(id);
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["nsp-t1", "nsp-t3", "nsp-t6"]);
+
+    // 4. Personal play-count sort with a limit; covers and paging.
+    let (status, plays_pl) = create(json!({
+        "name": "Top plays",
+        "rule_group": {"match": "all", "rules": [{"field": "genre", "op": "is_not", "value": "NoSuchGenre"}]},
+        "sort": "play_count",
+        "order": "desc",
+        "limit": 3
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{plays_pl}");
+    assert_eq!(plays_pl["track_count"], 3, "{plays_pl}");
+    let cover_urls = plays_pl["cover_urls"].as_array().unwrap();
+    assert_eq!(
+        cover_urls[0].as_str().unwrap(),
+        "/api/v3/covers/album/nsp-alb-3?size=250&v=1",
+        "limited personal-sort covers follow the playlist's top tracks: {plays_pl}"
+    );
+    let plays_id = plays_pl["id"].as_str().unwrap();
+    let (status, page1) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{plays_id}/tracks?limit=2"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    assert_eq!(track_ids(&page1), vec!["nsp-t4", "nsp-t1"]);
+    let cursor1 = page1["next_cursor"]
+        .as_str()
+        .expect("page 2 cursor")
+        .to_owned();
+    let (status, page2) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{plays_id}/tracks?limit=2&cursor={cursor1}"),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    assert_eq!(page2["total"], 3, "limited personal sort total");
+    assert_eq!(
+        track_ids(&page2),
+        vec!["nsp-t3"],
+        "limited personal sort second page: {page2}"
+    );
+
+    // 5. Navidrome .nsp import reports and drafts.
+    let import = |content: &str, file_name: Option<&str>| {
+        let auth = [("authorization", ada.authorization.as_str())];
+        let body = json!({"content": content, "file_name": file_name});
+        async move {
+            app.call("POST", &format!("{BASE}/import"), &auth, Some(body))
+                .await
+        }
+    };
+    let nsp_file = r#"{
+        "name": "late-night",
+        "all": [
+            {"inTheLast": {"dateadded": 90}},
+            {"is": {"filetype": "flac"}},
+            {"is": {"artist": "Aurora Test"}},
+            {"lt": {"bpm": 110}}
+        ],
+        "sort": "-rating,title",
+        "limit": 25
+    }"#;
+    let (status, imported) = import(nsp_file, Some("late-night.nsp")).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["kept"], 3, "{imported}");
+    assert_eq!(imported["total"], 4, "{imported}");
+    assert_eq!(imported["direction"], "mixed", "{imported}");
+    assert_eq!(imported["artist_names"]["nsp-art-a"], "Aurora Test");
+    assert!(imported["draft"].is_object(), "{imported}");
+    assert_eq!(imported["draft"]["name"], "late-night");
+    assert_eq!(imported["draft"]["sort"], "rating");
+    assert_eq!(imported["draft"]["order"], "desc");
+    assert_eq!(imported["draft"]["limit"], 25);
+    let notes = imported["notes"].as_array().unwrap();
+    assert!(notes.iter().any(|note| note["reason"] == "unknown_field"));
+    assert!(
+        notes
+            .iter()
+            .any(|note| note["reason"] == "format_approximated")
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note["reason"] == "sort_keys_dropped")
+    );
+    let draft_input = json!({
+        "name": imported["draft"]["name"],
+        "rule_group": imported["draft"]["rule_group"],
+        "sort": imported["draft"]["sort"],
+        "order": imported["draft"]["order"],
+        "limit": imported["draft"]["limit"]
+    });
+    let (status, saved) = create(draft_input).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(
+        saved["rule_group"], imported["draft"]["rule_group"],
+        "saved draft round-trips"
+    );
+    let (status, saved_tracks) = app
+        .call(
+            "GET",
+            &format!("{BASE}/{}/tracks?limit=50", saved["id"].as_str().unwrap()),
+            &auth,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved_tracks}");
+    assert_eq!(track_ids(&saved_tracks), vec!["nsp-t1", "nsp-t2"]);
+
+    let ambiguous = r#"{"all":[{"is":{"artist":"Duo Test"}}]}"#;
+    let (status, imported) = import(ambiguous, Some("duo.nsp")).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["draft"]["rule_group"]["match"], "any");
+    assert_eq!(
+        imported["draft"]["rule_group"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(imported["artist_names"]["nsp-duo-1"], "Duo Test");
+    assert_eq!(imported["artist_names"]["nsp-duo-2"], "Duo Test");
+
+    let unknown_artist = r#"{"all":[{"is":{"artist":"Nobody Here"}}]}"#;
+    let (status, imported) = import(unknown_artist, None).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert!(imported["draft"].is_null());
+    assert_eq!(imported["direction"], "exact");
+    assert_eq!(imported["kept"], 0);
+    assert_eq!(imported["total"], 1);
+    assert!(
+        imported["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note["reason"] == "artist_not_found")
+    );
+
+    let crowd = r#"{"all":[{"is":{"artist":"Crowd"}}]}"#;
+    let (status, imported) = import(crowd, None).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert!(imported["draft"].is_null());
+    assert!(
+        imported["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note["reason"] == "artist_ambiguous")
+    );
+
+    let unsupported_file = r#"{"all":[{"is":{"bpm":110}},{"is":{"comment":"x"}}]}"#;
+    let (status, imported) = import(unsupported_file, None).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert!(imported["draft"].is_null());
+    assert_eq!(imported["kept"], 0);
+    assert_eq!(imported["total"], 2);
+
+    let (status, malformed) = import("{not json", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed}");
+    let huge = format!(
+        r#"{{"all":[{{"is":{{"genre":"{}"}}}}]}}"#,
+        "a".repeat(70_000)
+    );
+    let (status, oversized) = import(&huge, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{oversized}");
+    assert!(
+        oversized["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("64 KB")
+    );
+    let (status, missing_roots) = import(r#"{"name":"none"}"#, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_roots}");
+}
+
+#[tokio::test]
+async fn deleted_create_key_prunes_after_30_day_ttl() {
+    let rig = AuthRig::new("smart-ttl").await;
+    let user = rig.seed_user("ttl-ada", Role::User).await;
+    let db = &rig.platform.db;
+    let catalog = LocalCatalog::new(db.clone());
+    let files = LibraryFiles::new(
+        db.clone(),
+        rig.platform.clock.clone(),
+        SharedResolver::default(),
+    );
+    let releases = crate::common::bundles::offline_catalog(db, rig.deps.clone());
+    let covers = droppedneedle_catalog::wiring::artwork(
+        &rig.platform,
+        &crate::common::catalog_inputs(&rig.platform),
+        releases.clone(),
+    );
+    let deps = LibraryDeps {
+        lyrics: Arc::new(LyricsService::new(
+            catalog.clone(),
+            files,
+            Arc::new(NoOnlineLyrics),
+            Arc::clone(&rig.platform.clock),
+        )),
+        catalog,
+        upgrade_policy: rig.config.live(),
+        covers,
+        releases,
+        clock: Arc::clone(&rig.platform.clock),
+        events: rig.platform.events.clone(),
+        smart_summaries: Arc::new(SmartSummaryCache::new()),
+    };
+    let router = request_scope(with_test_principal(
+        smart_playlists::routes().with_state(deps).into_router(),
+        test_principal(&user.id, Role::User, "s1", SessionKind::Standard),
+    ));
+
+    let send = |method: &str, uri: &str, body: Option<Value>| {
+        let router = router.clone();
+        let method = method.to_owned();
+        let uri = uri.to_owned();
+        async move {
+            let mut builder = Request::builder().method(method.as_str()).uri(&uri);
+            let body = match body {
+                Some(json) => {
+                    builder = builder.header("content-type", "application/json");
+                    Body::from(serde_json::to_vec(&json).unwrap())
+                }
+                None => Body::empty(),
+            };
+            let res = router.oneshot(builder.body(body).unwrap()).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let json = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            (status, json)
+        }
+    };
+
+    let deleted_key = "11111111-1111-4111-8111-111111111111";
+    let live_key = "22222222-2222-4222-8222-222222222222";
+    let deleted_body = json!({
+        "name": "Temp list",
+        "rule_group": rating_at_least(5),
+        "idempotency_key": deleted_key
+    });
+    let live_body = json!({
+        "name": "Kept list",
+        "rule_group": rating_at_least(4),
+        "idempotency_key": live_key
+    });
+
+    let (status, created) = send("POST", BASE, Some(deleted_body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let first_id = created["id"].as_str().unwrap().to_owned();
+
+    let (status, live) = send("POST", BASE, Some(live_body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{live}");
+    let live_id = live["id"].as_str().unwrap().to_owned();
+
+    let (status, _) = send("DELETE", &format!("{BASE}/{first_id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Within 30 days, the deleted tombstone refuses resurrection.
+    rig.clock().advance(29 * 86_400_000);
+    let (status, _) = send("POST", BASE, Some(deleted_body.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Once 30 days have elapsed, the deleted tombstone prunes and creation succeeds.
+    rig.clock().advance(86_400_000);
+    let (status, recreated) = send("POST", BASE, Some(deleted_body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{recreated}");
+    assert_ne!(recreated["id"], first_id);
+
+    // Live playlist receipts are never pruned by age.
+    let (status, reused_live) = send("POST", BASE, Some(live_body)).await;
+    assert_eq!(status, StatusCode::OK, "{reused_live}");
+    assert_eq!(reused_live["id"], live_id);
+
+    let (status, _) = send(
+        "POST",
+        BASE,
+        Some(json!({
+            "name": "Different payload",
+            "rule_group": rating_at_least(4),
+            "idempotency_key": live_key
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Saved smart playlists with `play_count` / `last_played`:
+    // - SmartSummaryCache invalidates on 1-second `clock_bucket` ticks AND `db_commit` writes
+    // - `MatchesCursor.at` pins the recency cutoff across pages and rejects expired/future cursors
+    let t0: i64 = 1_790_000_000_000;
+    let day_ms: i64 = 86_400_000;
+    rig.clock().set(t0);
+    let uid = user.id.clone();
+    db.write(
+        droppedneedle_kernel::db::Lane::Foreground,
+        "seed smart history tracks",
+        move |tx| -> Result<(), droppedneedle_kernel::db::DbError> {
+            tx.execute_batch(&format!(
+                "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES \
+                  ('ah1', 'Aurora', 'aurora', 'person', 100, 100); \
+                 INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+                  album_artist_name, album_artist_name_folded, album_artist_id, year, \
+                  grouping_source, created_at, updated_at) VALUES \
+                  ('alh1', 'r1', 'gh1', 'History LP', 'history lp', 'Aurora', 'aurora', 'ah1', 2020, 'automatic', 100, 100); \
+                 INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, \
+                  file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name, \
+                  artist_name_folded, album_title, album_title_folded, album_artist_name, \
+                  album_artist_name_folded, disc_number, track_number, year, duration_seconds, \
+                  file_format, availability, ingest_source, imported_at, membership_source) VALUES \
+                  ('th1', 'alh1', 'r1', '/m/th1.flac', 'th1.flac', 'hth1', 1000, 1, 'sth1', 'Alpha', 'alpha', \
+                   'Aurora', 'aurora', 'History LP', 'history lp', 'Aurora', 'aurora', 1, 1, 2020, 180.0, 'flac', 'indexed', 'scan', 100, 'automatic'), \
+                  ('th2', 'alh1', 'r1', '/m/th2.flac', 'th2.flac', 'hth2', 1000, 1, 'sth2', 'Beta', 'beta', \
+                   'Aurora', 'aurora', 'History LP', 'history lp', 'Aurora', 'aurora', 1, 2, 2020, 180.0, 'flac', 'indexed', 'scan', 100, 'automatic'), \
+                  ('th3', 'alh1', 'r1', '/m/th3.flac', 'th3.flac', 'hth3', 1000, 1, 'sth3', 'Gamma', 'gamma', \
+                   'Aurora', 'aurora', 'History LP', 'history lp', 'Aurora', 'aurora', 1, 3, 2020, 180.0, 'flac', 'indexed', 'scan', 100, 'automatic'), \
+                  ('th4', 'alh1', 'r1', '/m/th4.flac', 'th4.flac', 'hth4', 1000, 1, 'sth4', 'Delta', 'delta', \
+                   'Aurora', 'aurora', 'History LP', 'history lp', 'Aurora', 'aurora', 1, 4, 2020, 180.0, 'flac', 'indexed', 'scan', {p3}, 'automatic'), \
+                  ('th5', 'alh1', 'r1', '/m/th5.flac', 'th5.flac', 'hth5', 1000, 1, 'sth5', 'Echo', 'echo', \
+                   'Aurora', 'aurora', 'History LP', 'history lp', 'Aurora', 'aurora', 1, 5, 2020, 180.0, 'flac', 'indexed', 'scan', {p2}, 'automatic'); \
+                 INSERT INTO library_play_history \
+                  (id, user_id, local_track_id, local_album_id, local_artist_id, track_name, artist_name, played_at) VALUES \
+                  ('sh-1', '{uid}', 'th1', 'alh1', 'ah1', 'Alpha', 'Aurora', {p1}), \
+                  ('sh-2', '{uid}', 'th1', 'alh1', 'ah1', 'Alpha', 'Aurora', {p2}), \
+                  ('sh-3', '{uid}', 'th2', 'alh1', 'ah1', 'Beta', 'Aurora', {p3});",
+                p1 = t0 - day_ms,
+                p2 = t0 - 2 * day_ms,
+                // Expires 501ms after t0 (still cached inside bucket t0/1000, expires on t0+1000 bucket).
+                p3 = t0 - 7 * day_ms + 500,
+            ))?;
+            Ok(())
+        },
+    )
+    .await
+    .expect("seed history tracks");
+
+    let (status, plays_pl) = send(
+        "POST",
+        BASE,
+        Some(json!({
+            "name": "Played Tracks",
+            "rule_group": {"match": "all", "rules": [{"field": "play_count", "op": "at_least", "value": 1}]},
+            "sort": "title",
+            "order": "asc"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{plays_pl}");
+    assert_eq!(plays_pl["track_count"], 2);
+    let plays_id = plays_pl["id"].as_str().unwrap().to_owned();
+
+    let (status, recent_pl) = send(
+        "POST",
+        BASE,
+        Some(json!({
+            "name": "Recent Week",
+            "rule_group": {"match": "all", "rules": [{"field": "last_played", "op": "in_last", "days": 7}]},
+            "sort": "title",
+            "order": "asc"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{recent_pl}");
+    assert_eq!(recent_pl["track_count"], 2);
+    let recent_id = recent_pl["id"].as_str().unwrap().to_owned();
+
+    let (status, added_pl) = send(
+        "POST",
+        BASE,
+        Some(json!({
+            "name": "Added This Week",
+            "rule_group": {"match": "all", "rules": [{"field": "date_added", "op": "in_last", "days": 7}]},
+            "sort": "title",
+            "order": "asc"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{added_pl}");
+    assert_eq!(added_pl["track_count"], 2, "{added_pl}");
+    let added_id = added_pl["id"].as_str().unwrap().to_owned();
+    let (status, added_page) =
+        send("GET", &format!("{BASE}/{added_id}/tracks?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{added_page}");
+    assert_eq!(added_page["total"], 2);
+
+    // Within the same 1-second clock bucket (t0 + 600ms), SmartSummaryCache serves the cached snapshot.
+    rig.clock().set(t0 + 600);
+    let (status, same_bucket) = send("GET", &format!("{BASE}/{recent_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{same_bucket}");
+    assert_eq!(
+        same_bucket["track_count"], 2,
+        "sub-second read reuses 1-second clock_bucket cache"
+    );
+
+    // Crossing into the next 1-second clock bucket (t0 + 1000ms) invalidates the cache with zero DB writes.
+    rig.clock().set(t0 + 1_000);
+    let (status, next_bucket) = send("GET", &format!("{BASE}/{recent_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{next_bucket}");
+    assert_eq!(
+        next_bucket["track_count"], 1,
+        "1-second clock_bucket advance invalidates cached last_played summary"
+    );
+    let (status, added_later) =
+        send("GET", &format!("{BASE}/{added_id}/tracks?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{added_later}");
+    assert_eq!(
+        added_later["total"], 1,
+        "clock-dependent rule total is never memoized stale across time"
+    );
+
+    // Recording a new play bumps Db::commits(), immediately invalidating both summaries in the same second.
+    let t1 = t0 + 1_000;
+    let uid2 = user.id.clone();
+    db.write(
+        droppedneedle_kernel::db::Lane::Foreground,
+        "record new plays",
+        move |tx| -> Result<(), droppedneedle_kernel::db::DbError> {
+            tx.execute_batch(&format!(
+                "INSERT INTO library_play_history \
+                  (id, user_id, local_track_id, local_album_id, local_artist_id, track_name, artist_name, played_at) VALUES \
+                  ('sh-4', '{uid2}', 'th3', 'alh1', 'ah1', 'Gamma', 'Aurora', {t1}), \
+                  ('sh-5', '{uid2}', 'th2', 'alh1', 'ah1', 'Beta', 'Aurora', {boundary});",
+                boundary = t1 - 7 * day_ms,
+            ))?;
+            Ok(())
+        },
+    )
+    .await
+    .expect("record plays");
+    let (status, updated_plays) = send("GET", &format!("{BASE}/{plays_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{updated_plays}");
+    assert_eq!(updated_plays["track_count"], 3);
+    let (status, updated_recent) = send("GET", &format!("{BASE}/{recent_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{updated_recent}");
+    assert_eq!(updated_recent["track_count"], 3);
+
+    // MatchesCursor.at pinning: page 1 pins t1; advancing clock past th2's cutoff keeps page 2 stable.
+    let (status, p1) = send("GET", &format!("{BASE}/{recent_id}/tracks?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{p1}");
+    assert_eq!(p1["total"], 3);
+    assert_eq!(p1["items"][0]["id"], "th1");
+    let c1 = p1["next_cursor"].as_str().expect("cursor 1").to_owned();
+
+    rig.clock().set(t1 + 60_000);
+    let (status, p2) = send(
+        "GET",
+        &format!("{BASE}/{recent_id}/tracks?limit=1&cursor={c1}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{p2}");
+    assert_eq!(
+        p2["total"], 3,
+        "pinned cursor preserves page 1 snapshot total"
+    );
+    assert_eq!(p2["items"][0]["id"], "th2");
+    let c2 = p2["next_cursor"].as_str().expect("cursor 2").to_owned();
+
+    let (status, p3) = send(
+        "GET",
+        &format!("{BASE}/{recent_id}/tracks?limit=1&cursor={c2}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{p3}");
+    assert_eq!(p3["total"], 3);
+    assert_eq!(p3["items"][0]["id"], "th3");
+    assert!(p3["next_cursor"].is_null());
+
+    // Expired (>24h) and future (at > now) MatchesCursor tokens return 400 INVALID_INPUT.
+    rig.clock().set(t1 + day_ms + 1);
+    let (status, expired) = send(
+        "GET",
+        &format!("{BASE}/{recent_id}/tracks?limit=1&cursor={c1}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{expired}");
+    assert_eq!(expired["error"]["code"], "INVALID_INPUT");
+
+    rig.clock().set(t1 - 1);
+    let (status, future) = send(
+        "GET",
+        &format!("{BASE}/{recent_id}/tracks?limit=1&cursor={c1}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{future}");
+    assert_eq!(future["error"]["code"], "INVALID_INPUT");
+
+    // Personal play-count order pins its play snapshot across pages: a play
+    // landing after page 1 must not reorder page 2.
+    rig.clock().set(t1);
+    let (status, pinned_pl) = send(
+        "POST",
+        BASE,
+        Some(json!({
+            "name": "Pinned plays",
+            "rule_group": {"match": "all", "rules": [{"field": "year", "op": "is", "value": 2020}]},
+            "sort": "play_count",
+            "order": "desc"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pinned_pl}");
+    assert_eq!(pinned_pl["track_count"], 5, "{pinned_pl}");
+    let pinned_id = pinned_pl["id"].as_str().unwrap().to_owned();
+    let (status, pin_page1) =
+        send("GET", &format!("{BASE}/{pinned_id}/tracks?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{pin_page1}");
+    assert_eq!(pin_page1["items"][0]["id"], "th1", "{pin_page1}");
+    let pin_cursor = pin_page1["next_cursor"]
+        .as_str()
+        .expect("pin cursor")
+        .to_owned();
+
+    let pin_later = t1 + 60_000;
+    rig.clock().set(pin_later);
+    let uid3 = user.id.clone();
+    db.write(
+        droppedneedle_kernel::db::Lane::Foreground,
+        "record pinned play",
+        move |tx| -> Result<(), droppedneedle_kernel::db::DbError> {
+            tx.execute_batch(&format!(
+                "INSERT INTO library_play_history \
+                  (id, user_id, local_track_id, local_album_id, local_artist_id, track_name, artist_name, played_at) VALUES \
+                  ('sh-6', '{uid3}', 'th2', 'alh1', 'ah1', 'Beta', 'Aurora', {pin_later});"
+            ))?;
+            Ok(())
+        },
+    )
+    .await
+    .expect("record pinned play");
+    let (status, pin_page2) = send(
+        "GET",
+        &format!("{BASE}/{pinned_id}/tracks?limit=1&cursor={pin_cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pin_page2}");
+    assert_eq!(
+        pin_page2["items"][0]["id"], "th2",
+        "a play landing mid-walk does not reorder the pinned personal sort: {pin_page2}"
+    );
 }

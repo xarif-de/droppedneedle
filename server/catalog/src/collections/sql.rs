@@ -9,9 +9,10 @@ use droppedneedle_kernel::db::statement::ListLen;
 use droppedneedle_kernel::db::time::Millis;
 
 use super::models::{AlbumPick, FiledKind, SourceAlbumKind};
+use crate::local::view::sql::MineRule;
 
-use droppedneedle_auth::listed_user;
-use droppedneedle_library::{copy_of_group, holds_recording, owns_group};
+use droppedneedle_auth::{listed_user, shown_name};
+use droppedneedle_library::{copy_of_group, current_track, holds_recording, owns_group};
 
 /// The playlist over an alias is not one only the app writes: a list on
 /// rotation (`super::rotation`) or a list Discover keeps for its owner's
@@ -28,29 +29,22 @@ macro_rules! not_app_kept {
     };
 }
 
-/// The cover of the entry over an alias. One with none stored that plays
-/// from the library takes its album's own art, else its album's release
-/// group's cover, as a new entry from the library does: an import before
-/// that took a cover only from the album's own art. `import_entry` in
-/// `service/playlists.rs` stores the same rule for new entries; the tile
-/// reads (`LIST_COVERS`, `PLAYLIST_COVERS`) use stored covers only.
-macro_rules! library_entry_cover {
-    ($entry:literal) => {
+/// The preferred cover URL for a joined local album (`$album`), its local
+/// artwork row (`$art`), and its MusicBrainz identity row (`$ext`).
+macro_rules! preferred_album_cover_expr {
+    ($album:literal, $art:literal, $ext:literal) => {
         concat!(
-            "COALESCE(NULLIF(",
-            $entry,
-            ".cover_url, ''), (SELECT CASE WHEN w.local_album_id IS NOT NULL \
-             THEN '/api/v3/library/albums/' || t.local_album_id || '/artwork?size=250&v=' \
-             || w.version WHEN trim(ae.release_group_mbid) != '' \
-             THEN '/api/v3/covers/release-group/' || lower(trim(ae.release_group_mbid)) \
-             || '?size=250' END FROM local_tracks t \
-             LEFT JOIN local_album_artwork w ON w.local_album_id = t.local_album_id \
-             AND w.source IN ('folder', 'embedded') \
-             LEFT JOIN local_album_external_identities ae \
-             ON ae.local_album_id = t.local_album_id AND ae.provider = 'musicbrainz' \
-             WHERE t.id = ",
-            $entry,
-            ".library_file_id))"
+            "CASE WHEN ",
+            $art,
+            ".local_album_id IS NOT NULL THEN '/api/v3/covers/album/' || ",
+            $album,
+            ".id || '?size=250&v=' || ",
+            $art,
+            ".version WHEN trim(COALESCE(",
+            $ext,
+            ".release_group_mbid, '')) != '' THEN '/api/v3/covers/album/' || ",
+            $album,
+            ".id || '?size=250' ELSE NULL END"
         )
     };
 }
@@ -70,25 +64,34 @@ macro_rules! made_by_app {
     };
 }
 
-pub(crate) use {made_by_app, not_app_kept};
+/// Entry alias `$entry` of playlist `$playlist` (an id expression) is a
+/// song an approved Spotify sync took from Spotify: the one song whose
+/// album joins a restricted owner's library approved.
+macro_rules! synced_song {
+    ($playlist:literal, $entry:literal) => {
+        concat!(
+            "(EXISTS (SELECT 1 FROM acquire_playlist_syncs g WHERE g.playlist_id = ",
+            $playlist,
+            " AND g.grant_state = 'approved' AND g.enabled = 1) \
+             AND EXISTS (SELECT 1 FROM catalog_playlist_source_songs s WHERE s.entry_id = ",
+            $entry,
+            ".id AND s.seen_at = ",
+            $entry,
+            ".created_at))"
+        )
+    };
+}
+
+pub(crate) use {made_by_app, not_app_kept, preferred_album_cover_expr, synced_song};
 
 droppedneedle_kernel::sql! {
-    fragment SMART_PLAYLIST_COLUMNS = "SELECT id, name, min_rating FROM catalog_smart_playlists WHERE user_id = ?1";
-    pub(super) LIST_SMART = SMART_PLAYLIST_COLUMNS + " ORDER BY name COLLATE NOCASE, id";
-    pub(super) GET_SMART = SMART_PLAYLIST_COLUMNS + " AND id = ?2";
-    pub(super) row SmartPlaylistRow for [LIST_SMART, GET_SMART] {
-        id: String, name: String, min_rating: u8,
-    }
-    pub(super) COUNT_SMART = "SELECT COUNT(*) FROM catalog_smart_playlists WHERE user_id = ?1";
-    pub(super) INSERT_SMART = "INSERT INTO catalog_smart_playlists (user_id, id, name, min_rating) VALUES (?1, ?2, ?3, ?4)";
-    pub(super) UPDATE_SMART = "UPDATE catalog_smart_playlists SET name = ?3, min_rating = ?4 WHERE user_id = ?1 AND id = ?2";
-    pub(super) DELETE_SMART = "DELETE FROM catalog_smart_playlists WHERE user_id = ?1 AND id = ?2";
-
     /// The caller may read the playlist: it is theirs, it is public, or it
-    /// is shared with them.
+    /// is shared with them. The playback rule's playlist arm
+    /// (`in_others_playlist!` in media's `stream/sql.rs`) reads someone
+    /// else's playlist by the same rule; the two change together.
     fragment READABLE = "(COALESCE(p.user_id = ?1, 0) OR p.is_public != 0 \
-         OR EXISTS (SELECT 1 FROM catalog_playlist_members m \
-         WHERE m.playlist_id = p.id AND m.user_id = ?1))";
+         OR p.id IN (SELECT m.playlist_id FROM catalog_playlist_members m \
+         WHERE m.user_id = ?1))";
     /// The playlist is the caller's.
     fragment OWNED = "p.user_id = ?1";
     /// The caller may change the playlist's songs: it is theirs, or it is
@@ -124,13 +127,35 @@ droppedneedle_kernel::sql! {
          LEFT JOIN catalog_rotation_lists r ON r.playlist_id = p.id";
     /// The list order.
     fragment BY_NAME = " ORDER BY p.name COLLATE NOCASE, p.id";
+    /// Live library artwork and identity joins for a playlist entry `t`.
+    fragment PLAYLIST_ENTRY_ART_JOINS = " LEFT JOIN local_tracks lt \
+         ON lt.id = t.library_file_id AND lt.availability = 'indexed' \
+         LEFT JOIN local_albums la \
+         ON la.id = lt.local_album_id AND la.retired_into_album_id IS NULL \
+         LEFT JOIN local_album_artwork lw \
+         ON lw.local_album_id = la.id AND lw.source IN ('folder', 'embedded') \
+         LEFT JOIN local_album_external_identities lae \
+         ON lae.local_album_id = la.id AND lae.provider = 'musicbrainz'";
+    /// Resolved cover URL for a playlist entry `t` joined with
+    /// `PLAYLIST_ENTRY_ART_JOINS`: the linked album's preferred cover when
+    /// available, else the entry's saved non-empty `cover_url`.
+    fragment PLAYLIST_ENTRY_COVER = "COALESCE("
+        + (preferred_album_cover_expr!("la", "lw", "lae"))
+        + ", NULLIF(t.cover_url, ''))";
+    /// Whether playlist entry `t` joined with `PLAYLIST_ENTRY_ART_JOINS`
+    /// resolves to a non-empty cover URL.
+    fragment PLAYLIST_ENTRY_HAS_COVER = "(lw.local_album_id IS NOT NULL \
+         OR trim(COALESCE(lae.release_group_mbid, '')) != '' \
+         OR NULLIF(t.cover_url, '') IS NOT NULL)";
     /// One entry, in `PlaylistTrack`'s mapper order.
-    fragment TRACK_COLUMNS = "SELECT id, position, track_name, artist_name, album_name, \
-         album_id, artist_id, track_source_id, "
-        + (library_entry_cover!("catalog_playlist_tracks"))
-        + ", source_type, available_sources, \
-         format, track_number, disc_number, duration_ms / 1000.0, created_at / 1000, \
-         plex_rating_key, library_file_id, recording_mbid FROM catalog_playlist_tracks";
+    fragment TRACK_COLUMNS = "SELECT t.id, t.position, t.track_name, t.artist_name, t.album_name, \
+         t.album_id, t.artist_id, t.track_source_id, "
+        + PLAYLIST_ENTRY_COVER
+        + ", t.source_type, t.available_sources, \
+         t.format, t.track_number, t.disc_number, t.duration_ms / 1000.0, t.created_at / 1000, \
+         t.plex_rating_key, t.library_file_id, t.recording_mbid, la.id \
+         FROM catalog_playlist_tracks t"
+        + PLAYLIST_ENTRY_ART_JOINS;
 
     /// Every playlist, then whether the caller may read it. A private
     /// playlist with no owner is left out unless `?2`, an admin asking.
@@ -142,11 +167,13 @@ droppedneedle_kernel::sql! {
     /// The playlists the caller may read.
     pub(super) LIST_READABLE = PLAYLIST_COLUMNS + PLAYLIST_FROM + " WHERE " + READABLE + BY_NAME;
     /// The first `?2` entry covers of each playlist the caller may read.
-    pub(super) LIST_COVERS = "SELECT r.playlist_id, r.cover_url FROM (SELECT t.playlist_id, \
-         t.cover_url, ROW_NUMBER() OVER (PARTITION BY t.playlist_id ORDER BY t.position) AS rank \
-         FROM catalog_playlist_tracks t \
-         WHERE t.playlist_id IN (SELECT p.id FROM catalog_playlists p WHERE " + READABLE + ") \
-         AND t.cover_url IS NOT NULL AND t.cover_url != '') r \
+    pub(super) LIST_COVERS = "SELECT r.playlist_id, r.cover_url FROM (SELECT t.playlist_id, "
+        + PLAYLIST_ENTRY_COVER
+        + " AS cover_url, ROW_NUMBER() OVER (PARTITION BY t.playlist_id ORDER BY t.position) AS rank \
+         FROM catalog_playlist_tracks t"
+        + PLAYLIST_ENTRY_ART_JOINS
+        + " WHERE t.playlist_id IN (SELECT p.id FROM catalog_playlists p WHERE " + READABLE + ") \
+         AND " + PLAYLIST_ENTRY_HAS_COVER + ") r \
          WHERE r.rank <= ?2 ORDER BY r.playlist_id, r.rank";
     /// One playlist `?2` the caller may read.
     pub(super) GET_READABLE = PLAYLIST_COLUMNS + PLAYLIST_FROM
@@ -161,17 +188,19 @@ droppedneedle_kernel::sql! {
     pub(super) READABLE_EDITOR = "SELECT " + EDITABLE + " FROM catalog_playlists p \
          WHERE p.id = ?2 AND " + READABLE;
     /// The first `?2` entry covers of one playlist `?1`.
-    pub(super) PLAYLIST_COVERS = "SELECT cover_url FROM catalog_playlist_tracks \
-         WHERE playlist_id = ?1 AND cover_url IS NOT NULL AND cover_url != '' \
-         ORDER BY position LIMIT ?2";
+    pub(super) PLAYLIST_COVERS = "SELECT " + PLAYLIST_ENTRY_COVER
+        + " AS cover_url FROM catalog_playlist_tracks t"
+        + PLAYLIST_ENTRY_ART_JOINS
+        + " WHERE t.playlist_id = ?1 AND " + PLAYLIST_ENTRY_HAS_COVER
+        + " ORDER BY t.position LIMIT ?2";
     /// The entries of playlist `?2`, which the caller may read.
     pub(super) TRACKS_READABLE = TRACK_COLUMNS
-        + " WHERE playlist_id = (SELECT p.id FROM catalog_playlists p WHERE p.id = ?2 AND "
-        + READABLE + ") ORDER BY position";
+        + " WHERE t.playlist_id = (SELECT p.id FROM catalog_playlists p WHERE p.id = ?2 AND "
+        + READABLE + ") ORDER BY t.position";
     /// The entries of playlist `?2`, the caller's.
     pub(super) TRACKS_OWNED = TRACK_COLUMNS
-        + " WHERE playlist_id = (SELECT p.id FROM catalog_playlists p WHERE p.id = ?2 AND "
-        + OWNED + ") ORDER BY position";
+        + " WHERE t.playlist_id = (SELECT p.id FROM catalog_playlists p WHERE p.id = ?2 AND "
+        + OWNED + ") ORDER BY t.position";
     /// The uploaded cover of playlist `?2`, which the caller may read.
     pub(super) COVER_READABLE = "SELECT c.content_type, c.image FROM catalog_playlist_covers c \
          JOIN catalog_playlists p ON p.id = c.playlist_id WHERE c.playlist_id = ?2 AND " + READABLE;
@@ -196,12 +225,49 @@ droppedneedle_kernel::sql! {
          AND q.artist_name = t.artist_name AND q.album_name = t.album_name \
          ORDER BY q.idx, t.playlist_id";
 
+    /// For each `[file, recording]` in the JSON array `?2`, by its index,
+    /// the playlists the caller may change holding another copy of its
+    /// recording, with the album of the copy a linked entry holds. A file
+    /// (over its alias) is judged by its verified recording only and its
+    /// own entries are left to [`MEMBERSHIP`]; a linked entry counts by its
+    /// file's recording, never the recording it was saved with, and an
+    /// unlinked one by the recording it names. Driven from the asked
+    /// tracks, so no playlist's entries are walked.
+    pub(crate) HELD_COPIES = "WITH asked(idx, id, rec) AS (SELECT CAST(key AS INTEGER), \
+         json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2)), \
+         files(idx, file_id, rec) AS MATERIALIZED (SELECT a.idx, (" + (current_track!("a.id")) + "), a.rec \
+         FROM asked a), \
+         cand(idx, file_id, rec) AS MATERIALIZED (SELECT f.idx, f.file_id, \
+         CASE WHEN f.file_id IS NULL THEN f.rec ELSE (SELECT m.recording_mbid \
+         FROM library_track_recordings m WHERE m.local_track_id = f.file_id) END FROM files f) \
+         SELECT idx, playlist_id, MAX(album_title) AS album_title FROM ( \
+         SELECT c.idx AS idx, e.playlist_id AS playlist_id, la.title AS album_title FROM cand c \
+         CROSS JOIN library_track_recordings h ON h.recording_mbid = c.rec \
+         CROSS JOIN catalog_playlist_tracks e ON e.library_file_id = h.local_track_id \
+         CROSS JOIN local_tracks lt ON lt.id = h.local_track_id \
+         CROSS JOIN local_albums la ON la.id = lt.local_album_id \
+         CROSS JOIN catalog_playlists p ON p.id = e.playlist_id \
+         WHERE c.rec IS NOT NULL AND h.local_track_id IS NOT c.file_id AND " + EDITABLE + " \
+         UNION ALL SELECT c.idx, e.playlist_id, NULL FROM cand c \
+         CROSS JOIN catalog_playlist_tracks e ON lower(e.recording_mbid) = c.rec \
+         AND e.library_file_id IS NULL AND e.recording_mbid IS NOT NULL \
+         CROSS JOIN catalog_playlists p ON p.id = e.playlist_id \
+         WHERE c.rec IS NOT NULL AND " + EDITABLE + ") \
+         GROUP BY idx, playlist_id ORDER BY idx, playlist_id";
+    /// One playlist holding another copy of an asked track.
+    pub(crate) row HeldCopyRow for [HELD_COPIES] {
+        idx: i64,
+        playlist_id: String,
+        album_title: Option<String>,
+    }
+
     /// Whether playlist `?1` is user `?2`'s to change: theirs and not a
     /// list only the app writes.
     pub(super) OWNED_GUARD = "SELECT 1 FROM catalog_playlists p WHERE p.id = ?1 \
          AND p.user_id = ?2 AND " + (not_app_kept!("p"));
-    /// Whether user `?1` may change the songs of playlist `?2`.
-    pub(super) EDIT_GUARD = "SELECT 1 FROM catalog_playlists p WHERE p.id = ?2 AND " + EDITABLE;
+    /// Whether user `?1` may change the songs of playlist `?2`, and whether
+    /// they own it (`1` = owner, `0` = collaborator).
+    pub(super) EDIT_GUARD = "SELECT p.user_id = ?1 FROM catalog_playlists p WHERE p.id = ?2 AND " + EDITABLE;
     /// Stamp playlist `?2` as changed at `?1`, milliseconds.
     pub(super) STAMP = "UPDATE catalog_playlists SET updated_at = ?1 WHERE id = ?2";
     /// Stamp user `?3`'s playlist `?2` as changed at `?1`, milliseconds,
@@ -267,6 +333,32 @@ droppedneedle_kernel::sql! {
         id: String,
         library_file_id: Option<String>,
         has_source: bool,
+    }
+    /// The owner of playlist `?1`, when it is a person's own list (not one
+    /// the app made).
+    pub(super) OWN_LIST_OWNER = "SELECT p.user_id FROM catalog_playlists p \
+         WHERE p.id = ?1 AND p.user_id IS NOT NULL AND NOT "
+        + (made_by_app!("p"));
+    /// The library files of entries `?2` (a JSON list) of playlist `?1`.
+    /// Used when the playlist owner's adds do not wait for approval, so the
+    /// per-entry sync grant check is skipped.
+    pub(super) LIST_ENTRY_FILES = "SELECT e.library_file_id FROM catalog_playlist_tracks e \
+         WHERE e.playlist_id = ?1 AND e.id IN (SELECT value FROM json_each(?2)) \
+         AND e.library_file_id IS NOT NULL";
+    /// The library files of entries `?2` (a JSON list) of playlist `?1`, with
+    /// whether each song counts as approved by a Spotify sync grant. A song
+    /// counts as approved only when the playlist's Spotify sync is on and an
+    /// admin approved it, and the song is one the source gave, written with
+    /// its source song in one write. A song added by hand never is, not even
+    /// one a sync later paired with a source song by its name.
+    pub(super) OWN_LIST_FILES = "SELECT e.library_file_id AS track_id, "
+        + (synced_song!("?1", "e"))
+        + " AS approved FROM catalog_playlist_tracks e \
+         WHERE e.playlist_id = ?1 AND e.id IN (SELECT value FROM json_each(?2)) \
+         AND e.library_file_id IS NOT NULL";
+    pub(super) row OwnListFile for [OWN_LIST_FILES] {
+        track_id: String,
+        approved: bool,
     }
     /// Place one entry.
     pub(super) SET_POSITION = "UPDATE catalog_playlist_tracks SET position = ?1 WHERE id = ?2";
@@ -639,11 +731,9 @@ droppedneedle_kernel::sql! {
     }
     /// The people the caller's playlist `?2` is shared with, first shared
     /// first: user id, display name and whether they may edit.
-    /// A member whose person did not choose their display name shows as
-    /// "No display name".
-    pub(super) MEMBERS = "SELECT u.id AS user_id, CASE WHEN "
-        + (listed_user!("u"))
-        + " THEN u.display_name ELSE 'No display name' END AS display_name, \
+    pub(super) MEMBERS = "SELECT u.id AS user_id, "
+        + (shown_name!("u"))
+        + " AS display_name, \
          m.can_edit AS can_edit FROM catalog_playlist_members m \
          JOIN auth_users u ON u.id = m.user_id WHERE m.playlist_id = ?2 \
          AND EXISTS (SELECT 1 FROM catalog_playlists p WHERE p.id = ?2 AND " + OWNED + ") \
@@ -809,6 +899,22 @@ droppedneedle_kernel::sql! {
          (user_id, item_kind, item_id, rating, rated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT (user_id, item_kind, item_id) DO UPDATE SET \
          rating = excluded.rating, rated_at = excluded.rated_at";
+    /// The playable copies of recording `?1`. `+t.availability` keeps the
+    /// planner on the track's key: on the column it walks every playable
+    /// track in album-title order.
+    pub(crate) COPY_IDS = "SELECT m.local_track_id FROM library_track_recordings m \
+         CROSS JOIN local_tracks t ON t.id = m.local_track_id \
+         WHERE m.recording_mbid = ?1 AND +t.availability = 'indexed' ORDER BY 1";
+    /// Set user `?1`'s rating `?2` at `?3` of each track in the JSON list
+    /// `?4`. `WHERE true` keeps `ON CONFLICT` from reading as a join.
+    pub(super) APPLY_COPIES = "INSERT INTO catalog_user_ratings \
+         (user_id, item_kind, item_id, rating, rated_at) \
+         SELECT ?1, 'track', value, ?2, ?3 FROM json_each(?4) WHERE true \
+         ON CONFLICT (user_id, item_kind, item_id) DO UPDATE SET \
+         rating = excluded.rating, rated_at = excluded.rated_at";
+    /// Clear user `?1`'s ratings of the tracks in the JSON list `?2`.
+    pub(super) CLEAR_IDS = "DELETE FROM catalog_user_ratings WHERE user_id = ?1 \
+         AND item_kind = 'track' AND item_id IN (SELECT value FROM json_each(?2))";
     /// Some items' ratings: item id, the user's own, the mean of everyone's.
     family RATINGS = ratings;
     /// The ids of one kind a user rated, highest first, then the most
@@ -850,14 +956,12 @@ droppedneedle_kernel::sql! {
     family RELEASE_COUNT = release_count;
     /// One page of release sightings, in `ReleaseRow`'s mapper order.
     family RELEASE_PAGE = release_page;
-    /// Releases not yet owned, already out on or before `?2` (`YYYY-MM-DD`,
-    /// or undated), and either discovered after user `?1`'s seen marker or
-    /// released on a day after that marker.
-    pub(super) UNSEEN_RELEASES = "SELECT COUNT(*) FROM acquire_new_release_feed n \
-         JOIN acquire_followed_artists f \
-         ON f.artist_mbid_lower = n.artist_mbid_lower AND f.user_id = ?1 \
-         LEFT JOIN catalog_new_release_seen_marks s ON s.user_id = ?1 \
-         WHERE NOT EXISTS (" + OWNERS + ") \
+    /// Releases not yet in user `?1`'s library, already out on or before
+    /// `?2` (`YYYY-MM-DD`, or undated), and either discovered after their
+    /// seen marker or released on a day after that marker.
+    family UNSEEN_RELEASES = unseen_releases;
+    /// What follows the owned test.
+    fragment UNSEEN_RELEASES_TAIL = ") \
          AND (n.first_release_date IS NULL OR n.first_release_date <= ?2) \
          AND (n.discovered_at > COALESCE(s.seen_at, 0) \
               OR (s.seen_at IS NOT NULL \
@@ -894,15 +998,28 @@ pub(super) fn ratings(ids: ListLen) -> String {
     )
 }
 
+/// `UNSEEN_RELEASES`.
+pub(super) fn unseen_releases(rule: MineRule) -> String {
+    rule.text(format!(
+        "SELECT COUNT(*) FROM acquire_new_release_feed n \
+         JOIN acquire_followed_artists f \
+         ON f.artist_mbid_lower = n.artist_mbid_lower AND f.user_id = ?1 \
+         LEFT JOIN catalog_new_release_seen_marks s ON s.user_id = ?1 \
+         WHERE NOT EXISTS ({}{UNSEEN_RELEASES_TAIL}",
+        rule.held_by(OWNERS)
+    ))
+}
+
 /// The rows a release list reads. The user binds first, then with `since`
 /// a `from..=to` date range (`YYYY-MM-DD`) and a discovery time: a release
 /// dated within the range or, undated, discovered at or after the time.
-fn release_from(owned_too: bool, since: bool) -> String {
+/// An album in the person's library counts as held.
+fn release_from(owned_too: bool, since: bool, rule: MineRule) -> String {
     let mut from = "FROM acquire_new_release_feed n JOIN acquire_followed_artists f \
          ON f.artist_mbid_lower = n.artist_mbid_lower AND f.user_id = ? WHERE 1 = 1"
         .to_owned();
     if !owned_too {
-        from.push_str(&format!(" AND NOT EXISTS ({OWNERS})"));
+        from.push_str(&format!(" AND NOT EXISTS ({})", rule.held_by(OWNERS)));
     }
     if since {
         from.push_str(
@@ -914,18 +1031,21 @@ fn release_from(owned_too: bool, since: bool) -> String {
 }
 
 /// `RELEASE_COUNT`.
-pub(super) fn release_count(owned_too: bool, since: bool) -> String {
-    format!("SELECT COUNT(*) {}", release_from(owned_too, since))
+pub(super) fn release_count(owned_too: bool, since: bool, rule: MineRule) -> String {
+    rule.text(format!(
+        "SELECT COUNT(*) {}",
+        release_from(owned_too, since, rule)
+    ))
 }
 
 /// `RELEASE_PAGE`: the binds of [`release_from`], then limit and offset.
-pub(super) fn release_page(owned_too: bool, since: bool) -> String {
-    format!(
+pub(super) fn release_page(owned_too: bool, since: bool, rule: MineRule) -> String {
+    rule.text(format!(
         "SELECT n.release_group_mbid, n.title, n.artist_name, f.artist_mbid, n.primary_type, \
          n.first_release_date, EXISTS ({OWNERS}) \
          {} ORDER BY n.first_release_date DESC, n.discovered_at DESC LIMIT ? OFFSET ?",
-        release_from(owned_too, since)
-    )
+        release_from(owned_too, since, rule)
+    ))
 }
 
 droppedneedle_kernel::sql_choice! {
@@ -1010,10 +1130,18 @@ mod plan_tests {
         )
         .await
         .unwrap();
-        let (covers_plan, membership_plan, mark_artist_plan) = runtime
+        let (
+            covers_plan,
+            playlist_covers_plan,
+            tracks_readable_plan,
+            membership_plan,
+            mark_artist_plan,
+        ) = runtime
             .db()
             .read("test.plan.collections", |conn| {
                 let covers = explain(conn, LIST_COVERS.text(), &[&"u1", &4_i64]);
+                let playlist_covers = explain(conn, PLAYLIST_COVERS.text(), &[&"pl1", &4_i64]);
+                let tracks_readable = explain(conn, TRACKS_READABLE.text(), &[&"u1", &"pl1"]);
                 let membership = explain(
                     conn,
                     MEMBERSHIP.text(),
@@ -1024,15 +1152,43 @@ mod plan_tests {
                     &mark_play(MarkTracks::AlbumArtist, true),
                     &[&"u1", &1000_i64, &"a1"],
                 );
-                Ok::<_, droppedneedle_kernel::db::DbError>((covers, membership, mark_artist))
+                Ok::<_, droppedneedle_kernel::db::DbError>((
+                    covers,
+                    playlist_covers,
+                    tracks_readable,
+                    membership,
+                    mark_artist,
+                ))
             })
             .await
             .unwrap();
-        assert!(
-            !covers_plan.contains("SCAN t")
-                && !covers_plan.contains("SCAN catalog_playlist_tracks"),
-            "LIST_COVERS must drive catalog_playlist_tracks by readable playlist_id:\n{covers_plan}"
-        );
+        for (name, plan) in [
+            ("LIST_COVERS", &covers_plan),
+            ("PLAYLIST_COVERS", &playlist_covers_plan),
+            ("TRACKS_READABLE", &tracks_readable_plan),
+        ] {
+            assert!(
+                !plan.contains("CORRELATED SCALAR SUBQUERY"),
+                "{name} must not run correlated scalar subqueries:\n{plan}"
+            );
+            for forbidden in [
+                "SCAN catalog_playlist_tracks",
+                "SCAN t",
+                "SCAN local_tracks",
+                "SCAN lt",
+                "SCAN local_albums",
+                "SCAN la",
+                "SCAN local_album_artwork",
+                "SCAN lw",
+                "SCAN local_album_external_identities",
+                "SCAN lae",
+            ] {
+                assert!(
+                    !plan.contains(forbidden),
+                    "{name} must stay index-driven without `{forbidden}`:\n{plan}"
+                );
+            }
+        }
         assert!(
             !membership_plan.contains("SCAN t")
                 && !membership_plan.contains("SCAN catalog_playlist_tracks"),

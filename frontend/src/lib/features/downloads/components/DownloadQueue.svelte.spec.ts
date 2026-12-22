@@ -85,6 +85,7 @@ function task(id: string, over: Partial<DownloadTask> = {}): DownloadTask {
 		source: 'soulseek',
 		release_group_mbid: `rg-${id}`,
 		release_mbid: null,
+		edition_pinned: false,
 		release_track_mbid: null,
 		recording_mbid: null,
 		artist_name: 'Vela',
@@ -152,13 +153,22 @@ beforeEach(() => {
 
 describe('the held list on the Downloads queue', () => {
 	it('shows a held download and a held upload as two entries with the same actions', async () => {
-		fakeApi({
+		const api = fakeApi({
 			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
 			'GET /api/v3/held': { entries: [download, upload] }
 		});
 		await renderWithQuery(DownloadQueue, {});
 
 		await expect.element(page.getByText('2 to decide', { exact: true })).toBeVisible();
+		const decideJump = page
+			.getByRole('navigation', { name: 'Jump to queue section' })
+			.getByRole('link', { name: '2 to decide' });
+		await expect.element(decideJump).toHaveAttribute('href', '#queue-to-decide');
+		onTestFinished(() =>
+			history.replaceState(history.state, '', `${location.pathname}${location.search}`)
+		);
+		await decideJump.click();
+		await expect.poll(() => location.hash).toBe('#queue-to-decide');
 
 		for (const [title, expires] of [
 			['Drift', DOWNLOAD_EXPIRES],
@@ -170,6 +180,9 @@ describe('the held list on the Downloads queue', () => {
 			await expect.element(card.getByRole('button', { name: 'Match…' })).toBeVisible();
 			await expect.element(card.getByRole('button', { name: 'Discard all' })).toBeVisible();
 		}
+
+		await expect.poll(() => api.calls('GET /api/v3/held').length).toBe(1);
+		expect(api.calls('GET /api/v3/held')[0]?.query.get('all')).toBeNull();
 	});
 });
 
@@ -218,6 +231,20 @@ describe('finished downloads on the Downloads queue', () => {
 		await expect
 			.element(page.getByRole('button', { name: /^History/ }))
 			.toHaveTextContent("1 in your crate · 2 didn't make it");
+
+		const crateJump = page
+			.getByRole('navigation', { name: 'Jump to queue section' })
+			.getByRole('link', { name: '1 in your crate' });
+		await expect.element(crateJump).toHaveAttribute('href', '#queue-history');
+		await expect
+			.element(page.getByRole('article').filter({ hasText: 'Album done' }))
+			.not.toBeInTheDocument();
+		onTestFinished(() =>
+			history.replaceState(history.state, '', `${location.pathname}${location.search}`)
+		);
+		await crateJump.click();
+		await expect.element(page.getByRole('article').filter({ hasText: 'Album done' })).toBeVisible();
+		await expect.poll(() => location.hash).toBe('#queue-history');
 	});
 
 	it("links a stop to another user's download fetching the same album", async () => {
@@ -310,6 +337,17 @@ describe('finished downloads on the Downloads queue', () => {
 							action:
 								'DroppedNeedle retries later. You can also search by hand or pick another edition.'
 						}
+					}),
+					task('unanswered', {
+						status: 'failed',
+						outcome_code: 'source_unanswered',
+						reason: {
+							code: 'source_unanswered',
+							kind: 'source',
+							text: "A download source didn't answer, so this release may still be out there.",
+							action:
+								'DroppedNeedle retries later. If it keeps happening, check your download sources in Settings.'
+						}
 					})
 				],
 				page: 1,
@@ -328,6 +366,8 @@ describe('finished downloads on the Downloads queue', () => {
 		await expect.element(row('upgrade').getByText('The source gave up')).not.toBeInTheDocument();
 		await expect.element(row('stalled').getByText('The source gave up')).toBeVisible();
 		await expect.element(row('none').getByText('Nothing found yet')).toBeVisible();
+		await expect.element(row('unanswered').getByText('The source gave up')).toBeVisible();
+		await expect.element(row('unanswered').getByText('Nothing found yet')).not.toBeInTheDocument();
 	});
 
 	it('shows the held box for a format the settings do not list', async () => {
@@ -359,6 +399,93 @@ describe('finished downloads on the Downloads queue', () => {
 		await expect
 			.element(row.getByText('The files wait on the Held list for you to import or discard.'))
 			.toBeVisible();
+	});
+});
+
+describe('download client health on the Downloads queue', () => {
+	it('shows an admin every blocking client issue with a Fix link', async () => {
+		authStore.setUser(
+			toAuthUser({
+				id: 'admin-1',
+				display_name: 'Admin',
+				role: 'admin',
+				email: null,
+				avatar_url: null,
+				username: 'admin',
+				username_display: 'Admin'
+			})
+		);
+		fakeApi({
+			'GET /api/v3/downloads/tasks': {
+				items: [task('live', { status: 'downloading' })],
+				page: 1,
+				page_size: 100,
+				client_issues: [
+					{ client: 'deemix', kind: 'not_signed_in' },
+					{ client: 'slskd', kind: 'unreachable' }
+				],
+				sources_paused: true
+			},
+			'GET /api/v3/held': { entries: [] },
+			'GET /api/v3/downloads/quarantine': { items: [], next_cursor: null, total: 0 }
+		});
+		await renderWithQuery(DownloadQueue, {});
+
+		await expect
+			.element(page.getByText("Deemix isn't signed in to Deezer. Sign in on Deemix's page."))
+			.toBeVisible();
+		await expect.element(page.getByText("slskd isn't answering.")).toBeVisible();
+		const fixes = page.getByRole('link', { name: 'Fix' });
+		await expect.element(fixes).toHaveLength(2);
+		await expect
+			.element(fixes.nth(0))
+			.toHaveAttribute('href', expect.stringContaining('/settings?tab=sources#deemix'));
+		await expect
+			.element(fixes.nth(1))
+			.toHaveAttribute('href', expect.stringContaining('/settings?tab=sources#slskd'));
+		await expect
+			.element(
+				page.getByText("Downloads are paused - a download source needs your admin's attention.")
+			)
+			.not.toBeInTheDocument();
+	});
+
+	it('tells a plain user downloads are paused without naming a client or offering a fix', async () => {
+		fakeApi({
+			'GET /api/v3/downloads/tasks': {
+				items: [],
+				page: 1,
+				page_size: 100,
+				sources_paused: true
+			},
+			'GET /api/v3/held': { entries: [] }
+		});
+		await renderWithQuery(DownloadQueue, {});
+
+		await expect
+			.element(
+				page.getByText("Downloads are paused - a download source needs your admin's attention.")
+			)
+			.toBeVisible();
+		await expect.element(page.getByText('Nothing on the turntable')).toBeVisible();
+		await expect.element(page.getByRole('link', { name: 'Fix' })).not.toBeInTheDocument();
+		await expect.element(page.getByText(/Deemix|slskd/)).not.toBeInTheDocument();
+	});
+
+	it('shows no pause note while a download source is healthy', async () => {
+		fakeApi({
+			'GET /api/v3/downloads/tasks': {
+				items: [],
+				page: 1,
+				page_size: 100,
+				sources_paused: false
+			},
+			'GET /api/v3/held': { entries: [] }
+		});
+		await renderWithQuery(DownloadQueue, {});
+
+		await expect.element(page.getByText('Nothing on the turntable')).toBeVisible();
+		await expect.element(page.getByText(/Downloads are paused/)).not.toBeInTheDocument();
 	});
 });
 
@@ -456,31 +583,109 @@ describe('why a source was turned down', () => {
 		fakeApi({
 			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
 			'GET /api/v3/held': { entries: [] },
-			'GET /api/v3/downloads/quarantine': {
-				items: [
-					{
-						id: 1,
-						source: 'soulseek',
-						client_id: 'slskd',
-						username: 'peer',
-						filename: 'Drift/notes.txt',
-						identity: 'peer/Drift/notes.txt',
-						reason: 'verify_failed',
-						reason_code: 'no_audio',
-						reason_text: 'The download contains no music files.',
-						detail: finding,
-						quarantined_at: 1,
-						release_group_mbid: null
-					}
-				],
-				page: 1
-			}
+			'GET /api/v3/downloads/quarantine': ({ query }) =>
+				query.get('cursor') === 'page-2'
+					? {
+							items: [
+								{
+									id: 2,
+									source: 'plugin:qobuz-dl',
+									album_title: 'Copper & Static',
+									artist_name: 'Halcyon Press',
+									release_group_mbid: 'rg-copper',
+									release_name: null,
+									username: null,
+									folder: null,
+									file_count: 1,
+									reason_text: 'The download from this source failed.',
+									detail: 'upstream stream link expired',
+									quarantined_at: 1765497600
+								}
+							],
+							next_cursor: null,
+							total: 3
+						}
+					: {
+							items: [
+								{
+									id: 1,
+									source: 'soulseek',
+									album_title: 'Glass Harbor',
+									artist_name: 'Northbound Static',
+									release_group_mbid: 'rg-glass',
+									release_name: null,
+									username: 'vinylhoarder92',
+									folder: 'Glass Harbor (2024)',
+									file_count: 13,
+									reason_text: 'The download contains no music files.',
+									detail: finding,
+									quarantined_at: 1765584000
+								}
+							],
+							next_cursor: 'page-2',
+							total: 2
+						}
 		});
 		await renderWithQuery(DownloadQueue, {});
 
-		await page.getByRole('button', { name: /^Quarantine/ }).click();
-		await expect.element(page.getByText('The download contains no music files.')).toBeVisible();
-		await expect.element(page.getByText(finding)).toBeVisible();
+		const header = page.getByRole('button', { name: /^Quarantine/ });
+		await expect.element(header).toHaveTextContent('2');
+		await header.click();
+
+		const list = page.getByRole('list', { name: 'Quarantined sources' });
+		await expect.element(list).toBeVisible();
+		const firstRow = list.getByRole('listitem').first();
+		await expect
+			.element(firstRow.getByRole('link', { name: 'Glass Harbor' }))
+			.toHaveAttribute('href', '/album/rg-glass');
+		await expect.element(firstRow.getByText('Northbound Static')).toBeVisible();
+		await expect.element(firstRow.getByText('Soulseek', { exact: true })).toBeVisible();
+		await expect
+			.element(firstRow.getByText(/vinylhoarder92 \/ Glass Harbor \(2024\)/))
+			.toBeVisible();
+		await expect.element(firstRow.getByText('13 files', { exact: true })).toBeVisible();
+		await expect.element(firstRow.getByText('The download contains no music files.')).toBeVisible();
+		await expect.element(firstRow.getByText('The download holds no audio tracks')).toBeVisible();
+
+		// Screen-reader text keeps real spaces where aria-hidden dots sit, and
+		// visible spacing around each dot stays even on both sides.
+		const firstEl = firstRow.element();
+		const spokenText = (el: Element | null) =>
+			Array.from(el?.childNodes ?? [])
+				.filter((node) => !(node instanceof Element && node.getAttribute('aria-hidden') === 'true'))
+				.map((node) => node.textContent ?? '')
+				.join('')
+				.replace(/\s+/g, ' ')
+				.trim();
+		expect(spokenText(firstEl.querySelector('.q-title'))).toBe('Glass Harbor Northbound Static');
+		expect(spokenText(firstEl.querySelector('.q-meta'))).toContain(
+			'Soulseek vinylhoarder92 / Glass Harbor (2024) 13 files'
+		);
+		const titleLink = firstEl.querySelector('.q-album-link')!.getBoundingClientRect();
+		const titleDot = firstEl.querySelector('.q-title .q-dot')!.getBoundingClientRect();
+		const titleArtist = firstEl.querySelector('.q-artist')!.getBoundingClientRect();
+		expect(
+			Math.abs(titleDot.left - titleLink.right - (titleArtist.left - titleDot.right))
+		).toBeLessThan(1.5);
+
+		// Delete button carries an accessible name for its row in both states.
+		const delBtn = firstRow.getByRole('button', { name: 'Delete & allow retry: Glass Harbor' });
+		await expect.element(delBtn).toBeVisible();
+		await delBtn.click();
+		await expect
+			.element(
+				firstRow.getByRole('button', { name: 'Confirm - delete & allow retry: Glass Harbor' })
+			)
+			.toBeVisible();
+
+		await page.getByRole('button', { name: 'Show more' }).click();
+		await expect.element(header).toHaveTextContent('3');
+		await expect.element(list.getByRole('listitem')).toHaveLength(2);
+		await expect.element(page.getByRole('link', { name: 'Copper & Static' })).toBeVisible();
+		await expect.element(page.getByText('qobuz-dl', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('plugin:qobuz-dl')).not.toBeInTheDocument();
+		await expect.element(page.getByText('Upstream stream link expired')).toBeVisible();
+		await expect.element(page.getByRole('button', { name: 'Show more' })).not.toBeInTheDocument();
 	});
 
 	it('clears the whole blocklist after one confirm', async () => {
@@ -506,23 +711,24 @@ describe('why a source was turned down', () => {
 							{
 								id: 1,
 								source: 'soulseek',
-								client_id: 'slskd',
+								album_title: 'Drift',
+								artist_name: 'Vela',
+								release_group_mbid: 'rg-drift',
+								release_name: null,
 								username: 'peer',
-								filename: 'Drift/01.flac',
-								identity: 'peer/Drift/01.flac',
-								reason: 'download_failed',
-								reason_code: null,
+								folder: 'Drift',
+								file_count: 1,
 								reason_text: 'The download failed.',
 								detail: null,
-								quarantined_at: 1,
-								release_group_mbid: null
+								quarantined_at: 1765584000
 							}
 						],
-				page: 1
+				next_cursor: null,
+				total: cleared ? 0 : 1
 			}),
 			'POST /api/v3/downloads/quarantine/clear': () => {
 				cleared = true;
-				return { cleared: 1 };
+				return { cleared: 3 };
 			}
 		});
 		onTestFinished(() => {
@@ -539,7 +745,81 @@ describe('why a source was turned down', () => {
 		await page.getByRole('dialog').getByRole('button', { name: 'Clear all' }).click();
 
 		await expect.poll(() => api.calls('POST /api/v3/downloads/quarantine/clear').length).toBe(1);
+		await expect.poll(() => get(toastStore)?.message).toBe('Quarantine cleared');
 		await expect.element(page.getByRole('dialog')).not.toBeInTheDocument();
 		await expect.element(page.getByRole('button', { name: /^Quarantine/ })).not.toBeInTheDocument();
+	});
+});
+
+describe("an admin seeing another user's album-version hold", () => {
+	const RECORDING = '6d0b7a1e-0000-4000-8000-000000001081';
+
+	it('asks for every held entry and offers Get it from the album', async () => {
+		authStore.setUser(
+			toAuthUser({
+				id: 'admin-1',
+				display_name: 'Admin',
+				role: 'admin',
+				email: null,
+				avatar_url: null,
+				username: 'admin',
+				username_display: 'Admin'
+			})
+		);
+		const albumOnly: HeldEntry = {
+			...download,
+			id: 3,
+			recording_mbid: RECORDING,
+			artist_name: 'Thylacine',
+			album_title: 'Singles',
+			files: [
+				file(5, {
+					reason: 'album_version_only',
+					reason_text: 'Only the album version was found.',
+					reason_action: 'Choose Get it from the album on the request.',
+					recording_mbid: RECORDING,
+					actions: ['get_from_album']
+				})
+			]
+		};
+		const api = fakeApi({
+			'GET /api/v3/downloads/tasks': {
+				items: [
+					task('task-1', {
+						user_id: 'listener-2',
+						download_type: 'track',
+						recording_mbid: RECORDING,
+						held_for_review: true
+					})
+				],
+				page: 1,
+				page_size: 100
+			},
+			'GET /api/v3/held': ({ query }) => ({
+				entries: query.get('all') === 'true' ? [albumOnly] : []
+			}),
+			'POST /api/v3/requests/tracks/{musicbrainz_id}/from-album': {
+				success: true,
+				message: 'Getting it from the album'
+			},
+			'GET /api/v3/downloads/quarantine': { items: [], next_cursor: null, total: null }
+		});
+		onTestFinished(() => toastStore.hide());
+
+		await renderWithQuery(DownloadQueue, {});
+
+		await expect.element(page.getByRole('button', { name: 'Get it from the album' })).toBeVisible();
+		await expect.element(page.getByRole('button', { name: /^Discard/ })).toBeVisible();
+		await expect.element(page.getByText("(another user's download)")).not.toBeInTheDocument();
+		await expect.poll(() => api.calls('GET /api/v3/held').length).toBe(1);
+		expect(api.calls('GET /api/v3/held')[0]?.query.get('all')).toBe('true');
+
+		await page.getByRole('button', { name: 'Get it from the album' }).click();
+
+		await expect
+			.poll(() => api.calls('POST /api/v3/requests/tracks/{musicbrainz_id}/from-album').length)
+			.toBe(1);
+		const [fromAlbumCall] = api.calls('POST /api/v3/requests/tracks/{musicbrainz_id}/from-album');
+		expect(fromAlbumCall?.params).toEqual({ musicbrainz_id: RECORDING });
 	});
 });

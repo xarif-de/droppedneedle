@@ -9,7 +9,10 @@ use super::candidates::{Candidate, mark_turned_down};
 use super::sql;
 use crate::db::{AcquireDb, ms_from_secs_f64 as ms};
 use crate::downloads::TaskPlan;
+use crate::downloads::queue_rows::Viewer;
 use crate::downloads::store::{DownloadStore, NewTask, StoreError, TaskDetails};
+use crate::edition::EditionMode;
+use crate::requests::waits;
 use droppedneedle_kernel::db::{DbError, Lane};
 
 /// Where a search job is.
@@ -44,8 +47,15 @@ pub struct JobPayload {
     /// pick only prefers it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release_preferred: bool,
+    /// Explicit edition-targeting mode for this search job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition_mode: Option<EditionMode>,
     /// Tracks on that edition, once read.
     pub tracks_total: Option<usize>,
+    /// Stored `DownloadPolicy` revision at the time the search ran, used to
+    /// invalidate cached failover candidates after a policy edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<i64>,
     /// Ranked candidates, Soulseek first, then Usenet, then plugins.
     pub candidates: Vec<Candidate>,
 }
@@ -55,6 +65,34 @@ impl JobPayload {
     /// shape; it reads as `None` and the job as expired.
     pub fn decode(blob: &str) -> Option<Self> {
         serde_json::from_str(blob).ok()
+    }
+
+    /// Resolve this job's edition mode from `edition_mode`, falling back to
+    /// legacy `release_preferred` / `release_mbid` presence when absent.
+    pub fn edition_mode(&self) -> EditionMode {
+        if let Some(mode) = self.edition_mode {
+            return mode;
+        }
+        if self.release_preferred {
+            EditionMode::AnyOfGroup
+        } else if self
+            .release_mbid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            EditionMode::Pinned
+        } else {
+            EditionMode::AnyOfGroup
+        }
+    }
+
+    /// Whether this search job is explicitly pinned to a release MBID.
+    pub fn edition_pinned(&self) -> bool {
+        self.edition_mode() == EditionMode::Pinned
+            && self
+                .release_mbid
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
     }
 
     fn encode(&self) -> Result<String, DbError> {
@@ -75,27 +113,34 @@ pub struct JobRow {
     pub blob: String,
     /// Reason code when the job failed.
     pub error_message: Option<String>,
+    /// When the job was made, unix seconds.
+    pub created_at: f64,
+    /// When the job finished searching, unix seconds.
+    pub completed_at: Option<f64>,
+    /// When the job row last changed, unix seconds.
+    pub updated_at: f64,
 }
 
-impl JobRow {
+impl From<sql::StoredJobRow> for JobRow {
     /// Decode one row of `sql::JOB_BY_ID`. An empty release group reads
     /// as none, and a year outside `i32` as unknown.
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            user_id: row.get(1)?,
-            artist_name: row.get(2)?,
-            album_title: row.get(3)?,
-            year: row
-                .get::<_, Option<i64>>(4)?
-                .and_then(|year| i32::try_from(year).ok()),
-            release_group_mbid: row
-                .get::<_, Option<String>>(5)?
-                .filter(|mbid| !mbid.is_empty()),
-            status: row.get(6)?,
-            blob: row.get(7)?,
-            error_message: row.get(8)?,
-        })
+    fn from(row: sql::StoredJobRow) -> Self {
+        Self {
+            id: row.id,
+            user_id: row.user_id,
+            artist_name: row.artist_name,
+            album_title: row.album_title,
+            year: row.year.and_then(|year| i32::try_from(year).ok()),
+            release_group_mbid: row.release_group_mbid.filter(|mbid| !mbid.is_empty()),
+            status: row.status,
+            blob: row.candidates_blob,
+            error_message: row.error_message,
+            created_at: crate::db::secs_f64_from_ms(row.created_at.0),
+            completed_at: row
+                .completed_at
+                .map(|millis| crate::db::secs_f64_from_ms(millis.0)),
+            updated_at: crate::db::secs_f64_from_ms(row.updated_at.0),
+        }
     }
 }
 
@@ -124,6 +169,11 @@ pub struct PickedTask {
     /// The person confirmed a candidate outside the quality band: the
     /// task's plan keeps its files whatever their quality.
     pub quality_waived: bool,
+    /// Who picked. An admin's pick approves the album for the job's owner.
+    pub picker: Viewer,
+    /// When the job was made, unix seconds: its owner's own ask when
+    /// someone else picks.
+    pub searched_at: f64,
 }
 
 /// Why a pick was refused inside its transaction.
@@ -170,12 +220,12 @@ fn prefer_edition(
     release: &str,
     at: f64,
 ) -> Result<(), StoreError> {
-    let asked = store
-        .task_details(task_id)?
-        .release_mbid
+    let asked_release = store.task_details(task_id)?.release_mbid;
+    let asked = asked_release
+        .as_deref()
         .is_some_and(|release| !release.trim().is_empty());
     let mut plan = store.task_plan(task_id)?;
-    let pinned = plan.release_mbid.is_some() && !plan.release_preferred;
+    let pinned = plan.edition_mode(asked_release.as_deref()) == EditionMode::Pinned;
     if asked || pinned || plan.planned_album.is_some() || plan.is_for(release) {
         return Ok(());
     }
@@ -183,6 +233,7 @@ fn prefer_edition(
     plan.redirected_from = None;
     plan.expected_tracks = Vec::new();
     plan.barcode = None;
+    plan.edition_mode = Some(EditionMode::AnyOfGroup);
     plan.release_preferred = true;
     store.set_task_plan(task_id, &plan, at)
 }
@@ -216,6 +267,23 @@ pub enum ReviewOutcome {
 /// How long an unpicked job is kept after it last changed: a week.
 pub const PRUNE_AFTER_SECONDS: f64 = 7.0 * 86_400.0;
 
+/// Queue the new download a pick starts.
+fn start_picked(store: &DownloadStore<'_>, picked: &PickedTask, at: f64) -> Result<(), StoreError> {
+    let id = &picked.task.id;
+    store.insert_task(&picked.task, at)?;
+    store.set_task_details(id, &picked.details, at)?;
+    if let Some(release) = picked.preferred_release.clone() {
+        let plan = TaskPlan {
+            release_mbid: Some(release),
+            edition_mode: Some(EditionMode::AnyOfGroup),
+            release_preferred: true,
+            ..TaskPlan::default()
+        };
+        store.set_task_plan(id, &plan, at)?;
+    }
+    Ok(())
+}
+
 /// Search jobs over the acquisition database.
 #[derive(Clone)]
 pub struct JobStore {
@@ -234,8 +302,19 @@ impl JobStore {
 
     /// Insert a job in `searching`.
     pub async fn insert(&self, job: NewJob) -> Result<(), String> {
+        let mode = if job
+            .release_mbid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            EditionMode::Pinned
+        } else {
+            EditionMode::AnyOfGroup
+        };
         let payload = JobPayload {
             release_mbid: job.release_mbid.clone(),
+            edition_mode: Some(mode),
+            release_preferred: mode == EditionMode::AnyOfGroup,
             ..JobPayload::default()
         };
         let clock = self.db.clock().clone();
@@ -267,8 +346,13 @@ impl JobStore {
     pub async fn get(&self, job_id: &str) -> Result<Option<JobRow>, String> {
         let job_id = job_id.to_owned();
         self.read("search_jobs.get", move |conn| {
-            conn.query_row(sql::JOB_BY_ID.text(), params![job_id], JobRow::from_row)
-                .optional()
+            conn.query_row(
+                sql::JOB_BY_ID.text(),
+                params![job_id],
+                sql::StoredJobRow::read,
+            )
+            .optional()
+            .map(|row| row.map(JobRow::from))
         })
         .await
     }
@@ -338,25 +422,43 @@ impl JobStore {
     /// the taken candidate linked to the task (the job reads `matched`) or
     /// the task parked on the job until someone picks. Answers false, and
     /// writes nothing, when the task is no longer queued and unlinked
-    /// (cancelled or picked meanwhile).
+    /// (cancelled or picked meanwhile). A look again at a task parked on
+    /// job `replaces` needs it still parked there, and closes that job, so
+    /// a pick from its list never names a candidate of the new one.
     pub async fn record_review(
         &self,
         job: NewJob,
         mut payload: JobPayload,
         task_id: &str,
         outcome: ReviewOutcome,
+        replaces: Option<&str>,
     ) -> Result<bool, String> {
         let task_id = task_id.to_owned();
+        let replaces = replaces.map(str::to_owned);
         let clock = self.db.clock().clone();
         self.db
             .write("search_jobs.review", move |tx| {
                 let at = crate::db::unix_secs_f64(clock.as_ref());
-                let open: bool =
-                    tx.query_row(sql::TASK_OPEN_FOR_REVIEW.text(), params![task_id], |row| {
-                        row.get(0)
-                    })?;
+                let open: bool = match &replaces {
+                    None => {
+                        tx.query_row(sql::TASK_OPEN_FOR_REVIEW.text(), params![task_id], |row| {
+                            row.get(0)
+                        })?
+                    }
+                    Some(old) => {
+                        tx.query_row(sql::TASK_PARKED_ON.text(), params![task_id, old], |row| {
+                            row.get(0)
+                        })?
+                    }
+                };
                 if !open {
                     return Ok(false);
+                }
+                if let Some(old) = &replaces {
+                    tx.execute(
+                        sql::SET_JOB_STATUS.text(),
+                        params![old, JobStatus::Cancelled, ms(at)],
+                    )?;
                 }
                 mark_turned_down_copies(tx, job.release_group_mbid.as_deref(), &mut payload)?;
                 let status = match outcome {
@@ -395,7 +497,7 @@ impl JobStore {
                         if let Some(release) = payload
                             .release_mbid
                             .as_deref()
-                            .filter(|_| payload.release_preferred)
+                            .filter(|_| payload.edition_mode() == EditionMode::AnyOfGroup)
                         {
                             prefer_edition(&store, &task_id, release, at)
                                 .map_err(|error| store_failed("search_jobs.review", error))?;
@@ -406,6 +508,24 @@ impl JobStore {
                     }
                 }
                 Ok(true)
+            })
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Note a look again at a task parked on job `job_id` that keeps it
+    /// there with that job's list: the next look waits from now. Writes
+    /// nothing once the task left the job (picked, cancelled or looked at
+    /// again meanwhile).
+    pub async fn keep_parked(&self, task_id: &str, job_id: &str) -> Result<(), String> {
+        let task_id = task_id.to_owned();
+        let job_id = job_id.to_owned();
+        let clock = self.db.clock().clone();
+        self.db
+            .write_background("search_jobs.keep_parked", move |tx| {
+                let at = crate::db::unix_secs_f64(clock.as_ref());
+                tx.execute(sql::TOUCH_PARKED.text(), params![task_id, job_id, ms(at)])?;
+                Ok(())
             })
             .await
             .map_err(|error| error.to_string())
@@ -436,8 +556,13 @@ impl JobStore {
                     .query_row(sql::PARKED_TASK.text(), params![job_id], |row| row.get(0))
                     .optional()?;
                 if let Some(task_id) = parked {
-                    DownloadStore::new(tx)
-                        .cancel_task(&task_id, at)
+                    let store = DownloadStore::new(tx);
+                    store
+                        .get_task(&task_id)
+                        .and_then(|task| {
+                            store.cancel_task(&task_id, at)?;
+                            task.map_or(Ok(()), |task| waits::end_for_owner(&store, &task))
+                        })
                         .map_err(|error| store_failed("search_jobs.close", error))?;
                 }
                 Ok(moved > 0)
@@ -504,9 +629,10 @@ impl JobStore {
     /// `completed`. A download parked on this job waiting for a pick is
     /// linked to the candidate and resumes; otherwise no download of the
     /// album may be running and a new task is queued, linked to the
-    /// candidate. The job becomes `matched`. A quality waiver is set on
-    /// the task's plan in the same transaction, changing nothing else in
-    /// it. Answers the task's id.
+    /// candidate. The job becomes `matched`, and its owner waits for the
+    /// album ([`waits::ask_for_owner`]). A quality waiver is set on the
+    /// task's plan in the same transaction, changing nothing else in it.
+    /// Answers the task's id.
     pub async fn pick(
         &self,
         job_id: &str,
@@ -530,58 +656,24 @@ impl JobStore {
                     .optional()?;
                 let store = DownloadStore::new(tx);
                 let store_error = |error| PickError::Db(store_failed("search_jobs.pick", error));
-                let waive = |task_id: &str| -> Result<(), StoreError> {
-                    if !picked.quality_waived {
-                        return Ok(());
+                let task_id = match parked {
+                    Some(task_id) => task_id,
+                    None => {
+                        if !picked.task.release_group_mbid.is_empty()
+                            && store
+                                .newest_active_for_album(&picked.task.release_group_mbid)
+                                .map_err(store_error)?
+                                .is_some()
+                        {
+                            return Err(PickError::Refused(PickRefusal::AlbumBusy));
+                        }
+                        start_picked(&store, &picked, at).map_err(store_error)?;
+                        picked.task.id.clone()
                     }
-                    let mut plan = store.task_plan(task_id)?;
-                    plan.quality_waived = true;
-                    store.set_task_plan(task_id, &plan, at)
                 };
-                if let Some(task_id) = parked {
-                    store
-                        .link_candidate(
-                            &task_id,
-                            &picked.source,
-                            picked.username.as_deref(),
-                            &job_id,
-                            picked.candidate_index,
-                            true,
-                            at,
-                        )
-                        .map_err(store_error)?;
-                    waive(&task_id).map_err(store_error)?;
-                    tx.execute(
-                        sql::SET_JOB_STATUS.text(),
-                        params![job_id, JobStatus::Matched, ms(at)],
-                    )?;
-                    return Ok(task_id);
-                }
-                if !picked.task.release_group_mbid.is_empty()
-                    && store
-                        .newest_active_for_album(&picked.task.release_group_mbid)
-                        .map_err(store_error)?
-                        .is_some()
-                {
-                    return Err(PickError::Refused(PickRefusal::AlbumBusy));
-                }
-                store.insert_task(&picked.task, at).map_err(store_error)?;
-                store
-                    .set_task_details(&picked.task.id, &picked.details, at)
-                    .map_err(store_error)?;
-                if let Some(release) = picked.preferred_release.clone() {
-                    let plan = TaskPlan {
-                        release_mbid: Some(release),
-                        release_preferred: true,
-                        ..TaskPlan::default()
-                    };
-                    store
-                        .set_task_plan(&picked.task.id, &plan, at)
-                        .map_err(store_error)?;
-                }
                 store
                     .link_candidate(
-                        &picked.task.id,
+                        &task_id,
                         &picked.source,
                         picked.username.as_deref(),
                         &job_id,
@@ -590,12 +682,33 @@ impl JobStore {
                         at,
                     )
                     .map_err(store_error)?;
-                waive(&picked.task.id).map_err(store_error)?;
+                let loaded_plan = if picked.quality_waived {
+                    let mut plan = store.task_plan(&task_id).map_err(store_error)?;
+                    plan.quality_waived = true;
+                    store
+                        .set_task_plan(&task_id, &plan, at)
+                        .map_err(store_error)?;
+                    Some(plan)
+                } else {
+                    None
+                };
+                if let Some(task) = store.get_task(&task_id).map_err(store_error)? {
+                    let since = ms(task.created_at.min(picked.searched_at));
+                    waits::ask_for_owner(
+                        &store,
+                        &task,
+                        loaded_plan.as_ref(),
+                        &picked.picker,
+                        ms(at),
+                        since,
+                    )
+                    .map_err(store_error)?;
+                }
                 tx.execute(
                     sql::SET_JOB_STATUS.text(),
                     params![job_id, JobStatus::Matched, ms(at)],
                 )?;
-                Ok(picked.task.id.clone())
+                Ok(task_id)
             })
             .await;
         match outcome {

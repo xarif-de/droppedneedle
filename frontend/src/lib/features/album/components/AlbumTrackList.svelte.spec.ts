@@ -27,14 +27,14 @@ vi.mock('$lib/stores/authStore.svelte', () => ({
 	}
 }));
 
-const player = vi.hoisted(() => ({ addToQueue: vi.fn(), playNext: vi.fn() }));
+const player = vi.hoisted(() => ({ addMultipleToQueue: vi.fn(), playMultipleNext: vi.fn() }));
 vi.mock('$lib/features/player/state/player.svelte', () => ({
 	playerStore: {
 		isPlaying: false,
 		nowPlaying: null,
 		currentQueueItem: null,
-		addToQueue: player.addToQueue,
-		playNext: player.playNext
+		addMultipleToQueue: player.addMultipleToQueue,
+		playMultipleNext: player.playMultipleNext
 	}
 }));
 
@@ -116,6 +116,7 @@ function libTrack(over: Partial<LibraryStatusTrack>): LibraryStatusTrack {
 		cover_available: false,
 		art_missing: false,
 		favorite: false,
+		place: 'yours',
 		row_revision: 1,
 		current_tier: 'lossless',
 		below_cutoff: false,
@@ -161,7 +162,8 @@ async function renderList(
 		title: 'Album',
 		cover_url: null,
 		artist_id: 'art-1',
-		in_library: false
+		in_library: false,
+		place: 'not_held'
 	};
 	const props = {
 		album,

@@ -19,9 +19,15 @@
 	<TextField label="Name" error={section.fieldError('name')} ... />
 	While a section has
 	unsaved edits, `confirmLeave` and `UnsavedChangesGuard` ask before the tab
-	or page is left.
+	or page is left, and `confirmDiscard` before one form is closed or swapped.
+
+	A section made inside a page that saves its sections together (a page
+	that called `hostSettingsSections` with `join`, as Settings pages do)
+	joins that page's one bar by itself: its own `SaveBar` then keeps only
+	Test. A page that only `watch`es (a Profile section) keeps each form's
+	own bar and hears which drafts are unsaved, `guardUnsaved` ones too.
 */
-import { untrack } from 'svelte';
+import { getContext, setContext, untrack } from 'svelte';
 import { SvelteSet } from 'svelte/reactivity';
 import { ApiError } from '$lib/api/errors';
 import { applyEffects, integrationStatusChanged } from '$lib/queries/effects';
@@ -33,6 +39,48 @@ interface QueryLike<T> {
 	isError: boolean;
 	error: unknown;
 	refetch: () => unknown;
+}
+
+/** `query` seen through `pick`, for a form over part of what it reads. */
+export function pickQuery<Q, T>(query: QueryLike<Q>, pick: (data: Q) => T): QueryLike<T> {
+	return {
+		get data() {
+			const data = query.data;
+			return data === undefined ? undefined : pick(data);
+		},
+		get isPending() {
+			return query.isPending;
+		},
+		get isError() {
+			return query.isError;
+		},
+		get error() {
+			return query.error;
+		},
+		refetch: () => query.refetch()
+	};
+}
+
+/**
+ * A form over some of a stored record's fields when other pages edit the
+ * rest (see `split` below).
+ */
+export interface SplitRecord<T> {
+	/** True for the fields this form shows; the rest are edited elsewhere. */
+	owns: (field: string) => boolean;
+	/** Reads the record again as stored now; throws when it cannot. */
+	read: () => Promise<T>;
+}
+
+/** `split.read` for a query: reads it again now, and throws when that fails. */
+export async function readAgain<T>(
+	refetch: () => Promise<{ data: T | undefined; error: unknown }>
+): Promise<T> {
+	const answer = await refetch();
+	if (answer.error || answer.data === undefined) {
+		throw answer.error ?? new Error('The settings did not read.');
+	}
+	return answer.data;
 }
 
 interface MutationLike<T> {
@@ -62,6 +110,14 @@ export interface SettingsSectionOptions<T> {
 	 * drops its blank rows.
 	 */
 	normalize?: (draft: T) => T;
+	/**
+	 * For a form over some fields of a record other pages also edit. Its
+	 * other fields count as the record last read, so an edit elsewhere never
+	 * shows as unsaved here; and a save reads the record again first and sends
+	 * only the fields changed here over it, so an older tab or another page's
+	 * save is never undone. When that read fails, nothing is saved.
+	 */
+	split?: SplitRecord<T>;
 	/** Replaces the message shown for a refused save. */
 	explain?: (error: ApiError) => string | undefined;
 	/** Re-reads which integrations are connected after a save (the sidebar dots). */
@@ -72,6 +128,63 @@ export interface SettingsSectionOptions<T> {
 	extraDirty?: () => boolean;
 	/** Called alongside `discard()` when the leave guard or caller discards unsaved edits. */
 	onDiscardExtra?: () => void;
+	/**
+	 * A check that runs before the page's Save, such as a preview the person
+	 * confirms. False stops the save with nothing saved; a throw stops it and
+	 * says why.
+	 */
+	beforeSave?: () => Promise<boolean>;
+	/** What must be fixed before the draft can be saved, and in which field, or null. Holds Save. */
+	blocked?: (draft: T) => { field: keyof T & string; reason: string } | null;
+	/** On a page, the row that shows `field`, when the form spans several rows. */
+	rowOf?: (field: string) => string | undefined;
+	/**
+	 * On a page, what the save bar calls this form when it is one of several in
+	 * a row ("Ada's quota", a plugin's name), in place of the row's title.
+	 */
+	name?: () => string;
+}
+
+/** One section, as the page that saves its sections together sees it. */
+export interface JoinedSection {
+	readonly dirty: boolean;
+	/** The top-level fields with unsaved edits. */
+	readonly changed: string[];
+	readonly blocked: { field: string; reason: string } | null;
+	/** The field the last save refused, or null. */
+	readonly refused: string | null;
+	/** That refusal's field name on screen and the server's reason, or null. */
+	readonly refusal: { label: string; reason: string } | null;
+	readonly rowOf?: (field: string) => string | undefined;
+	/** What the save bar calls it in place of its row's title. */
+	readonly name?: string;
+	beforeSave?: () => Promise<boolean>;
+	/** Saves; true when it was stored. A refusal stays on the section. */
+	save(): Promise<boolean>;
+	discard(): void;
+	/** The last save's error line, or null. */
+	readonly error: string | null;
+}
+
+/** A page that holds settings sections. */
+export interface SettingsSectionHost {
+	/**
+	 * Saves the page's sections together. Called while the section's
+	 * component initialises; returns the leave.
+	 */
+	join?(section: JoinedSection): () => void;
+	/**
+	 * Hears a draft made on the page, form or not, while it lives. Called
+	 * while its component initialises; returns the leave.
+	 */
+	watch?(draft: { readonly dirty: boolean }): () => void;
+}
+
+const HOST = Symbol('settings-section-host');
+
+/** Makes the calling component's page the host of every section made inside it. */
+export function hostSettingsSections(host: SettingsSectionHost): void {
+	setContext(HOST, host);
 }
 
 const SAVED_CLEARS_AFTER_MS = 5000;
@@ -82,7 +195,27 @@ interface Guarded {
 }
 
 const mounted = new SvelteSet<Guarded>();
-let pendingLeave = $state<(() => void) | null>(null);
+// The step waiting on the guard's answer, and the drafts Discard drops:
+// every mounted one when `only` is unset.
+let pendingLeave = $state<{ proceed: () => void; only?: readonly Guarded[] } | null>(null);
+
+/**
+ * Keeps a draft that is not a settings form (a board being arranged) under
+ * `UnsavedChangesGuard` and `confirmLeave` while its component is mounted.
+ * Call while the component initialises.
+ */
+export function guardUnsaved(draft: { readonly dirty: boolean; discard(): void }): void {
+	const leave = getContext<SettingsSectionHost | undefined>(HOST)?.watch?.(draft);
+	if (leave) $effect(() => leave);
+	$effect(() => {
+		mounted.add(draft);
+		return () => {
+			mounted.delete(draft);
+			// a leave the guard was asking about has nothing left to ask
+			if (!hasUnsavedSettings()) pendingLeave = null;
+		};
+	});
+}
 
 /** True while any settings section on screen has unsaved edits. */
 export function hasUnsavedSettings(): boolean {
@@ -94,7 +227,17 @@ export function hasUnsavedSettings(): boolean {
  * the `UnsavedChangesGuard` on the page.
  */
 export function confirmLeave(proceed: () => void): void {
-	if (hasUnsavedSettings()) pendingLeave = proceed;
+	if (hasUnsavedSettings()) pendingLeave = { proceed };
+	else proceed();
+}
+
+/**
+ * Runs `proceed` now unless one of `drafts` has unsaved edits; otherwise asks
+ * first, and Discard drops those drafts alone. For closing or swapping one
+ * form while the rest of the page stays.
+ */
+export function confirmDiscard(drafts: readonly Guarded[], proceed: () => void): void {
+	if (drafts.some((draft) => draft.dirty)) pendingLeave = { proceed, only: drafts };
 	else proceed();
 }
 
@@ -103,12 +246,12 @@ export const unsavedLeave = {
 	get pending() {
 		return pendingLeave !== null;
 	},
-	/** Drops every unsaved draft and carries on. */
+	/** Drops the unsaved drafts it asked about and carries on. */
 	confirm() {
-		const proceed = pendingLeave;
+		const leave = pendingLeave;
 		pendingLeave = null;
-		for (const section of mounted) if (section.dirty) section.discard();
-		proceed?.();
+		for (const draft of leave?.only ?? mounted) if (draft.dirty) draft.discard();
+		leave?.proceed();
 	},
 	cancel() {
 		pendingLeave = null;
@@ -165,10 +308,24 @@ export function createSettingsSection<T extends object>(
 	mutation: MutationLike<T>,
 	options: SettingsSectionOptions<T> = {}
 ) {
-	const tidy = (value: T): T => (options.normalize ? options.normalize(value) : value);
+	const normalize = (value: T): T => (options.normalize ? options.normalize(value) : value);
+	// A split form's other fields, as the record last read.
+	const tidy = (value: T): T => {
+		const split = options.split;
+		const base = saved;
+		if (!split || !base) return normalize(value);
+		const merged = { ...base } as Record<string, unknown>;
+		for (const [key, field] of Object.entries(value)) if (split.owns(key)) merged[key] = field;
+		return normalize(merged as T);
+	};
+	const found = getContext<SettingsSectionHost | undefined>(HOST);
+	// A page that saves its sections together; otherwise the form keeps its own bar.
+	const host = found?.join ? { join: found.join } : undefined;
 
 	// The server's copy: the query's data, or a save's answer when that is newer.
 	let saved = $state.raw<T | undefined>(undefined);
+	// The copy the draft started from: what a split form's save counts its changes against.
+	let origin: T | undefined;
 	let draft = $state<T | undefined>(undefined);
 	let status = $state<SettingsStatus | null>(null);
 	let refused = $state<RefusedField | null>(null);
@@ -198,7 +355,10 @@ export function createSettingsSection<T extends object>(
 			saved === undefined ||
 			same(tidy($state.snapshot(draft) as T), tidy(saved));
 		saved = latest;
-		if (untouched) draft = structuredClone(latest);
+		if (untouched) {
+			draft = structuredClone(latest);
+			origin = latest;
+		}
 	}
 
 	// Runs before the markup reads the draft, so the form never renders empty.
@@ -223,9 +383,52 @@ export function createSettingsSection<T extends object>(
 			clearTimeout(clearTimer);
 		};
 	});
+	const unwatch = found?.watch?.(entry);
+	if (unwatch) $effect(() => unwatch);
+	if (host) {
+		const leave = host.join({
+			get dirty() {
+				return entry.dirty;
+			},
+			get changed() {
+				if (draft === undefined || saved === undefined) return [];
+				const now = tidy($state.snapshot(draft) as T) as Record<string, unknown>;
+				const was = tidy(saved) as Record<string, unknown>;
+				return Object.keys(now).filter((key) => !same(now[key], was[key]));
+			},
+			get blocked() {
+				return draft === undefined || !options.blocked ? null : options.blocked(draft);
+			},
+			get refused() {
+				return refused?.field ?? null;
+			},
+			get refusal() {
+				return refused
+					? {
+							label: fieldLabels[refused.field] ?? spokenKey(refused.field),
+							reason: refused.reason
+						}
+					: null;
+			},
+			get error() {
+				return status?.tone === 'error' ? status.message : null;
+			},
+			rowOf: options.rowOf,
+			get name() {
+				return options.name?.();
+			},
+			beforeSave: options.beforeSave,
+			save,
+			discard: entry.discard
+		});
+		$effect(() => leave);
+	}
 
 	function discard() {
-		if (saved !== undefined) draft = structuredClone(saved);
+		if (saved !== undefined) {
+			draft = structuredClone(saved);
+			origin = saved;
+		}
 		lastError = null;
 		setStatus(null);
 	}
@@ -234,20 +437,47 @@ export function createSettingsSection<T extends object>(
 	function adoptSaved(next: T) {
 		saved = next;
 		draft = structuredClone(next);
+		origin = next;
 		lastError = null;
 		setStatus(null);
 	}
 
-	async function save() {
-		if (draft === undefined) return;
+	async function save(): Promise<boolean> {
+		if (draft === undefined) return false;
 		lastError = null;
 		setStatus(null);
+		let body = tidy($state.snapshot(draft) as T);
+		const split = options.split;
+		if (split) {
+			const from = origin ? tidy(origin) : undefined;
+			let fresh: T;
+			try {
+				fresh = await split.read();
+			} catch (error) {
+				lastError = error;
+				setStatus({
+					tone: 'error',
+					message: "Couldn't read the latest settings, so nothing was saved. Try again."
+				});
+				return false;
+			}
+			const merged = { ...fresh } as Record<string, unknown>;
+			const now = body as Record<string, unknown>;
+			const was = from as Record<string, unknown> | undefined;
+			for (const key of Object.keys(now)) {
+				if (split.owns(key) && (!was || !same(now[key], was[key]))) merged[key] = now[key];
+			}
+			body = normalize(merged as T);
+		}
 		try {
-			const stored = await mutation.mutateAsync(tidy($state.snapshot(draft) as T));
+			const stored = await mutation.mutateAsync(body);
 			saved = stored;
 			draft = structuredClone(stored);
-			setStatus({ tone: 'success', message: options.savedMessage ?? 'Saved.' }, true);
+			origin = stored;
+			// on a page, the page's bar says it saved
+			if (!host) setStatus({ tone: 'success', message: options.savedMessage ?? 'Saved.' }, true);
 			if (options.refreshIntegration) await refreshIntegration();
+			return true;
 		} catch (error) {
 			lastError = error;
 			const field = refusedField(error);
@@ -260,6 +490,7 @@ export function createSettingsSection<T extends object>(
 						: failureMessage(error, 'Could not save. Try again.', options.explain)
 			});
 			refused = field;
+			return false;
 		}
 	}
 
@@ -335,6 +566,8 @@ export function createSettingsSection<T extends object>(
 				dirty,
 				saving: mutation.isPending,
 				status,
+				disabled: draft !== undefined && Boolean(options.blocked?.(draft)),
+				joined: Boolean(host),
 				...(options.test ? { ontest: test, testing } : {})
 			};
 		},
@@ -351,3 +584,5 @@ async function refreshIntegration() {
 		// The dots catch up on the next page load.
 	}
 }
+
+export type SettingsSection<T extends object> = ReturnType<typeof createSettingsSection<T>>;

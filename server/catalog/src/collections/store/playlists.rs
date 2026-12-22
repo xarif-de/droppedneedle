@@ -20,6 +20,7 @@
 //! is checked row by row during an UPDATE, so every reorder writes the new
 //! order in two passes: first to negative slots, then to the final ones.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -29,6 +30,9 @@ use super::super::identify_job::{IDENTIFY, IdentifyJob, identify_key};
 use super::super::models::{AlbumPick, FiledKind, PlaylistMember, PlaylistTrack, SourceAlbumKind};
 use super::super::rotation::RotationIdea;
 use super::super::sql::{self, PlaylistExportRow};
+use super::listed::hold_listed_albums;
+use crate::local::view::playable::refuses_entries;
+use crate::local::view::{LibraryView, places_in_order};
 use droppedneedle_auth::users::roles::Admin;
 use droppedneedle_kernel::db::{DbError, fold_text};
 use droppedneedle_kernel::entry_cover::entry_cover;
@@ -302,7 +306,7 @@ fn seed_source_songs<'a>(
     now: i64,
 ) -> rusqlite::Result<(Vec<&'a SourceEntry>, usize)> {
     let mut unclaimed: Vec<sql::EntryNamed> = tx
-        .prepare(sql::ENTRY_NAMES.text())?
+        .prepare_cached(sql::ENTRY_NAMES.text())?
         .query_map(params![playlist_id], sql::EntryNamed::read)?
         .collect::<rusqlite::Result<_>>()?;
     let mut new = Vec::new();
@@ -386,6 +390,9 @@ pub enum Written<T> {
     Done(T),
     /// The playlist is gone or not the caller's, or the entry is gone.
     Missing,
+    /// The caller's library is restricted and a song added to someone
+    /// else's playlist is one they may not play ([`refuses_entries`]).
+    Refused,
 }
 
 /// The playlist store. Every read and write goes through
@@ -493,6 +500,8 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<PlaylistTrack> {
         plex_rating_key: row.get(16)?,
         library_file_id: row.get(17)?,
         recording_mbid: row.get(18)?,
+        local_album_id: row.get(19)?,
+        place: None,
     })
 }
 
@@ -519,19 +528,66 @@ fn encode_sources(sources: Option<&Vec<String>>) -> Option<String> {
     sources.map(|list| serde_json::Value::from(list.clone()).to_string())
 }
 
-/// A title as linking compares it: folded, typographic apostrophes read as
-/// plain ones, and dashes and brackets as spaces, so "Opener - Live" keys
-/// as "Opener (Live)" does.
+/// Replace spacing acute (`´`) before [`fold_text`], which reads it as a
+/// space.
+fn pre_fold_apostrophe(title: &str) -> Cow<'_, str> {
+    if title.contains('\u{00b4}') {
+        Cow::Owned(title.replace('\u{00b4}', "'"))
+    } else {
+        Cow::Borrowed(title)
+    }
+}
+
+/// A title as linking compares it: folded, marks stores use for an
+/// apostrophe read as plain ones, and dashes, brackets and punctuation as
+/// spaces, so "Opener - Live" keys as "Opener (Live)" does and "Opener?"
+/// as "Opener". Punctuation-only titles keep their folded form so "?" and
+/// "!" stay distinct while blank titles stay empty.
 fn title_key(title: &str) -> String {
-    let spaced: String = fold_text(title)
+    let folded = fold_text(&pre_fold_apostrophe(title));
+    let spaced: String = folded
         .chars()
         .map(|character| match character {
-            '\u{2018}' | '\u{2019}' | '\u{02bc}' => '\'',
+            '\u{2018}' | '\u{2019}' | '\u{02bc}' | '\u{02bb}' | '`' => '\'',
             '-' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '(' | ')' | '[' | ']' => ' ',
+            '?' | '!' | '.' | ',' | ';' | ':' | '|' => ' ',
             other => other,
         })
         .collect();
-    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+    let words = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.is_empty() { folded } else { words }
+}
+
+/// A [`title_key`] without a closing note that names no other recording:
+/// a remaster, with or without its year, or a bonus track. A note such as
+/// "acoustic" or "live" stays, as that is another recording.
+fn reissue_bare(key: &str) -> &str {
+    let is_year = |word: &str| word.len() == 4 && matches!(word.parse::<u16>(), Ok(1900..=2099));
+    let is_remaster = |word: &str| matches!(word, "remaster" | "remastered");
+    let mut bare = key;
+    if let Some((before_last, last)) = bare.rsplit_once(' ')
+        && is_year(last)
+        && before_last
+            .rsplit_once(' ')
+            .is_some_and(|(_, prev)| is_remaster(prev))
+    {
+        bare = before_last;
+    }
+    if let Some((before_last, last)) = bare.rsplit_once(' ') {
+        if is_remaster(last) {
+            bare = before_last;
+            if let Some((head, prev)) = bare.rsplit_once(' ')
+                && is_year(prev)
+            {
+                bare = head;
+            }
+        } else if last == "track"
+            && let Some((head, "bonus")) = before_last.rsplit_once(' ')
+        {
+            bare = head;
+        }
+    }
+    bare
 }
 
 /// [`title_key`] for a title at an entry's own place on its album, where
@@ -541,7 +597,7 @@ fn title_key(title: &str) -> String {
 /// fullwidth forms read as their plain ones. Also says whether a credit
 /// was dropped.
 fn place_key(title: &str) -> (String, bool) {
-    let folded = fold_text(title);
+    let folded = fold_text(&pre_fold_apostrophe(title));
     let mut kept = String::with_capacity(folded.len());
     let mut dropped = false;
     let mut rest = folded.as_str();
@@ -567,10 +623,9 @@ fn place_key(title: &str) -> (String, bool) {
     let plain: String = kept
         .replace('&', " and ")
         .chars()
-        .filter(|character| !matches!(character, '\'' | '\u{2018}' | '\u{2019}' | '\u{02bc}'))
         .map(|character| if character == '/' { ' ' } else { character })
         .collect();
-    (title_key(&plain), dropped)
+    (title_key(&plain).replace('\'', ""), dropped)
 }
 
 /// Whether a bracket's text credits artists: it holds the word "feat",
@@ -619,7 +674,8 @@ fn titles_agree_at_place(entry: &str, track: &str) -> bool {
 /// The library track each entry links to: the one at its disc and track
 /// number whose title agrees, else one titled the same elsewhere on the
 /// album, as another edition orders it, else the one at its place whose
-/// title agrees past credits and symbols. `candidates` are grouped by
+/// title agrees past credits and symbols, else one elsewhere titled the
+/// same past a remaster or bonus-track note. `candidates` are grouped by
 /// entry, the preferred copy's tracks first.
 fn library_links(candidates: &[sql::LibraryCopyCandidate]) -> Vec<(String, String)> {
     candidates
@@ -632,14 +688,27 @@ fn library_links(candidates: &[sql::LibraryCopyCandidate]) -> Vec<(String, Strin
                         && agree(&copy.entry_title, &copy.track_title)
                 })
             };
-            let same_title = || {
-                copies
-                    .iter()
-                    .find(|copy| title_key(&copy.entry_title) == title_key(&copy.track_title))
-            };
-            at_place(titles_agree)
-                .or_else(same_title)
+            if let Some(copy) = at_place(titles_agree) {
+                return Some((copy.entry_id.clone(), copy.track_id.clone()));
+            }
+            let entry_key = title_key(&copies.first()?.entry_title);
+            let (mut same_title, mut same_bare_title) = (None, None);
+            if !entry_key.is_empty() {
+                let entry_bare = reissue_bare(&entry_key);
+                for copy in copies {
+                    let track_key = title_key(&copy.track_title);
+                    if track_key == entry_key {
+                        same_title = Some(copy);
+                        break;
+                    }
+                    if same_bare_title.is_none() && reissue_bare(&track_key) == entry_bare {
+                        same_bare_title = Some(copy);
+                    }
+                }
+            }
+            same_title
                 .or_else(|| at_place(titles_agree_at_place))
+                .or(same_bare_title)
                 .map(|copy| (copy.entry_id.clone(), copy.track_id.clone()))
         })
         .collect()
@@ -652,7 +721,7 @@ fn library_copy_candidates(
     user_id: &str,
     playlist_id: &str,
 ) -> rusqlite::Result<Vec<sql::LibraryCopyCandidate>> {
-    conn.prepare(sql::LIBRARY_COPY_CANDIDATES.text())?
+    conn.prepare_cached(sql::LIBRARY_COPY_CANDIDATES.text())?
         .query_map(
             params![user_id, playlist_id],
             sql::LibraryCopyCandidate::read,
@@ -667,7 +736,7 @@ fn library_copy_by_recording(
     user_id: &str,
     playlist_id: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(sql::LIBRARY_COPY_BY_RECORDING.text())?;
+    let mut stmt = conn.prepare_cached(sql::LIBRARY_COPY_BY_RECORDING.text())?;
     let mut rows = stmt.query_map(
         params![user_id, playlist_id],
         sql::LibraryCopyByRecording::read,
@@ -700,7 +769,7 @@ fn one_playlist(
         return Ok(None);
     };
     row.cover_urls = conn
-        .prepare(sql::PLAYLIST_COVERS.text())?
+        .prepare_cached(sql::PLAYLIST_COVERS.text())?
         .query_map(params![playlist_id, SUMMARY_COVER_COUNT], |row| {
             row.get::<_, String>(0)
         })?
@@ -718,7 +787,7 @@ fn fill_covers<'a>(
 ) -> Result<(), DbError> {
     let mut by_playlist: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
-    let mut stmt = conn.prepare(sql::LIST_COVERS.text())?;
+    let mut stmt = conn.prepare_cached(sql::LIST_COVERS.text())?;
     let covers = stmt.query_map(params![user_id, SUMMARY_COVER_COUNT], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -756,24 +825,23 @@ fn touch(tx: &Transaction, playlist_id: &str, user_id: &str, now: i64) -> rusqli
 }
 
 /// Whether `user_id` may change the songs of playlist `playlist_id`: as
-/// its owner, or also as an editor unless `owner_only`.
+/// its owner (`Some(true)`), or also as an editor (`Some(false)`) unless
+/// `owner_only`. `None` when the playlist is gone or they may not edit it.
 fn may_edit(
     tx: &Transaction,
     playlist_id: &str,
     user_id: &str,
     owner_only: bool,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<bool>> {
     if owner_only {
-        return owns(tx, playlist_id, user_id);
+        return Ok(owns(tx, playlist_id, user_id)?.then_some(true));
     }
-    Ok(tx
-        .query_row(
-            sql::EDIT_GUARD.text(),
-            params![user_id, playlist_id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    tx.query_row(
+        sql::EDIT_GUARD.text(),
+        params![user_id, playlist_id],
+        |row| Ok(row.get::<_, i64>(0)? != 0),
+    )
+    .optional()
 }
 
 /// Bump `updated_at` of a playlist the user may edit to `now`,
@@ -785,7 +853,7 @@ fn touch_editable(
     owner_only: bool,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    if !may_edit(tx, playlist_id, user_id, owner_only)? {
+    if may_edit(tx, playlist_id, user_id, owner_only)?.is_none() {
         return Ok(false);
     }
     tx.execute(sql::STAMP.text(), params![now, playlist_id])?;
@@ -810,7 +878,7 @@ pub(in crate::collections) fn insert_playlist(
 
 /// Entry ids in position order.
 fn entry_order(tx: &Transaction, playlist_id: &str) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = tx.prepare(sql::ENTRY_ORDER.text())?;
+    let mut stmt = tx.prepare_cached(sql::ENTRY_ORDER.text())?;
     let rows = stmt.query_map(params![playlist_id], |row| row.get::<_, String>(0))?;
     rows.collect()
 }
@@ -818,7 +886,7 @@ fn entry_order(tx: &Transaction, playlist_id: &str) -> rusqlite::Result<Vec<Stri
 /// Write `order` as the dense positions 0..n, in two passes so the unique
 /// position index never sees a collision.
 fn write_order(tx: &Transaction, order: &[String]) -> rusqlite::Result<()> {
-    let mut park = tx.prepare(sql::SET_POSITION.text())?;
+    let mut park = tx.prepare_cached(sql::SET_POSITION.text())?;
     for (index, id) in order.iter().enumerate() {
         park.execute(params![-(index as i64) - 1, id])?;
     }
@@ -828,9 +896,43 @@ fn write_order(tx: &Transaction, order: &[String]) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Insert `entries` at `position` (clamped; None appends) and renumber.
-/// The caller has checked the playlist is the user's.
+/// Insert `entries` at `position` (clamped; None appends), renumber, and
+/// put the albums of their library files in the owner's library. The
+/// caller has checked the playlist is the user's.
 pub(in crate::collections) fn insert_entries(
+    tx: &Transaction,
+    playlist_id: &str,
+    position: Option<usize>,
+    entries: &[NewEntry],
+    now: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let added = place_entries(tx, playlist_id, position, entries, now)?;
+    hold_listed_albums(tx, playlist_id, &added, now)?;
+    Ok(added)
+}
+
+/// [`insert_entries`] for songs the playlist takes from its source, keeping
+/// which source song each entry is before their albums are held: that is
+/// what a sync's approval covers.
+fn insert_source_entries(
+    tx: &Transaction,
+    playlist_id: &str,
+    position: Option<usize>,
+    songs: &[&SourceEntry],
+    now: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let entries: Vec<NewEntry> = songs.iter().map(|song| song.entry.clone()).collect();
+    let added = place_entries(tx, playlist_id, position, &entries, now)?;
+    for (song, entry_id) in songs.iter().zip(&added) {
+        insert_source_song(tx, playlist_id, song, entry_id, now)?;
+    }
+    hold_listed_albums(tx, playlist_id, &added, now)?;
+    Ok(added)
+}
+
+/// Insert `entries` at `position` (clamped; None appends) and renumber.
+/// The caller holds their albums once it has written all it knows of them.
+fn place_entries(
     tx: &Transaction,
     playlist_id: &str,
     position: Option<usize>,
@@ -846,7 +948,8 @@ pub(in crate::collections) fn insert_entries(
 }
 
 /// Insert `entries` parked past the `tail` dense positions, without
-/// renumbering; the caller writes the order. Returns the new ids.
+/// renumbering; the caller writes the order and holds their albums.
+/// Returns the new ids.
 fn insert_parked(
     tx: &Transaction,
     playlist_id: &str,
@@ -855,7 +958,7 @@ fn insert_parked(
     now: i64,
 ) -> rusqlite::Result<Vec<String>> {
     let tail = tail as i64;
-    let mut stmt = tx.prepare(sql::INSERT_ENTRY.text())?;
+    let mut stmt = tx.prepare_cached(sql::INSERT_ENTRY.text())?;
     let mut added = Vec::with_capacity(entries.len());
     for (offset, entry) in entries.iter().enumerate() {
         let id = uuid::Uuid::new_v4().to_string();
@@ -963,16 +1066,19 @@ fn merge_rewrite(
 }
 
 /// Rewrite the served entries of `playlist_id` as `entries` (see
-/// [`merge_rewrite`]), inside the caller's transaction.
+/// [`merge_rewrite`]), inside the caller's transaction. When `adder` edits
+/// someone else's playlist, the new entries pass [`refuses_entries`] first;
+/// false means they did not and nothing was written.
 fn rewrite_entries(
     tx: &Transaction,
     playlist_id: &str,
     served: &HashSet<String>,
     entries: &[NewEntry],
+    adder: Option<&str>,
     now: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let current = tx
-        .prepare(sql::ENTRY_FILES.text())?
+        .prepare_cached(sql::ENTRY_FILES.text())?
         .query_map(params![playlist_id], sql::EntryFile::read)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let files: Vec<Option<String>> = entries
@@ -987,9 +1093,16 @@ fn rewrite_entries(
             Place::Kept(_) => None,
         })
         .collect();
-    let mut added = insert_parked(tx, playlist_id, current.len(), &fresh, now)?.into_iter();
+    if let Some(adder) = adder
+        && refuses_entries(tx, adder, &fresh, now)?
     {
-        let mut stmt = tx.prepare(sql::REMOVE_ENTRY.text())?;
+        return Ok(false);
+    }
+    let added = insert_parked(tx, playlist_id, current.len(), &fresh, now)?;
+    hold_listed_albums(tx, playlist_id, &added, now)?;
+    let mut added = added.into_iter();
+    {
+        let mut stmt = tx.prepare_cached(sql::REMOVE_ENTRY.text())?;
         for id in &deleted {
             stmt.execute(params![playlist_id, id])?;
         }
@@ -1001,7 +1114,8 @@ fn rewrite_entries(
             Place::New(_) => added.next(),
         })
         .collect();
-    write_order(tx, &order)
+    write_order(tx, &order)?;
+    Ok(true)
 }
 
 impl PlaylistStore {
@@ -1017,7 +1131,7 @@ impl PlaylistStore {
         self.db
             .read("playlists.to_link", |conn| {
                 let rows = conn
-                    .prepare(sql::PLAYLISTS_TO_LINK.text())?
+                    .prepare_cached(sql::PLAYLISTS_TO_LINK.text())?
                     .query_map([], sql::PlaylistToLink::read)?
                     .map(|row| row.map(|row| (row.user_id, row.playlist_id)))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1049,7 +1163,7 @@ impl PlaylistStore {
         self.db
             .read("playlists.entries_to_identify", move |conn| {
                 let rows = conn
-                    .prepare(sql::ENTRIES_TO_IDENTIFY.text())?
+                    .prepare_cached(sql::ENTRIES_TO_IDENTIFY.text())?
                     .query_map(params![playlist_id], sql::EntryToIdentify::read)?
                     .map(|row| {
                         row.map(|row| KeptEntry {
@@ -1112,7 +1226,7 @@ impl PlaylistStore {
         self.db
             .read("playlists.open_source_songs", move |conn| {
                 let rows = conn
-                    .prepare(sql::OPEN_SOURCE_SONGS.text())?
+                    .prepare_cached(sql::OPEN_SOURCE_SONGS.text())?
                     .query_map(
                         params![playlist_id, now, albumless_only],
                         sql::OpenSourceSongColumns::read,
@@ -1158,7 +1272,7 @@ impl PlaylistStore {
             .read("playlists.placed_albums", move |conn| {
                 let mut placed = std::collections::HashMap::new();
                 for row in conn
-                    .prepare(sql::PLACED_ALBUMS.text())?
+                    .prepare_cached(sql::PLACED_ALBUMS.text())?
                     .query_map(params![playlist_id], sql::PlacedAlbum::read)?
                 {
                     let row = row?;
@@ -1180,7 +1294,7 @@ impl PlaylistStore {
         self.db
             .read("playlists.source_album_songs", move |conn| {
                 let rows = conn
-                    .prepare(sql::SOURCE_ALBUM_SONGS.text())?
+                    .prepare_cached(sql::SOURCE_ALBUM_SONGS.text())?
                     .query_map(
                         params![playlist_id, album_source_id],
                         sql::SourceAlbumSong::read,
@@ -1206,7 +1320,7 @@ impl PlaylistStore {
         let playlist_id = playlist_id.to_owned();
         self.db
             .write("playlists.mark_followed_up", move |tx| {
-                let mut statement = tx.prepare(sql::FOLLOW_UP_SOURCE_SONG.text())?;
+                let mut statement = tx.prepare_cached(sql::FOLLOW_UP_SOURCE_SONG.text())?;
                 for song_id in &song_ids {
                     statement.execute(params![playlist_id, song_id, now])?;
                 }
@@ -1231,7 +1345,7 @@ impl PlaylistStore {
         let (playlist_id, key) = (playlist_id.to_owned(), key.to_ascii_lowercase());
         self.db
             .write("playlists.mark_filed", move |tx| {
-                let mut statement = tx.prepare(sql::FILE_SOURCE_SONG.text())?;
+                let mut statement = tx.prepare_cached(sql::FILE_SOURCE_SONG.text())?;
                 for song_id in &song_ids {
                     statement.execute(params![playlist_id, song_id, now, kind.as_str(), key])?;
                 }
@@ -1272,7 +1386,7 @@ impl PlaylistStore {
         self.db
             .read("playlists.open_source_entries", move |conn| {
                 let rows = conn
-                    .prepare(sql::OPEN_SOURCE_ENTRIES.text())?
+                    .prepare_cached(sql::OPEN_SOURCE_ENTRIES.text())?
                     .query_map(params![playlist_id, now], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(rows)
@@ -1404,7 +1518,7 @@ impl PlaylistStore {
         self.db
             .read("playlists.listed_on", move |conn| {
                 let rows = conn
-                    .prepare(sql::LISTED_ON.text())?
+                    .prepare_cached(sql::LISTED_ON.text())?
                     .query_map(params![playlist_id], sql::ListedOn::read)?
                     .map(|row| row.map(|row| (row.entry_id, row.album_title)))
                     .collect::<rusqlite::Result<_>>()?;
@@ -1465,7 +1579,7 @@ impl PlaylistStore {
         self.db
             .read("playlists.source_song_ids", move |conn| {
                 let ids = conn
-                    .prepare(sql::SOURCE_SONG_IDS.text())?
+                    .prepare_cached(sql::SOURCE_SONG_IDS.text())?
                     .query_map(params![playlist_id], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(ids)
@@ -1518,9 +1632,13 @@ impl EditablePlaylists<'_> {
         self.store
             .db
             .write("playlists.insert", move |tx| {
-                if !touch_editable(tx, &playlist_id, &user_id, owner_only, now)? {
+                let Some(is_owner) = may_edit(tx, &playlist_id, &user_id, owner_only)? else {
                     return Ok(Written::Missing);
+                };
+                if !is_owner && refuses_entries(tx, &user_id, &entries, now)? {
+                    return Ok(Written::Refused);
                 }
+                tx.execute(sql::STAMP.text(), params![now, playlist_id])?;
                 let added = insert_entries(tx, &playlist_id, position, &entries, now)?;
                 Ok(Written::Done(added))
             })
@@ -1543,10 +1661,14 @@ impl EditablePlaylists<'_> {
         self.store
             .db
             .write("playlists.rewrite_served", move |tx| {
-                if !touch_editable(tx, &playlist_id, &user_id, owner_only, now)? {
+                let Some(is_owner) = may_edit(tx, &playlist_id, &user_id, owner_only)? else {
                     return Ok(Written::Missing);
+                };
+                let adder = (!is_owner).then_some(user_id.as_str());
+                if !rewrite_entries(tx, &playlist_id, &served, &entries, adder, now)? {
+                    return Ok(Written::Refused);
                 }
-                rewrite_entries(tx, &playlist_id, &served, &entries, now)?;
+                tx.execute(sql::STAMP.text(), params![now, playlist_id])?;
                 Ok(Written::Done(()))
             })
             .await
@@ -1569,7 +1691,7 @@ impl EditablePlaylists<'_> {
                 }
                 let mut removed = 0;
                 {
-                    let mut stmt = tx.prepare(sql::REMOVE_ENTRY.text())?;
+                    let mut stmt = tx.prepare_cached(sql::REMOVE_ENTRY.text())?;
                     for id in &entry_ids {
                         removed += stmt.execute(params![playlist_id, id])?;
                     }
@@ -1598,7 +1720,7 @@ impl EditablePlaylists<'_> {
         self.store
             .db
             .write("playlists.move", move |tx| {
-                if !may_edit(tx, &playlist_id, &user_id, owner_only)? {
+                if may_edit(tx, &playlist_id, &user_id, owner_only)?.is_none() {
                     return Ok(Written::Missing);
                 }
                 let mut order = entry_order(tx, &playlist_id)?;
@@ -1632,7 +1754,7 @@ impl EditablePlaylists<'_> {
         self.store
             .db
             .write("playlists.update_sources", move |tx| {
-                if !may_edit(tx, &playlist_id, &user_id, owner_only)? {
+                if may_edit(tx, &playlist_id, &user_id, owner_only)?.is_none() {
                     return Ok(Written::Missing);
                 }
                 let exists = tx
@@ -1704,7 +1826,7 @@ impl VisiblePlaylists<'_> {
         self.store
             .db
             .read("playlists.list", move |conn| {
-                let mut stmt = conn.prepare(sql::LIST_ALL.text())?;
+                let mut stmt = conn.prepare_cached(sql::LIST_ALL.text())?;
                 let mut listed = stmt
                     .query_map(params![user_id, with_private_strays], |row| {
                         if row.get::<_, i64>(20)? != 0 {
@@ -1739,7 +1861,7 @@ impl VisiblePlaylists<'_> {
         self.store
             .db
             .read("playlists.readable", move |conn| {
-                let mut stmt = conn.prepare(sql::LIST_READABLE.text())?;
+                let mut stmt = conn.prepare_cached(sql::LIST_READABLE.text())?;
                 let mut rows = stmt
                     .query_map(params![user_id], playlist_from_row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1804,9 +1926,42 @@ impl VisiblePlaylists<'_> {
             .db
             .read("playlists.tracks", move |conn| {
                 Ok(conn
-                    .prepare(sql::TRACKS_READABLE.text())?
+                    .prepare_cached(sql::TRACKS_READABLE.text())?
                     .query_map(params![user_id, playlist_id], track_from_row)?
                     .collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+    }
+
+    /// [`Self::tracks`], each placed in `view`'s library, worked out in the
+    /// same read: one look at the person's head, and where it narrows, one
+    /// statement over the entries' distinct albums.
+    pub async fn tracks_placed(
+        &self,
+        view: &LibraryView,
+        playlist_id: &str,
+    ) -> Result<Vec<PlaylistTrack>, StoreError> {
+        let (user_id, playlist_id, view) = (
+            self.user_id.to_owned(),
+            playlist_id.to_owned(),
+            view.clone(),
+        );
+        self.store
+            .db
+            .read("playlists.tracks", move |conn| {
+                let mut tracks: Vec<PlaylistTrack> = conn
+                    .prepare_cached(sql::TRACKS_READABLE.text())?
+                    .query_map(params![user_id, playlist_id], track_from_row)?
+                    .collect::<rusqlite::Result<_>>()?;
+                let albums: Vec<Option<&str>> = tracks
+                    .iter()
+                    .map(|track| track.local_album_id.as_deref())
+                    .collect();
+                let places = places_in_order(conn, &view, &albums)?;
+                for (track, place) in tracks.iter_mut().zip(places) {
+                    track.place = Some(place);
+                }
+                Ok(tracks)
             })
             .await
     }
@@ -1822,7 +1977,7 @@ impl VisiblePlaylists<'_> {
             .db
             .read("playlists.export_entries", move |conn| {
                 Ok(conn
-                    .prepare(sql::EXPORT_ENTRIES.text())?
+                    .prepare_cached(sql::EXPORT_ENTRIES.text())?
                     .query_map(params![user_id, playlist_id], PlaylistExportRow::read)?
                     .collect::<rusqlite::Result<_>>()?)
             })
@@ -1848,13 +2003,16 @@ impl VisiblePlaylists<'_> {
 
     /// For each asked track, by its index, the ids of the playlists the
     /// caller may read holding an entry with exactly its names, in id
-    /// order. One statement for the whole list.
-    pub async fn holding(
+    /// order, and the playlists the caller may change holding another copy
+    /// of its recording (`copies[i]` is track i's library file, else the
+    /// recording it names). One read, so the two answers agree.
+    pub(crate) async fn holding(
         &self,
         tracks: &[EntryNames<'_>],
-    ) -> Result<Vec<(usize, String)>, StoreError> {
+        copies: &[(Option<&str>, Option<String>)],
+    ) -> Result<(Vec<(usize, String)>, Vec<sql::HeldCopyRow>), StoreError> {
         if tracks.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let asked = serde_json::Value::from(
             tracks
@@ -1865,16 +2023,28 @@ impl VisiblePlaylists<'_> {
                 .collect::<Vec<_>>(),
         )
         .to_string();
+        let copies = serde_json::Value::from(
+            copies
+                .iter()
+                .map(|(file, recording)| serde_json::json!([file, recording]))
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
         let user_id = self.user_id.to_owned();
         self.store
             .db
             .read("playlists.holding", move |conn| {
-                Ok(conn
-                    .prepare(sql::MEMBERSHIP.text())?
+                let exact = conn
+                    .prepare_cached(sql::MEMBERSHIP.text())?
                     .query_map(params![user_id, asked], |row| {
                         Ok((count(row.get(0)?), row.get::<_, String>(1)?))
                     })?
-                    .collect::<rusqlite::Result<_>>()?)
+                    .collect::<rusqlite::Result<_>>()?;
+                let held = conn
+                    .prepare_cached(sql::HELD_COPIES.text())?
+                    .query_map(params![user_id, copies], sql::HeldCopyRow::read)?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((exact, held))
             })
             .await
     }
@@ -1911,7 +2081,7 @@ impl OwnedPlaylists<'_> {
             .db
             .read("playlists.tracks_owned", move |conn| {
                 Ok(conn
-                    .prepare(sql::TRACKS_OWNED.text())?
+                    .prepare_cached(sql::TRACKS_OWNED.text())?
                     .query_map(params![user_id, playlist_id], track_from_row)?
                     .collect::<rusqlite::Result<_>>()?)
             })
@@ -2105,7 +2275,7 @@ impl OwnedPlaylists<'_> {
             .db
             .read("playlists.members", move |conn| {
                 Ok(conn
-                    .prepare(sql::MEMBERS.text())?
+                    .prepare_cached(sql::MEMBERS.text())?
                     .query_map(params![user_id, playlist_id], |row| {
                         let member = sql::MemberColumns::read(row)?;
                         Ok(PlaylistMember {
@@ -2184,7 +2354,7 @@ impl OwnedPlaylists<'_> {
                 if let Some(name) = &name {
                     tx.execute(sql::RENAME.text(), params![name, playlist_id, user_id])?;
                 }
-                rewrite_entries(tx, &playlist_id, &served, &entries, now)?;
+                rewrite_entries(tx, &playlist_id, &served, &entries, None, now)?;
                 let (name, is_public, created_at) =
                     tx.query_row(sql::SAVED.text(), params![playlist_id], |row| {
                         Ok((
@@ -2223,11 +2393,8 @@ impl OwnedPlaylists<'_> {
                 }
                 tx.execute(sql::CLEAR_SOURCE_SONGS.text(), params![playlist_id])?;
                 tx.execute(sql::CLEAR_ENTRIES.text(), params![playlist_id])?;
-                let entries: Vec<NewEntry> = songs.iter().map(|song| song.entry.clone()).collect();
-                let added = insert_entries(tx, &playlist_id, None, &entries, now)?;
-                for (song, entry_id) in songs.iter().zip(&added) {
-                    insert_source_song(tx, &playlist_id, song, entry_id, now)?;
-                }
+                let songs: Vec<&SourceEntry> = songs.iter().collect();
+                insert_source_entries(tx, &playlist_id, None, &songs, now)?;
                 Ok(Written::Done(()))
             })
             .await
@@ -2267,24 +2434,26 @@ impl OwnedPlaylists<'_> {
                     seed_source_songs(tx, &playlist_id, &songs, now)?
                 };
                 let mut new = Vec::with_capacity(candidates.len());
-                for song in candidates {
-                    let seen = tx
-                        .query_row(
-                            sql::SOURCE_SONG_SEEN.text(),
-                            params![playlist_id, song.song_id],
-                            |_| Ok(()),
-                        )
-                        .optional()?;
-                    if seen.is_none() {
-                        new.push(song);
-                    } else if tx.execute(
-                        sql::FILL_SOURCE_ISRC.text(),
-                        params![playlist_id, song.song_id, song.entry.isrc],
-                    )? > 0
-                    {
-                        // A song taken before its ISRC was kept: look for
-                        // its album again now that it can be proven.
-                        tx.execute(sql::LOOK_NOW.text(), params![playlist_id, song.song_id])?;
+                {
+                    let mut song_seen = tx.prepare_cached(sql::SOURCE_SONG_SEEN.text())?;
+                    let mut fill_isrc = tx.prepare_cached(sql::FILL_SOURCE_ISRC.text())?;
+                    let mut look_now = tx.prepare_cached(sql::LOOK_NOW.text())?;
+                    for song in candidates {
+                        let seen = song_seen
+                            .query_row(params![playlist_id, song.song_id], |_| Ok(()))
+                            .optional()?;
+                        if seen.is_none() {
+                            new.push(song);
+                        } else if fill_isrc.execute(params![
+                            playlist_id,
+                            song.song_id,
+                            song.entry.isrc
+                        ])? > 0
+                        {
+                            // A song taken before its ISRC was kept: look for
+                            // its album again now that it can be proven.
+                            look_now.execute(params![playlist_id, song.song_id])?;
+                        }
                     }
                 }
                 if new.is_empty() {
@@ -2293,15 +2462,11 @@ impl OwnedPlaylists<'_> {
                         seeded,
                     }));
                 }
-                let entries: Vec<NewEntry> = new.iter().map(|song| song.entry.clone()).collect();
                 let position = match place {
                     SourcePlace::End => None,
                     SourcePlace::Top => Some(0),
                 };
-                let added = insert_entries(tx, &playlist_id, position, &entries, now)?;
-                for (song, entry_id) in new.iter().zip(&added) {
-                    insert_source_song(tx, &playlist_id, song, entry_id, now)?;
-                }
+                let added = insert_source_entries(tx, &playlist_id, position, &new, now)?;
                 touch(tx, &playlist_id, &user_id, now)?;
                 Ok(Written::Done(SourceTaken { added, seeded }))
             })
@@ -2354,17 +2519,20 @@ impl OwnedPlaylists<'_> {
         self.store
             .db
             .write("playlists.link_library_copies", move |tx| {
-                let mut linked = 0;
-                for (entry_id, track_id) in &links {
-                    linked += tx.execute(
-                        sql::LINK_LIBRARY_COPY.text(),
-                        params![user_id, playlist_id, entry_id, track_id],
-                    )?;
+                let mut linked = Vec::new();
+                {
+                    let mut link = tx.prepare_cached(sql::LINK_LIBRARY_COPY.text())?;
+                    for (entry_id, track_id) in links {
+                        if link.execute(params![user_id, playlist_id, entry_id, track_id])? > 0 {
+                            linked.push(entry_id);
+                        }
+                    }
                 }
-                if linked > 0 {
+                if !linked.is_empty() {
                     touch(tx, &playlist_id, &user_id, now)?;
+                    hold_listed_albums(tx, &playlist_id, &linked, now)?;
                 }
-                Ok(linked)
+                Ok(linked.len())
             })
             .await
     }
@@ -2460,6 +2628,41 @@ mod tests {
             library_links(&loose_only),
             [("entry".to_owned(), "t2".to_owned())]
         );
+        // Elsewhere on the album, a remaster or bonus-track note is let go;
+        // another recording's note is not.
+        for (entry, linked) in [
+            ("Opener - Bonus Track", Some("t5")),
+            ("Opener (2026 Remastered)", Some("t5")),
+            ("Opener - Remastered 2011", Some("t5")),
+            ("Opener - Acoustic Version", None),
+        ] {
+            let elsewhere = [
+                candidate((entry, 12), ("t5", "Opener", 5)),
+                candidate((entry, 12), ("t9", "Opener (Live)", 9)),
+            ];
+            assert_eq!(
+                library_links(&elsewhere),
+                linked
+                    .map(|track| ("entry".to_owned(), track.to_owned()))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{entry:?}"
+            );
+        }
+        // Punctuation-only titles stay distinct and blank entries stay unlinked.
+        let punctuation_only = [
+            candidate(("!", 2), ("t1", "?", 1)),
+            candidate(("!", 2), ("t2", "!", 2)),
+        ];
+        assert_eq!(
+            library_links(&punctuation_only),
+            [("entry".to_owned(), "t2".to_owned())]
+        );
+        let blank_entry = [
+            candidate(("", 1), ("t1", "?", 1)),
+            candidate(("", 1), ("t2", "!", 2)),
+        ];
+        assert_eq!(library_links(&blank_entry), []);
     }
 
     #[test]
@@ -2474,6 +2677,16 @@ mod tests {
             ("Song 2011 Remaster", "Song"),
             ("Song (feat. X)", "Song"),
             ("Song (feat. X)", "Song (feat. X) - Remaster"),
+            ("What Did We Do", "What Did We Do?"),
+            ("Move On!", "Move on"),
+            ("Ka Pua U'i", "Ka Pua U\u{02bb}i"),
+            ("It\u{00b4}s Raining", "It's Raining"),
+            ("the countdown\u{2026}", "the countdown"),
+            ("Oh, Happy Day", "Oh Happy Day"),
+            ("Opener (SOUND | SPIRIT)", "Opener (SOUND SPIRIT)"),
+            ("?", "?"),
+            ("!", "!"),
+            ("...", "\u{2026}"),
         ] {
             assert!(titles_agree(entry, track), "{entry:?} / {track:?}");
         }
@@ -2489,6 +2702,8 @@ mod tests {
             ("Dawn / Dusk 12/24", "Dawn/Dusk 12/24"),
             ("Song (feat. A)", "Song (feat. B)"),
             ("Night ＆ Day（feat. Aurora）", "Night and Day"),
+            ("It\u{00b4}s Raining", "It's Raining"),
+            ("Ka Pua U'i", "Ka Pua U\u{02bb}i"),
         ] {
             assert!(titles_agree_at_place(entry, track), "{entry:?} / {track:?}");
         }
@@ -2496,6 +2711,7 @@ mod tests {
             ("Opener", "Second Song"),
             ("", "Second Song"),
             ("Intro", ""),
+            ("?", "!"),
             ("Go", "Gone"),
             ("Love", "Lovesong"),
             ("Lovesong", "Love"),

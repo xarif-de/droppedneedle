@@ -41,6 +41,19 @@ use droppedneedle_kernel::{
         droppedneedle_catalog::local::models::FormatMode,
         droppedneedle_catalog::local::models::TracksMode,
         droppedneedle_catalog::local::models::RatingMode,
+        droppedneedle_catalog::local::models::LibraryViewKind,
+        // Smart library filter rule schemas: query parameters carry them as JSON strings.
+        droppedneedle_catalog::local::rules::RuleMatch,
+        droppedneedle_catalog::local::rules::RatingOperator,
+        droppedneedle_catalog::local::rules::MembershipOperator,
+        droppedneedle_catalog::local::rules::NumberRangeOperator,
+        droppedneedle_catalog::local::rules::RecencyOperator,
+        droppedneedle_catalog::local::rules::TrackRule,
+        droppedneedle_catalog::local::rules::TrackRuleGroup,
+        droppedneedle_catalog::local::rules::AlbumRule,
+        droppedneedle_catalog::local::rules::AlbumRuleGroup,
+        droppedneedle_catalog::local::rules::ArtistRule,
+        droppedneedle_catalog::local::rules::ArtistRuleGroup,
         // The playlist export's format: a query parameter names it, but
         // the path macro does not collect it.
         droppedneedle_catalog::collections::models::ExportFormat,
@@ -53,6 +66,9 @@ use droppedneedle_kernel::{
         // The `details` of a refused custom CSS sheet.
         crate::appearance::models::CssRefusal,
         crate::appearance::check::CssProblem,
+        // Custom card list scope query enum: a query parameter names its
+        // schema, but the path macro does not collect it.
+        crate::cards::models::CardListScope,
     )),
     info(
         title = "DroppedNeedle v3",
@@ -144,6 +160,7 @@ const BODILESS_ERRORS: &[(&str, &str)] = &[
     ("/api/v3/covers/release-group/{release_group_id}", "404"),
     ("/api/v3/covers/release/{release_id}", "404"),
     ("/api/v3/covers/artist/{artist_id}", "404"),
+    ("/api/v3/covers/album/{album_id}", "404"),
     ("/api/v3/library/albums/{id}/artwork", "404"),
     ("/api/v3/library/artists/{id}/artwork", "404"),
 ];

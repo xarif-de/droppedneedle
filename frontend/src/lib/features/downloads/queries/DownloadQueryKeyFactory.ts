@@ -20,6 +20,8 @@ export const DownloadQueryKeyFactory = {
 			getDownloadScope().generation
 		] as const,
 	activity: (userId: UserId) => [...DownloadQueryKeyFactory.tasks(userId), 'activity'] as const,
+	// The newest page of the queue, for Home's Downloads widget.
+	recent: (userId: UserId) => [...DownloadQueryKeyFactory.tasks(userId), 'recent'] as const,
 	// Nested under tasks() so invalidating the tasks refreshes these too.
 	albumTasks: (userId: UserId, mbid: string) =>
 		[...DownloadQueryKeyFactory.tasks(userId), 'album', mbid] as const,
@@ -36,6 +38,7 @@ export const DownloadQueryKeyFactory = {
 			}
 		] as const,
 	quarantine: () => key(ADMIN, 'downloads', 'quarantine'),
+	quarantinePages: () => [...DownloadQueryKeyFactory.quarantine(), 'pages'] as const,
 	indexers: () => key(ADMIN, 'downloads', 'indexers'),
 	searchBackend: () => [...DownloadQueryKeyFactory.indexers(), 'search-backend'] as const,
 	prowlarr: () => key(ADMIN, 'downloads', 'prowlarr'),

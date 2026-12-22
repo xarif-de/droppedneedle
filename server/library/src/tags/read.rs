@@ -23,7 +23,7 @@
 //! tag itself (reads only; AAC stays read-only for writes).
 
 use std::fs::File;
-use std::io::{BufReader, Read as _, Seek as _};
+use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
@@ -214,15 +214,15 @@ pub fn read_scan_metadata(
 }
 
 /// Configure `probe` for `path`: use the extension's container type, except
-/// for `.ogg` / `.oga` (`AudioFormat::Ogg`), where Ogg containers can carry
-/// Opus as well as Vorbis so content sniffing (`guess_file_type`) picks the
-/// true codec. MP3 keeps its explicit `FileType::Mpeg` because MP3s with extra
-/// padding after ID3v2 rely on extension typing.
+/// for `.ogg`, `.oga` and `.opus`, where an Ogg container can carry Opus or
+/// Vorbis, so content sniffing (`guess_file_type`) picks the codec. MP3 keeps
+/// its explicit `FileType::Mpeg` because MP3s with extra padding after ID3v2
+/// rely on extension typing.
 fn configure_probe<R: std::io::Read + std::io::Seek>(
     probe: Probe<R>,
     path: &Path,
 ) -> std::io::Result<Probe<R>> {
-    if format_for_path(path).ok() == Some(AudioFormat::Ogg) {
+    if let Ok(AudioFormat::Ogg | AudioFormat::Opus) = format_for_path(path) {
         return probe.guess_file_type();
     }
     match FileType::from_path(path) {
@@ -568,12 +568,37 @@ fn collect_values<'a>(items: impl Iterator<Item = &'a str>, out: &mut Vec<String
     }
 }
 
+/// Split genre text values on NUL and `;`, trim each part, drop empty
+/// parts, and de-duplicate in order by folded key (keeping the first
+/// spelling). Never splits on `/` or `,`, which occur inside real genre
+/// names ("Hip-Hop/Rap", "Folk, World, & Country").
+fn split_genres<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for value in values {
+        for part in value.split(['\0', ';']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let folded = droppedneedle_kernel::db::fold_text(trimmed);
+            if !folded.is_empty() && !seen.iter().any(|existing| existing == &folded) {
+                seen.push(folded);
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
 fn audio_tag_from_values(
     tag_type: TagType,
     values_of: impl Fn(ItemKey) -> Vec<String>,
 ) -> AudioTag {
     let first = |key: ItemKey| -> Option<String> { values_of(key).into_iter().next() };
-    let genres = values_of(ItemKey::Genre);
+    let raw_genres = values_of(ItemKey::Genre);
+    let genre = join_all(&raw_genres);
+    let genres = split_genres(raw_genres.iter().map(String::as_str));
     let (artist_ids, artist_id_sep) =
         split_id3_mbids(tag_type, values_of(ItemKey::MusicBrainzArtistId));
     let (album_artist_ids, album_artist_id_sep) =
@@ -616,7 +641,7 @@ fn audio_tag_from_values(
         disc_number,
         disc_number_tagged,
         year: year_of(&values_of(ItemKey::RecordingDate)),
-        genre: join_all(&genres),
+        genre,
         compilation: first(ItemKey::FlagCompilation)
             .as_deref()
             .is_some_and(|val| {
@@ -868,13 +893,45 @@ fn gain(values: &[String], positive: bool) -> Option<f64> {
 // APEv2 reads for AAC (lofty sees no tag there at all).
 // ---------------------------------------------------------------------------
 
+/// Largest APEv2 tag read from the end of an AAC file. It can hold a
+/// cover, so it is allowed more room than text items alone.
+const MAX_APE_TAG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The APEv2 tag at the end of `file`, footer included, or nothing when
+/// the file does not end in one. Only the 32-byte EOF footer is read first;
+/// the tag payload is sought and read only when a valid footer is present
+/// and within [`MAX_APE_TAG_BYTES`].
+pub(super) fn ape_tail(file: &mut File) -> std::io::Result<Vec<u8>> {
+    let length = file.seek(SeekFrom::End(0))?;
+    if length < 32 {
+        return Ok(Vec::new());
+    }
+    let mut footer = [0u8; 32];
+    file.seek(SeekFrom::End(-32))?;
+    file.read_exact(&mut footer)?;
+    if &footer[..8] != b"APETAGEX" {
+        return Ok(Vec::new());
+    }
+    let tag_size = u64::from(u32::from_le_bytes([
+        footer[12], footer[13], footer[14], footer[15],
+    ]));
+    let item_count = u32::from_le_bytes([footer[16], footer[17], footer[18], footer[19]]);
+    if tag_size < 32 || tag_size > length || tag_size > MAX_APE_TAG_BYTES || item_count > 256 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(length - tag_size))?;
+    let mut bytes = Vec::with_capacity((tag_size as usize).min(64 * 1024));
+    file.take(tag_size).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Parse the APEv2 tag lofty ignores and map it through lofty's own APE
 /// key table, so the one mapping above serves AAC too. Unmapped keys and
 /// non-text items are skipped; a missing tag reads as untagged.
 fn read_ape_tag(at: TrackFile<'_>) -> Result<AudioTag, TagsError> {
-    let mut bytes = Vec::new();
-    at.open()
-        .and_then(|mut file| file.read_to_end(&mut bytes))
+    let bytes = at
+        .open()
+        .and_then(|mut file| ape_tail(&mut file))
         .map_err(|source| TagsError::Io {
             path: at.path().display().to_string(),
             source,

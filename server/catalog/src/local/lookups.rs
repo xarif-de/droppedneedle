@@ -18,6 +18,7 @@ use super::models::UnlinkedCopy;
 use super::sql;
 use super::store::{LocalCatalog, first, rows, texts, track_row, unsigned};
 use super::stores::{ArtistRecord, StatsExtras, StoreError, TrackRecord};
+use super::view::LibraryView;
 
 /// Most ids bound into one `IN (...)` list.
 const MAX_BINDS: usize = 500;
@@ -110,6 +111,15 @@ impl LocalCatalog {
         groups: &[String],
     ) -> Result<Vec<(String, String)>, StoreError> {
         self.owners(Owners::Group, &lowered(groups)).await
+    }
+
+    /// `(album id, lowercase release)` for every owned album identified as
+    /// one of `releases`.
+    pub(crate) async fn release_owners(
+        &self,
+        releases: &[String],
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        self.owners(Owners::Release, releases).await
     }
 
     /// The one live local album each identifier names. Identifiers that
@@ -245,6 +255,28 @@ impl LocalCatalog {
         .await
     }
 
+    /// The album each of `groups` (lowercase release groups) opens, by the
+    /// ranking of [`Self::copy_of_group`], in one read. A group that opens
+    /// none has no entry.
+    pub(crate) async fn copies_of_groups(
+        &self,
+        groups: Vec<String>,
+    ) -> Result<HashMap<String, String>, StoreError> {
+        self.read("library.lookups.live_copies", move |conn| {
+            let mut copies = HashMap::new();
+            for group in groups {
+                let values = vec![Value::Text(group.clone())];
+                if let Some(album) = first(conn, sql::LIVE_COPY_BY_GROUP.text(), &values, |row| {
+                    row.get(0)
+                })? {
+                    copies.insert(group, album);
+                }
+            }
+            Ok(copies)
+        })
+        .await
+    }
+
     /// The live album a local id or alias names now: the album itself, the
     /// album a merge pointed its alias at, or the album it was retired into.
     /// None when the id names nothing live.
@@ -298,10 +330,52 @@ impl LocalCatalog {
         Ok(found.into_iter().collect())
     }
 
-    /// Live artists by id with their counts, in `ids` order; unknown ids
-    /// drop out.
-    pub async fn artists_by_ids(&self, ids: &[String]) -> Result<Vec<ArtistRecord>, StoreError> {
-        self.hydrate_artists(ids).await
+    /// Live artists by id with their counts over the view, in `ids` order;
+    /// unknown ids drop out.
+    pub async fn artists_by_ids(
+        &self,
+        view: &LibraryView,
+        ids: &[String],
+    ) -> Result<Vec<ArtistRecord>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let view = view.clone();
+        let wanted = ids.to_vec();
+        self.read("library.artists.list", move |conn| {
+            let seen = super::view::Seen::rule_in(conn, &view)?;
+            super::sqlite::hydrate_artists_on_conn(conn, &seen, &wanted, false)
+        })
+        .await
+    }
+
+    /// The artists among `ids` that `view` keeps, in `ids` order, at most
+    /// `limit`, each with the counts the view keeps. A narrowed view keeps
+    /// an artist that leads or appears on one of its albums; one that
+    /// narrows nothing keeps the first `limit`, as a read with no view.
+    pub async fn kept_artists(
+        &self,
+        view: &LibraryView,
+        ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<ArtistRecord>, StoreError> {
+        if ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let view = view.clone();
+        let wanted = ids.to_vec();
+        self.read("library.artists.list", move |conn| {
+            let seen = super::view::Seen::rule_in(conn, &view)?;
+            if seen.is_everything() {
+                let first = &wanted[..limit.min(wanted.len())];
+                return super::sqlite::hydrate_artists_on_conn(conn, &seen, first, false);
+            }
+            let mut artists = super::sqlite::hydrate_artists_on_conn(conn, &seen, &wanted, false)?;
+            artists.retain(|artist| artist.album_count > 0 || artist.appearance_album_count > 0);
+            artists.truncate(limit);
+            Ok(artists)
+        })
+        .await
     }
 
     /// The release groups among `groups`, as the catalog spells them, that

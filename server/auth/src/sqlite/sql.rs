@@ -8,10 +8,12 @@
 use droppedneedle_kernel::db::statement::ListLen;
 use droppedneedle_kernel::db::time::Millis;
 
+use crate::users::models::LibraryMode;
+
 droppedneedle_kernel::sql! {
     /// Columns read for every user row, in [`super::users`]' mapping order.
     pub(super) fragment USER_COLUMNS = "id, display_name, email, avatar_url, role, created_at, \
-        last_login_at, username, username_display";
+        last_login_at, username, username_display, library_mode, adds_need_approval";
     /// One user by id.
     pub(super) USER_BY_ID = "SELECT " + USER_COLUMNS + " FROM auth_users WHERE id = ?1";
     /// One user by lowercased username.
@@ -43,10 +45,11 @@ droppedneedle_kernel::sql! {
     pub(super) USER_USERNAME = "SELECT username FROM auth_users WHERE id = ?1";
     /// Accounts holding one role.
     pub(super) ROLE_COUNT = "SELECT COUNT(*) FROM auth_users WHERE role = ?1";
-    /// Insert one account.
+    /// Insert one account with its library setting (`?10` mode, `?11`
+    /// whether its adds wait).
     pub(super) INSERT_USER = "INSERT INTO auth_users (id, display_name, email, avatar_url, role, \
-        created_at, last_login_at, username, username_display) \
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+        created_at, last_login_at, username, username_display, library_mode, \
+        adds_need_approval) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
     /// Set the display name and avatar address; a NULL keeps the stored one.
     /// A display name saved here is the person's choice.
     pub(super) UPDATE_PROFILE = "UPDATE auth_users SET display_name = COALESCE(?1, display_name), \
@@ -68,6 +71,11 @@ droppedneedle_kernel::sql! {
     pub(super) UPDATE_EMAIL = "UPDATE auth_users SET email = ?1 WHERE id = ?2";
     /// Set an account's role.
     pub(super) UPDATE_ROLE = "UPDATE auth_users SET role = ?1 WHERE id = ?2";
+    /// Account `?1`'s library setting before a change.
+    pub(super) USER_LIBRARY_MODE = "SELECT library_mode FROM auth_users WHERE id = ?1";
+    /// Set account `?1`'s library setting.
+    pub(super) UPDATE_LIBRARY = "UPDATE auth_users SET library_mode = ?2, \
+        adds_need_approval = ?3 WHERE id = ?1";
     /// Delete an account; its own rows cascade.
     pub(super) DELETE_USER = "DELETE FROM auth_users WHERE id = ?1";
     /// Whether an artist reconciliation dismissal names the account.
@@ -91,8 +99,9 @@ droppedneedle_kernel::sql! {
     pub(super) FILL_EMPTY_LOCAL_CREDENTIAL = "UPDATE auth_providers SET provider_uid = ?1, \
         password_hash = ?2, hash_scheme = ?3 \
         WHERE user_id = ?4 AND provider = 'local' AND password_hash IS NULL";
-    /// Bound provider names of one account.
-    pub(super) USER_PROVIDERS = "SELECT provider FROM auth_providers WHERE user_id = ?1 \
+    /// Bound provider names of one account, each once: one account may hold
+    /// several subjects of the same provider.
+    pub(super) USER_PROVIDERS = "SELECT DISTINCT provider FROM auth_providers WHERE user_id = ?1 \
         ORDER BY provider ASC";
     /// One account's local credential row.
     pub(super) LOCAL_CREDENTIAL = "SELECT id, hash_scheme, password_hash FROM auth_providers \
@@ -153,7 +162,7 @@ droppedneedle_kernel::sql! {
     pub(super) APP_PASSWORD_WITH_USER_BY_SHA256 = "SELECT p.id, p.user_id, p.name, \
         p.secret_sha256, p.secret_encrypted, p.created_at, p.last_used_at, p.last_client, \
         p.revoked, u.id, u.display_name, u.email, u.avatar_url, u.role, u.created_at, \
-        u.last_login_at, u.username, u.username_display \
+        u.last_login_at, u.username, u.username_display, u.library_mode, u.adds_need_approval \
         FROM auth_app_passwords p LEFT JOIN auth_users u ON u.id = p.user_id \
         WHERE p.secret_sha256 = ?1";
     /// Live app passwords of one account: oldest first, id tiebreak.
@@ -241,11 +250,12 @@ droppedneedle_kernel::sql! {
     pub(super) INSERT_TOKEN = "INSERT INTO auth_tokens (id, user_id, token_hash, issued_at, \
         expires_at, last_seen_at, revoked, user_agent, session_kind, label) \
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)";
-    /// One session by token hash, with its owner's name and role read in
-    /// the same statement.
+    /// One session by token hash, with its owner's name, role and library
+    /// setting read in the same statement.
     pub(super) SESSION_BY_HASH = "SELECT t.id, t.user_id, t.token_hash, t.session_kind, \
         t.label, t.user_agent, t.issued_at, t.expires_at, t.last_seen_at, t.revoked, \
-        u.username, COALESCE(u.username_display, u.username) AS username_display, u.role \
+        u.username, COALESCE(u.username_display, u.username) AS username_display, u.role, \
+        u.library_mode, u.adds_need_approval \
         FROM auth_tokens t JOIN auth_users u ON u.id = t.user_id WHERE t.token_hash = ?1";
     /// Refresh one session's last use, in milliseconds.
     pub(super) TOUCH_SESSION = "UPDATE auth_tokens SET last_seen_at = ?1 WHERE id = ?2";
@@ -259,6 +269,9 @@ droppedneedle_kernel::sql! {
     /// Revoke one live session of one account.
     pub(super) REVOKE_SESSION = "UPDATE auth_tokens SET revoked = 1 \
         WHERE id = ?1 AND user_id = ?2 AND revoked = 0";
+    /// Revoke live sessions approved in-app by one session of the same account.
+    pub(super) REVOKE_APPROVED_CHILDREN = "UPDATE auth_tokens SET revoked = 1 \
+        WHERE user_id = ?1 AND approved_by = ?2 AND revoked = 0";
     /// Give one live companion session of one account a new token hash
     /// (?1) and expiry (?2, milliseconds), if it is still unexpired at ?5.
     pub(super) RENEW_COMPANION = "UPDATE auth_tokens SET token_hash = ?1, expires_at = ?2 \
@@ -269,8 +282,15 @@ droppedneedle_kernel::sql! {
         WHERE user_id = ?1 AND revoked = 0";
     /// Insert a companion. A manual session has a NULL App Connect identity.
     pub(super) INSERT_COMPANION_TOKEN = "INSERT INTO auth_tokens (id, user_id, token_hash, \
-        issued_at, expires_at, last_seen_at, revoked, session_kind, label, app_connect_key) \
-        VALUES (?1, ?2, ?3, ?4, ?5, ?4, 0, 'companion', ?6, ?7)";
+        issued_at, expires_at, last_seen_at, revoked, session_kind, label, app_connect_key, \
+        approved_by) \
+        VALUES (?1, ?2, ?3, ?4, ?5, ?4, 0, 'companion', ?6, ?7, ?8)";
+    /// The App Connect device key of a live, non-child companion session owned
+    /// by the caller, by primary key and owner.
+    pub(super) LIVE_ROOT_APPROVER = "SELECT app_connect_key FROM auth_tokens \
+        WHERE id = ?1 AND user_id = ?2 AND session_kind = 'companion' \
+        AND app_connect_key IS NOT NULL AND approved_by IS NULL \
+        AND revoked = 0 AND expires_at > ?3";
     /// Revoke a user's manually issued companion sessions under one label.
     pub(super) REVOKE_MANUAL_COMPANIONS = "UPDATE auth_tokens SET revoked = 1 \
         WHERE user_id = ?1 AND label = ?2 AND session_kind = 'companion' \
@@ -286,9 +306,13 @@ droppedneedle_kernel::sql! {
     pub(super) SESSION_OWNER = "SELECT id, user_id, session_kind, expires_at FROM auth_tokens \
         WHERE token_hash = ?1 AND revoked = 0";
     /// Delete a batch of revoked or expired sessions: expiry `?1` in
-    /// milliseconds, batch size `?2`.
-    pub(super) SWEEP_DEAD_TOKENS = "DELETE FROM auth_tokens WHERE id IN (SELECT id \
-        FROM auth_tokens WHERE revoked = 1 OR expires_at <= ?1 LIMIT ?2)";
+    /// milliseconds, batch size `?2`. Each branch uses its own index
+    /// (`idx_auth_tokens_revoked` and `idx_auth_tokens_expires`).
+    pub(super) SWEEP_DEAD_TOKENS = "DELETE FROM auth_tokens WHERE id IN ( \
+        SELECT id FROM auth_tokens WHERE revoked = 1 \
+        UNION ALL \
+        SELECT id FROM auth_tokens WHERE revoked = 0 AND expires_at <= ?1 \
+        LIMIT ?2)";
 
     /// Drop OIDC states that expired by a time, in milliseconds.
     pub(super) DELETE_EXPIRED_OIDC_STATES = "DELETE FROM auth_oidc_states WHERE expires_at <= ?1";
@@ -308,10 +332,11 @@ droppedneedle_kernel::sql! {
     pub(super) INSERT_API_KEY = "INSERT INTO auth_api_keys (id, user_id, name, key_prefix, \
         token_hash, scope, created_at, expires_at, revoked) \
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)";
-    /// One API key by token hash, with its owner's name and role in the same read.
+    /// One API key by token hash, with its owner's name, role and library
+    /// mode in the same read.
     pub(super) API_KEY_BY_HASH = "SELECT k.id, k.user_id, k.token_hash, k.scope, k.expires_at, \
         k.last_used_at, k.revoked, u.username, COALESCE(u.username_display, u.username) AS \
-        username_display, u.role FROM auth_api_keys k JOIN auth_users u ON u.id = k.user_id \
+        username_display, u.role, u.library_mode FROM auth_api_keys k JOIN auth_users u ON u.id = k.user_id \
         WHERE k.token_hash = ?1";
     /// Refresh one API key's last use, in milliseconds.
     pub(super) TOUCH_API_KEY = "UPDATE auth_api_keys SET last_used_at = ?1 WHERE id = ?2";
@@ -339,6 +364,8 @@ droppedneedle_kernel::sql! {
         last_login_at: Option<Millis>,
         username: Option<String>,
         username_display: Option<String>,
+        library_mode: LibraryMode,
+        adds_need_approval: bool,
     }
     /// One sign-in binding.
     pub(super) row BindingRow for [PROVIDER_BINDING] {
@@ -362,6 +389,8 @@ droppedneedle_kernel::sql! {
         username: Option<String>,
         username_display: Option<String>,
         role: String,
+        library_mode: LibraryMode,
+        adds_need_approval: bool,
     }
     /// One session in an account's session list.
     pub(super) row SessionListRow for [USER_SESSIONS] {
@@ -404,6 +433,7 @@ droppedneedle_kernel::sql! {
         username: Option<String>,
         username_display: Option<String>,
         role: String,
+        library_mode: LibraryMode,
     }
     /// One unrevoked API key with its creator's display name.
     pub(super) row ApiKeyListRow for [LIST_API_KEYS] {

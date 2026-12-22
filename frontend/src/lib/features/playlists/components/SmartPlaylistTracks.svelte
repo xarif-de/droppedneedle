@@ -7,7 +7,7 @@
 -->
 <script lang="ts">
 	import type { Attachment } from 'svelte/attachments';
-	import { ListPlus, ListStart, Play, Radio, RefreshCw } from 'lucide-svelte';
+	import { Play, Radio, RefreshCw } from 'lucide-svelte';
 	import type { TrackView } from '$lib/features/library/queries/types';
 	import {
 		cachedTrackRatings,
@@ -21,16 +21,21 @@
 		withPlayedFrom
 	} from '$lib/features/player/playback/queueHelpers';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
+	import { queueMenuItems, songNamed } from '$lib/features/player/state/queueMenu';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
-	import { toastStore } from '$lib/stores/toast';
 	import Button from '$lib/ui/Button.svelte';
 	import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
 	import PaperPanel from '$lib/ui/PaperPanel.svelte';
 	import RatingStars from '$lib/ui/RatingStars.svelte';
+	import VirtualRows from '$lib/ui/VirtualRows.svelte';
 	import { formatDurationSec } from '$lib/utils/formatting';
+
+	const ROW_PITCH = 56;
 
 	interface Props {
 		tracks: TrackView[];
+		/** Human sort label for the track list header (e.g. "Date added (desc)"). */
+		sortLabel: string;
 		hasMore: boolean;
 		loadingMore: boolean;
 		/** The last read of more songs failed: no more reads until Retry. */
@@ -40,7 +45,7 @@
 		onplay: (index: number) => void;
 	}
 
-	let { tracks, hasMore, loadingMore, loadMoreError, onmore, onplay }: Props = $props();
+	let { tracks, sortLabel, hasMore, loadingMore, loadMoreError, onmore, onplay }: Props = $props();
 
 	const ids = $derived(tracks.map((track) => track.id));
 	const ratings = $derived(cachedTrackRatings(ids));
@@ -64,22 +69,7 @@
 
 	function menu(track: TrackView): MenuItem[] {
 		return [
-			{
-				label: 'Add to Queue',
-				icon: ListPlus,
-				onclick: () => {
-					playerStore.addMultipleToQueue(one(track));
-					toastStore.show({ message: `"${track.title}" was added to the queue`, type: 'info' });
-				}
-			},
-			{
-				label: 'Play Next',
-				icon: ListStart,
-				onclick: () => {
-					playerStore.playMultipleNext(one(track));
-					toastStore.show({ message: `"${track.title}" will play next`, type: 'info' });
-				}
-			},
+			...queueMenuItems(() => one(track), { library: true, say: songNamed(track.title) }),
 			{
 				label: 'Start radio',
 				icon: Radio,
@@ -96,79 +86,89 @@
 
 <PaperPanel>
 	{#snippet head()}
-		<p class="sp-head">Your library · by title</p>
+		<p class="sp-head">Your library · {sortLabel}</p>
 	{/snippet}
-	<ul class="sp-list" aria-label="Matching songs">
-		{#each tracks as track, i (track.id)}
-			{@const playing = isPlaying(track)}
-			<li class="sp-row group" class:sp-row--playing={playing}>
-				<button
-					type="button"
-					class="sp-row__play"
-					aria-label="Play {track.title}"
-					onclick={() => onplay(i)}
-				>
-					<span class="sp-row__cover">
-						<AlbumImage
-							albumId={track.album_id}
-							mbid={track.release_group_mbid ?? ''}
-							available={track.cover_available}
-							artMissing={track.art_missing}
-							alt=""
-							size="full"
-							requestSize={250}
-							rounded="sm"
-							className="size-10"
-						/>
-						<span
-							class="sp-row__overlay bg-black/45 text-white"
-							class:sp-row__overlay--on={playing}
-						>
-							{#if playing}
-								<NowPlayingIndicator />
-							{:else}
-								<Play class="size-4 fill-current" />
-							{/if}
+	<VirtualRows
+		count={tracks.length}
+		pitch={ROW_PITCH}
+		label="Matching songs"
+		class="divide-y divide-paper-border"
+	>
+		{#snippet item(i)}
+			{@const track = tracks[i]}
+			{#if track}
+				{@const playing = isPlaying(track)}
+				<div role="cell" class="sp-row group" class:sp-row--playing={playing}>
+					<button
+						type="button"
+						class="sp-row__play"
+						aria-label="Play {track.title}"
+						onclick={() => onplay(i)}
+					>
+						<span class="sp-row__cover">
+							<AlbumImage
+								albumId={track.album_id}
+								mbid={track.release_group_mbid ?? ''}
+								available={track.cover_available}
+								artMissing={track.art_missing}
+								alt=""
+								size="full"
+								requestSize={250}
+								rounded="sm"
+								className="size-10"
+							/>
+							<span
+								class="sp-row__overlay bg-black/45 text-white"
+								class:sp-row__overlay--on={playing}
+							>
+								{#if playing}
+									<NowPlayingIndicator />
+								{:else}
+									<Play class="size-4 fill-current" />
+								{/if}
+							</span>
 						</span>
+						<span class="sp-row__text">
+							<span class="sp-row__title">{track.title}</span>
+							<span class="sp-row__artist">{track.artist_name}</span>
+						</span>
+					</button>
+					<span class="sp-row__stars">
+						<RatingStars
+							quiet
+							value={ratings.get(track.id) ?? 0}
+							label={track.title}
+							onchange={(rating) => rate.mutate({ kind: 'track', itemId: track.id, rating })}
+						/>
 					</span>
-					<span class="sp-row__text">
-						<span class="sp-row__title">{track.title}</span>
-						<span class="sp-row__artist">{track.artist_name}</span>
+					<span class="sp-row__time">
+						{track.duration_seconds != null ? formatDurationSec(track.duration_seconds) : ''}
 					</span>
-				</button>
-				<span class="sp-row__stars">
-					<RatingStars
-						quiet
-						value={ratings.get(track.id) ?? 0}
-						label={track.title}
-						onchange={(rating) => rate.mutate({ kind: 'track', itemId: track.id, rating })}
-					/>
-				</span>
-				<span class="sp-row__time">
-					{track.duration_seconds != null ? formatDurationSec(track.duration_seconds) : ''}
-				</span>
-				<span class="sp-row__menu">
-					<ContextMenu
-						items={menu(track)}
-						position="end"
-						size="xs"
-						label="More actions for {track.title}"
-					/>
-				</span>
-			</li>
-		{/each}
-		{#if loadingMore}
+					<span class="sp-row__menu">
+						<ContextMenu
+							items={menu(track)}
+							position="end"
+							size="xs"
+							label="More actions for {track.title}"
+						/>
+					</span>
+				</div>
+			{/if}
+		{/snippet}
+	</VirtualRows>
+	{#if loadingMore}
+		<div class="divide-y divide-paper-border border-t border-paper-border" aria-hidden="true">
 			{#each Array(3) as _, i (i)}
-				<li class="sp-row" aria-hidden="true">
+				<div class="sp-row">
 					<span class="sp-skel size-10 shrink-0 rounded-sm"></span>
 					<span class="flex min-w-0 flex-1 flex-col gap-1.5">
 						<span class="sp-skel h-3 w-2/3"></span>
 						<span class="sp-skel h-2.5 w-1/3"></span>
 					</span>
-				</li>
+				</div>
 			{/each}
-		{/if}
-	</ul>
+		</div>
+	{/if}
 	{#if loadMoreError}
 		<div class="sp-more">
 			<p class="text-sm">Couldn't load more songs</p>
@@ -188,10 +188,6 @@
 		letter-spacing: 0.14em;
 		text-transform: uppercase;
 		color: var(--dn-muted);
-	}
-
-	.sp-list > li + li {
-		border-top: 1px solid var(--dn-paper-border);
 	}
 
 	.sp-row {

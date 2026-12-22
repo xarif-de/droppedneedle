@@ -1,31 +1,51 @@
-//! Download worker: startup recovery plus the poll loop.
+//! Download worker: startup recovery plus two loops.
 //!
 //! [`run_startup_recovery`] classifies every active task before serving
 //! traffic (queued tasks re-dispatch through the first worker pass,
 //! landings and live attempts resume, the rest restart clean under the
 //! same idempotency keys, so a double resume cannot double-enqueue).
-//! [`DownloadWorker`] then runs the steady-state passes on one cadence:
+//! [`DownloadWorker`] then runs two jobs on the loop supervisor.
 //!
+//! `download-worker` runs a pass on every queue change and at least every
+//! [`WORKER_INTERVAL`], in this order:
+//!
+//! - resume: landings left `processing` (deferred, or cut off by a
+//!   restart) start again; a pass that finds anything downloading wakes
+//!   the poll job;
+//! - give way: copies the polls found waiting in a peer's queue past the
+//!   preferred-quality wait move on to the next copy;
+//! - cleanup: claimed journal rows abort and discard client records and
+//!   settle; downloads whose cleanup keeps failing show on service health.
+//!   It runs before enqueue, so a failed copy is cleaned up before its
+//!   successor is added;
 //! - enqueue: queued tasks below the concurrency cap search and enqueue
 //!   through the source order, journaling each attempt; nothing starts,
 //!   and no finished download lands, while the library folder downloads
 //!   go to is missing, read-only or not answering ([`crate::library_ready`],
-//!   checked once a pass under a timeout);
-//! - poll: live attempts report progress through the [`Watchdog`], whose
-//!   verdicts complete, fail over, or requeue their tasks. Each source is
-//!   polled side by side with the others, and a client that stops
-//!   answering is polled again only after a jittered backoff;
+//!   checked once a pass under a timeout, by this job only);
 //! - retry: terminal tasks whose backoff elapsed spawn successors;
-//! - cleanup: claimed journal rows abort and discard client records and
-//!   settle; downloads whose cleanup keeps failing show on service health;
 //! - orphans (hourly): files kept for "Retry import" that are 90 days old,
 //!   or whose task was cancelled or cleared, go to cleanup; complete-dir
 //!   debris with no owner is removed.
 //!
-//! Sources and tuning are resolved at the start of every pass, so saved
-//! settings take effect on the next pass without a restart. The loop runs
-//! on the loop supervisor as `download-worker`. Journal failures are logged
-//! and skip the affected item; a read error never stands in for "no rows".
+//! `download-poll` checks live downloads every [`LIVE_POLL_INTERVAL`]
+//! while any task is downloading and the library folder is ready, and
+//! never wakes while none is. Live attempts report progress through the
+//! [`Watchdog`], whose verdicts start landings or fail tasks over. Each
+//! source is polled side by side with the others, and a client that fails
+//! a poll is polled again only after a jittered backoff. It never adds a
+//! client job: only the worker pass (and the HTTP controls) do.
+//!
+//! The two jobs share no lock around network work. One task has one
+//! actor at a time: polls act only on `downloading` tasks, enqueue only on
+//! `queued` ones, landings hold the in-flight slot, and every attempt
+//! write is a compare-and-swap on its revision. In-memory state sits
+//! behind short locks never held across an await.
+//!
+//! Sources and tuning are resolved at the start of every pass and poll
+//! round, so saved settings take effect without a restart. Journal
+//! failures are logged and skip the affected item; a read error never
+//! stands in for "no rows".
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -35,8 +55,8 @@ use std::time::Duration;
 use crate::downloads::journal::Journal;
 use crate::downloads::source_tag::SourceTag;
 use crate::downloads::sources::{DownloadSource, SourceHandle};
-use crate::downloads::state::AttemptState;
-use crate::downloads::store::{AttemptRow, StoreError};
+use crate::downloads::state::{AttemptState, TaskStatus};
+use crate::downloads::store::{AttemptRow, StoreError, StoredAttempt, TaskRow};
 use crate::downloads::watchdog::{RetryPolicy, Watchdog, WatchdogConfig};
 use crate::landing::LandingService;
 use crate::library_ready::LibraryWait;
@@ -65,10 +85,14 @@ pub use run::spawn_download_worker;
 pub use settings::WorkerSettings;
 pub(crate) use settings::usenet_mounts;
 
+use landings::Landings;
 use poll::{PollBackoff, PollLane, PollMemory};
 
 /// Job name of the worker loop.
 pub const DOWNLOAD_WORKER_JOB: &str = "download-worker";
+
+/// Job name of the loop that checks live downloads.
+pub const DOWNLOAD_POLL_JOB: &str = "download-poll";
 
 /// Job name of the wait, at shutdown, for the landings the worker started.
 pub const DOWNLOAD_LANDINGS_JOB: &str = "download-landings";
@@ -76,9 +100,15 @@ pub const DOWNLOAD_LANDINGS_JOB: &str = "download-landings";
 /// Longest gap between passes when nothing wakes the worker.
 pub const WORKER_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Gap between poll rounds while anything downloads.
+const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
 /// How long a pass waits for the library folder check before it counts
 /// the folder as not answering.
 const LIBRARY_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Shortest gap between worker-triggered probe refreshes.
+const PROBE_WAKE_COOLDOWN_SECONDS: f64 = 30.0;
 
 /// A journal step's value, or `None` after logging why it failed.
 fn logged<R>(name: &'static str, result: Result<R, StoreError>) -> Option<R> {
@@ -130,13 +160,16 @@ impl Default for WorkerConfig {
 /// The configured sources for one pass.
 pub type SourceSet = Arc<Vec<Arc<dyn DownloadSource>>>;
 
-/// Everything one pass works with: settings and sources resolved once at
-/// the start of the pass.
+/// Everything one pass or poll round works with: settings and sources
+/// resolved once at its start.
 struct Pass {
     /// Why downloads wait for the library this pass: none starts or lands.
     library: Option<LibraryWait>,
     config: WorkerConfig,
     sources: SourceSet,
+    policy_revision: i64,
+    /// Sum of the watched settings revisions and plugin generation.
+    settings_stamp: i64,
     watchdog: Watchdog,
     now: f64,
 }
@@ -155,7 +188,7 @@ impl Pass {
 
 /// Sources in the configured try order; any the order does not name
 /// come last.
-fn in_try_order<'a>(
+pub(crate) fn in_try_order<'a>(
     sources: &'a [Arc<dyn DownloadSource>],
     order: &[SourceTag],
 ) -> Vec<&'a Arc<dyn DownloadSource>> {
@@ -182,34 +215,54 @@ struct Attempt {
     handle: Option<SourceHandle>,
 }
 
+impl Attempt {
+    /// A stored attempt; an empty or unreadable handle reads as none.
+    fn decoded(stored: StoredAttempt) -> Self {
+        Self {
+            handle: serde_json::from_str(&stored.handle_json).ok(),
+            row: stored.row,
+        }
+    }
+}
+
 /// The steady-state worker. All passes are idempotent and per-item
 /// isolated: one bad task never stops its siblings.
 pub struct DownloadWorker {
     journal: Arc<Journal>,
     /// Sources and tuning, read once per pass.
-    settings: Arc<WorkerSettings>,
+    pub(crate) settings: Arc<WorkerSettings>,
     ownership: JournalOwnership,
+    /// Poll memory per live attempt id.
     poll_cache: Mutex<HashMap<String, PollMemory>>,
+    /// Wakes the poll job.
+    poll_wake: tokio::sync::watch::Sender<u64>,
+    /// Asks the probe loop for a pass when a client will not answer.
+    probe_wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// When the worker last woke the probe loop, unix seconds.
+    last_probe_wake: Mutex<Option<f64>>,
     /// Clients that stopped answering, polled again only once their
     /// backoff lapses.
     poll_backoff: Mutex<HashMap<PollLane, PollBackoff>>,
-    enqueue_not_before: Mutex<HashMap<String, f64>>,
+    /// Per-task enqueue wait and fresh refusals from sources that already
+    /// answered nothing while another source was away.
+    enqueue_wait: Mutex<HashMap<String, enqueue::Waiting>>,
     unsearchable_warned: Mutex<HashSet<String>>,
     /// Download starts, completions and failures go to `subscriber`
     /// plugins through this host.
     plugins: Arc<droppedneedle_plugins::host::PluginHost>,
     /// Finished downloads are imported through the landing.
     landing: Arc<LandingService>,
+    /// Wait-spending deferred landing passes per attempt id, seeded from
+    /// `download_import_decisions` on cache miss so budgets survive restarts.
     landing_waits: Mutex<HashMap<String, u32>>,
-    /// Tasks whose landing runs right now, off the pass. The poll and
-    /// enqueue passes leave them alone.
+    /// Tasks whose landing runs right now, off the pass. Polls and the
+    /// enqueue pass leave them alone.
     in_flight: Arc<Mutex<HashSet<String>>>,
-    /// Spawned landings, awaited on shutdown.
-    landing_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Spawned landings, awaited on shutdown, and whether new ones may
+    /// still start.
+    landings: Mutex<Landings>,
     /// Live progress for the web UI (`download_progress`).
     events: droppedneedle_kernel::events::EventHub,
-    /// Wakes the loop early after a queue action (retry, next source).
-    wake: tokio::sync::watch::Sender<u64>,
     /// Album targets for the look before an automatic grab.
     targets: Arc<Targets>,
     /// Looks running off the pass, and tasks already looked at.
@@ -276,6 +329,8 @@ pub struct WorkerPorts {
     pub plugins: Arc<droppedneedle_plugins::host::PluginHost>,
     /// Album targets for the search review before an automatic grab.
     pub targets: Arc<Targets>,
+    /// Asks the probe loop for a pass, when a client fails.
+    pub probe_wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl DownloadWorker {
@@ -302,16 +357,18 @@ impl DownloadWorker {
             settings,
             ownership,
             poll_cache: Mutex::new(HashMap::new()),
+            poll_wake: tokio::sync::watch::Sender::new(0),
+            probe_wake: ports.probe_wake,
+            last_probe_wake: Mutex::new(None),
             poll_backoff: Mutex::new(HashMap::new()),
-            enqueue_not_before: Mutex::new(HashMap::new()),
+            enqueue_wait: Mutex::new(HashMap::new()),
             unsearchable_warned: Mutex::new(HashSet::new()),
             plugins: ports.plugins,
             landing: ports.landing,
             landing_waits: Mutex::new(HashMap::new()),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
-            landing_tasks: Mutex::new(Vec::new()),
+            landings: Mutex::new(Landings::default()),
             events,
-            wake: tokio::sync::watch::Sender::new(0),
             targets: ports.targets,
             reviews: review::Reviews::default(),
             health,
@@ -420,10 +477,72 @@ impl DownloadWorker {
             .collect()
     }
 
+    /// The stored revision of the download policy section.
+    pub fn policy_revision(&self) -> i64 {
+        self.settings.policy_revision()
+    }
+
     /// Run the next pass now instead of at the next interval.
     pub fn wake(&self) {
-        self.wake
+        self.journal.wake_worker();
+    }
+
+    /// Run the next poll round as soon as the poll job's pacing allows.
+    fn wake_poll(&self) {
+        self.poll_wake
             .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Ask the probe loop for a pass now, at most once per
+    /// [`PROBE_WAKE_COOLDOWN_SECONDS`] so failing downloads cannot storm it.
+    pub(super) fn wake_probes(&self) {
+        let now = self.now_unix_f64();
+        let mut last = match self.last_probe_wake.lock() {
+            Ok(last) => last,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if last.is_some_and(|at| now - at < PROBE_WAKE_COOLDOWN_SECONDS) {
+            return;
+        }
+        *last = Some(now);
+        self.probe_wake
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Clear the in-memory enqueue and poll backoffs and wake both loops,
+    /// so stalled downloads resume once a blocked client recovers.
+    pub fn clear_source_waits(&self) {
+        if let Ok(mut waits) = self.enqueue_wait.lock() {
+            waits.clear();
+        }
+        if let Ok(mut backoff) = self.poll_backoff.lock() {
+            backoff.clear();
+        }
+        self.wake();
+        self.wake_poll();
+    }
+
+    /// One pass's or poll round's view of the settings. The revisions and
+    /// plugin generation are read before the sources, so a concurrent save
+    /// cannot stamp a newer value onto answers gathered under older ones.
+    fn pass(&self, config: WorkerConfig, library: Option<LibraryWait>) -> Pass {
+        let policy_revision = self.policy_revision();
+        let settings_stamp = self
+            .settings
+            .notices()
+            .into_iter()
+            .fold(self.plugins.generation() as i64, |sum, notice| {
+                sum.wrapping_add(*notice.borrow())
+            });
+        Pass {
+            library,
+            watchdog: Watchdog::new(config.watchdog.clone()),
+            sources: self.settings.sources(),
+            policy_revision,
+            settings_stamp,
+            config,
+            now: self.now_unix_f64(),
+        }
     }
 
     /// The landing finished downloads are imported through.
@@ -470,17 +589,32 @@ impl DownloadWorker {
     /// A task's attempts with their decoded handles, in one read.
     async fn attempts(&self, task_id: &str) -> Option<Vec<Attempt>> {
         let task_id = task_id.to_owned();
-        self.read_step("downloads.attempts", move |store| {
-            let rows = store.list_attempts(&task_id)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let handle = store
-                    .attempt_handle_json(&row.id)?
-                    .and_then(|json| serde_json::from_str::<SourceHandle>(&json).ok());
-                out.push(Attempt { row, handle });
-            }
-            Ok(out)
-        })
-        .await
+        let rows = self
+            .read_step("downloads.attempts", move |store| {
+                store.attempts_with_handles(&task_id)
+            })
+            .await?;
+        Some(rows.into_iter().map(Attempt::decoded).collect())
+    }
+
+    /// The tasks in `statuses` and their attempts, in one read.
+    async fn live_view(
+        &self,
+        statuses: &'static [TaskStatus],
+    ) -> Option<(Vec<TaskRow>, HashMap<String, Vec<Attempt>>)> {
+        let (tasks, attempts) = self
+            .read_step("downloads.live", move |store| {
+                store.live_with_attempts(statuses)
+            })
+            .await?;
+        // Attempts with their handles, by task id, each task's in read order.
+        let mut by_task: HashMap<String, Vec<Attempt>> = HashMap::new();
+        for attempt in attempts.into_iter().map(Attempt::decoded) {
+            by_task
+                .entry(attempt.row.task_id.clone())
+                .or_default()
+                .push(attempt);
+        }
+        Some((tasks, by_task))
     }
 }

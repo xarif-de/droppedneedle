@@ -116,7 +116,11 @@ export function buildQueueItem(meta: TrackMeta, data: TrackSourceData): QueueIte
 	const best = selectBestSource(data);
 	if (!best) return null;
 
-	const normalizedCoverUrl = getCoverUrl(meta.coverUrl, meta.albumId);
+	const localCover = best.sourceType === 'local' ? data.localTrack?.cover_url : undefined;
+	const normalizedCoverUrl =
+		localCover === undefined
+			? getCoverUrl(meta.coverUrl, meta.albumId)
+			: localCover && getApiUrl(localCover);
 
 	const sourceIds: Partial<
 		Record<import('$lib/features/player/playback/types').SourceType, string>
@@ -216,8 +220,10 @@ export function buildQueueItemsFromLocal(tracks: LocalTrackInfo[], meta: TrackMe
 		discNumber: normalizeDiscNumber(t.disc_number),
 		albumId: meta.albumId,
 		albumName: meta.albumName,
-		coverUrl: normalizedCoverUrl,
-		coverRemoteUrl: meta.coverUrl?.startsWith('http') ? meta.coverUrl : null,
+		coverUrl:
+			t.cover_url === undefined ? normalizedCoverUrl : t.cover_url && getApiUrl(t.cover_url),
+		coverRemoteUrl:
+			t.cover_url === undefined && meta.coverUrl?.startsWith('http') ? meta.coverUrl : null,
 		sourceType: 'local' as const,
 		artistId: meta.artistId,
 		format: t.format.toLowerCase(),
@@ -272,6 +278,8 @@ export function playlistRowSource(track: PlaylistTrack): SourceType | null {
 }
 
 export function playlistTrackToQueueItem(track: PlaylistTrack): QueueItem | null {
+	// A restricted person's own song waiting for approval doesn't play yet.
+	if (track.place === 'waiting') return null;
 	const availableSources = rowSources(track);
 	const sourceType = playlistRowSource(track);
 	if (!sourceType) return null;
@@ -305,12 +313,27 @@ export function playlistTrackToQueueItem(track: PlaylistTrack): QueueItem | null
 	};
 }
 
-export function buildDiscoveryQueueFromLocal(tracks: TrackView[]): QueueItem[] {
+/** The library track fields a queue item is built from; `art_missing` where the view knows it. */
+type LocalQueueTrack = Pick<
+	TrackView,
+	| 'id'
+	| 'title'
+	| 'artist_name'
+	| 'artist_id'
+	| 'track_number'
+	| 'disc_number'
+	| 'album_id'
+	| 'album_title'
+	| 'format'
+	| 'bit_rate'
+	| 'sample_rate'
+	| 'channels'
+	| 'duration_seconds'
+> & { art_missing?: boolean };
+
+export function buildDiscoveryQueueFromLocal(tracks: LocalQueueTrack[]): QueueItem[] {
 	return tracks.map((t) => {
-		// A library album id is a UUID like a MusicBrainz id, so `getCoverUrl` would
-		// build a release-group route from it. Use the album's linked release group,
-		// else its own art, else none.
-		const coverPath = libraryCoverPath(t.album_id, t.release_group_mbid, t.art_missing);
+		const coverPath = libraryCoverPath(t.album_id, t.art_missing ?? false);
 		return {
 			trackSourceId: t.id,
 			trackName: t.title,

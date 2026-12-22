@@ -1,24 +1,24 @@
 <script lang="ts">
+	import { settingsHref } from '$lib/features/settings/state/settingsPages';
 	import { getYouTubeLinksQuery } from '$lib/features/youtube/queries/youtube.svelte';
 	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
-	import { withBasePath } from '$lib/utils/basePath';
 	import YouTubeIcon from '$lib/media/icons/YouTubeIcon.svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import YouTubeLinkModal from '$lib/features/youtube/components/YouTubeLinkModal.svelte';
 	import YouTubeDetailModal from '$lib/features/youtube/components/YouTubeDetailModal.svelte';
 	import ContextMenu from '$lib/ui/ContextMenu.svelte';
 	import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
+	import { queueMenuItems } from '$lib/features/player/state/queueMenu';
 	import type { YouTubeLink } from '$lib/features/youtube/queries/types';
-	import { Plus, Info, Play, Shuffle, ListPlus, ListStart, ListMusic } from 'lucide-svelte';
+	import { Plus, Info, Play, Shuffle, ListMusic } from 'lucide-svelte';
 	import LibraryFilterBar from '$lib/features/remote-library/components/LibraryFilterBar.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import CardTitle from '$lib/ui/CardTitle.svelte';
 	import IconButton from '$lib/ui/IconButton.svelte';
 	import {
+		linkedItems,
 		ytCardQuickPlay,
 		ytCardQuickShuffle,
-		ytCardAddToQueue,
-		ytCardPlayNext,
 		ytCardAddToPlaylist
 	} from '$lib/features/youtube/components/youtubeCardPlayback';
 
@@ -96,16 +96,7 @@
 
 	function getCardMenuItems(link: YouTubeLink): MenuItem[] {
 		return [
-			{
-				label: 'Add to Queue',
-				icon: ListPlus,
-				onclick: () => void ytCardAddToQueue(link)
-			},
-			{
-				label: 'Play Next',
-				icon: ListStart,
-				onclick: () => void ytCardPlayNext(link)
-			},
+			...queueMenuItems(() => linkedItems(link)),
 			{
 				label: 'Add to Playlist',
 				icon: ListMusic,
@@ -152,7 +143,7 @@
 		<div class="alert alert-warning mb-4">
 			<Info class="h-4 w-4" />
 			<span>
-				YouTube is not enabled. <a href={withBasePath('/settings?tab=youtube')} class="link">
+				YouTube is not enabled. <a href={settingsHref('youtube')} class="link">
 					Enable it in settings
 				</a> to use YouTube features.
 			</span>
@@ -162,7 +153,7 @@
 			<Info class="h-4 w-4" />
 			<span>
 				YouTube API is not configured. You can add links manually, or <a
-					href={withBasePath('/settings?tab=youtube')}
+					href={settingsHref('youtube')}
 					class="link"
 				>
 					enable the API in settings

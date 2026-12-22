@@ -1,6 +1,5 @@
-// The player's keyboard shortcuts and the restore of the last session on sign-in.
+// The player's keyboard shortcuts.
 import { playerStore } from '$lib/features/player/state/player.svelte';
-import { launchYouTubePlayback } from '$lib/features/player/playback/launchYouTubePlayback';
 
 /** Space plays or pauses, the arrows seek by 10 seconds and step the volume by 5. */
 export function handlePlayerShortcut(e: KeyboardEvent): void {
@@ -29,28 +28,5 @@ export function handlePlayerShortcut(e: KeyboardEvent): void {
 			e.preventDefault();
 			playerStore.setVolume(playerStore.volume - 5);
 			break;
-	}
-}
-
-export async function restorePlayerSession(): Promise<void> {
-	const session = playerStore.restoreSession();
-	if (!session) return;
-
-	try {
-		if (session.nowPlaying.sourceType === 'youtube') {
-			if (!session.nowPlaying.trackSourceId) return;
-			await launchYouTubePlayback({
-				albumId: session.nowPlaying.albumId,
-				albumName: session.nowPlaying.albumName,
-				artistName: session.nowPlaying.artistName,
-				coverUrl: session.nowPlaying.coverUrl,
-				videoId: session.nowPlaying.trackSourceId,
-				embedUrl: session.nowPlaying.embedUrl
-			});
-		} else {
-			playerStore.resumeSession();
-		}
-	} catch {
-		return;
 	}
 }

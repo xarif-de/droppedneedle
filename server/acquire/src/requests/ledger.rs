@@ -155,7 +155,8 @@ pub enum WatchOutcome {
     Dispatched,
     /// No copy anywhere.
     Quiet,
-    /// Copies exist, but none the download settings allow.
+    /// Copies exist, but none an automatic pick may take: outside the
+    /// download settings, or larger than the album can be.
     OutsideSettings,
     /// The search or the dispatch failed.
     Error,
@@ -249,6 +250,10 @@ pub struct Requester {
 /// One stored ask.
 #[derive(Debug, Clone)]
 pub struct RequestRecord {
+    /// When a person first asked for this song (ms): its downloads go
+    /// ahead of everything else waiting to start. Kept until the request
+    /// is asked anew.
+    pub direct_at: Option<i64>,
     /// Lowercased album or recording MBID.
     pub key: String,
     /// Album or track.

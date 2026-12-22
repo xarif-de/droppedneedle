@@ -8,6 +8,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use super::ledger::RequestStatus;
 use droppedneedle_catalog::discover::record::MadeFrom;
+use droppedneedle_catalog::local::models::LibraryPlace;
 
 /// What kind of thing a request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
@@ -54,6 +55,18 @@ pub struct AlbumIntake {
     /// asker's own row; it never changes what the request does.
     #[serde(default)]
     pub made_from: Option<MadeFrom>,
+}
+
+/// Who asks for a song. A person's own ask downloads ahead of everything
+/// else waiting to start; a synced playlist's asks ride its standing grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackAsk {
+    /// A person asking for the song (`POST /api/v3/requests/tracks`).
+    Listener,
+    /// A playlist's "Request missing".
+    Import,
+    /// A synced Spotify playlist, under its approved grant.
+    GrantedImport,
 }
 
 /// Exact-track intake body.
@@ -124,8 +137,31 @@ pub struct KindQuery {
     pub kind: Option<String>,
 }
 
+/// Active-request list filter query.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ActiveRequestsQuery {
+    /// When `true`, return only requests owned or co-requested by the caller,
+    /// even if the caller is an admin. Defaults to `false`.
+    pub mine_only: Option<bool>,
+}
+
 /// The history status filter for failed requests an admin can reimport.
 pub const REIMPORTABLE_FILTER: &str = "reimportable";
+
+/// An admin's filter by the primary requester.
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryRequester {
+    Mine,
+    Others,
+}
+
+pub(crate) enum HistoryScope<'a> {
+    All,
+    Member(&'a str),
+    Owner(&'a str, HistoryRequester),
+}
 
 /// History paging and filter query.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -140,6 +176,9 @@ pub struct HistoryQuery {
     pub status: Option<String>,
     /// `newest` (default), `oldest`, or `status`.
     pub sort: Option<String>,
+    /// Admin only. Filter by who owns the request. Unset means all requesters.
+    #[param(inline)]
+    pub requester: Option<HistoryRequester>,
     /// `album` or `track`; unset means both.
     #[param(value_type = Option<RequestKind>)]
     pub kind: Option<String>,
@@ -154,21 +193,31 @@ pub struct IntakeResponse {
     pub message: String,
     /// Canonical MBID.
     pub musicbrainz_id: String,
-    /// Row status after this call.
+    /// Row status after this call: `imported` or `awaiting_approval` when
+    /// the server already held the album and it joined the caller's library
+    /// instead of downloading.
     pub status: RequestStatus,
     /// Linked download task, when dispatched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Where the album stands in the caller's library when the server
+    /// already held it (`yours`, or `waiting` for an admin); absent when
+    /// the ask downloads.
+    pub place: Option<LibraryPlace>,
 }
 
 /// Exact-track intake response.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TrackIntakeResponse {
-    /// `queued` or `awaiting_approval`.
+    /// `queued` or `awaiting_approval`; `imported` when the server already
+    /// held the song and its album joined the caller's library.
     pub status: RequestStatus,
     /// Linked download task, when dispatched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Where the song's album stands in the caller's library when the
+    /// server already held the song; absent when the ask downloads.
+    pub place: Option<LibraryPlace>,
 }
 
 /// Batch intake response.
@@ -182,6 +231,9 @@ pub struct BatchIntakeResponse {
     pub requested: u32,
     /// Rows skipped (duplicates, in-progress, unresolvable).
     pub skipped: u32,
+    /// Albums the server already held: they joined the caller's library
+    /// (or wait for an admin) and download nothing.
+    pub added: u32,
     /// Rows over the batch cap; always zero (cap rejects the batch instead).
     pub overflow: u32,
     /// Batch decision.
@@ -198,6 +250,8 @@ pub enum BatchIntakeStatus {
     AwaitingApproval,
     /// Every row was already asked for.
     AlreadyRequested,
+    /// The server held every album: they joined the caller's library.
+    Added,
     /// Nothing was recorded or started.
     Failed,
 }

@@ -62,10 +62,10 @@ pub enum Source {
     YouTube,
     /// LRCLIB lyrics.
     Lrclib,
-    /// Deezer and iTunes 30-second previews (titles only, never the
+    /// iTunes 30-second previews and keyless top songs (titles only, never the
     /// short-lived preview links).
     Previews,
-    /// What a song link's service (Deezer, Apple Music, Spotify) says
+    /// What a song link's service (Apple Music, Spotify, YouTube) says
     /// about its song.
     SongLinks,
 }
@@ -243,10 +243,12 @@ impl Policy {
         fresh: Duration::from_secs(24 * HOUR),
         miss: MB_MISS,
     };
-    /// An artist page's discovery sections.
-    pub const DISCOVERY: Self = Self {
-        fresh: Duration::from_secs(6 * HOUR),
-        miss: MB_MISS,
+    /// A song link's MusicBrainz lookup: a day for both hits and misses,
+    /// so a fallback-matched link does not re-ask a missing ISRC after
+    /// ten minutes or lose its cached match during an outage.
+    pub const SONG_LINK: Self = Self {
+        fresh: Duration::from_secs(24 * HOUR),
+        miss: Duration::from_secs(24 * HOUR),
     };
     /// ListenBrainz's lists about one artist (similar artists, top albums
     /// and recordings, popularity): they move over weeks, and every install
@@ -267,6 +269,12 @@ impl Policy {
     };
     /// TheAudioDB art.
     pub const AUDIODB: Self = Self {
+        fresh: Duration::from_secs(7 * 24 * HOUR),
+        miss: Duration::from_secs(24 * HOUR),
+    };
+    /// Keyless iTunes artist top songs: cached for a week to stay gentle on
+    /// Apple's rate budget, with misses re-checked after a day.
+    pub const ITUNES_TOP_SONGS: Self = Self {
         fresh: Duration::from_secs(7 * 24 * HOUR),
         miss: Duration::from_secs(24 * HOUR),
     };
@@ -605,24 +613,32 @@ impl ProviderCacheStore {
         flight
     }
 
-    fn keep_answer<T: Serialize, E>(
-        &self,
-        key: &CacheKey,
-        policy: Policy,
-        result: &Result<Fetched<T>, E>,
-    ) {
-        let (kind, value, fresh) = match result {
-            Ok(Fetched::Found(value)) => match serde_json::to_vec(value) {
+    /// Store a settled answer (`Found` or `Missing`) directly under `key`
+    /// with `policy`. Partial answers are ignored.
+    pub fn keep<T: Serialize>(&self, key: &CacheKey, policy: Policy, fetched: &Fetched<T>) {
+        let (kind, value, fresh) = match fetched {
+            Fetched::Found(value) => match serde_json::to_vec(value) {
                 Ok(bytes) => (CacheKind::Found, Some(bytes), policy.fresh),
                 Err(error) => {
                     tracing::warn!(%error, key = key.as_str(), "provider answer did not encode; not stored");
                     return;
                 }
             },
-            Ok(Fetched::Missing) => (CacheKind::Missing, None, policy.miss),
-            Ok(Fetched::Partial(_)) | Err(_) => return,
+            Fetched::Missing => (CacheKind::Missing, None, policy.miss),
+            Fetched::Partial(_) => return,
         };
         self.store(key, kind, value, fresh);
+    }
+
+    fn keep_answer<T: Serialize, E>(
+        &self,
+        key: &CacheKey,
+        policy: Policy,
+        result: &Result<Fetched<T>, E>,
+    ) {
+        if let Ok(fetched) = result {
+            self.keep(key, policy, fetched);
+        }
     }
 
     fn store(&self, key: &CacheKey, kind: CacheKind, value: Option<Vec<u8>>, fresh: Duration) {

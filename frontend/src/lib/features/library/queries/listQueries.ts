@@ -50,10 +50,17 @@ function ratingQuery(params: Pick<LibraryV3AlbumsParams, 'rating' | 'ratingMode'
 	};
 }
 
+// No view is the caller's library, the server's default.
+export function viewQuery(params: Pick<LibraryV3AlbumsParams, 'view'>) {
+	return params.view ? { view: params.view } : {};
+}
+
 // The long lists read by cursor: `after` is the `next` of the page before.
 export function albumsQuery(params: LibraryV3AlbumsParams, after: string | null) {
 	return {
+		...(params.includeServerPlays ? { include_server_plays: true } : {}),
 		...(params.missingTracks ? { missing_tracks: true } : {}),
+		...viewQuery(params),
 		limit: params.limit,
 		...(after ? { after } : {}),
 		...(params.sort ? { sort: params.sort } : {}),
@@ -68,12 +75,14 @@ export function albumsQuery(params: LibraryV3AlbumsParams, after: string | null)
 			: {}),
 		...boundQuery(params),
 		...ratingQuery(params),
-		...(params.favorites ? { favorites: true } : {})
+		...(params.favorites ? { favorites: true } : {}),
+		...(params.ruleGroup ? { rule_group: params.ruleGroup } : {})
 	};
 }
 
 export function artistsQuery(params: LibraryV3ArtistsParams, after: string | null) {
 	return {
+		...viewQuery(params),
 		limit: params.limit,
 		...(after ? { after } : {}),
 		...(params.sort ? { sort: params.sort } : {}),
@@ -83,12 +92,15 @@ export function artistsQuery(params: LibraryV3ArtistsParams, after: string | nul
 		...boundQuery(params),
 		...ratingQuery(params),
 		...(params.favorites ? { favorites: true } : {}),
-		...(params.includePlayStats ? { include_play_stats: true } : {})
+		...(params.ruleGroup ? { rule_group: params.ruleGroup } : {}),
+		...(params.includePlayStats ? { include_play_stats: true } : {}),
+		...(params.includeServerPlays ? { include_server_plays: true } : {})
 	};
 }
 
 export function tracksQuery(params: LibraryV3TracksParams, after: string | null) {
 	return {
+		...viewQuery(params),
 		limit: params.limit,
 		...(after ? { after } : {}),
 		...(params.sort ? { sort: params.sort } : {}),
@@ -102,7 +114,10 @@ export function tracksQuery(params: LibraryV3TracksParams, after: string | null)
 			? { format_mode: 'without' as const }
 			: {}),
 		...ratingQuery(params),
-		...(params.favorites ? { favorites: true } : {})
+		...(params.favorites ? { favorites: true } : {}),
+		...(params.ruleGroup ? { rule_group: params.ruleGroup } : {}),
+		...(params.includePlayStats ? { include_play_stats: true } : {}),
+		...(params.includeServerPlays ? { include_server_plays: true } : {})
 	};
 }
 

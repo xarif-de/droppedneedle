@@ -1,5 +1,5 @@
-/* The profile sections' shared rows: an icon tile, a mono caps label over
-   its value, and the row's button at the right. */
+/* Lists inside Profile's rows: an icon tile, the item, and its buttons at
+   the right; mono caps lines and framed boxes. */
 
 .pf-rows {
 	display: flex;
@@ -19,10 +19,6 @@
 .pf-row__main {
 	min-width: 0;
 }
-.pf-row__under {
-	grid-column: 2 / -1;
-	margin-top: 0.5rem;
-}
 
 .pf-tile {
 	display: grid;
@@ -36,24 +32,6 @@
 	color: var(--color-base-content);
 }
 
-.pf-label {
-	font-family: var(--font-mono);
-	font-size: 0.75rem;
-	font-weight: 600;
-	letter-spacing: 0.2em;
-	text-transform: uppercase;
-	color: var(--color-base-content);
-}
-
-.pf-value {
-	overflow: hidden;
-	margin-top: 0.125rem;
-	font-size: 1rem;
-	font-weight: 500;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
 /* a mono caps line: counts and dates */
 .pf-meta {
 	font-family: var(--font-mono);
@@ -61,17 +39,6 @@
 	letter-spacing: 0.04em;
 	text-transform: uppercase;
 	color: var(--dn-muted);
-}
-
-/* a group's caps heading inside a section */
-.pf-group {
-	margin-bottom: 0.625rem;
-	font-family: var(--font-mono);
-	font-size: 0.8125rem;
-	font-weight: 600;
-	letter-spacing: 0.22em;
-	text-transform: uppercase;
-	color: var(--color-base-content);
 }
 
 /* a framed block inside a section (an app-password list, a service) */
@@ -85,62 +52,13 @@
 	.pf-row {
 		grid-template-columns: auto minmax(0, 1fr);
 	}
-	.pf-row .pf-row__action {
-		grid-column: 2;
-		justify-self: start;
-	}
-	.pf-row__under {
-		grid-column: 1 / -1;
-	}
 	.pf-tile {
 		width: 2.5rem;
 		height: 2.5rem;
 	}
 }
 
-/* A folding box's head (App-passwords, Share links): a mono caps title, a
-   count and a chevron; and its table's mono caps column heads. */
-
-.ca-head {
-	display: flex;
-	width: 100%;
-	align-items: center;
-	gap: 1rem;
-	padding: 0.875rem 1rem;
-	border-radius: inherit;
-	cursor: pointer;
-}
-.ca-head:hover {
-	background-color: color-mix(in oklab, var(--color-base-content) 5%, transparent);
-}
-.ca-head:focus-visible {
-	outline: 3px solid var(--dn-focus);
-	outline-offset: 2px;
-}
-.ca-head[aria-expanded='true'] .ca-chevron {
-	rotate: 180deg;
-}
-.ca-title {
-	flex: 1;
-	text-align: left;
-	font-family: var(--font-mono);
-	font-size: 1rem;
-	font-weight: 600;
-	letter-spacing: 0.22em;
-	text-transform: uppercase;
-}
-@media (max-width: 639px) {
-	.ca-title {
-		font-size: 0.875rem;
-		letter-spacing: 0.14em;
-	}
-}
-.ca-count {
-	font-family: var(--font-mono);
-	font-size: 0.9375rem;
-	font-weight: 600;
-	letter-spacing: 0.12em;
-}
+/* A table's mono caps column heads (App-passwords, Share links). */
 .ca-table th {
 	font-family: var(--font-mono);
 	font-size: 0.6875rem;

@@ -14,7 +14,8 @@ use std::time::Duration;
 use crate::RequestPriority;
 use crate::error::{PayloadKind, ProviderError};
 use crate::executor::{
-    Backoff, Executor, RedirectRule, Redirects, Reply, Request, Spec, Url, standard_classify,
+    Answer, Backoff, Executor, RedirectRule, Redirects, Reply, Request, Spec, Url, WEB_PAGE_REST,
+    reject_web_page, standard_classify,
 };
 use crate::musicbrainz::is_valid_mbid;
 
@@ -26,6 +27,10 @@ pub const SOURCE: &str = "coverartarchive";
 /// (artwork bytes). A larger body is never
 /// buffered whole.
 pub const TRANSPORT_MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
+/// Deadline for one original (full-size) cover. Originals run to many
+/// megabytes and the archive's storage nodes can send one slowly, so it
+/// gets longer than [`SPEC`]'s 30 seconds; thumbnails keep those.
+pub const ORIGINAL_DEADLINE: Duration = Duration::from_secs(120);
 /// Redirect hops followed for one request before giving up.
 pub const MAX_REDIRECT_HOPS: usize = 5;
 
@@ -41,6 +46,9 @@ pub const MAX_REDIRECT_HOPS: usize = 5;
 /// the row at least a minute, then at least two, doubling while they keep
 /// coming (jittered upward, by at most the same again), up to fifteen
 /// minutes.
+/// A 2xx web page where an image belongs is an outage resting the archive
+/// row alone for [`WEB_PAGE_REST`] (30 s). 4xx HTML from CAA and archive.org
+/// stays on standard status rules so dark items and 404s keep their meaning.
 pub static SPEC: Spec = Spec {
     source: SOURCE,
     health_key: SOURCE,
@@ -51,8 +59,13 @@ pub static SPEC: Spec = Spec {
         max: Duration::from_secs(15 * 60),
     },
     retry_after_cap: Duration::from_secs(30),
-    classify: standard_classify,
+    classify,
 };
+
+fn classify(answer: &Answer<'_>) -> Result<(), ProviderError> {
+    reject_web_page(answer, WEB_PAGE_REST, false)?;
+    standard_classify(answer)
+}
 
 /// Redirects stay on the archive hosts.
 static HOPS: RedirectRule = RedirectRule {
@@ -224,7 +237,8 @@ impl CaaClient {
     /// the way v2 served covers: `/{entity}/{mbid}/front-{size}`, which the
     /// archive renders at 250, 500 and 1200 pixels, so nothing is resized
     /// here. `None` means the archive has no front cover (404 at the end of
-    /// the redirects), which is authoritative.
+    /// the redirects), which is authoritative. The original has
+    /// [`ORIGINAL_DEADLINE`] to arrive.
     ///
     /// # Errors
     ///
@@ -247,8 +261,14 @@ impl CaaClient {
             other => format!("front-{}", other.label()),
         };
         let request = Request::get(self.base()?, &[entity.path(), &normalized, &front], &[])
-            .map_err(|_| invalid("the Cover Art Archive address cannot carry a path"))?
-            .max_body(maximum_bytes);
+            .map_err(|_| invalid("the Cover Art Archive address cannot carry a path"))?;
+        let request = match size {
+            DownloadSize::Full => request.large_answer(
+                maximum_bytes.min(TRANSPORT_MAX_BODY_BYTES),
+                ORIGINAL_DEADLINE,
+            ),
+            _ => request.max_body(maximum_bytes),
+        };
         let Some(reply) = self.send(request, priority).await? else {
             return Ok(None);
         };
@@ -312,7 +332,84 @@ fn contract(message: &str) -> ProviderError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::executor::Method;
+    use crate::test_support::{Scripted, ScriptedWire};
+    use crate::{Providers, TransportKind};
+
+    const MBID: &str = "aff0622e-7bd3-4fb6-9ca3-0fa19dd2340b";
+
+    /// An original that is slow to arrive gets [`ORIGINAL_DEADLINE`]; a
+    /// thumbnail keeps the spec's 30 seconds. The caller's size cap still
+    /// holds for the original.
+    #[tokio::test(start_paused = true)]
+    async fn an_original_has_longer_to_arrive_than_a_thumbnail() {
+        let wire = Arc::new(ScriptedWire::new());
+        let base = "http://127.0.0.1:9/coverart";
+        for front in ["front", "front-500"] {
+            wire.on(
+                Method::Get,
+                &format!("{base}/release/{MBID}/{front}"),
+                Scripted::Hang,
+            );
+        }
+        wire.answer(
+            &format!("{base}/release-group/{MBID}/front"),
+            200,
+            &[],
+            vec![0xff; 65],
+        );
+        let providers = Providers::unpaced(wire);
+        for (size, deadline) in [
+            (DownloadSize::Size500, SPEC.timeout),
+            (DownloadSize::Full, ORIGINAL_DEADLINE),
+        ] {
+            let started = tokio::time::Instant::now();
+            let result = providers
+                .coverart
+                .fetch_front(
+                    EntityKind::Release,
+                    MBID,
+                    size,
+                    1 << 20,
+                    RequestPriority::BackgroundSync,
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ProviderError::Transport {
+                        kind: TransportKind::Timeout,
+                        ..
+                    })
+                ),
+                "{size:?}: {result:?}"
+            );
+            assert_eq!(started.elapsed().as_secs(), deadline.as_secs(), "{size:?}");
+        }
+        let over_cap = providers
+            .coverart
+            .fetch_front(
+                EntityKind::ReleaseGroup,
+                MBID,
+                DownloadSize::Full,
+                64,
+                RequestPriority::BackgroundSync,
+            )
+            .await;
+        assert!(
+            matches!(
+                over_cap,
+                Err(ProviderError::Payload {
+                    kind: PayloadKind::TooLarge,
+                    ..
+                })
+            ),
+            "{over_cap:?}"
+        );
+    }
 
     #[test]
     fn redirect_hops_stay_on_the_archive_hosts() {

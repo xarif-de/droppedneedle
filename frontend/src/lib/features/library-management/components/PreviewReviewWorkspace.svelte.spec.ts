@@ -88,16 +88,19 @@ const h = vi.hoisted(() => ({
 			operation_row_revision: 7,
 			state: 'ready',
 			ready_for_confirmation: true,
+			fills_in_on_apply: true,
 			stale: false,
 			expired: false,
 			summary: {
 				eligible_count: 2,
 				warning_count: 0,
 				blocked_count: 1,
+				no_change_count: 0,
 				organized_album_count: 10,
 				ready_bundle_count: 2,
 				needs_call_bundle_count: 1,
-				organized_bundle_count: 10
+				organized_bundle_count: 10,
+				deferred_sources: {} as Record<string, number>
 			}
 		},
 		isPending: false,
@@ -107,7 +110,7 @@ const h = vi.hoisted(() => ({
 	},
 	albumsPages: {
 		data: {
-			pages: [{ items: [] as unknown[], total: 2, next_cursor: null }]
+			pages: [{ items: [] as unknown[], total: 2, next_cursor: null as string | null }]
 		},
 		isPending: false,
 		isError: false,
@@ -190,16 +193,19 @@ beforeEach(() => {
 		operation_row_revision: 7,
 		state: 'ready',
 		ready_for_confirmation: true,
+		fills_in_on_apply: true,
 		stale: false,
 		expired: false,
 		summary: {
 			eligible_count: 2,
 			warning_count: 0,
 			blocked_count: 1,
+			no_change_count: 0,
 			organized_album_count: 10,
 			ready_bundle_count: 2,
 			needs_call_bundle_count: 1,
-			organized_bundle_count: 10
+			organized_bundle_count: 10,
+			deferred_sources: {}
 		}
 	};
 	h.albumsPages.data = {
@@ -444,22 +450,167 @@ describe('PreviewReviewWorkspace', () => {
 		expect(h.onDiscard).toHaveBeenCalled();
 	});
 
-	it('surfaces real cover replacement chip from ArtworkChoice output_kind', async () => {
+	it('names a cover, a tag repair, a lyrics file and a sidecar instead of saying nothing changes', async () => {
 		const coverAlbum = {
 			...worthAlbum,
 			items: [
 				{
 					...worthAlbum.items[0],
-					diff: { artwork_changed: true, generated: true, field_mutations: [] },
+					ordinal: 0,
+					will_fetch_on_apply: [],
+					diff: {
+						tags_changed: true,
+						artwork_changed: true,
+						generated: true,
+						field_mutations: []
+					},
 					artwork_choices: [{ output_kind: 'external_art', destination_relative_path: 'cover.jpg' }]
 				}
 			]
 		};
-		h.albumsPages.data = {
-			pages: [{ items: [coverAlbum], total: 1, next_cursor: null }]
+		const layoutAlbum = {
+			...worthAlbum,
+			bundle_ordinal: 2,
+			local_album_id: 'album-layout',
+			title: 'OK Computer',
+			has_cover: false,
+			items: [
+				{
+					...routineAlbum.items[0],
+					ordinal: 0,
+					item_id: 'item-layout',
+					local_album_id: 'album-layout',
+					source_relative_path: 'Radiohead/OK Computer/01 Airbag.flac',
+					destination_relative_path: 'Radiohead/OK Computer/01 Airbag.flac',
+					desired_document: { fields: [{ name: 'title', value: 'Airbag' }] },
+					diff: {
+						tags_changed: true,
+						path_changed: false,
+						field_mutations: []
+					},
+					will_fetch_on_apply: []
+				}
+			]
 		};
-		await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
+		const lyricsAlbum = {
+			...worthAlbum,
+			bundle_ordinal: 3,
+			local_album_id: 'album-lyrics',
+			title: 'Amnesiac',
+			has_cover: false,
+			items: [
+				{
+					...routineAlbum.items[0],
+					ordinal: 0,
+					item_id: 'item-lyrics',
+					local_album_id: 'album-lyrics',
+					source_relative_path: 'Radiohead/Amnesiac/01 Packt.flac',
+					destination_relative_path: 'Radiohead/Amnesiac/01 Packt.flac',
+					desired_document: { fields: [{ name: 'title', value: 'Packt' }] },
+					diff: {
+						tags_changed: false,
+						path_changed: false,
+						field_mutations: [],
+						generated: [
+							{ kind: 'lyrics', destination_relative_path: 'Radiohead/Amnesiac/01 Packt.lrc' }
+						]
+					},
+					will_fetch_on_apply: []
+				}
+			]
+		};
+		const sidecarAlbum = {
+			...worthAlbum,
+			bundle_ordinal: 4,
+			local_album_id: 'album-sidecar',
+			title: 'Hail to the Thief',
+			has_cover: false,
+			items: [
+				{
+					...routineAlbum.items[0],
+					ordinal: 0,
+					item_id: 'item-sidecar',
+					local_album_id: 'album-sidecar',
+					source_relative_path: 'Radiohead/Hail to the Thief/01 2 + 2 = 5.flac',
+					destination_relative_path: 'Radiohead/Hail to the Thief/01 2 + 2 = 5.flac',
+					diff: {
+						tags_changed: false,
+						path_changed: false,
+						field_mutations: [],
+						sidecars: [
+							{
+								source_relative_path: 'Radiohead/Hail to the Thief/folder.jpg',
+								destination_relative_path: 'Radiohead/Hail to the Thief/cover.jpg'
+							}
+						]
+					},
+					will_fetch_on_apply: []
+				}
+			]
+		};
+		// The server filed this album under Ready for a reason the row cannot name.
+		const unnamedAlbum = {
+			...worthAlbum,
+			bundle_ordinal: 5,
+			local_album_id: 'album-unnamed',
+			title: 'Pablo Honey',
+			has_cover: false,
+			items: [
+				{
+					...routineAlbum.items[0],
+					ordinal: 0,
+					item_id: 'item-unnamed',
+					local_album_id: 'album-unnamed',
+					source_relative_path: 'Radiohead/Pablo Honey/01 You.flac',
+					destination_relative_path: 'Radiohead/Pablo Honey/01 You.flac',
+					diff: { tags_changed: false, path_changed: false, field_mutations: [] },
+					will_fetch_on_apply: []
+				}
+			]
+		};
+		h.albumsPages.data = {
+			pages: [
+				{
+					items: [coverAlbum, layoutAlbum, lyricsAlbum, sidecarAlbum, unnamedAlbum],
+					total: 5,
+					next_cursor: null
+				}
+			]
+		};
+		const { unmount } = await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
 		await expect.element(page.getByText('Replaces cover')).toBeVisible();
+		await expect.element(page.getByText('TAG LAYOUT 1', { exact: true })).toBeVisible();
+		// An embedded cover is sent as a tag change too, and is not a repair.
+		await expect.element(page.getByText(/TAG LAYOUT 1 ·/)).not.toBeInTheDocument();
+		await expect.element(page.getByText('LYRICS 1', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('SIDECARS 1', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('Pablo Honey', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('NO FILE CHANGES')).not.toBeInTheDocument();
+
+		await page.getByRole('button', { name: 'Toggle OK Computer tracks' }).click();
+		await expect.element(page.getByText('Layout', { exact: true })).toBeVisible();
+		await page.getByRole('button', { name: 'Inspect file changes for 01 Airbag.flac' }).click();
+		await expect
+			.element(page.getByRole('heading', { name: 'Tag changes', exact: true }))
+			.toBeVisible();
+		await expect
+			.element(page.getByText('Only how the tags are stored changes. Every value stays the same.'))
+			.toBeVisible();
+		await expect.element(page.getByText('No tag changes for this file.')).not.toBeInTheDocument();
+
+		// Only an album the server filed under Organized says nothing changes.
+		unmount();
+		h.albumsPages.data = {
+			pages: [
+				{
+					items: [{ ...unnamedAlbum, bucket: 'organized' as const }],
+					total: 1,
+					next_cursor: null
+				}
+			]
+		};
+		await render(PreviewReviewWorkspace, { jobId: 'prev-1', initialBucket: 'organized' });
+		await expect.element(page.getByText('NO FILE CHANGES')).toBeVisible();
 	});
 
 	it('skips BUNDLE_BLOCKED and triggers override_external_edit replan for TAKEN_OVER needs_call albums', async () => {
@@ -501,10 +652,114 @@ describe('PreviewReviewWorkspace', () => {
 		});
 	});
 
+	it('shows only the reason and Skip for a FOLDER_CASE_COLLISION album', async () => {
+		const collidedAlbum = {
+			...routineAlbum,
+			bundle_ordinal: 4,
+			local_album_id: 'album-folder-case',
+			title: 'Live at X',
+			bucket: 'needs_call' as const,
+			items: [
+				{
+					...routineAlbum.items[0],
+					item_id: 'item-4a',
+					local_album_id: 'album-folder-case',
+					eligibility: 'blocked',
+					reason_code: 'FOLDER_CASE_COLLISION',
+					reason: {
+						code: 'FOLDER_CASE_COLLISION',
+						message: 'Folder Artist/Live At X differs only in letter case from Artist/Live at X.',
+						action: "Review the album's folder names or start a new preview to use one spelling."
+					}
+				}
+			]
+		};
+		h.albumsPages.data = {
+			pages: [{ items: [collidedAlbum], total: 1, next_cursor: null }]
+		};
+		await render(PreviewReviewWorkspace, { jobId: 'prev-1', initialBucket: 'needs_call' });
+
+		const message = 'Folder Artist/Live At X differs only in letter case from Artist/Live at X.';
+		await expect.element(page.getByText(message)).toBeVisible();
+		await expect.element(page.getByRole('button', { name: 'Skip' })).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: 'Resolve edition' }))
+			.not.toBeInTheDocument();
+		await expect.element(page.getByRole('button', { name: 'Keep both' })).not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('button', { name: 'Replace existing' }))
+			.not.toBeInTheDocument();
+	});
+
 	it('expands Routine section on click and reveals routine albums', async () => {
 		await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
 
 		await page.getByRole('button', { name: /Routine \(1\)/ }).click();
 		await expect.element(page.getByText('In Rainbows', { exact: true })).toBeVisible();
+	});
+
+	it('excludes no_change_count from the fallback selected file count', async () => {
+		h.preview.data = {
+			...h.preview.data,
+			summary: {
+				...h.preview.data.summary,
+				eligible_count: 14,
+				warning_count: 0,
+				no_change_count: 12,
+				ready_bundle_count: 2
+			}
+		};
+		// Simulate paginated ready list (only 1 of 2 ready albums loaded) so fallback summary count runs.
+		h.albumsPages.data = {
+			pages: [{ items: [worthAlbum], total: 2, next_cursor: 'cursor-2' }]
+		};
+		await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
+
+		await expect.element(page.getByText(/2 albums · 2 files/)).toBeVisible();
+	});
+
+	it('says once that a cache-only review looks up genres, lyrics and covers when organizing', async () => {
+		h.preview.data = {
+			...h.preview.data,
+			summary: {
+				...h.preview.data.summary,
+				deferred_sources: { listenbrainz: 2, lrclib: 2, cover: 1, musicbrainz: 2 }
+			}
+		};
+		await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
+
+		await expect
+			.element(
+				page.getByText('Genres, lyrics and covers not cached yet are looked up when you organize.')
+			)
+			.toBeVisible();
+	});
+
+	it('keeps that line off a review that deferred nothing an apply looks up, off a live preview, and off an undo preview', async () => {
+		const line = /looked up when you organize/;
+		h.preview.data = {
+			...h.preview.data,
+			summary: { ...h.preview.data.summary, deferred_sources: { musicbrainz: 3, acoustid: 1 } }
+		};
+		await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
+		await expect.element(page.getByRole('tab', { name: /Ready/ })).toBeVisible();
+		await expect.element(page.getByText(line)).not.toBeInTheDocument();
+
+		h.preview.data = {
+			...h.preview.data,
+			fills_in_on_apply: false,
+			summary: { ...h.preview.data.summary, deferred_sources: { lrclib: 3 } }
+		};
+		await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
+		await expect.element(page.getByText(line)).not.toBeInTheDocument();
+
+		h.preview.data = {
+			...h.preview.data,
+			mode: 'undo',
+			fills_in_on_apply: false,
+			summary: { ...h.preview.data.summary, deferred_sources: { lrclib: 3 } }
+		};
+		await render(PreviewReviewWorkspace, { jobId: 'prev-1' });
+		await expect.element(page.getByText(line)).not.toBeInTheDocument();
 	});
 });

@@ -84,7 +84,7 @@ RUN if [ -n "${XARIF_CARGO_REGISTRY:-}" ]; then mkdir -p "$CARGO_HOME" && \
 RUN cargo install cargo-chef --version 0.1.78 --locked
 
 # The same SQLite the tests run: see .cargo/config.toml.
-ENV LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_MEMSTATUS=0
+ENV LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_STAT4"
 
 # The recipe is the manifests and the lock file with every source stripped,
 # so the layer that compiles third-party crates is keyed on nothing else.
@@ -123,18 +123,20 @@ RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
 
 # The licence notices are written beside the compile, from the crates and
 # manifests the dependencies stage cooked from recipe.json. Only the about
-# config, template and model licence are copied here, so Rust source edits
-# keep this stage cached.
+# config, template, model licence and share page font licences are copied
+# here, so Rust source edits keep this stage cached.
 FROM dependencies AS notices
 COPY --from=about /usr/local/cargo/bin/cargo-about /usr/local/cargo/bin/cargo-about
 COPY server/about.toml server/about.hbs ./server/
-COPY server/library/models/MSD_musicnn-LICENSE ./server/library/models/MSD_musicnn-LICENSE
-# The tool links the server, so its graph holds every crate of both binaries.
-# A clarification in about.toml that cannot be fetched or checked only warns,
-# and its crate falls back to a placeholder copyright line, so that warning
-# fails the build.
+COPY server/sound/models/MSD_musicnn-LICENSE ./server/sound/models/MSD_musicnn-LICENSE
+COPY frontend/static/fonts/OFL-anton.txt frontend/static/fonts/OFL-inter.txt frontend/static/fonts/OFL-ibmplexmono.txt ./frontend/static/fonts/
+# The workspace graph holds every crate either binary links: the server's
+# (compat and sound included) and the tool's. about.toml skips build and dev
+# dependencies and our own private crates. A clarification in about.toml that
+# cannot be fetched or checked only warns, and its crate falls back to a
+# placeholder copyright line, so that warning fails the build.
 RUN mkdir /notices \
-    && cargo about generate --locked --fail --manifest-path server/tool/Cargo.toml --config server/about.toml \
+    && cargo about generate --locked --fail --workspace --manifest-path server/Cargo.toml --config server/about.toml \
         --output-file /notices/NOTICES-server.txt server/about.hbs 2>/notices/log \
     && ! grep -q clarification /notices/log \
     || { cat /notices/log >&2; exit 1; }
@@ -143,7 +145,21 @@ RUN mkdir /notices \
 RUN printf '\n%s\nMSD_musicnn sound analysis model\n\n' \
         '--------------------------------------------------------------------------------' \
         >> /notices/NOTICES-server.txt \
-    && cat server/library/models/MSD_musicnn-LICENSE >> /notices/NOTICES-server.txt
+    && cat server/sound/models/MSD_musicnn-LICENSE >> /notices/NOTICES-server.txt
+# The share page's fonts are built into the server too, so their licences
+# follow the model's.
+RUN printf '\n%s\nFonts served by share pages (SIL Open Font License 1.1)\n' \
+        '--------------------------------------------------------------------------------' \
+        >> /notices/NOTICES-server.txt \
+    && for font in anton inter ibmplexmono; do \
+        printf '\n' >> /notices/NOTICES-server.txt \
+        && cat "frontend/static/fonts/OFL-$font.txt" >> /notices/NOTICES-server.txt || exit 1; \
+    done
+
+# The notices alone, so a build that needs only them (the release files)
+# pulls this small layer from a remote cache, not cargo-about's.
+FROM scratch AS notices-out
+COPY --from=notices /notices/NOTICES-server.txt /NOTICES-server.txt
 
 FROM dependencies AS builder
 ARG CARGO_PROFILE
@@ -152,15 +168,13 @@ COPY server/ ./server/
 COPY sdk/ ./sdk/
 # The custom CSS rules, which the server's check shares with the web UI's.
 COPY frontend/src/lib/stores/customCssRules.json ./frontend/src/lib/stores/customCssRules.json
+# The fonts the share pages serve under /share/.
+COPY frontend/static/fonts/anton-latin.woff2 frontend/static/fonts/inter-latin.woff2 frontend/static/fonts/ibmplexmono-400-latin.woff2 frontend/static/fonts/ibmplexmono-600-latin.woff2 ./frontend/static/fonts/
 
 # Only the binaries stay in this layer, which keeps the build cache small. A
-# profile's output folder is target/<profile name>. Each binary links the
-# whole server, and two LTO links at once can run the 16 GB arm64 runner out
-# of memory: the tool links first, then the second command, with the same
-# features as the first, only links the server.
+# profile's output folder is target/<profile name>.
 RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
-    with-sccache cargo build --profile "$CARGO_PROFILE" --locked --manifest-path server/Cargo.toml --bins -p droppedneedle-tool \
-    && with-sccache cargo build --profile "$CARGO_PROFILE" --locked --manifest-path server/Cargo.toml --bins -p droppedneedle -p droppedneedle-tool \
+    with-sccache cargo build --profile "$CARGO_PROFILE" --locked --manifest-path server/Cargo.toml --bins -p droppedneedle -p droppedneedle-tool \
     && mkdir /out \
     && cp "server/target/$CARGO_PROFILE/droppedneedle" "server/target/$CARGO_PROFILE/droppedneedle-tool" /out/ \
     && rm -rf server/target \
@@ -233,7 +247,7 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.s
 # workflow builds this stage alone; the image is the stage below.
 FROM scratch AS release-files
 COPY --from=builder /out/ /server/
-COPY --from=notices /notices/NOTICES-server.txt /server/NOTICES-server.txt
+COPY --from=notices-out /NOTICES-server.txt /server/NOTICES-server.txt
 COPY LICENSE /server/LICENSE
 COPY --from=frontend /app/frontend/build /web-ui/static
 COPY --from=frontend /app/NOTICES-web-ui.txt /web-ui/NOTICES-web-ui.txt
@@ -290,7 +304,7 @@ COPY LICENSE /usr/share/doc/droppedneedle/LICENSE
 COPY --chmod=0755 entrypoint.sh /app/entrypoint.sh
 
 # Notices for the crates and the web UI packages the image is built from.
-COPY --from=notices /notices/NOTICES-server.txt /usr/share/doc/droppedneedle/NOTICES-server.txt
+COPY --from=notices-out /NOTICES-server.txt /usr/share/doc/droppedneedle/NOTICES-server.txt
 COPY --from=frontend /app/NOTICES-web-ui.txt /usr/share/doc/droppedneedle/NOTICES-web-ui.txt
 # The pristine web UI; the server stamps a copy into /app/cache/static at
 # startup (DROPPEDNEEDLE_STATIC_DIR defaults to /app/static).
@@ -299,13 +313,15 @@ COPY --from=frontend /app/frontend/build /app/static
 COPY --from=builder /out/droppedneedle /usr/local/bin/droppedneedle
 COPY --from=builder /out/droppedneedle-tool /usr/local/bin/droppedneedle-tool
 
-# The server reads these two at start and the About page shows them. They come
+# The server reads these at start and the About page shows them. They come
 # last so a new tag or date reuses every layer above. VCS_REF is the commit,
-# for the revision label only.
+# for the revision label only. RELEASE_CHANNEL defaults to stable; the :beta
+# image tag stamps RELEASE_CHANNEL=beta on top of the same layers.
 ARG COMMIT_TAG=dev
 ARG BUILD_DATE=
 ARG VCS_REF=
-ENV COMMIT_TAG=${COMMIT_TAG} BUILD_DATE=${BUILD_DATE}
+ARG RELEASE_CHANNEL=stable
+ENV COMMIT_TAG=${COMMIT_TAG} BUILD_DATE=${BUILD_DATE} RELEASE_CHANNEL=${RELEASE_CHANNEL}
 
 LABEL org.opencontainers.image.title="DroppedNeedle" \
       org.opencontainers.image.description="Self-hosted music requests, discovery and library management, with Subsonic and Jellyfin APIs for music apps" \

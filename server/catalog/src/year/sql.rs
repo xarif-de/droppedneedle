@@ -13,6 +13,7 @@
 
 use droppedneedle_kernel::db::time::Millis;
 use droppedneedle_library::recording_mbid;
+use droppedneedle_library::scan::models::Availability;
 
 use crate::local::sql::{musicbrainz, owned_album};
 
@@ -42,9 +43,11 @@ droppedneedle_kernel::sql! {
     /// that album is owned (live with files), the only albums a list may
     /// show. The recording is the track's (its match, else its tags), else
     /// the one the play carries. The length is the play's, else its track's
-    /// current length; NULL when neither is above 0.
+    /// current length; NULL when neither is above 0. The track keeps its
+    /// availability, so only one that is indexed is offered to play.
     pub(super) YEAR_PLAYS = "SELECT h.played_at AS played_at, \
-         h.local_track_id AS track_id, t.title AS track_title, h.track_name AS track_name, \
+         h.local_track_id AS track_id, t.availability AS availability, \
+         t.title AS track_title, h.track_name AS track_name, \
          a.id AS album_id, a.title AS album_title, \
          COALESCE(" + (owned_album!("a")) + ", 0) AS album_listed, \
          h.local_artist_id AS artist_id, r.display_name AS artist_display, \
@@ -52,6 +55,7 @@ droppedneedle_kernel::sql! {
          ai.provider_artist_id AS artist_mbid, h.artist_name AS artist_name, \
          lower(COALESCE(NULLIF(" + (recording_mbid!("tri", "t")) + ", ''), \
            NULLIF(h.recording_mbid, ''))) AS recording, \
+         NULL AS release_mbid, \
          CASE WHEN h.duration_ms > 0 THEN h.duration_ms \
            WHEN t.duration_seconds > 0 THEN CAST(t.duration_seconds * 1000 AS INTEGER) \
          END AS length_ms \
@@ -64,15 +68,23 @@ droppedneedle_kernel::sql! {
          LEFT JOIN local_artist_external_identities ai \
            ON ai.local_artist_id = h.local_artist_id AND " + (musicbrainz!("ai")) + " \
          WHERE " + COUNTED + " ORDER BY h.played_at";
+    /// The order a listen's candidate tracks `t2` (on albums `a2`) are tried
+    /// in: a live indexed track on an owned album first, then any indexed
+    /// one, then by id.
+    fragment LINK_ORDER = "ORDER BY (t2.availability = 'indexed' AND COALESCE(" + (owned_album!("a2")) + ", 0)) DESC, \
+         (t2.availability = 'indexed') DESC, t2.id";
     /// The person `?1`'s imported ListenBrainz listens from `?2` up to `?3`,
     /// oldest first, in the shape of [`YEAR_PLAYS`], for a year that counts
     /// them. A listen matches a live indexed track on an owned album first when
     /// one carries its recording, and a live non-retired library artist by
     /// artist MBID (falling back to the matched track's or album's live artist);
     /// otherwise it counts under its own names. Its length is its track's,
-    /// so a listen the library lacks adds no time.
-    pub(super) YEAR_LISTENS = "SELECT l.listened_at AS played_at, \
-         t.id AS track_id, t.title AS track_title, l.track_name AS track_name, \
+    /// so a listen the library lacks adds no time. A listen this leaves
+    /// without a track is linked by title and artist in Rust, through
+    /// [`TITLED_TRACKS`].
+    pub(crate) YEAR_LISTENS = "SELECT l.listened_at AS played_at, \
+         t.id AS track_id, t.availability AS availability, \
+         t.title AS track_title, l.track_name AS track_name, \
          a.id AS album_id, a.title AS album_title, \
          COALESCE(" + (owned_album!("a")) + ", 0) AS album_listed, \
          r.id AS artist_id, r.display_name AS artist_display, \
@@ -85,19 +97,26 @@ droppedneedle_kernel::sql! {
            NULLIF(lower(l.artist_mbid), '')) AS artist_mbid, \
          l.artist_name AS artist_name, \
          lower(NULLIF(l.recording_mbid, '')) AS recording, \
+         lower(NULLIF(trim(l.release_mbid), '')) AS release_mbid, \
          CASE WHEN t.duration_seconds > 0 THEN CAST(t.duration_seconds * 1000 AS INTEGER) \
          END AS length_ms \
          FROM media_imported_listens l \
-         LEFT JOIN local_tracks t ON t.id = (SELECT tri.local_track_id \
-           FROM local_track_external_identities tri \
-           JOIN local_tracks t2 ON t2.id = tri.local_track_id \
-           LEFT JOIN local_albums a2 ON a2.id = t2.local_album_id \
+         LEFT JOIN local_tracks t ON t.id = (SELECT t2.id FROM ( \
+           SELECT tri.local_track_id AS id FROM local_track_external_identities tri \
            WHERE l.recording_mbid IS NOT NULL AND l.recording_mbid <> '' \
              AND lower(tri.recording_mbid) = lower(l.recording_mbid) \
              AND " + (musicbrainz!("tri")) + " \
-           ORDER BY (t2.availability = 'indexed' AND COALESCE(" + (owned_album!("a2")) + ", 0)) DESC, \
-             (t2.availability = 'indexed') DESC, tri.local_track_id \
-           LIMIT 1) \
+           UNION ALL \
+           SELECT tagged.id FROM local_tracks tagged \
+           WHERE l.recording_mbid IS NOT NULL AND l.recording_mbid <> '' \
+             AND tagged.embedded_recording_mbid IS NOT NULL \
+             AND lower(tagged.embedded_recording_mbid) = lower(l.recording_mbid) \
+             AND NOT EXISTS (SELECT 1 FROM local_track_external_identities tri \
+               WHERE tri.local_track_id = tagged.id AND " + (musicbrainz!("tri")) + " \
+                 AND tri.recording_mbid IS NOT NULL) \
+           ) candidate JOIN local_tracks t2 ON t2.id = candidate.id \
+           LEFT JOIN local_albums a2 ON a2.id = t2.local_album_id \
+           " + LINK_ORDER + " LIMIT 1) \
          LEFT JOIN local_albums a ON a.id = t.local_album_id \
          LEFT JOIN local_artists r ON r.id = COALESCE( \
            (SELECT ai.local_artist_id \
@@ -119,9 +138,55 @@ droppedneedle_kernel::sql! {
               AND r4.retired_into_artist_id IS NULL)) \
          WHERE l.user_id = ?1 AND l.listened_at >= ?2 AND l.listened_at < ?3 \
          ORDER BY l.listened_at";
+    /// The library tracks whose folded title is one in the JSON array `?1`,
+    /// for the listens no recording linked: each track once per artist it
+    /// credits (none: once, with no artist), in [`LINK_ORDER`] and then
+    /// credit order. The artist columns are a live credited artist's; the
+    /// credit's own MusicBrainz id stays when its artist is retired.
+    pub(super) TITLED_TRACKS = "SELECT t2.id AS track_id, t2.availability AS availability, \
+         t2.title AS track_title, \
+         t2.title_folded AS title_folded, t2.artist_name_folded AS artist_folded, \
+         a2.id AS album_id, a2.title AS album_title, \
+         COALESCE(" + (owned_album!("a2")) + ", 0) AS album_listed, \
+         lower(NULLIF(" + (recording_mbid!("tri", "t2")) + ", '')) AS recording, \
+         CASE WHEN t2.duration_seconds > 0 THEN CAST(t2.duration_seconds * 1000 AS INTEGER) \
+         END AS length_ms, \
+         r.id AS artist_id, r.display_name AS artist_display, \
+         " + PLACEHOLDER + " AS artist_placeholder, r.folded_name AS artist_folded_name, \
+         ta.artist_mbid AS credit_mbid, lower(ai.provider_artist_id) AS artist_mbid \
+         FROM local_tracks t2 \
+         LEFT JOIN local_albums a2 ON a2.id = t2.local_album_id \
+         LEFT JOIN local_track_external_identities tri \
+           ON tri.local_track_id = t2.id AND " + (musicbrainz!("tri")) + " \
+         LEFT JOIN local_track_artists ta ON ta.local_track_id = t2.id \
+         LEFT JOIN local_artists r \
+           ON r.id = ta.local_artist_id AND r.retired_into_artist_id IS NULL \
+         LEFT JOIN local_artist_external_identities ai \
+           ON ai.local_artist_id = r.id AND " + (musicbrainz!("ai")) + " \
+         WHERE t2.title_folded IN (SELECT value FROM json_each(?1)) \
+         " + LINK_ORDER + ", ta.position";
+    pub(super) row TitledTrack for [TITLED_TRACKS] {
+        track_id: String,
+        availability: Availability,
+        track_title: String,
+        title_folded: String,
+        artist_folded: Option<String>,
+        album_id: Option<String>,
+        album_title: Option<String>,
+        album_listed: bool,
+        recording: Option<String>,
+        length_ms: Option<i64>,
+        artist_id: Option<String>,
+        artist_display: Option<String>,
+        artist_placeholder: bool,
+        artist_folded_name: Option<String>,
+        credit_mbid: Option<String>,
+        artist_mbid: Option<String>,
+    }
     pub(crate) row YearPlay for [YEAR_PLAYS, YEAR_LISTENS] {
         played_at: Millis,
         track_id: Option<String>,
+        availability: Option<Availability>,
         track_title: Option<String>,
         track_name: String,
         album_id: Option<String>,
@@ -133,6 +198,7 @@ droppedneedle_kernel::sql! {
         artist_mbid: Option<String>,
         artist_name: String,
         recording: Option<String>,
+        release_mbid: Option<String>,
         length_ms: Option<i64>,
     }
 

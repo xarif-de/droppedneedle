@@ -624,6 +624,83 @@ fn fixtures_read_their_tags() {
         None,
         "flac_no_tags.flac"
     );
+
+    // Semicolon-joined genre tags split on read into `AudioTag.genres`
+    // (trimmed, empties and case-folded duplicates dropped), while
+    // `AudioTag.genre` stays built from the raw values unchanged, slashes and
+    // commas stay whole, non-genre fields never split, and the tag editor's
+    // document reader keeps seeing the raw tag unchanged.
+    let (_tight_dir, tight_path) = temp_copy("flac_no_tags.flac", "tags-joined-tight");
+    tags::save_tags(
+        &tight_path,
+        &[TagEdit::new(TagField::Genre, vec!["Rock;Pop".to_owned()])],
+    )
+    .expect("save tight joined genre");
+    let tight = tags::read_tags(track_file(&tight_path))
+        .expect("scan read")
+        .0;
+    assert_eq!(tight.genres, vec!["Rock", "Pop"]);
+    assert_eq!(
+        tight.genre.as_deref(),
+        Some("Rock;Pop"),
+        "AudioTag.genre must keep the raw text unchanged"
+    );
+    let tight_doc = tags::read_document(track_file(&tight_path)).expect("editor read");
+    assert_eq!(
+        tight_doc.values.get(&TagField::Genre).map(Vec::as_slice),
+        Some(&["Rock;Pop".to_owned()][..])
+    );
+
+    let (_joined_dir, joined_path) = temp_copy("flac_no_tags.flac", "tags-joined-genres");
+    tags::save_tags(
+        &joined_path,
+        &[
+            TagEdit::new(
+                TagField::Genre,
+                vec![
+                    "Rock; Pop".to_owned(),
+                    "A;;B; ".to_owned(),
+                    "Rock; rock".to_owned(),
+                    "Hip-Hop/Rap".to_owned(),
+                    "Folk, World, & Country".to_owned(),
+                ],
+            ),
+            TagEdit::new(TagField::Artist, vec!["Alpha; Beta".to_owned()]),
+        ],
+    )
+    .expect("save joined genres");
+    let scanned = tags::read_tags(track_file(&joined_path))
+        .expect("scan read")
+        .0;
+    assert_eq!(
+        scanned.genres,
+        vec![
+            "Rock",
+            "Pop",
+            "A",
+            "B",
+            "Hip-Hop/Rap",
+            "Folk, World, & Country",
+        ]
+    );
+    assert_eq!(
+        scanned.artist, "Alpha; Beta",
+        "only genres split on semicolon, never artists"
+    );
+    let doc = tags::read_document(track_file(&joined_path)).expect("editor read");
+    assert_eq!(
+        doc.values.get(&TagField::Genre).map(Vec::as_slice),
+        Some(
+            &[
+                "Rock; Pop".to_owned(),
+                "A;;B; ".to_owned(),
+                "Rock; rock".to_owned(),
+                "Hip-Hop/Rap".to_owned(),
+                "Folk, World, & Country".to_owned(),
+            ][..]
+        ),
+        "tag editor must still see the raw genre values"
+    );
 }
 
 /// A track path that is a link is never read through: a library folder's
@@ -1836,6 +1913,380 @@ fn vorbis_total_spellings_update_and_restore() {
     tags::save_tags(&path, &edits).unwrap();
     assert_eq!(vorbis_values(&path, "TOTALTRACKS"), totals, "restore");
     assert_eq!(vorbis_values(&path, "TRACKTOTAL"), vec!["9"], "restore");
+}
+
+fn vorbis_raw_comment_block(vendor: &[u8], pairs: &[&[u8]], framing_bit: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    out.extend_from_slice(vendor);
+    out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    for pair in pairs {
+        out.extend_from_slice(&(pair.len() as u32).to_le_bytes());
+        out.extend_from_slice(pair);
+    }
+    if framing_bit {
+        out.push(0x01);
+    }
+    out
+}
+
+fn flac_replace_comment_block(
+    path: &Path,
+    vendor: &[u8],
+    extra_raw_pairs: &[&[u8]],
+    drop_keys: &[&str],
+) {
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"fLaC");
+    let mut blocks: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut offset = 4;
+    loop {
+        let header = bytes[offset];
+        let len = u32::from_be_bytes([0, bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+            as usize;
+        blocks.push((header & 0x7F, bytes[offset + 4..offset + 4 + len].to_vec()));
+        offset += 4 + len;
+        if header & 0x80 != 0 {
+            break;
+        }
+    }
+    let audio = bytes[offset..].to_vec();
+    let comments = blocks.iter_mut().find(|(kind, _)| *kind == 4).unwrap();
+    let payload = &comments.1;
+    let mut cursor = 0;
+    let old_vendor_len =
+        u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4 + old_vendor_len;
+    let count = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4;
+    let mut pairs: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..count {
+        let len = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        let pair = &payload[cursor..cursor + len];
+        cursor += len;
+        let keep = pair
+            .split(|&b| b == b'=')
+            .next()
+            .and_then(|k| std::str::from_utf8(k).ok())
+            .is_none_or(|k| !drop_keys.iter().any(|d| d.eq_ignore_ascii_case(k)));
+        if keep {
+            pairs.push(pair.to_vec());
+        }
+    }
+    for pair in extra_raw_pairs {
+        pairs.push(pair.to_vec());
+    }
+    let pair_refs: Vec<&[u8]> = pairs.iter().map(Vec::as_slice).collect();
+    comments.1 = vorbis_raw_comment_block(vendor, &pair_refs, false);
+    let mut out = b"fLaC".to_vec();
+    for (index, (kind, payload)) in blocks.iter().enumerate() {
+        let last = index + 1 == blocks.len();
+        out.push(kind | if last { 0x80 } else { 0 });
+        let len = payload.len() as u32;
+        out.extend_from_slice(&len.to_be_bytes()[1..]);
+        out.extend_from_slice(payload);
+    }
+    out.extend_from_slice(&audio);
+    std::fs::write(path, out).unwrap();
+}
+
+fn test_ogg_crc32(page: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for (idx, &byte) in page.iter().enumerate() {
+        let b = if (22..26).contains(&idx) { 0 } else { byte };
+        crc ^= u32::from(b) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn ogg_replace_comment_raw(path: &Path, extra_raw_pairs: &[&[u8]], drop_keys: &[&str]) {
+    let bytes = std::fs::read(path).unwrap();
+    let packets = ogg_packets(&bytes);
+    let is_opus = packets[0].starts_with(b"OpusHead");
+    let magic: &[u8] = if is_opus { b"OpusTags" } else { b"\x03vorbis" };
+    let payload = &packets[1][magic.len()..];
+    let mut cursor = 0;
+    let vendor_len = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4;
+    let vendor = &payload[cursor..cursor + vendor_len];
+    cursor += vendor_len;
+    let count = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4;
+    let mut pairs: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..count {
+        let len = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        let pair = &payload[cursor..cursor + len];
+        cursor += len;
+        let keep = pair
+            .split(|&b| b == b'=')
+            .next()
+            .and_then(|k| std::str::from_utf8(k).ok())
+            .is_none_or(|k| !drop_keys.iter().any(|d| d.eq_ignore_ascii_case(k)));
+        if keep {
+            pairs.push(pair.to_vec());
+        }
+    }
+    for pair in extra_raw_pairs {
+        pairs.push(pair.to_vec());
+    }
+    let pair_refs: Vec<&[u8]> = pairs.iter().map(Vec::as_slice).collect();
+    let mut new_comment = magic.to_vec();
+    new_comment.extend_from_slice(&vorbis_raw_comment_block(vendor, &pair_refs, !is_opus));
+    let header_packets: Vec<&[u8]> = if is_opus {
+        vec![&packets[0], &new_comment]
+    } else {
+        vec![&packets[0], &new_comment, &packets[2]]
+    };
+    let needed_headers = header_packets.len();
+    let serial = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+    // Skip original header pages.
+    let mut offset = 0usize;
+    let mut completed = 0usize;
+    let mut last_hdr_seq = 0u32;
+    while completed < needed_headers {
+        let segs = bytes[offset + 26] as usize;
+        let table = &bytes[offset + 27..offset + 27 + segs];
+        last_hdr_seq = u32::from_le_bytes(bytes[offset + 18..offset + 22].try_into().unwrap());
+        let body_len: usize = table.iter().map(|&s| usize::from(s)).sum();
+        for &l in table {
+            if l < 255 {
+                completed += 1;
+            }
+        }
+        offset += 27 + segs + body_len;
+    }
+    let audio_pages = &bytes[offset..];
+    let mut out = Vec::new();
+    let mut seq = 0u32;
+    for (pidx, pkt) in header_packets.iter().enumerate() {
+        let mut rem = *pkt;
+        let mut lacing = Vec::new();
+        while rem.len() >= 255 {
+            lacing.push(255u8);
+            rem = &rem[255..];
+        }
+        lacing.push(rem.len() as u8);
+        assert!(lacing.len() <= 255);
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        page.push(if pidx == 0 { 0x02 } else { 0x00 });
+        page.extend_from_slice(&0u64.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(lacing.len() as u8);
+        page.extend_from_slice(&lacing);
+        page.extend_from_slice(pkt);
+        let crc = test_ogg_crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&page);
+        seq += 1;
+    }
+    let orig_next = if !audio_pages.is_empty() {
+        u32::from_le_bytes(audio_pages[18..22].try_into().unwrap())
+    } else {
+        last_hdr_seq.wrapping_add(1)
+    };
+    let delta = seq.wrapping_sub(orig_next);
+    let mut cur = 0usize;
+    while cur < audio_pages.len() {
+        let segs = audio_pages[cur + 26] as usize;
+        let body_len: usize = audio_pages[cur + 27..cur + 27 + segs]
+            .iter()
+            .map(|&s| usize::from(s))
+            .sum();
+        let end = cur + 27 + segs + body_len;
+        let mut page = audio_pages[cur..end].to_vec();
+        if delta != 0 {
+            let old_seq = u32::from_le_bytes(page[18..22].try_into().unwrap());
+            page[18..22].copy_from_slice(&old_seq.wrapping_add(delta).to_le_bytes());
+            let crc = test_ogg_crc32(&page);
+            page[22..26].copy_from_slice(&crc.to_le_bytes());
+        }
+        out.extend_from_slice(&page);
+        cur = end;
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+/// Non-UTF-8 Vorbis comments can be overwritten cleanly by an edit covering
+/// their key (primary, secondary spelling, or duplicate valid+invalid key)
+/// while keeping unrelated tags and audio untouched; untouched non-UTF-8
+/// comments, mixed-case collisions with non-UTF-8 keys, and non-UTF-8 vendor
+/// strings are still refused.
+#[test]
+fn vorbis_non_utf8_comments_replace_edited_and_refuse_untouched() {
+    use droppedneedle_library::tags::save::{PicturesPlan, inspect_file};
+
+    // 1. FLAC primary TITLE non-UTF-8: refuse unrelated edit, allow replacing TITLE.
+    let (_scratch, path) = temp_copy("management_full.flac", "non-utf8-primary");
+    let orig_audio = audio_bytes(&path);
+    flac_replace_comment_block(
+        &path,
+        b"libFLAC test",
+        &[b"TITLE=Coca\xEFne", b"UNRELATED_KEEP=StayPut"],
+        &["TITLE"],
+    );
+    let inspected = inspect_file(track_file(&path), false).unwrap();
+    let refused_kept = inspected
+        .tags_kept_for_edits(
+            PicturesPlan::Untouched,
+            &[TagEdit::new(TagField::Artist, vec!["Other".to_owned()])],
+        )
+        .unwrap();
+    assert!(
+        refused_kept
+            .refusal
+            .as_deref()
+            .is_some_and(|msg| msg.contains("TITLE")),
+        "untouched non-UTF-8 TITLE must refuse in tags_kept_for_edits: {refused_kept:?}"
+    );
+    let allowed_kept = inspected
+        .tags_kept_for_edits(PicturesPlan::Untouched, &[TagEdit::set_title("Cocaïne")])
+        .unwrap();
+    assert_eq!(allowed_kept.refusal, None, "{allowed_kept:?}");
+    let err = tags::save_tags(
+        &path,
+        &[TagEdit::new(TagField::Artist, vec!["Other".to_owned()])],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, TagsError::SaveRefused { refusal: Refusal::NoByteInventory { ref detail }, .. } if detail.contains("TITLE")),
+        "expected NoByteInventory naming TITLE, got {err:?}"
+    );
+    tags::save_tags(&path, &[TagEdit::set_title("Cocaïne")]).unwrap();
+    assert_eq!(vorbis_values(&path, "TITLE"), vec!["Cocaïne"]);
+    assert_eq!(
+        vorbis_values(&path, "CUSTOM_KEEP"),
+        vec!["opaque local value"]
+    );
+    assert_eq!(vorbis_values(&path, "UNRELATED_KEEP"), vec!["StayPut"]);
+    assert_eq!(audio_bytes(&path), orig_audio);
+
+    // 2. FLAC secondary spelling UNSYNCEDLYRICS non-UTF-8 (no LYRICS): editing Lyrics resolves UNSYNCEDLYRICS.
+    let (_scratch, path) = temp_copy("management_full.flac", "non-utf8-secondary");
+    let orig_audio = audio_bytes(&path);
+    flac_replace_comment_block(
+        &path,
+        b"libFLAC test",
+        &[b"UNSYNCEDLYRICS=Coca\xEFne", b"UNRELATED_KEEP=StayPut"],
+        &["LYRICS", "UNSYNCEDLYRICS"],
+    );
+    let inspected = inspect_file(track_file(&path), false).unwrap();
+    assert_eq!(
+        inspected
+            .tags_kept_for_edits(
+                PicturesPlan::Untouched,
+                &[TagEdit::new(TagField::Lyrics, vec!["Fixed".to_owned()])],
+            )
+            .unwrap()
+            .refusal,
+        None
+    );
+    tags::save_tags(
+        &path,
+        &[TagEdit::new(TagField::Lyrics, vec!["Fixed".to_owned()])],
+    )
+    .unwrap();
+    assert_eq!(vorbis_values(&path, "UNSYNCEDLYRICS"), vec!["Fixed"]);
+    assert!(vorbis_values(&path, "LYRICS").is_empty());
+    assert_eq!(
+        vorbis_values(&path, "CUSTOM_KEEP"),
+        vec!["opaque local value"]
+    );
+    assert_eq!(vorbis_values(&path, "UNRELATED_KEEP"), vec!["StayPut"]);
+    assert_eq!(audio_bytes(&path), orig_audio);
+
+    // 3. FLAC duplicate valid + non-UTF-8 TITLE: editing to the valid value still rewrites and cleans it.
+    let (_scratch, path) = temp_copy("management_full.flac", "non-utf8-dup");
+    flac_replace_comment_block(
+        &path,
+        b"libFLAC test",
+        &[b"TITLE=Good", b"TITLE=Coca\xEFne"],
+        &["TITLE"],
+    );
+    tags::save_tags(&path, &[TagEdit::set_title("Good")]).unwrap();
+    assert_eq!(vorbis_values(&path, "TITLE"), vec!["Good"]);
+
+    // 4. FLAC mixed-case collision with non-UTF-8 key refuses even when editing TITLE.
+    let (_scratch, path) = temp_copy("management_full.flac", "non-utf8-mixed-case");
+    flac_replace_comment_block(
+        &path,
+        b"libFLAC test",
+        &[b"title=Good", b"TITLE=Coca\xEFne"],
+        &["TITLE"],
+    );
+    let err = tags::save_tags(&path, &[TagEdit::set_title("Fixed")]).unwrap_err();
+    assert!(
+        matches!(err, TagsError::SaveRefused { refusal: Refusal::NoByteInventory { ref detail }, .. } if detail.contains("mixed spellings")),
+        "expected mixed spellings refusal, got {err:?}"
+    );
+
+    // 5. FLAC non-UTF-8 vendor refuses even when editing TITLE.
+    let (_scratch, path) = temp_copy("management_full.flac", "non-utf8-vendor");
+    flac_replace_comment_block(&path, b"v\xEFndor", &[b"TITLE=Good"], &["TITLE"]);
+    let err = tags::save_tags(&path, &[TagEdit::set_title("Fixed")]).unwrap_err();
+    assert!(
+        matches!(err, TagsError::SaveRefused { refusal: Refusal::NoByteInventory { ref detail }, .. } if detail.contains("vendor")),
+        "expected vendor refusal, got {err:?}"
+    );
+
+    // 6. Ogg Vorbis and Opus: refuse unrelated edit, allow replacing TITLE.
+    for fixture in ["management_full.ogg", "management_full.opus"] {
+        let (_scratch, path) = temp_copy(fixture, "non-utf8-ogg");
+        let orig_audio = audio_bytes(&path);
+        ogg_replace_comment_raw(
+            &path,
+            &[b"TITLE=Coca\xEFne", b"UNRELATED_KEEP=StayPut"],
+            &["TITLE"],
+        );
+        let err = tags::save_tags(
+            &path,
+            &[TagEdit::new(TagField::Artist, vec!["Other".to_owned()])],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TagsError::SaveRefused { refusal: Refusal::NoByteInventory { ref detail }, .. } if detail.contains("TITLE")),
+            "{fixture}: expected NoByteInventory naming TITLE, got {err:?}"
+        );
+        tags::save_tags(&path, &[TagEdit::set_title("Cocaïne")]).unwrap();
+        assert_eq!(vorbis_key_values(&path, "TITLE"), vec!["Cocaïne"]);
+        assert_eq!(
+            vorbis_key_values(&path, "CUSTOM_KEEP"),
+            vec!["opaque local value"]
+        );
+        assert_eq!(vorbis_key_values(&path, "UNRELATED_KEEP"), vec!["StayPut"]);
+        assert_eq!(audio_bytes(&path), orig_audio);
+    }
+
+    // 7. Ogg with non-UTF-8 comment + truncated trailing Ogg page preserves
+    //    audio_bounds error and does not claim structural healing is possible.
+    let (_scratch, path) = temp_copy("management_full.opus", "non-utf8-bad-tail");
+    ogg_replace_comment_raw(&path, &[b"TITLE=Coca\xEFne"], &["TITLE"]);
+    let mut bad_tail = std::fs::read(&path).unwrap();
+    bad_tail.extend_from_slice(
+        b"OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x01\x0a123",
+    );
+    std::fs::write(&path, &bad_tail).unwrap();
+    let inspected = inspect_file(track_file(&path), true).unwrap();
+    assert!(!inspected.needs_structural_healing());
+    let err = inspected
+        .check_writable(&[TagEdit::set_title("Cocaïne")], None)
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("audio unreadable"),
+        "truncated trailing Ogg page must preserve audio_bounds error, got {err}"
+    );
 }
 
 /// A restore removes fields the baseline lacked, except ones the file
@@ -4474,6 +4925,81 @@ fn title_save_keeps_frames_lofty_rewrites() {
     }
 }
 
+/// Lyrics written back as they are (an undo or a restore replays every
+/// field) leave their `USLT` byte for byte. New text keeps the language
+/// and description of the frame it replaces; a language that is not three
+/// letters cannot be written, and a file with no lyrics names none, so
+/// both go out as `XXX`.
+#[test]
+fn lyrics_keep_their_language() {
+    let uslt = |lang: &[u8], desc: &str, text: &str| {
+        let mut payload = vec![0];
+        payload.extend_from_slice(lang);
+        payload.extend_from_slice(format!("{desc}\0{text}").as_bytes());
+        payload
+    };
+    // The frame's language, description and text, whatever its encoding.
+    let held = |path: &Path| -> Vec<(Vec<u8>, String, String)> {
+        id3_frames(path)
+            .1
+            .into_iter()
+            .filter(|(id, _)| id == "USLT")
+            .map(|(_, payload)| {
+                let mut body = vec![payload[0]];
+                body.extend_from_slice(&payload[4..]);
+                let mut strings = id3_strings(&body).into_iter();
+                (
+                    payload[1..4].to_vec(),
+                    strings.next().unwrap_or_default(),
+                    strings.next().unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let lyrics = |text: &str| [TagEdit::new(TagField::Lyrics, texts(&[text]))];
+    for major in [3, 4] {
+        let name = |what: &str| format!("lyrics-{what}-{major}");
+        for (what, lang, kept) in [("eng", b"eng", b"eng"), ("no-lang", b"\0\0\0", b"XXX")] {
+            let frames = [
+                ("TIT2", latin1(&["Song"])),
+                ("USLT", uslt(lang, "words", "One\nTwo")),
+            ];
+            let (_dir, path) = raw_id3_mp3(&name(what), major, &frames);
+            let (_, before) = id3_view(&path);
+
+            tags::save_tags(&path, &lyrics("One\nTwo")).unwrap();
+            assert_eq!(id3_view(&path).1, before, "{what} v2.{major}: same text");
+
+            tags::save_tags(&path, &lyrics("Three")).unwrap();
+            assert_eq!(
+                held(&path),
+                [(kept.to_vec(), "words".to_owned(), "Three".to_owned())],
+                "{what} v2.{major}: new text"
+            );
+        }
+
+        // An empty frame reads as no lyrics: a restore's removal leaves it.
+        let frames = [
+            ("TIT2", latin1(&["Song"])),
+            ("USLT", uslt(b"eng", "words", "")),
+        ];
+        let (_dir, path) = raw_id3_mp3(&name("empty"), major, &frames);
+        let (_, before) = id3_view(&path);
+        tags::save_tags(&path, &[TagEdit::new(TagField::Lyrics, Vec::new())]).unwrap();
+        assert_eq!(id3_view(&path).1, before, "v2.{major}: empty lyrics");
+
+        let (_dir, path) = raw_id3_mp3(&name("none"), major, &[("TIT2", latin1(&["Song"]))]);
+        tags::save_tags(&path, &lyrics("New")).unwrap();
+        assert_eq!(
+            held(&path),
+            [(b"XXX".to_vec(), String::new(), "New".to_owned())],
+            "v2.{major}: no lyrics before"
+        );
+        tags::save_tags(&path, &[TagEdit::new(TagField::Lyrics, Vec::new())]).unwrap();
+        assert!(held(&path).is_empty(), "v2.{major}: removed");
+    }
+}
+
 /// Status flags no longer block a save, so the `ETCO` from #671 (flags
 /// `0x2000`) imports instead of refusing. Frames the save leaves alone
 /// keep their payload and their status flags, raw and text frames alike;
@@ -5168,11 +5694,13 @@ fn scan_and_editor_agree_on_writable_fields() {
                 differences.push(format!("{name} {label}: scan {scanned}, editor {edited}"));
             }
         };
-        // Scan splits values on NUL, trims them and drops repeats.
+        // Scan splits values on NUL, and genres on `;` too, trims them and
+        // drops repeats.
         let all = |field: TagField| -> Vec<String> {
             let mut out: Vec<String> = Vec::new();
+            let splits = |c: char| c == '\0' || (c == ';' && field == TagField::Genre);
             for value in editor.values.get(&field).into_iter().flatten() {
-                for part in value.split('\0').map(str::trim) {
+                for part in value.split(splits).map(str::trim) {
                     if !part.is_empty() && !out.iter().any(|seen| seen == part) {
                         out.push(part.to_owned());
                     }
@@ -5454,7 +5982,7 @@ fn scan_and_editor_agree_on_writable_fields() {
 
 /// The FLAC metadata blocks of `bytes` as `(type, body)`, and the audio
 /// after them.
-fn flac_blocks(bytes: &[u8]) -> (Vec<(u8, Vec<u8>)>, Vec<u8>) {
+pub(crate) fn flac_blocks(bytes: &[u8]) -> (Vec<(u8, Vec<u8>)>, Vec<u8>) {
     let mut blocks = Vec::new();
     let mut offset = 4;
     loop {
@@ -5470,7 +5998,7 @@ fn flac_blocks(bytes: &[u8]) -> (Vec<(u8, Vec<u8>)>, Vec<u8>) {
 }
 
 /// A FLAC stream holding `blocks` then `audio`.
-fn flac_from_blocks(blocks: &[(u8, Vec<u8>)], audio: &[u8]) -> Vec<u8> {
+pub(crate) fn flac_from_blocks(blocks: &[(u8, Vec<u8>)], audio: &[u8]) -> Vec<u8> {
     let mut out = b"fLaC".to_vec();
     for (index, (kind, body)) in blocks.iter().enumerate() {
         let last = if index + 1 == blocks.len() { 0x80 } else { 0 };
@@ -5483,7 +6011,7 @@ fn flac_from_blocks(blocks: &[(u8, Vec<u8>)], audio: &[u8]) -> Vec<u8> {
 }
 
 /// A Vorbis comment block body holding `vendor` and `pairs`.
-fn comment_block(vendor: &str, pairs: &[&str]) -> Vec<u8> {
+pub(crate) fn comment_block(vendor: &str, pairs: &[&str]) -> Vec<u8> {
     let mut out = (vendor.len() as u32).to_le_bytes().to_vec();
     out.extend_from_slice(vendor.as_bytes());
     out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
@@ -5544,7 +6072,7 @@ fn flac_with_two_comment_blocks_keeps_the_last() {
     assert_eq!(std::fs::read(&path).unwrap(), before, "file unchanged");
 }
 
-fn id3_syncsafe(len: usize) -> [u8; 4] {
+pub(crate) fn id3_syncsafe(len: usize) -> [u8; 4] {
     [
         ((len >> 21) & 0x7F) as u8,
         ((len >> 14) & 0x7F) as u8,
@@ -6043,6 +6571,7 @@ fn mixed_v23_duplicates_and_case_colliding_txxx_handling() {
         3,
         &[
             ("TIT2", latin1(&["Old Title"])),
+            ("TALB", latin1(&["Kept Album"])),
             ("TYER", latin1(&["2020"])),
             ("TYER", latin1(&["2021"])),
             ("TDRC", latin1(&["2020"])),
@@ -6053,6 +6582,40 @@ fn mixed_v23_duplicates_and_case_colliding_txxx_handling() {
     assert!(matches!(err, TagsError::SaveRefused { .. }), "{err:?}");
     let save_err = tags::save_tags(&conflict_v23, &edit_title)
         .expect_err("conflicting duplicate TYER in mixed v2.3 must refuse on save");
+    assert!(
+        matches!(save_err, TagsError::SaveRefused { .. }),
+        "{save_err:?}"
+    );
+    //    A save that writes the date replaces the conflicting copies with its
+    //    own value, as a v2.3 save that edits the field does.
+    let edit_date = [
+        TagEdit::set_title("New Title"),
+        TagEdit::verbatim(TagField::Date, vec!["2022".to_owned()]),
+    ];
+    tags::save::check_file_writable(track_file(&conflict_v23), &edit_date, None)
+        .expect("a date edit covers the conflicting TYER at preflight");
+    tags::save_tags(&conflict_v23, &edit_date).expect("a date edit covers the conflicting TYER");
+    let doc = tags::read_document(track_file(&conflict_v23)).expect("read saved tag");
+    assert_eq!(doc.values[&TagField::Title], vec!["New Title".to_owned()]);
+    assert_eq!(doc.values[&TagField::Date], vec!["2022".to_owned()]);
+    assert_eq!(doc.values[&TagField::Album], vec!["Kept Album".to_owned()]);
+    //    A native edit covers no field: conflicting titles in a tag that
+    //    moves to ID3v2.4 still refuse rather than both being dropped.
+    let (_d2b, conflict_title) = raw_id3_mp3(
+        "mixed-v23-conflict-tit2",
+        3,
+        &[
+            ("TIT2", latin1(&["A"])),
+            ("TIT2", latin1(&["B"])),
+            ("TDRC", latin1(&["2020"])),
+        ],
+    );
+    let edit_native = [TagEdit::native("id3:TMED", Vec::new())];
+    let err = tags::save::check_file_writable(track_file(&conflict_title), &edit_native, None)
+        .expect_err("a native edit does not cover conflicting TIT2 at preflight");
+    assert!(matches!(err, TagsError::SaveRefused { .. }), "{err:?}");
+    let save_err = tags::save_tags(&conflict_title, &edit_native)
+        .expect_err("a native edit does not cover conflicting TIT2 on save");
     assert!(
         matches!(save_err, TagsError::SaveRefused { .. }),
         "{save_err:?}"
@@ -6094,35 +6657,189 @@ fn mixed_v23_duplicates_and_case_colliding_txxx_handling() {
         .expect("editing case-colliding TXXX saves and verifies without VerifyMismatch");
     let after = tags::read_document(track_file(&txxx_case)).expect("read after TXXX save");
     assert_eq!(after.values[&TagField::Barcode], vec!["999".to_owned()]);
+
+    // 4. Equal-value, equal-status case-variant `TXXX` frames merge into one,
+    //    keeping the canonical Picard spelling regardless of frame order.
+    let artists_first = [
+        ("TIT2", latin1(&["Equal TXXX"])),
+        ("TXXX", txxx("ARTISTS", "Alpha\0Beta")),
+        ("TXXX", txxx("Artists", "Alpha\0Beta")),
+    ];
+    let mixed_first = [
+        ("TIT2", latin1(&["Equal TXXX"])),
+        ("TXXX", txxx("Artists", "Alpha\0Beta")),
+        ("TXXX", txxx("ARTISTS", "Alpha\0Beta")),
+    ];
+    for (name, frames) in [
+        ("equal-txxx-canonical-first", artists_first.as_slice()),
+        ("equal-txxx-mixed-first", mixed_first.as_slice()),
+    ] {
+        let (_d, path) = raw_id3_mp3(name, 4, frames);
+        let edit_equal_title = [TagEdit::set_title("Equal TXXX Updated")];
+        tags::save::check_file_writable(track_file(&path), &edit_equal_title, None)
+            .unwrap_or_else(|err| panic!("{name} passes preflight: {err}"));
+        tags::save_tags(&path, &edit_equal_title)
+            .unwrap_or_else(|err| panic!("{name} saves: {err}"));
+        let doc = tags::read_document(track_file(&path)).expect("read saved equal TXXX");
+        assert_eq!(
+            doc.values[&TagField::Artists],
+            vec!["Alpha".to_owned(), "Beta".to_owned()],
+            "{name}"
+        );
+        assert_eq!(
+            id3_txxx_values(&path, "ARTISTS"),
+            vec!["Alpha".to_owned(), "Beta".to_owned()],
+            "{name}: canonical ARTISTS survives"
+        );
+        assert!(
+            id3_txxx_values(&path, "Artists").is_empty(),
+            "{name}: non-canonical Artists removed"
+        );
+    }
+
+    //    Pure ID3v2.3 single-valued equal-value case variants stay ID3v2.3 and
+    //    preserve the canonical spelling.
+    let (_d_v23_eq, v23_equal) = raw_id3_mp3(
+        "equal-txxx-v23-mixed-first",
+        3,
+        &[
+            ("TIT2", latin1(&["Equal v23 TXXX"])),
+            ("TXXX", txxx("Artists", "Alpha")),
+            ("TXXX", txxx("ARTISTS", "Alpha")),
+        ],
+    );
+    let edit_v23_title = [TagEdit::set_title("Equal v23 TXXX Updated")];
+    tags::save::check_file_writable(track_file(&v23_equal), &edit_v23_title, None)
+        .expect("v2.3 equal-value case-variant TXXX passes preflight");
+    tags::save_tags(&v23_equal, &edit_v23_title).expect("v2.3 equal-value case-variant TXXX saves");
+    assert_eq!(
+        inspect_id3_bytes(&std::fs::read(&v23_equal).expect("read v23 bytes"))
+            .expect("inspect v23")
+            .version_major,
+        3,
+        "single-valued equal-value merge stays ID3v2.3"
+    );
+    assert_eq!(
+        id3_txxx_values(&v23_equal, "ARTISTS"),
+        vec!["Alpha".to_owned()]
+    );
+    assert!(id3_txxx_values(&v23_equal, "Artists").is_empty());
+
+    // 5. 3+ frame mixed case-variant conflicts keep every frame intact and
+    //    refuse untouched saves until the field itself is edited.
+    let (_d_multi, multi_conflict) = raw_id3_mp3(
+        "multi-frame-case-variant-txxx-conflict",
+        4,
+        &[
+            ("TIT2", latin1(&["Multi Conflict"])),
+            ("TXXX", txxx("ARTISTS", "A")),
+            ("TXXX", txxx("Artists", "B")),
+            ("TXXX", txxx("artists", "A")),
+            ("TXXX", txxx("ArTiStS", "A")),
+        ],
+    );
+    let err = tags::save::check_file_writable(track_file(&multi_conflict), &edit_title, None)
+        .expect_err("3+ frame case-variant conflict refuses at preflight");
+    assert!(matches!(err, TagsError::SaveRefused { .. }), "{err:?}");
+    let save_err = tags::save_tags(&multi_conflict, &edit_title)
+        .expect_err("3+ frame case-variant conflict refuses on save");
+    assert!(
+        matches!(save_err, TagsError::SaveRefused { .. }),
+        "{save_err:?}"
+    );
+    let multi_doc =
+        tags::read_document(track_file(&multi_conflict)).expect("read conflicting multi TXXX");
+    assert_eq!(multi_doc.values[&TagField::Artists], vec!["A".to_owned()]);
+    assert_eq!(
+        id3_frames(&multi_conflict)
+            .1
+            .iter()
+            .filter(|(id, _)| id == "TXXX")
+            .count(),
+        4,
+        "all 4 conflicting TXXX frames stay intact on disk"
+    );
+    let (_d_custom, custom_conflict) = raw_id3_mp3(
+        "multi-frame-custom-txxx-conflict",
+        4,
+        &[
+            ("TIT2", latin1(&["Custom Conflict"])),
+            ("TXXX", txxx("CUSTOM", "A")),
+            ("TXXX", txxx("Custom", "B")),
+            ("TXXX", txxx("custom", "A")),
+            ("TXXX", txxx("CuStOm", "A")),
+        ],
+    );
+    let custom_doc =
+        tags::read_document(track_file(&custom_conflict)).expect("read custom multi conflict");
+    for key in [
+        "id3:TXXX:CUSTOM",
+        "id3:TXXX:Custom",
+        "id3:TXXX:custom",
+        "id3:TXXX:CuStOm",
+    ] {
+        assert!(
+            custom_doc.native.contains_key(key),
+            "read_document must keep conflicting frame {key}: {:?}",
+            custom_doc.native
+        );
+    }
+    let edit_artists = [
+        TagEdit::set_title("Multi Conflict Updated"),
+        TagEdit::new(TagField::Artists, vec!["New Artist".to_owned()]),
+    ];
+    tags::save::check_file_writable(track_file(&multi_conflict), &edit_artists, None)
+        .expect("editing Artists covers the 3+ frame case-variant conflict");
+    tags::save_tags(&multi_conflict, &edit_artists)
+        .expect("editing Artists saves all 3+ case variants away");
+    let resolved =
+        tags::read_document(track_file(&multi_conflict)).expect("read resolved multi conflict");
+    assert_eq!(
+        resolved.values[&TagField::Artists],
+        vec!["New Artist".to_owned()]
+    );
+    assert_eq!(
+        id3_frames(&multi_conflict)
+            .1
+            .iter()
+            .filter(|(id, _)| id == "TXXX")
+            .count(),
+        1,
+        "editing Artists collapses all 4 conflicting frames to one"
+    );
 }
 
-/// An Opus stream stored with an `.ogg` extension must sniff its real codec
-/// across tag reads, header/cover-art reads, `tags_kept`, and `save_tags`.
+/// An Ogg stream whose extension names the other codec (Opus in `.ogg`,
+/// Vorbis in `.opus`) must sniff its real codec across tag reads,
+/// header/cover-art reads, `tags_kept`, and `save_tags`, keeping its cover.
 #[test]
-fn opus_in_ogg_sniffs_across_read_cover_kept_and_save_roundtrip() {
-    let dir = ScratchDir::new("opus-in-ogg");
-    let ogg_path = dir.join("track.ogg");
-    std::fs::copy(fixture("management_full.opus"), &ogg_path).expect("copy opus as .ogg");
+fn ogg_codec_mismatch_sniffs_across_read_cover_kept_and_save() {
+    for (source, name) in [
+        ("management_full.opus", "track.ogg"),
+        ("management_full.ogg", "track.opus"),
+    ] {
+        let dir = ScratchDir::new("ogg-codec-mismatch");
+        let path = dir.join(name);
+        std::fs::copy(fixture(source), &path).expect("copy fixture under the other extension");
+        let (tf, format) = (track_file(&path), format_for_path(&path).expect("Ogg"));
+        let (read, header) =
+            tags::read::read_scan_metadata(tf, format).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!read.title.is_empty(), "{name}: title");
+        assert!(header.sample_rate.is_some(), "{name}: sample rate");
 
-    let tf = track_file(&ogg_path);
-    let (read, header) = tags::read::read_scan_metadata(tf, AudioFormat::Ogg)
-        .expect("read Opus-in-.ogg scan metadata");
-    assert!(!read.title.is_empty(), "expected title from Opus-in-.ogg");
-    assert!(header.sample_rate.is_some());
+        let cover = || tags::read_cover_art_from(&std::fs::File::open(&path).unwrap(), &path);
+        let cover_before = cover().expect("read cover art");
+        assert!(cover_before.is_some(), "{name}: fixture has a cover");
+        let kept = tags::save::tags_kept(tf, PicturesPlan::Written).expect("tags_kept");
+        assert!(kept.refusal.is_none(), "{name}: {:?}", kept.refusal);
 
-    let open = std::fs::File::open(&ogg_path).expect("open");
-    let cover = tags::read_cover_art_from(&open, &ogg_path).expect("read cover art");
-    assert!(cover.is_some(), "fixture carries embedded cover art");
-
-    let kept = tags::save::tags_kept(tf, PicturesPlan::Untouched).expect("tags_kept");
-    assert!(kept.refusal.is_none(), "refusal: {:?}", kept.refusal);
-
-    let edits = [TagEdit::set_title("Sniffed Opus Title")];
-    let saved = tags::save_tags(&ogg_path, &edits).expect("save_tags");
-    assert_eq!(saved.edits_applied, 1);
-
-    let reread = tags::read::read_tag_only(tf, AudioFormat::Ogg).expect("reread");
-    assert_eq!(reread.title, "Sniffed Opus Title");
+        let edits = [TagEdit::set_title("Sniffed Title")];
+        let saved = tags::save_tags(&path, &edits).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(saved.edits_applied, 1);
+        let reread = tags::read::read_tag_only(tf, format).expect("reread");
+        assert_eq!(reread.title, "Sniffed Title", "{name}");
+        assert_eq!(cover().unwrap(), cover_before, "{name}: cover kept");
+    }
 }
 
 /// Described ID3 `COMM` frames are keyed as `id3:COMM:<desc>` so SoundCheck
@@ -6870,4 +7587,35 @@ fn id3v2_recovers_joined_artist_lists_only_when_mbids_align() {
     );
     assert_eq!(wav_id3_tag.musicbrainz_artist_ids, texts(&[u1, u2]));
     assert_eq!(wav_id3_tag.musicbrainz_artist_id.as_deref(), Some(u1));
+}
+
+#[test]
+fn mp3_leading_tags_over_max_raw_header_bytes_refused_before_reading() {
+    use std::io::Write as _;
+
+    let scratch = ScratchDir::new("tags-mp3-raw-limit");
+    let cap = tags::save::raw_header::MAX_RAW_HEADER_BYTES;
+    let big = id3_syncsafe(cap);
+    let second = [
+        b"ID3\x04\x00\x80\x00\x00\x00\x0a".as_slice(),
+        &[0u8; 10],
+        b"ID3\x04\x00\x00",
+        &big,
+    ]
+    .concat();
+    let first = [b"ID3\x04\x00\x80".as_slice(), &big].concat();
+    for (name, head) in [
+        ("second_over_limit.mp3", second),
+        ("first_over_limit.mp3", first),
+    ] {
+        let path = scratch.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.set_len(cap as u64 + 4096).unwrap();
+        file.write_all(&head).unwrap();
+        let err = tags::save::inspect_file(track_file(&path), true)
+            .unwrap()
+            .field_document()
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{name}: {err}");
+    }
 }

@@ -33,6 +33,95 @@ pub fn every_priority(source: Arc<dyn ReleaseSource>) -> Prioritised<Arc<dyn Rel
     Prioritised::new(source.clone(), source)
 }
 
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// MusicBrainz as a fixed set of releases: every search returns them all as
+/// score-100 hits.
+pub struct FixedReleases(pub Vec<droppedneedle_library::matching::Release>);
+
+impl FixedReleases {
+    /// MusicBrainz knowing one release; every search returns it.
+    pub fn one(release: droppedneedle_library::matching::Release) -> Self {
+        Self(vec![release])
+    }
+}
+
+impl ReleaseSource for FixedReleases {
+    fn search<'a>(
+        &'a self,
+        _title: &'a str,
+        _artist: &'a str,
+    ) -> BoxFut<'a, Result<Vec<droppedneedle_library::identify::sources::ReleaseHit>, SourceError>>
+    {
+        let hits = self
+            .0
+            .iter()
+            .map(
+                |release| droppedneedle_library::identify::sources::ReleaseHit {
+                    id: release.id.clone(),
+                    release_group_id: release.release_group_id.clone(),
+                    score: 100,
+                    track_count: Some(release.tracks.len() as u32),
+                    title: release.title.clone(),
+                },
+            )
+            .collect();
+        Box::pin(async move { Ok(hits) })
+    }
+
+    fn release<'a>(
+        &'a self,
+        mbid: &'a str,
+    ) -> BoxFut<'a, Result<Option<droppedneedle_library::matching::Release>, SourceError>> {
+        let found = self
+            .0
+            .iter()
+            .find(|release| release.answers_to(mbid))
+            .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn canonical_recording<'a>(
+        &'a self,
+        _mbid: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, SourceError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Releases resolvable by MBID only; `search` always answers empty.
+pub struct LookupOnlyReleases(pub Vec<droppedneedle_library::matching::Release>);
+
+impl ReleaseSource for LookupOnlyReleases {
+    fn search<'a>(
+        &'a self,
+        _title: &'a str,
+        _artist: &'a str,
+    ) -> BoxFut<'a, Result<Vec<droppedneedle_library::identify::sources::ReleaseHit>, SourceError>>
+    {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn release<'a>(
+        &'a self,
+        mbid: &'a str,
+    ) -> BoxFut<'a, Result<Option<droppedneedle_library::matching::Release>, SourceError>> {
+        let found = self
+            .0
+            .iter()
+            .find(|release| release.answers_to(mbid))
+            .cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn canonical_recording<'a>(
+        &'a self,
+        _mbid: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, SourceError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 /// The identification port of a [`TestApp`](super::TestApp), answering from
 /// what the journey scripted. Nothing is found until it scripts something.
 pub struct ScriptedIdentify {
@@ -44,6 +133,8 @@ pub struct ScriptedIdentify {
     /// What each release document lookup answers, and every id asked about.
     documents: Mutex<HashMap<String, ReleaseAnswer>>,
     documents_asked: Mutex<Vec<String>>,
+    /// False while document lookups wait to be answered.
+    documents_open: tokio::sync::watch::Sender<bool>,
 }
 
 impl ScriptedIdentify {
@@ -55,6 +146,7 @@ impl ScriptedIdentify {
             artists_asked: Mutex::new(Vec::new()),
             documents: Mutex::new(HashMap::new()),
             documents_asked: Mutex::new(Vec::new()),
+            documents_open: tokio::sync::watch::Sender::new(true),
         })
     }
 
@@ -79,6 +171,18 @@ impl ScriptedIdentify {
             .lock()
             .expect("document script")
             .insert(mbid.to_owned(), document);
+    }
+
+    /// Hold every release document lookup until
+    /// [`ScriptedIdentify::answer_documents`]: identification waits in it,
+    /// as on a slow MusicBrainz.
+    pub fn hold_documents(&self) {
+        self.documents_open.send_replace(false);
+    }
+
+    /// Answer the held document lookups, from what is scripted by then.
+    pub fn answer_documents(&self) {
+        self.documents_open.send_replace(true);
     }
 
     /// Every release document looked up so far, in order.
@@ -174,13 +278,18 @@ impl IdentifyProviders for ScriptedIdentify {
             .lock()
             .expect("document asks")
             .push(release_mbid.to_owned());
-        let answer = self
-            .documents
-            .lock()
-            .expect("document script")
-            .get(release_mbid)
-            .cloned();
-        Box::pin(async move { answer.ok_or_else(Unanswered::cannot_tell) })
+        let mut open = self.documents_open.subscribe();
+        let mbid = release_mbid.to_owned();
+        Box::pin(async move {
+            let _ = open.wait_for(|open| *open).await;
+            let answer = self
+                .documents
+                .lock()
+                .expect("document script")
+                .get(&mbid)
+                .cloned();
+            answer.ok_or_else(Unanswered::cannot_tell)
+        })
     }
 }
 
@@ -369,8 +478,7 @@ impl EnrichmentPort for NoEnrichment {
 
     fn front_cover<'a>(
         &'a self,
-        _release_mbid: &'a str,
-        _release_group_mbid: &'a str,
+        _release: &'a droppedneedle_library::matching::Release,
         _background: bool,
     ) -> BoxFuture<'a, Result<Option<droppedneedle_library::management::enrich::Cover>, String>>
     {
@@ -445,4 +553,18 @@ impl EnrichmentPort for NoEnrichment {
     ) -> BoxFuture<'a, droppedneedle_library::management::enrich::AcoustIdAnswer> {
         Box::pin(async { droppedneedle_library::management::enrich::AcoustIdAnswer::NoKey })
     }
+}
+
+/// Each person's place for one album in their library, as `user state`,
+/// by user.
+pub fn libraries_holding(db: &rusqlite::Connection, album: &str) -> Vec<String> {
+    db.prepare(
+        "SELECT user_id || ' ' || state FROM library_user_albums \
+         WHERE local_album_id = ?1 ORDER BY user_id",
+    )
+    .expect("library rows prepare")
+    .query_map([album], |row| row.get(0))
+    .expect("library rows read")
+    .collect::<Result<_, _>>()
+    .expect("library rows decode")
 }

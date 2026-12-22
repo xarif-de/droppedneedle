@@ -159,8 +159,12 @@ droppedneedle_kernel::sql! {
              ORDER BY created_at LIMIT 1";
     pub(super) REVISE_WAITING_JOB = "UPDATE OR IGNORE library_identify_jobs SET input_revision = ?1, \
              idempotency_key = ?2, updated_at = ?3 WHERE id = ?4";
+    /// A job of album `?2` ran or is running on key `?1` (the key starts
+    /// with the album id): read through the album's jobs, never the jobs
+    /// of every album.
     pub(super) INPUT_ALREADY_HANDLED = "SELECT EXISTS(SELECT 1 FROM library_identify_jobs \
-             WHERE idempotency_key = ?1 AND state IN ('running','succeeded'))";
+             WHERE local_album_id = ?2 AND idempotency_key = ?1 \
+             AND state IN ('running','succeeded'))";
     pub(super) ADD_OFFERED_JOB = "INSERT INTO library_identify_jobs (id, local_album_id, kind, priority, state, \
          attempts, not_before_at, input_revision, idempotency_key, created_at, updated_at) \
          VALUES (?1, ?2, 'automatic', ?3, 'queued', 0, ?4, ?5, ?6, ?4, ?4) \
@@ -191,20 +195,29 @@ droppedneedle_kernel::sql! {
              AND e.decision_source IN " + PERSONS + ") \
          AND NOT EXISTS (SELECT 1 FROM library_identify_jobs w WHERE w.local_album_id = b.id \
              AND w.state IN ('queued','running','deferred','attention'))";
-    /// Albums due another look at `?1`, longest waiting first, at most
-    /// `?2`: unmatched or guessed, and open to a look ([`RELOOK_OPEN`]).
-    /// One is due once its last job is older than `?3`, `?4`, `?5` or `?6`
-    /// after its first to fourth finished look, then `?7`.
-    pub(super) RELOOK_DUE = "SELECT b.id FROM local_albums b \
-         WHERE " + RELOOK_OPEN + " AND " + (crate::match_flagged!("b.id")) + " \
+    /// Album `b` is due another look at `?1`: unmatched or guessed, and
+    /// open to a look ([`RELOOK_OPEN`]). One is due once its last job is
+    /// older than `?3`, `?4`, `?5` or `?6` after its first to fourth
+    /// finished look, then `?7`.
+    fragment RELOOK_DUE_WHERE = RELOOK_OPEN + " AND " + (crate::match_flagged!("b.id")) + " \
          AND COALESCE((SELECT max(l.updated_at) FROM library_identify_jobs l \
              WHERE l.local_album_id = b.id), 0) \
            + CASE (SELECT COUNT(*) FROM library_identify_jobs s \
              WHERE s.local_album_id = b.id AND s.state = 'succeeded') \
              WHEN 0 THEN ?3 WHEN 1 THEN ?3 WHEN 2 THEN ?4 WHEN 3 THEN ?5 WHEN 4 THEN ?6 \
-             ELSE ?7 END <= ?1 \
-         ORDER BY COALESCE((SELECT max(l.updated_at) FROM library_identify_jobs l \
-             WHERE l.local_album_id = b.id), 0), b.id LIMIT ?2";
+             ELSE ?7 END <= ?1";
+    /// Longest waiting first, at most `?2`.
+    fragment RELOOK_DUE_ORDER = "ORDER BY COALESCE((SELECT max(l.updated_at) \
+         FROM library_identify_jobs l WHERE l.local_album_id = b.id), 0), b.id LIMIT ?2";
+    /// Albums due another look ([`RELOOK_DUE_WHERE`]), longest waiting
+    /// first, at most `?2`.
+    pub(super) RELOOK_DUE = "SELECT b.id FROM local_albums b \
+         WHERE " + RELOOK_DUE_WHERE + " " + RELOOK_DUE_ORDER;
+    /// The albums of the list `?8` still due another look, read by id:
+    /// [`RELOOK_DUE`]'s rule on a list read before the write.
+    pub(super) RELOOK_STILL_DUE = "SELECT b.id FROM local_albums b \
+         WHERE b.id IN (SELECT value FROM json_each(?8)) \
+         AND " + RELOOK_DUE_WHERE + " " + RELOOK_DUE_ORDER;
     /// The album (`?1`) carries the flag a person's decline left.
     pub(super) ALBUM_DECLINED = "SELECT " + (crate::declined_flag!("?1"));
     pub(super) BUMP_IDENTIFICATION_STREAM = "INSERT INTO library_event_stream_revisions (stream_kind, value) \
@@ -294,9 +307,6 @@ droppedneedle_kernel::sql! {
                          state = excluded.state, resolved_by_user_id = excluded.resolved_by_user_id, \
                          selected_candidate_key = excluded.selected_candidate_key, \
                          updated_at = excluded.updated_at";
-    pub(super) SET_STATE = "UPDATE library_identify_reviews SET state = ?1, \
-                         resolved_by_user_id = (SELECT id FROM auth_users WHERE id = ?2), selected_candidate_key = ?3, updated_at = ?4 \
-                         WHERE id = ?5";
     pub(super) APPROVE_TX = "UPDATE library_identify_reviews SET state = 'approved', \
          resolved_by_user_id = (SELECT id FROM auth_users WHERE id = ?1), selected_candidate_key = ?2, updated_at = ?3 \
          WHERE id = ?4 AND state = 'pending' AND (?5 IS NULL OR row_revision = ?5)";
@@ -417,12 +427,26 @@ droppedneedle_kernel::sql! {
     pub(super) STORE_STATE = "SELECT " + STAMP + " FROM local_albums a WHERE a.id = ?1";
     pub(super) ENQUEUE = "SELECT " + JOB_COLUMNS + " FROM library_identify_jobs \
                              WHERE idempotency_key = ?1 AND state IN ('queued','running','deferred')";
-    pub(super) NEXT_CLAIMABLE_JOB = "SELECT " + JOB_COLUMNS + " FROM library_identify_jobs \
-                                 WHERE ((state IN ('queued','deferred') AND not_before_at <= ?1) \
-                                 OR (state = 'running' AND lease_expires_at <= ?1)) \
-                                 AND NOT EXISTS (SELECT 1 FROM library_work_control \
-                                     WHERE queue_kind = 'identification' AND state = 'paused') \
-                                 ORDER BY priority, created_at, rowid LIMIT 1";
+    /// One claim walk's columns and table, ahead of its state's terms.
+    fragment CLAIM_ARM = JOB_COLUMNS + ", created_at, rowid AS seq \
+     FROM library_identify_jobs WHERE ";
+    /// The next due job in claim order (priority, then age, then rowid):
+    /// a queued or deferred job past `not_before_at`, or a running one
+    /// whose lease lapsed. Each live state is one walk of
+    /// `idx_identify_jobs_claim` in that order, stopping at its first due
+    /// job; the best of the three wins. For the rowid, a walk sorts the
+    /// due jobs that share its first due job's priority and creation time
+    /// (one offer writes all its jobs with one time). The deferred walk
+    /// also steps past, in the index alone, the deferred jobs not yet due
+    /// that sort ahead of its first due one (at worst every one).
+    pub(super) NEXT_CLAIMABLE_JOB = "SELECT " + JOB_COLUMNS + " FROM ( \
+     SELECT * FROM (SELECT " + CLAIM_ARM + "state = 'queued' AND not_before_at <= ?1 \
+      ORDER BY priority, created_at, rowid LIMIT 1) \
+     UNION ALL SELECT * FROM (SELECT " + CLAIM_ARM + "state = 'deferred' AND not_before_at <= ?1 \
+      ORDER BY priority, created_at, rowid LIMIT 1) \
+     UNION ALL SELECT * FROM (SELECT " + CLAIM_ARM + "state = 'running' AND lease_expires_at <= ?1 \
+      ORDER BY priority, created_at, rowid LIMIT 1)) \
+     ORDER BY priority, created_at, seq LIMIT 1";
     /// Job `j` ran out of deferrals on an outage and is due again: it is
     /// in Attention with code `?1`, `?3` or `?5`, landed at or before that
     /// code's cutoff (`?2`, `?4`, `?6`), and is its album's newest job with
@@ -457,8 +481,6 @@ droppedneedle_kernel::sql! {
     pub(super) JOBS_FOR_ALBUM = "SELECT " + JOB_COLUMNS + " FROM library_identify_jobs \
                  WHERE local_album_id = ?1 ORDER BY created_at, rowid";
     pub(super) GET = "SELECT " + REVIEW_COLUMNS + " FROM library_identify_reviews WHERE id = ?1";
-    pub(super) PENDING_FOR_ALBUM = "SELECT " + REVIEW_COLUMNS + " FROM library_identify_reviews \
-                 WHERE local_album_id = ?1 AND state = 'pending' ORDER BY created_at, id";
     /// The rows the app linked, in id order after `?1`, at most `?2`. Every
     /// link is MusicBrainz's (a CHECK), so the walk goes by the primary key.
     pub(super) AUTOMATIC_LINKS_FROM = "SELECT local_artist_id FROM local_artist_external_identities \
@@ -540,8 +562,6 @@ droppedneedle_kernel::sql! {
     pub(super) RETARGET_ALBUM_PLAYS = "UPDATE library_play_history SET local_album_id = ?1 WHERE local_album_id = ?2";
     pub(super) RETARGET_ARTIST_PLAYS = "UPDATE library_play_history SET local_artist_id = ?1 WHERE local_artist_id = ?2";
     pub(super) RETARGET_TRACK_PLAYS = "UPDATE library_play_history SET local_track_id = ?1 WHERE local_track_id = ?2";
-    pub(super) ALBUM_ALIASES = "SELECT alias FROM local_album_aliases WHERE local_album_id = ?1 ORDER BY alias";
-    pub(super) ARTIST_ALIASES = "SELECT alias FROM local_artist_aliases WHERE local_artist_id = ?1 ORDER BY alias";
 
     pub(super) row CreditRow for [ALBUM_CREDIT_ROWS, TRACK_CREDIT_ROWS] {
         position: i64,
@@ -610,7 +630,7 @@ droppedneedle_kernel::sql! {
         id: String,
         failure_code: String,
     }
-    pub(super) row ReviewRow for [GET, PENDING_FOR_ALBUM] {
+    pub(super) row ReviewRow for [GET] {
         id: String,
         local_album_id: String,
         reason_code: String,

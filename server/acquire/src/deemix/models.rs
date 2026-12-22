@@ -9,7 +9,10 @@
 //! two albums, a restart, a kill and a cancel. The answers are in
 //! `tests/fixtures/deemix/`. The error ids, an item ending `withErrors` or
 //! `failed`, and a FLAC item's files are read from that version's source
-//! and not recorded: a free account cannot make them.
+//! and not recorded: a free account cannot make them. The boolean
+//! `singleUser` shape and server-side single-user sign-in on `/connect` in
+//! deemix-webui 5.x were verified from upstream `deemix-webui@5.0.2` source
+//! (the full fixtures remain v4.8.0 recordings).
 //!
 //! Only named fields are decoded and unknown ones are passed over. Some
 //! fields are never named on purpose, so they are never decoded or kept:
@@ -76,7 +79,8 @@ pub struct Connect {
     /// Whether Deezer serves Deemix's country.
     pub deezer_available: DeezerAvailable,
     settings_data: SettingsData,
-    /// Sent only in single-user mode and only to a signed-out session.
+    /// In deemix-webui 5+, a boolean saying whether single-user mode is on.
+    /// In 4.x, sent only in single-user mode and only to a signed-out session.
     #[serde(default)]
     single_user: Option<SingleUser>,
 }
@@ -111,19 +115,24 @@ impl Connect {
             .and_then(|user| user.can_stream_lossless)
     }
 
-    /// Whether Deemix answered as in single-user mode: it sends
-    /// `singleUser` to a signed-out session, with or without a saved
-    /// sign-in, and only in that mode.
+    /// Whether Deemix answered as in single-user mode: deemix-webui 5+ sends
+    /// `singleUser` as a boolean, while 4.x sends an object to a signed-out
+    /// session only when single-user mode is on.
     #[must_use]
     pub fn single_user_mode(&self) -> bool {
-        self.single_user.is_some()
+        matches!(
+            self.single_user,
+            Some(SingleUser::Flag(true) | SingleUser::Offered { .. })
+        )
     }
 
-    /// The saved Deezer sign-in Deemix offered, taken out of the answer.
+    /// The saved Deezer sign-in Deemix offered (4.x only), taken out of the
+    /// answer.
     pub fn take_arl(&mut self) -> Option<Arl> {
-        self.single_user
-            .as_mut()
-            .and_then(|single| single.arl.take())
+        match self.single_user.as_mut() {
+            Some(SingleUser::Offered { arl }) => arl.take(),
+            Some(SingleUser::Flag(_)) | None => None,
+        }
     }
 }
 
@@ -206,16 +215,28 @@ pub enum Overwrite {
 }
 
 #[derive(Deserialize)]
-struct SingleUser {
-    #[serde(default, deserialize_with = "offered_arl")]
-    arl: Option<Arl>,
+#[serde(untagged)]
+enum SingleUser {
+    /// deemix-webui 5+: whether single-user mode is on (sign-in happens
+    /// server-side during `/connect` and no ARL is sent).
+    Flag(bool),
+    /// deemix-webui 4.x: sent only in single-user mode to a signed-out
+    /// session, carrying the saved ARL if one exists.
+    Offered {
+        #[serde(default, deserialize_with = "offered_arl")]
+        arl: Option<Arl>,
+    },
 }
 
 impl fmt::Debug for SingleUser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SingleUser")
-            .field("arl_offered", &self.arl.is_some())
-            .finish()
+        match self {
+            SingleUser::Flag(enabled) => f.debug_tuple("SingleUser").field(enabled).finish(),
+            SingleUser::Offered { arl } => f
+                .debug_struct("SingleUser")
+                .field("arl_offered", &arl.is_some())
+                .finish(),
+        }
     }
 }
 
@@ -269,6 +290,10 @@ pub struct SearchAlbum {
     pub id: u64,
     pub title: String,
     pub artist: Artist,
+    /// Track count reported by Deezer's album search (verified against
+    /// deemix-webui 4.8.0 / deemix 3.14.1 fixture `search_album.json`).
+    #[serde(default)]
+    pub nb_tracks: Option<u32>,
 }
 
 /// An album's artist, by name.
@@ -719,5 +744,31 @@ fn deezer_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error
             .parse()
             .map_err(|_| D::Error::custom("a Deezer id out of range")),
         Id::Text(_) => Err(D::Error::custom("a Deezer id that is not a number")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_album_decodes_nb_tracks_from_recorded_fixture() {
+        let answer: SearchAnswer = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/deemix/search_album.json"
+        ))
+        .expect("recorded search_album.json decodes");
+        assert_eq!(answer.data.len(), 3);
+        assert_eq!(answer.data[0].id, 14_880_659);
+        assert_eq!(answer.data[0].nb_tracks, Some(10));
+        assert_eq!(answer.data[1].id, 14_880_561);
+        assert_eq!(answer.data[1].nb_tracks, Some(8));
+        assert_eq!(answer.data[2].id, 1_108_512);
+        assert_eq!(answer.data[2].nb_tracks, Some(11));
+
+        let missing: SearchAlbum = serde_json::from_str(
+            r#"{"id": 42, "title": "Untitled", "artist": {"name": "Artist"}}"#,
+        )
+        .expect("missing nb_tracks decodes to None");
+        assert_eq!(missing.nb_tracks, None);
     }
 }

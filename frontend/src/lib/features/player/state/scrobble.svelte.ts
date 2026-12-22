@@ -1,6 +1,7 @@
 import { playerStore } from '$lib/features/player/state/player.svelte';
 import { authStore } from '$lib/stores/authStore.svelte';
 import { queryClient } from '$lib/queries/QueryClient';
+import { applyEffectsIn, playbackRecorded } from '$lib/queries/effects';
 import { getScrobblePreferencesQueryOptions } from '$lib/features/profile/queries/scrobble-preferences.svelte';
 import type { components } from '$lib/api/v3/openapi';
 import type { PlayEnd, PlayedFrom, SourceType } from '$lib/features/player/playback/types';
@@ -157,7 +158,11 @@ function createScrobbleManager() {
 		}
 		// A sign-out or another sign-in while this was in flight leaves the answer unused.
 		if (!active || authStore.user?.id !== userId) return;
-		enabled = !!(settings.scrobble_to_lastfm || settings.scrobble_to_listenbrainz);
+		enabled = !!(
+			settings.scrobble_to_lastfm ||
+			settings.scrobble_to_listenbrainz ||
+			settings.scrobble_to_servers
+		);
 	}
 
 	function stopInterval(): void {
@@ -189,12 +194,17 @@ function createScrobbleManager() {
 	): Promise<void> {
 		try {
 			const body = makeScrobbleSubmission(play, durationMs, timestamp);
-			const data = await submitScrobble(body);
+			// This clock may be wrong: the server puts the start right by what it says now.
+			const data = await submitScrobble({ ...body, sent_at_ms: Date.now() });
 			lastServiceDetail = Object.fromEntries(
 				Object.entries(data.services ?? {}).map(([k, v]) => [k, { queued: v.queued }])
 			);
 			if (data.accepted) {
 				status = 'scrobbled';
+				const uid = authStore.user?.id;
+				if (uid) {
+					void applyEffectsIn(queryClient, [playbackRecorded(uid)]).catch(() => {});
+				}
 			} else {
 				status = 'error';
 				throw new Error('Scrobble not accepted');
@@ -228,7 +238,7 @@ function createScrobbleManager() {
 		);
 		void (async () => {
 			try {
-				await reportPlaybackEvent(body);
+				await reportPlaybackEvent({ ...body, sent_at_ms: Date.now() });
 			} catch {
 				// Sent once: a report that does not go is not tried again.
 			}

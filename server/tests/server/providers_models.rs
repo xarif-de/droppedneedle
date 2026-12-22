@@ -29,18 +29,13 @@ const PRIORITY: RequestPriority = RequestPriority::UserInitiated;
 enum Provider {
     Lrclib,
     Geocoding,
-    DeezerTrack,
-    DeezerAlbumSearch,
-    DeezerAlbumTracks,
-    DeezerArtist,
-    DeezerArtistTop,
-    DeezerSong,
     WikidataSearch,
     WikidataPictureClaims,
     ItunesAlbum,
     ItunesTrack,
     ItunesAlbumTracks,
     ItunesSong,
+    ItunesArtistSongs,
     WikidataEntity,
     WikidataClaims,
     WikipediaExtract,
@@ -53,6 +48,8 @@ enum Provider {
     AudioDbAlbumSearch,
     SkiddleArtists,
     SkiddleEvents,
+    JamBaseArtist,
+    JamBaseQuota,
     DiscogsRelease(&'static str),
     DiscogsSearch,
     MusicBrainzRelease(&'static str, &'static [&'static str]),
@@ -87,22 +84,17 @@ enum ListenBrainzRead {
     SitewideArtists,
     SitewideReleaseGroups,
     ListenCount,
-    Listens,
     ListensAfter,
     ExportCreate,
     ExportStatus,
     ExportList,
     Feedback,
     FreshReleases,
-    SimilarUsers,
     RecommendationPlaylists,
+    RecommendedRecordings,
+    RecordingTracks,
     GenreActivity,
 }
-
-/// The album the Deezer album search fixture names first, and its track list.
-const DEEZER_ALBUM_PATH: &str = "/album/1007321681/tracks";
-const DEEZER_ALBUM_SEARCH_BODY: &str = include_str!("../fixtures/deezer/search_album.json");
-const DEEZER_ALBUM_TRACKS_BODY: &str = include_str!("../fixtures/deezer/album_tracks.json");
 
 /// The origins the Wikidata rows answer from, and the claim and image info
 /// the Commons row reads before its own answer.
@@ -135,6 +127,14 @@ const FRESH_RELEASES_BODY: &str =
     include_str!("../fixtures/listenbrainz/fresh_releases_sitewide.json");
 /// The recording the recorded ListenBrainz metadata answer is about.
 const LB_KARMA_POLICE_MBID: &str = "9e2ad5bc-c6f9-40d2-a36f-3122ee2072a3";
+/// A user's recommended recordings, the first of them and the lookup of
+/// their tracks.
+const LB_RECOMMENDED_PATH: &str = "/1/cf/recommendation/user/listenbrainz-user/recording";
+const LB_RECOMMENDED_BODY: &str =
+    include_str!("../fixtures/listenbrainz/recording_recommendations_user.json");
+const LB_RECOMMENDED_MBID: &str = "2456f690-add7-467f-9ca7-4669dd923b54";
+const LB_RECOMMENDED_TRACKS_BODY: &str =
+    include_str!("../fixtures/listenbrainz/recording_metadata_artist_post.json");
 const MB_RELEASE_INCLUDES: &[&str] = &[
     "artist-credits",
     "genres",
@@ -205,46 +205,11 @@ const ROWS: &[Row] = &[
         identity: "/results/0/longitude",
     },
     Row {
-        name: "deezer /search, track id",
-        provider: Provider::DeezerTrack,
-        body: include_str!("../fixtures/deezer/search_artist.json"),
+        name: "itunes /lookup artist songs, artist id",
+        provider: Provider::ItunesArtistSongs,
+        body: include_str!("../fixtures/itunes/lookup_artist_radiohead.json"),
         kind: PayloadKind::Decode,
-        identity: "/data/0/id",
-    },
-    Row {
-        name: "deezer /search/album, album id",
-        provider: Provider::DeezerAlbumSearch,
-        body: DEEZER_ALBUM_SEARCH_BODY,
-        kind: PayloadKind::Decode,
-        identity: "/data/0/id",
-    },
-    Row {
-        name: "deezer /album/{id}/tracks, track id",
-        provider: Provider::DeezerAlbumTracks,
-        body: DEEZER_ALBUM_TRACKS_BODY,
-        kind: PayloadKind::Decode,
-        identity: "/data/0/id",
-    },
-    Row {
-        name: "deezer /artist/{id}, artist id",
-        provider: Provider::DeezerArtist,
-        body: include_str!("../fixtures/deezer/artist.json"),
-        kind: PayloadKind::Decode,
-        identity: "/id",
-    },
-    Row {
-        name: "deezer /artist/{id}/top, track id",
-        provider: Provider::DeezerArtistTop,
-        body: include_str!("../fixtures/deezer/artist_top_radiohead.json"),
-        kind: PayloadKind::Decode,
-        identity: "/data/0/id",
-    },
-    Row {
-        name: "deezer /track/{id}, track id",
-        provider: Provider::DeezerSong,
-        body: include_str!("../fixtures/deezer/track.json"),
-        kind: PayloadKind::Decode,
-        identity: "/id",
+        identity: "/results/0/artistId",
     },
     Row {
         name: "wikidata list=search, item id",
@@ -432,28 +397,28 @@ const ROWS: &[Row] = &[
         name: "musicbrainz /release/{mbid}, release id (relations, classical)",
         provider: Provider::MusicBrainzRelease(MB_CLASSICAL_RELEASE_MBID, MB_RELATION_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/release_relations_classical.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
         name: "musicbrainz /release/{mbid}, release id (relations, pop)",
         provider: Provider::MusicBrainzRelease(MB_POP_RELEASE_MBID, MB_RELATION_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/release_relations_pop.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
         name: "musicbrainz /release/{mbid}, artist id (names, Sakamoto)",
         provider: Provider::MusicBrainzRelease(MB_SAKAMOTO_RELEASE_MBID, MB_NAME_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/release_names_sakamoto.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/artist-credit/0/artist/id",
     },
     Row {
         name: "musicbrainz /release/{mbid}, release id (names, Utada)",
         provider: Provider::MusicBrainzRelease(MB_UTADA_RELEASE_MBID, MB_NAME_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/release_names_utada.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
@@ -463,49 +428,49 @@ const ROWS: &[Row] = &[
             MB_NAME_AND_RELATION_INCLUDES,
         ),
         body: include_str!("../fixtures/musicbrainz/release_names_classical.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/media/0/tracks/0/recording/id",
     },
     Row {
         name: "musicbrainz /artist/{mbid}, artist id (merge target)",
         provider: Provider::MusicBrainzArtist(MB_MERGED_ARTIST_MBID, &[]),
         body: include_str!("../fixtures/musicbrainz/artist_merged_canonical.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
         name: "musicbrainz /release/{mbid}, release id (all release includes, classical)",
         provider: Provider::MusicBrainzRelease(MB_CLASSICAL_RELEASE_MBID, MB_RELEASE_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/release_lookup_classical.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
         name: "musicbrainz /release/{mbid}, release group id (all release includes, classical)",
         provider: Provider::MusicBrainzRelease(MB_CLASSICAL_RELEASE_MBID, MB_RELEASE_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/release_lookup_classical.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/release-group/id",
     },
     Row {
         name: "musicbrainz /release/{mbid}, recording id (all release includes, classical)",
         provider: Provider::MusicBrainzRelease(MB_CLASSICAL_RELEASE_MBID, MB_RELEASE_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/release_lookup_classical.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/media/0/tracks/0/recording/id",
     },
     Row {
         name: "musicbrainz /recording/{mbid}, recording id (url relations)",
         provider: Provider::MusicBrainzRecording(MB_RECORDING_MBID, &["url-rels"]),
         body: include_str!("../fixtures/musicbrainz/recording_lookup_url_rels.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
         name: "musicbrainz /recording/{mbid}, recording id (no include)",
         provider: Provider::MusicBrainzRecording(MB_RECORDING_MBID, &[]),
         body: include_str!("../fixtures/musicbrainz/recording_lookup_plain.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
@@ -515,7 +480,7 @@ const ROWS: &[Row] = &[
             MB_RELEASE_GROUP_INCLUDES,
         ),
         body: include_str!("../fixtures/musicbrainz/release_group_lookup_ok_computer.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
@@ -525,21 +490,21 @@ const ROWS: &[Row] = &[
             MB_RELEASE_GROUP_INCLUDES,
         ),
         body: include_str!("../fixtures/musicbrainz/release_group_lookup_ok_computer.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/releases/0/id",
     },
     Row {
         name: "musicbrainz /artist/{mbid}, artist id (aliases, tags, url relations)",
         provider: Provider::MusicBrainzArtist(MB_RADIOHEAD_MBID, MB_ARTIST_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/artist_lookup_radiohead.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/id",
     },
     Row {
         name: "musicbrainz /url, release id (Discogs release URL, release relations)",
         provider: Provider::MusicBrainzUrl(MB_DISCOGS_RELEASE_URL, MB_URL_INCLUDES),
         body: include_str!("../fixtures/musicbrainz/url_lookup_discogs_release.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/relations/0/release/id",
     },
     Row {
@@ -585,7 +550,7 @@ const ROWS: &[Row] = &[
         name: "musicbrainz /release-group?artist, release group id (browse)",
         provider: Provider::MusicBrainzBrowse(MB_RADIOHEAD_MBID),
         body: include_str!("../fixtures/musicbrainz/browse_release_groups_radiohead.json"),
-        kind: PayloadKind::Decode,
+        kind: PayloadKind::Contract,
         identity: "/release-groups/0/id",
     },
     Row {
@@ -608,6 +573,48 @@ const ROWS: &[Row] = &[
         body: include_str!("../fixtures/skiddle/events_for_artist.json"),
         kind: PayloadKind::Decode,
         identity: "/results/0/id",
+    },
+    Row {
+        name: "jambase /artists/id/, artist id",
+        provider: Provider::JamBaseArtist,
+        body: include_str!("../fixtures/jambase/artist_with_events.json"),
+        kind: PayloadKind::Decode,
+        identity: "/artist/identifier",
+    },
+    Row {
+        name: "jambase /artists/id/, event id",
+        provider: Provider::JamBaseArtist,
+        body: include_str!("../fixtures/jambase/artist_with_events.json"),
+        kind: PayloadKind::Decode,
+        identity: "/artist/events/0/identifier",
+    },
+    Row {
+        name: "jambase /artists/id/, event start",
+        provider: Provider::JamBaseArtist,
+        body: include_str!("../fixtures/jambase/artist_with_events.json"),
+        kind: PayloadKind::Decode,
+        identity: "/artist/events/0/startDate",
+    },
+    Row {
+        name: "jambase /artists/id/, event type",
+        provider: Provider::JamBaseArtist,
+        body: include_str!("../fixtures/jambase/artist_with_events.json"),
+        kind: PayloadKind::Decode,
+        identity: "/artist/events/0/@type",
+    },
+    Row {
+        name: "jambase /quota, remaining calls",
+        provider: Provider::JamBaseQuota,
+        body: include_str!("../fixtures/jambase/quota.json"),
+        kind: PayloadKind::Decode,
+        identity: "/remainingCalls",
+    },
+    Row {
+        name: "jambase /quota, period end",
+        provider: Provider::JamBaseQuota,
+        body: include_str!("../fixtures/jambase/quota.json"),
+        kind: PayloadKind::Decode,
+        identity: "/periodEnd",
     },
     Row {
         name: "ticketmaster /attractions.json, act id",
@@ -778,20 +785,6 @@ const ROWS: &[Row] = &[
         identity: "/payload/count",
     },
     Row {
-        name: "listenbrainz /1/user/{user}/listens, list",
-        provider: Provider::ListenBrainz(ListenBrainzRead::Listens),
-        body: include_str!("../fixtures/listenbrainz/listens_account.json"),
-        kind: PayloadKind::Decode,
-        identity: "/payload/listens",
-    },
-    Row {
-        name: "listenbrainz /1/user/{user}/listens, listened_at",
-        provider: Provider::ListenBrainz(ListenBrainzRead::Listens),
-        body: include_str!("../fixtures/listenbrainz/listens_account.json"),
-        kind: PayloadKind::Decode,
-        identity: "/payload/listens/0/listened_at",
-    },
-    Row {
         name: "listenbrainz /1/user/{user}/listens after min_ts, list",
         provider: Provider::ListenBrainz(ListenBrainzRead::ListensAfter),
         body: include_str!("../fixtures/listenbrainz/listens_account.json"),
@@ -855,18 +848,39 @@ const ROWS: &[Row] = &[
         identity: "/payload/releases",
     },
     Row {
-        name: "listenbrainz /1/user/{user}/similar-users, list",
-        provider: Provider::ListenBrainz(ListenBrainzRead::SimilarUsers),
-        body: include_str!("../fixtures/listenbrainz/similar_users_account.json"),
-        kind: PayloadKind::Decode,
-        identity: "/payload",
-    },
-    Row {
         name: "listenbrainz /1/user/{user}/playlists/recommendations, list",
         provider: Provider::ListenBrainz(ListenBrainzRead::RecommendationPlaylists),
         body: include_str!("../fixtures/listenbrainz/recommendation_playlists_account.json"),
         kind: PayloadKind::Decode,
         identity: "/playlists",
+    },
+    Row {
+        name: "listenbrainz /1/cf/recommendation/user/{user}/recording, list",
+        provider: Provider::ListenBrainz(ListenBrainzRead::RecommendedRecordings),
+        body: LB_RECOMMENDED_BODY,
+        kind: PayloadKind::Decode,
+        identity: "/payload/mbids",
+    },
+    Row {
+        name: "listenbrainz /1/cf/recommendation/user/{user}/recording, recording id",
+        provider: Provider::ListenBrainz(ListenBrainzRead::RecommendedRecordings),
+        body: LB_RECOMMENDED_BODY,
+        kind: PayloadKind::Decode,
+        identity: "/payload/mbids/0/recording_mbid",
+    },
+    Row {
+        name: "listenbrainz /1/cf/recommendation/user/{user}/recording, listen time",
+        provider: Provider::ListenBrainz(ListenBrainzRead::RecommendedRecordings),
+        body: LB_RECOMMENDED_BODY,
+        kind: PayloadKind::Decode,
+        identity: "/payload/mbids/0/latest_listened_at",
+    },
+    Row {
+        name: "listenbrainz /1/metadata/recording/ with artists, release group",
+        provider: Provider::ListenBrainz(ListenBrainzRead::RecordingTracks),
+        body: LB_RECOMMENDED_TRACKS_BODY,
+        kind: PayloadKind::Decode,
+        identity: "/2456f690-add7-467f-9ca7-4669dd923b54/release/release_group_mbid",
     },
     Row {
         name: "listenbrainz /1/stats/user/{user}/genre-activity, list",
@@ -999,36 +1013,6 @@ async fn read(provider: Provider, body: &str) -> Result<bool, ProviderError> {
                 .await?;
             Ok(!page.events.is_empty())
         }
-        Provider::DeezerTrack => {
-            let providers = deezer(&[("/search", body)]);
-            let found = providers
-                .previews
-                .deezer_track_preview("Queen", "Bohemian Rhapsody", PRIORITY)
-                .await?;
-            Ok(found.is_some())
-        }
-        Provider::DeezerAlbumSearch => {
-            let providers = deezer(&[
-                ("/search/album", body),
-                (DEEZER_ALBUM_PATH, DEEZER_ALBUM_TRACKS_BODY),
-            ]);
-            let tracks = providers
-                .previews
-                .deezer_album_tracks("Queen", "A Night At The Opera", 4, PRIORITY)
-                .await?;
-            Ok(!tracks.is_empty())
-        }
-        Provider::DeezerAlbumTracks => {
-            let providers = deezer(&[
-                ("/search/album", DEEZER_ALBUM_SEARCH_BODY),
-                (DEEZER_ALBUM_PATH, body),
-            ]);
-            let tracks = providers
-                .previews
-                .deezer_album_tracks("Queen", "A Night At The Opera", 4, PRIORITY)
-                .await?;
-            Ok(!tracks.is_empty())
-        }
         Provider::ItunesAlbum => {
             let found = itunes(body)
                 .itunes
@@ -1043,13 +1027,6 @@ async fn read(provider: Provider, body: &str) -> Result<bool, ProviderError> {
                 .await?;
             Ok(found.is_some())
         }
-        Provider::DeezerSong => {
-            let track = deezer(&[("/track/13791930", body)])
-                .previews
-                .deezer_track(13_791_930, PRIORITY)
-                .await?;
-            Ok(track.is_some())
-        }
         Provider::ItunesSong => {
             let song = itunes(body)
                 .itunes
@@ -1057,17 +1034,10 @@ async fn read(provider: Provider, body: &str) -> Result<bool, ProviderError> {
                 .await?;
             Ok(song.is_some())
         }
-        Provider::DeezerArtist => {
-            let picture = deezer(&[("/artist/415", body)])
+        Provider::ItunesArtistSongs => {
+            let tracks = itunes(body)
                 .previews
-                .deezer_artist_picture(415, PRIORITY)
-                .await?;
-            Ok(picture.is_some())
-        }
-        Provider::DeezerArtistTop => {
-            let tracks = deezer(&[("/artist/399/top", body)])
-                .previews
-                .artist_top_tracks_by_id(399, 3, PRIORITY)
+                .artist_top_tracks_by_id(657_515, 5, PRIORITY)
                 .await?;
             Ok(!tracks.is_empty())
         }
@@ -1083,7 +1053,7 @@ async fn read(provider: Provider, body: &str) -> Result<bool, ProviderError> {
                 .wikidata
                 .artist_picture_ids("Q11649", PRIORITY)
                 .await?;
-            Ok(ids.is_some_and(|ids| ids.deezer_artist.is_some()))
+            Ok(ids.is_some_and(|ids| ids.apple_music_artist.is_some()))
         }
         Provider::ItunesAlbumTracks => {
             let tracks = itunes(body)
@@ -1221,6 +1191,20 @@ async fn read(provider: Provider, body: &str) -> Result<bool, ProviderError> {
                 .events_for_artist("k", "123487626", PRIORITY)
                 .await?;
             Ok(!events.is_empty())
+        }
+        Provider::JamBaseArtist => {
+            let artist = jambase(JAMBASE_ARTIST_URL, body)
+                .jambase
+                .artist_with_events("k", JAMBASE_MBID, PRIORITY)
+                .await?;
+            Ok(artist.is_some_and(|artist| !artist.events.is_empty()))
+        }
+        Provider::JamBaseQuota => {
+            let quota = jambase("http://fake/jambase/quota", body)
+                .jambase
+                .quota("k", PRIORITY)
+                .await?;
+            Ok(quota.remaining_calls > 0)
         }
         Provider::DiscogsRelease(release_id) => {
             let wire = Arc::new(ScriptedWire::new());
@@ -1599,13 +1583,6 @@ async fn listenbrainz(read: ListenBrainzRead, body: &str) -> Result<bool, Provid
             })?;
             true
         }
-        ListenBrainzRead::Listens => {
-            !answer(Method::Get, "/1/user/DroppedNeedle/listens".to_owned())
-                .listenbrainz
-                .user_listens("DroppedNeedle", 3, &creds, PRIORITY)
-                .await?
-                .is_empty()
-        }
         ListenBrainzRead::ListensAfter => {
             let page = answer(Method::Get, "/1/user/DroppedNeedle/listens".to_owned())
                 .listenbrainz
@@ -1659,16 +1636,6 @@ async fn listenbrainz(read: ListenBrainzRead, body: &str) -> Result<bool, Provid
             .await?
             .is_empty(),
         // The recorded lists are empty for the new account: decoding them is the check.
-        ListenBrainzRead::SimilarUsers => {
-            answer(
-                Method::Get,
-                "/1/user/DroppedNeedle/similar-users".to_owned(),
-            )
-            .listenbrainz
-            .similar_users("DroppedNeedle", PRIORITY)
-            .await?;
-            true
-        }
         ListenBrainzRead::RecommendationPlaylists => {
             answer(
                 Method::Get,
@@ -1678,6 +1645,20 @@ async fn listenbrainz(read: ListenBrainzRead, body: &str) -> Result<bool, Provid
             .recommendation_playlists("DroppedNeedle", &creds, PRIORITY)
             .await?;
             true
+        }
+        ListenBrainzRead::RecommendedRecordings => {
+            !answer(Method::Get, LB_RECOMMENDED_PATH.to_owned())
+                .listenbrainz
+                .recommended_recordings("listenbrainz-user", &creds, PRIORITY)
+                .await?
+                .is_empty()
+        }
+        ListenBrainzRead::RecordingTracks => {
+            !answer(Method::Post, "/1/metadata/recording/".to_owned())
+                .listenbrainz
+                .recording_tracks(&[LB_RECOMMENDED_MBID.to_owned()], &creds, PRIORITY)
+                .await?
+                .is_empty()
         }
         ListenBrainzRead::GenreActivity => !answer(
             Method::Get,
@@ -1692,6 +1673,23 @@ async fn listenbrainz(read: ListenBrainzRead, body: &str) -> Result<bool, Provid
 
 /// Serves `body` from TheAudioDB's free-key address for `endpoint` and returns
 /// the providers that read it.
+const JAMBASE_MBID: &str = "00000000-0000-4000-8000-000000000001";
+const JAMBASE_ARTIST_URL: &str =
+    "http://fake/jambase/artists/id/musicbrainz:00000000-0000-4000-8000-000000000001";
+
+/// The providers with JamBase answering `body` at `url`.
+fn jambase(url: &str, body: &str) -> Providers {
+    let wire = Arc::new(ScriptedWire::new());
+    wire.answer(url, 200, &[], body.as_bytes().to_vec());
+    Providers::unpaced_at(
+        wire,
+        ProviderEndpoints {
+            jambase: "http://fake/jambase".to_owned(),
+            ..ProviderEndpoints::closed()
+        },
+    )
+}
+
 fn audiodb(endpoint: &str, body: &str) -> Providers {
     let wire = Arc::new(ScriptedWire::new());
     wire.answer(
@@ -1704,27 +1702,6 @@ fn audiodb(endpoint: &str, body: &str) -> Providers {
         wire,
         ProviderEndpoints {
             audiodb: "http://fake/audiodb".to_owned(),
-            ..ProviderEndpoints::closed()
-        },
-    )
-}
-
-/// Serves each `(path, body)` from the Deezer origin and returns the providers
-/// that read them.
-fn deezer(answers: &[(&str, &str)]) -> Providers {
-    let wire = Arc::new(ScriptedWire::new());
-    for (path, body) in answers {
-        wire.answer(
-            &format!("http://fake/deezer{path}"),
-            200,
-            &[],
-            body.as_bytes().to_vec(),
-        );
-    }
-    Providers::unpaced_at(
-        wire,
-        ProviderEndpoints {
-            deezer: "http://fake/deezer".to_owned(),
             ..ProviderEndpoints::closed()
         },
     )
@@ -1934,6 +1911,47 @@ async fn listenbrainz_recorded_values_read_as_answered() {
     ))
     .expect("the recording decodes");
     assert_eq!(popularity[0].total_user_count, Some(25_280));
+
+    // None for the user (204) or no such user (404) is none.
+    for (status, rows, never_heard) in [(200, 6, 2), (204, 0, 0), (404, 0, 0)] {
+        let recommended = listenbrainz_answer(
+            Method::Get,
+            LB_RECOMMENDED_PATH,
+            status,
+            LB_RECOMMENDED_BODY,
+        )
+        .listenbrainz
+        .recommended_recordings("listenbrainz-user", &creds, PRIORITY)
+        .await
+        .expect("the recording decodes");
+        let never = recommended.iter().filter(|row| row.last_heard.is_none());
+        assert_eq!((recommended.len(), never.count()), (rows, never_heard));
+        if let Some(first) = recommended.first() {
+            assert_eq!(first.recording_mbid, LB_RECOMMENDED_MBID);
+            // 2026-03-01T12:00:00Z.
+            assert_eq!(first.last_heard, Some(1_772_366_400));
+        }
+    }
+    let tracks = listenbrainz_answer(
+        Method::Post,
+        "/1/metadata/recording/",
+        200,
+        LB_RECOMMENDED_TRACKS_BODY,
+    )
+    .listenbrainz
+    .recording_tracks(&[LB_RECOMMENDED_MBID.to_owned()], &creds, PRIORITY)
+    .await
+    .expect("the recording decodes");
+    let track = &tracks[LB_RECOMMENDED_MBID];
+    assert_eq!(
+        (&*track.title, &*track.creator, &*track.album),
+        ("Sarniezz", "Angine de Poitrine", "Vol.II")
+    );
+    assert_eq!(
+        track.release_group_mbid.as_deref(),
+        Some("e94228ce-5394-45f9-b535-7469a6e57d02")
+    );
+    assert_eq!(track.artist_mbids, ["5fd29907-c3c5-4b1d-a799-7cf9bbd288fc"]);
 }
 
 /// The recorded labs lists and artist counts read as answered: the scored
@@ -2219,7 +2237,7 @@ async fn listenbrainz_recorded_refusals_read_as_refusals() {
         include_str!("../fixtures/listenbrainz/listens_unknown_user.json"),
     )
     .listenbrainz
-    .user_listens(user, 1, &creds, PRIORITY)
+    .listens_after(user, 1, 1, &creds, PRIORITY)
     .await;
     assert!(
         matches!(listens, Err(ProviderError::NotFound { .. })),
@@ -2354,78 +2372,42 @@ fn listenbrainz_export_lines_decode_and_need_their_identity() {
     );
 }
 
-/// Each row of Deezer's recorded album track list carries its rank, which
-/// the album leg reads; a row without one still decodes, as unranked.
-#[tokio::test]
-async fn a_deezer_album_track_reads_its_rank_and_decodes_without_one() {
-    let tracks = deezer(&[
-        ("/search/album", DEEZER_ALBUM_SEARCH_BODY),
-        (DEEZER_ALBUM_PATH, DEEZER_ALBUM_TRACKS_BODY),
-    ])
-    .previews
-    .deezer_album_tracks("Queen", "A Night At The Opera", 12, PRIORITY)
-    .await
-    .expect("decodes");
-    let bohemian = tracks
-        .iter()
-        .find(|track| track.title == "Bohemian Rhapsody")
-        .expect("on the album");
-    assert_eq!(bohemian.rank, Some(958_949));
-    assert!(tracks.iter().all(|track| track.rank.is_some()));
-
-    let mut answer: serde_json::Value =
-        serde_json::from_str(DEEZER_ALBUM_TRACKS_BODY).expect("json");
-    for row in answer["data"].as_array_mut().expect("rows") {
-        row.as_object_mut().expect("row").remove("rank");
-    }
-    let unranked = answer.to_string();
-    let tracks = deezer(&[
-        ("/search/album", DEEZER_ALBUM_SEARCH_BODY),
-        (DEEZER_ALBUM_PATH, unranked.as_str()),
-    ])
-    .previews
-    .deezer_album_tracks("Queen", "A Night At The Opera", 12, PRIORITY)
-    .await
-    .expect("decodes without a rank");
-    assert_eq!(tracks.len(), 12);
-    assert!(tracks.iter().all(|track| track.rank.is_none()));
-}
-
-/// Deezer's artist top-tracks endpoint decodes album title, duration and rank,
+/// iTunes' artist top-tracks lookup decodes album title and duration,
 /// deduplicates titles case-insensitively and still decodes when optional
 /// fields are absent.
 #[tokio::test]
-async fn deezer_artist_top_tracks_decodes_and_tolerates_missing_optional_fields() {
-    let body = include_str!("../fixtures/deezer/artist_top_radiohead.json");
-    let tracks = deezer(&[("/artist/399/top", body)])
+async fn itunes_artist_top_tracks_decodes_and_tolerates_missing_optional_fields() {
+    let body = include_str!("../fixtures/itunes/lookup_artist_radiohead.json");
+    let tracks = itunes(body)
         .previews
-        .artist_top_tracks_by_id(399, 3, PRIORITY)
+        .artist_top_tracks_by_id(657_515, 5, PRIORITY)
         .await
         .expect("decodes");
-    assert_eq!(tracks.len(), 3);
+    assert_eq!(tracks.len(), 4);
     assert_eq!(tracks[0].title, "Creep");
     assert_eq!(tracks[0].artist_name, "Radiohead");
     assert_eq!(tracks[0].album_title.as_deref(), Some("Pablo Honey"));
     assert_eq!(tracks[0].duration_s, Some(238));
-    assert_eq!(tracks[0].rank, Some(978_547));
-    assert_eq!(tracks[1].title, "No Surprises");
-    assert_eq!(tracks[2].title, "Karma Police");
+    assert_eq!(tracks[1].title, "Karma Police");
+    assert_eq!(tracks[2].title, "High and Dry");
+    assert_eq!(tracks[3].title, "Fake Plastic Trees");
 
     let mut stripped: serde_json::Value = serde_json::from_str(body).expect("json");
-    for row in stripped["data"].as_array_mut().expect("rows") {
-        let obj = row.as_object_mut().expect("row");
-        obj.remove("album");
-        obj.remove("duration");
-        obj.remove("rank");
+    for row in stripped["results"].as_array_mut().expect("rows") {
+        if row["wrapperType"] == "track" {
+            let obj = row.as_object_mut().expect("row");
+            obj.remove("collectionName");
+            obj.remove("trackTimeMillis");
+            obj.remove("previewUrl");
+        }
     }
     let stripped = stripped.to_string();
-    let tracks = deezer(&[("/artist/399/top", stripped.as_str())])
+    let tracks = itunes(stripped.as_str())
         .previews
-        .artist_top_tracks_by_id(399, 3, PRIORITY)
+        .artist_top_tracks_by_id(657_515, 5, PRIORITY)
         .await
         .expect("decodes without optional fields");
-    assert_eq!(tracks.len(), 3);
+    assert_eq!(tracks.len(), 4);
     assert!(tracks.iter().all(|track| track.album_title.is_none()));
     assert!(tracks.iter().all(|track| track.duration_s.is_none()));
-    assert!(tracks.iter().all(|track| track.rank.is_none()));
 }

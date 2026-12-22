@@ -31,7 +31,10 @@ use self::reasons::TrackReason;
 use super::downloads::journal::Journal;
 use super::downloads::plan::{ExpectedTrack, TaskPlan, TrackAlbum, TrackPosition};
 use super::downloads::store::{TaskDetails, TaskRow, TrackAlbumColumns};
-use super::edition::{EditionBasis, chosen_edition, library_holds};
+use super::edition::{EditionBasis, EditionMode, chosen_edition, library_holds};
+use super::requests::ledger::{RequestRecord, WantedWatch};
+use crate::dispatch::DispatchOrigin;
+use crate::usenet::policy::QualityTier;
 use droppedneedle_catalog::metadata::Catalog;
 use droppedneedle_catalog::metadata::error::CatalogError;
 use droppedneedle_providers::RequestPriority;
@@ -69,14 +72,18 @@ pub struct SearchTarget {
     pub wanted: Vec<TrackPosition>,
     /// Set for a single-track task.
     pub track: Option<TrackWant>,
-    /// For an album: no person chose the release, so the landing may take
-    /// another edition of the album. False for a pin and for a track.
-    pub release_preferred: bool,
+    /// Whether this target accepts any edition in the group or is pinned to one release.
+    pub edition_mode: EditionMode,
     /// MusicBrainz did not answer just now for the release's tracklist, or
     /// for the album page's edition of an album no edition was asked for,
     /// so candidates are judged on file counts. False when it answered,
     /// even that it knows no such release or edition.
     pub tracklist_unread: bool,
+    /// Whether this target is upgrading an existing library copy.
+    pub is_upgrade: bool,
+    /// Worst quality tier currently held in the library for this release group,
+    /// when upgrading.
+    pub held_tier: Option<QualityTier>,
 }
 
 impl SearchTarget {
@@ -97,6 +104,17 @@ pub enum TargetError {
 
 /// The album page's edition could not be read.
 struct EditionUnread;
+
+/// The album one target is for.
+struct AlbumAsk<'a> {
+    artist: &'a str,
+    title: &'a str,
+    /// Release-group MBID.
+    group: &'a str,
+    origin: DispatchOrigin,
+    /// The task whose plan keeps what MusicBrainz answers, when one may.
+    keep_on: Option<&'a str>,
+}
 
 /// Works out and remembers each task's target.
 pub struct Targets {
@@ -165,15 +183,21 @@ impl Targets {
     }
 
     /// The editions MusicBrainz lists for `group`, each with its track
-    /// count across all media, in the album page's order. Empty when
+    /// count across all media, in the album page's preference order. Empty when
     /// MusicBrainz does not know the group. Read from the catalog, asked at
     /// background priority for what its cache does not hold.
     pub async fn group_editions(&self, group: &str) -> Result<Vec<(String, usize)>, CatalogError> {
-        match self
-            .catalog
-            .album_editions_at(group, RequestPriority::BackgroundSync)
+        self.group_editions_at(group, RequestPriority::BackgroundSync)
             .await
-        {
+    }
+
+    /// [`Self::group_editions`] asking MusicBrainz at `priority` on cache miss.
+    pub async fn group_editions_at(
+        &self,
+        group: &str,
+        priority: RequestPriority,
+    ) -> Result<Vec<(String, usize)>, CatalogError> {
+        match self.catalog.album_editions_at(group, priority).await {
             Ok(editions) => Ok(editions
                 .items
                 .into_iter()
@@ -187,44 +211,34 @@ impl Targets {
         }
     }
 
+    /// One edition's audio tracklist already held in the catalog cache; never
+    /// dials out.
+    pub async fn cached_catalog_tracklist(&self, release_mbid: &str) -> Option<Vec<ExpectedTrack>> {
+        let info = self.catalog.cached_edition_tracks(release_mbid).await?;
+        Some(catalog_tracks_to_expected(info.tracks))
+    }
+
     /// One edition's audio tracklist as the catalog reads it, to judge a
     /// folder against: `None` when MusicBrainz does not know the release.
-    /// Asked at background priority for what the cache does not hold.
-    pub async fn catalog_tracklist(
+    /// Asks MusicBrainz at `priority` for what the cache does not hold.
+    pub async fn catalog_tracklist_at(
         &self,
         release_mbid: &str,
+        priority: RequestPriority,
     ) -> Result<Option<Vec<ExpectedTrack>>, CatalogError> {
-        let tracks = match self
-            .catalog
-            .edition_tracks_at(release_mbid, RequestPriority::BackgroundSync)
-            .await
-        {
+        let tracks = match self.catalog.edition_tracks_at(release_mbid, priority).await {
             Ok(info) => info.tracks,
             Err(CatalogError::NotFound) => return Ok(None),
             Err(error) => return Err(error),
         };
-        Ok(Some(
-            tracks
-                .into_iter()
-                .filter(|track| !track.media_format.as_deref().is_some_and(is_video_format))
-                .map(|track| ExpectedTrack {
-                    track_number: i64::from(track.position),
-                    disc_number: i64::from(track.disc_number),
-                    duration_seconds: track.length.map(|ms| ms as f64 / 1000.0),
-                    recording_mbid: track.recording_id,
-                    title: Some(track.title),
-                    release_track_mbid: track.release_track_id,
-                    isrcs: Vec::new(),
-                })
-                .collect(),
-        ))
+        Ok(Some(catalog_tracks_to_expected(tracks)))
     }
 
     /// The task's target, resolved now or read back from its plan. A plan
     /// that does not read is a local fault: the task waits, never runs
     /// without it.
     pub async fn target(&self, task: &TaskRow) -> Result<SearchTarget, TargetError> {
-        let (details, plan) = {
+        let (details, mut plan) = {
             let task_id = task.id.clone();
             self.journal
                 .read("downloads.target.details", move |store| {
@@ -239,8 +253,84 @@ impl Targets {
         if task.download_type == "track" {
             self.track_target(task, &details, &plan).await
         } else {
-            Ok(self.album_target(task, &details, &plan).await)
+            let ask = AlbumAsk {
+                artist: &task.artist_name,
+                title: &task.album_title,
+                group: &task.release_group_mbid,
+                origin: task.origin,
+                keep_on: Some(&task.id),
+            };
+            Ok(self.album_target(&ask, &details, &mut plan).await)
         }
+    }
+
+    /// What the download a find for `watch` would start searches for, and
+    /// its plan. `request` names the edition, when a person chose one, and
+    /// the album's last download. The tracklist that download kept stands
+    /// for as long as it belongs to the same ask, so a check reads nothing
+    /// from MusicBrainz; a download that kept none gets what is read here.
+    pub async fn watched(
+        &self,
+        watch: &WantedWatch,
+        request: Option<&RequestRecord>,
+    ) -> (SearchTarget, TaskPlan) {
+        let release = request
+            .and_then(|request| request.release_mbid.as_deref())
+            .map(|release| release.trim().to_ascii_lowercase())
+            .filter(|release| !release.is_empty());
+        let edition_mode = match release {
+            Some(_) => EditionMode::Pinned,
+            None => EditionMode::AnyOfGroup,
+        };
+        let mut last = None;
+        if let Some(task_id) = request.and_then(|request| request.task_id.as_deref()) {
+            let id = task_id.to_owned();
+            match self
+                .journal
+                .read("downloads.target.last_plan", move |store| {
+                    let mut plan = store.task_plan(&id)?;
+                    // A download carried from v2 names its release on the
+                    // row alone.
+                    if plan.release_mbid.is_none() {
+                        plan.release_mbid = store.task_details(&id)?.release_mbid;
+                    }
+                    Ok(plan)
+                })
+                .await
+            {
+                Ok(plan) => last = Some((task_id, plan)),
+                Err(error) => {
+                    tracing::warn!(task_id, %error, "wanted check: the last download's plan does not read; asking MusicBrainz");
+                }
+            }
+        }
+        let last = last.filter(|(_, plan)| match release.as_deref() {
+            Some(release) => plan.is_for(release),
+            None => plan.edition_mode(None) == EditionMode::AnyOfGroup,
+        });
+        let ask = AlbumAsk {
+            artist: &watch.artist_name,
+            title: &watch.album_title,
+            group: &watch.key,
+            origin: DispatchOrigin::Wanted,
+            keep_on: last.as_ref().map(|(task_id, _)| *task_id),
+        };
+        let details = TaskDetails {
+            release_mbid: release.clone(),
+            ..TaskDetails::default()
+        };
+        let kept = last.map(|(_, plan)| plan).unwrap_or_default();
+        let mut plan = TaskPlan {
+            release_mbid: kept.release_mbid.or(release),
+            redirected_from: kept.redirected_from,
+            expected_tracks: kept.expected_tracks,
+            barcode: kept.barcode,
+            release_preferred: edition_mode == EditionMode::AnyOfGroup,
+            edition_mode: Some(edition_mode),
+            ..TaskPlan::default()
+        };
+        let target = self.album_target(&ask, &details, &mut plan).await;
+        (target, plan)
     }
 
     /// When a release group first came out, as MusicBrainz dates it.
@@ -289,12 +379,15 @@ impl Targets {
         );
     }
 
+    /// The target of an album ask. A tracklist read from MusicBrainz joins
+    /// `plan`, and is kept on the ask's task.
     async fn album_target(
         &self,
-        task: &TaskRow,
+        ask: &AlbumAsk<'_>,
         details: &TaskDetails,
-        plan: &TaskPlan,
+        plan: &mut TaskPlan,
     ) -> SearchTarget {
+        let is_upgrade = ask.origin == DispatchOrigin::Upgrade;
         let mut release = details
             .release_mbid
             .clone()
@@ -306,12 +399,9 @@ impl Targets {
         let mut preferred = false;
         // MusicBrainz did not answer: no tracklist could be read.
         let mut tracklist_unread = false;
-        if release.is_none()
-            && plan.planned_album.is_none()
-            && task.origin != crate::dispatch::DispatchOrigin::Upgrade
-        {
+        if release.is_none() && plan.planned_album.is_none() && !is_upgrade {
             match self
-                .album_page_edition(&task.release_group_mbid, RequestPriority::BackgroundSync)
+                .album_page_edition(ask.group, RequestPriority::BackgroundSync)
                 .await
             {
                 Ok(Some(edition)) => {
@@ -325,8 +415,11 @@ impl Targets {
         let same_release = release
             .as_deref()
             .is_some_and(|release| plan.is_for(release));
-        // As the landing reads it: a release the plan is not for is a pin.
-        let release_preferred = preferred || (plan.release_preferred && same_release);
+        let edition_mode = if preferred {
+            EditionMode::AnyOfGroup
+        } else {
+            plan.edition_mode(details.release_mbid.as_deref())
+        };
         let (mut tracklist, mut barcode) = if same_release {
             (plan.expected_tracks.clone(), plan.barcode.clone())
         } else {
@@ -345,24 +438,28 @@ impl Targets {
             // ranked on file counts until the tracklist can be read.
             match self.lookup.release(release_mbid).await {
                 Ok(Some(found)) => {
-                    tracklist = expected_tracks(&found);
-                    barcode = found.barcode.clone();
-                    if preferred {
-                        self.keep_preference(task, release_mbid, &found, &tracklist)
-                            .await;
-                    } else {
-                        self.keep_tracklist(task, release_mbid, &found, &tracklist)
-                            .await;
+                    hold_release(plan, release_mbid, &found);
+                    tracklist = plan.expected_tracks.clone();
+                    barcode = plan.barcode.clone();
+                    if let Some(task_id) = ask.keep_on {
+                        if preferred {
+                            self.keep_preference(task_id, release_mbid, found).await;
+                        } else {
+                            self.keep_tracklist(task_id, release_mbid, found).await;
+                        }
                     }
                 }
                 Ok(None) => tracing::warn!(
-                    task_id = %task.id,
+                    task_id = ask.keep_on,
+                    release_group_mbid = ask.group,
                     release_mbid,
                     "MusicBrainz does not know the chosen edition; ranking on file counts"
                 ),
                 Err(error) => {
                     tracing::warn!(
-                        task_id = %task.id,
+                        task_id = ask.keep_on,
+                        release_group_mbid = ask.group,
+                        release_mbid,
                         %error,
                         "edition tracklist unavailable; ranking on file counts"
                     );
@@ -370,17 +467,29 @@ impl Targets {
                 }
             }
         }
+        let held_tier = if is_upgrade && !ask.group.is_empty() {
+            crate::landing::library::held_tier_for_group(
+                self.journal.db().db(),
+                ask.group,
+                plan.planned_album.as_ref().map(|a| a.album_id.as_str()),
+            )
+            .await
+        } else {
+            None
+        };
         SearchTarget {
-            artist: task.artist_name.clone(),
-            album_title: task.album_title.clone(),
+            artist: ask.artist.to_owned(),
+            album_title: ask.title.to_owned(),
             year: details.year,
             // Without the tracklist the source matches these by file name.
             wanted,
             tracklist,
             barcode,
             track: None,
-            release_preferred,
+            edition_mode,
             tracklist_unread,
+            is_upgrade,
+            held_tier,
         }
     }
 
@@ -389,35 +498,26 @@ impl Targets {
     /// did). The copy fetched for stays only while it belongs to that
     /// release. A failed write is logged: the next attempt reads the
     /// tracklist again.
-    async fn keep_tracklist(
-        &self,
-        task: &TaskRow,
-        asked: &str,
-        found: &AlbumRelease,
-        tracklist: &[ExpectedTrack],
-    ) {
-        let task_id = task.id.clone();
-        let (asked, barcode) = (asked.to_owned(), found.barcode.clone());
-        let found = found.id.clone();
-        let tracklist = tracklist.to_vec();
+    async fn keep_tracklist(&self, task_id: &str, asked: &str, found: AlbumRelease) {
+        let id = task_id.to_owned();
+        let asked = asked.to_owned();
         let clock = self.journal.db().clock().clone();
         let kept = self
             .journal
             .run("downloads.target.tracklist", move |store| {
-                let mut plan = store.task_plan(&task_id)?;
-                if !(plan.is_for(&asked) || plan.is_for(&found)) {
+                let mut plan = store.task_plan(&id)?;
+                if !(plan.is_for(&asked) || plan.is_for(&found.id)) {
                     plan.planned_album = None;
+                    plan.edition_mode = Some(EditionMode::Pinned);
+                    plan.release_preferred = false;
                 }
-                plan.redirected_from = (!asked.eq_ignore_ascii_case(&found)).then_some(asked);
-                plan.release_mbid = Some(found);
-                plan.expected_tracks = tracklist;
-                plan.barcode = barcode;
+                hold_release(&mut plan, &asked, &found);
                 let now = crate::db::unix_secs_f64(clock.as_ref());
-                store.set_task_plan(&task_id, &plan, now)
+                store.set_task_plan(&id, &plan, now)
             })
             .await;
         if let Err(error) = kept {
-            tracing::warn!(task_id = %task.id, %error, "album tracklist not kept in the task plan");
+            tracing::warn!(task_id, %error, "album tracklist not kept in the task plan");
         }
     }
 
@@ -426,49 +526,39 @@ impl Targets {
     /// `asked`. Only while the task still asks for no release: a release
     /// written meanwhile (in its details or its plan) stands. A failed
     /// write is logged: the next search fills it again.
-    async fn keep_preference(
-        &self,
-        task: &TaskRow,
-        asked: &str,
-        found: &AlbumRelease,
-        tracklist: &[ExpectedTrack],
-    ) {
-        let task_id = task.id.clone();
-        let (asked, barcode) = (asked.to_owned(), found.barcode.clone());
-        let found = found.id.clone();
-        let release = found.clone();
-        let tracklist = tracklist.to_vec();
+    async fn keep_preference(&self, task_id: &str, asked: &str, found: AlbumRelease) {
+        let id = task_id.to_owned();
+        let asked = asked.to_owned();
+        let release = found.id.clone();
         let clock = self.journal.db().clock().clone();
         let kept = self
             .journal
             .run("downloads.target.preference", move |store| {
-                let mut plan = store.task_plan(&task_id)?;
+                let mut plan = store.task_plan(&id)?;
                 let asked_meanwhile = store
-                    .task_details(&task_id)?
+                    .task_details(&id)?
                     .release_mbid
                     .is_some_and(|release| !release.trim().is_empty());
                 if asked_meanwhile || plan.release_mbid.is_some() || plan.planned_album.is_some() {
                     return Ok(false);
                 }
-                plan.redirected_from = (!asked.eq_ignore_ascii_case(&found)).then_some(asked);
-                plan.release_mbid = Some(found);
-                plan.expected_tracks = tracklist;
-                plan.barcode = barcode;
+                hold_release(&mut plan, &asked, &found);
+                plan.edition_mode = Some(EditionMode::AnyOfGroup);
                 plan.release_preferred = true;
                 let now = crate::db::unix_secs_f64(clock.as_ref());
-                store.set_task_plan(&task_id, &plan, now)?;
+                store.set_task_plan(&id, &plan, now)?;
                 Ok(true)
             })
             .await;
         match kept {
             Ok(true) => tracing::info!(
-                task_id = %task.id,
+                task_id,
                 release_mbid = %release,
                 "album page edition preferred for the download"
             ),
             Ok(false) => {}
             Err(error) => {
-                tracing::warn!(task_id = %task.id, %error, "preferred edition not kept in the task plan");
+                tracing::warn!(task_id, %error, "preferred edition not kept in the task plan");
             }
         }
     }
@@ -479,6 +569,17 @@ impl Targets {
         details: &TaskDetails,
         plan: &TaskPlan,
     ) -> Result<SearchTarget, TargetError> {
+        let is_upgrade = task.origin == DispatchOrigin::Upgrade;
+        let held_tier = if is_upgrade && !task.release_group_mbid.is_empty() {
+            crate::landing::library::held_tier_for_group(
+                self.journal.db().db(),
+                &task.release_group_mbid,
+                plan.planned_album.as_ref().map(|a| a.album_id.as_str()),
+            )
+            .await
+        } else {
+            None
+        };
         let title = details
             .track_title
             .clone()
@@ -505,8 +606,10 @@ impl Targets {
                 tracklist: plan.expected_tracks.clone(),
                 barcode: plan.barcode.clone(),
                 wanted: album.wanted.clone(),
-                release_preferred: false,
+                edition_mode: EditionMode::Pinned,
                 tracklist_unread: false,
+                is_upgrade,
+                held_tier,
                 track: Some(TrackWant {
                     artist: task.artist_name.clone(),
                     title,
@@ -536,8 +639,10 @@ impl Targets {
             }],
             barcode: None,
             wanted: vec![TrackPosition { disc: 1, track: 0 }],
-            release_preferred: false,
+            edition_mode: EditionMode::Pinned,
             tracklist_unread: false,
+            is_upgrade,
+            held_tier,
             track: Some(TrackWant {
                 artist: task.artist_name.clone(),
                 title: title.clone(),
@@ -628,7 +733,7 @@ impl Targets {
             year: release.year,
         };
         let tracklist = expected_tracks(release);
-        {
+        let planned_album_id = {
             let task_id = task.id.clone();
             let clock = self.journal.db().clock().clone();
             let release_mbid = release.id.clone();
@@ -644,16 +749,34 @@ impl Targets {
                     let now = crate::db::unix_secs_f64(clock.as_ref());
                     store.set_track_album(&task_id, &columns, now)?;
                     let mut plan = store.task_plan(&task_id)?;
+                    let planned_album_id = plan.planned_album.as_ref().map(|a| a.album_id.clone());
                     plan.release_mbid = Some(release_mbid);
                     plan.redirected_from = None;
                     plan.expected_tracks = tracks;
                     plan.barcode = barcode;
                     plan.track_album = Some(track_album);
-                    store.set_task_plan(&task_id, &plan, now)
+                    store.set_task_plan(&task_id, &plan, now)?;
+                    Ok(planned_album_id)
                 })
                 .await
-                .map_err(|error| TargetError::LocalFault(error.to_string()))?;
-        }
+                .map_err(|error| TargetError::LocalFault(error.to_string()))?
+        };
+        let is_upgrade = task.origin == DispatchOrigin::Upgrade;
+        let group_mbid = if !release.release_group_mbid.is_empty() {
+            release.release_group_mbid.as_str()
+        } else {
+            task.release_group_mbid.as_str()
+        };
+        let held_tier = if is_upgrade && !group_mbid.is_empty() {
+            crate::landing::library::held_tier_for_group(
+                self.journal.db().db(),
+                group_mbid,
+                planned_album_id.as_deref(),
+            )
+            .await
+        } else {
+            None
+        };
         tracing::info!(
             task_id = %task.id,
             release_mbid = %release.id,
@@ -667,8 +790,10 @@ impl Targets {
             tracklist,
             barcode: release.barcode.clone(),
             wanted,
-            release_preferred: false,
+            edition_mode: EditionMode::Pinned,
             tracklist_unread: false,
+            is_upgrade,
+            held_tier,
             track: Some(TrackWant {
                 artist: task.artist_name.clone(),
                 title,
@@ -679,8 +804,35 @@ impl Targets {
     }
 }
 
+/// Put `found`'s tracklist and barcode in `plan`, under the release
+/// MusicBrainz answered for `asked` (the one it redirected to, when it did).
+fn hold_release(plan: &mut TaskPlan, asked: &str, found: &AlbumRelease) {
+    plan.redirected_from = (!asked.eq_ignore_ascii_case(&found.id)).then(|| asked.to_owned());
+    plan.release_mbid = Some(found.id.clone());
+    plan.expected_tracks = expected_tracks(found);
+    plan.barcode = found.barcode.clone();
+}
+
 fn same_position(track: &ExpectedTrack, position: TrackPosition) -> bool {
     track.disc_number == i64::from(position.disc) && track.track_number == i64::from(position.track)
+}
+
+fn catalog_tracks_to_expected(
+    tracks: Vec<droppedneedle_catalog::metadata::models::AlbumTrack>,
+) -> Vec<ExpectedTrack> {
+    tracks
+        .into_iter()
+        .filter(|track| !track.media_format.as_deref().is_some_and(is_video_format))
+        .map(|track| ExpectedTrack {
+            track_number: i64::from(track.position),
+            disc_number: i64::from(track.disc_number),
+            duration_seconds: track.length.map(|ms| ms as f64 / 1000.0),
+            recording_mbid: track.recording_id,
+            title: Some(track.title),
+            release_track_mbid: track.release_track_id,
+            isrcs: Vec::new(),
+        })
+        .collect()
 }
 
 /// The release's tracks as the plan's tracklist.

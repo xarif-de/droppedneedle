@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { settingsHref } from '$lib/features/settings/state/settingsPages';
 	import { onMount } from 'svelte';
 	import { CalendarClock, Settings, Users } from 'lucide-svelte';
 	import EventCityManager from '$lib/features/following/components/EventCityManager.svelte';
@@ -18,6 +19,7 @@
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import ListPageHeader from '$lib/ui/ListPageHeader.svelte';
+	import { outsideLink } from '$lib/ui/outsideLink';
 	import SectionHead from '$lib/ui/SectionHead.svelte';
 
 	const concertsQuery = getConcertsQuery();
@@ -27,6 +29,8 @@
 	const concerts = $derived(concertsQuery.data?.items ?? []);
 	const configured = $derived(concertsQuery.data?.configured ?? true);
 	const loading = $derived(concertsQuery.isPending || citiesQuery.isPending);
+	// JamBase's terms ask for a credit wherever its listings show.
+	const fromJambase = $derived(concerts.some((concert) => concert.source === 'jambase'));
 
 	// visiting this page is what clears the sidebar concerts badge
 	const markSeen = createMarkConcertsSeenMutation();
@@ -112,7 +116,7 @@
 				<div class="min-w-0 flex-1">
 					<h2 class="dn-gigs__notice-title">Events aren't set up yet</h2>
 					<p class="dn-gigs__notice-text">
-						Concert listings need an events source (Ticketmaster or Skiddle).
+						Concert listings need an events source (JamBase, Ticketmaster or Skiddle).
 						{#if authStore.isAdmin}
 							Add an API key in Settings to turn this on.
 						{:else}
@@ -125,7 +129,7 @@
 						variant="primary"
 						size="display-sm"
 						icon={Settings}
-						href={withBasePath('/settings?tab=events')}
+						href={settingsHref('live-events')}
 					>
 						Open Settings
 					</Button>
@@ -170,6 +174,18 @@
 					</ul>
 				</section>
 			{/each}
+			{#if fromJambase}
+				<p class="dn-gigs__credit">
+					Concert data by
+					<a
+						href={outsideLink('https://www.jambase.com/')}
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						JamBase
+					</a>
+				</p>
+			{/if}
 		{/if}
 	{/if}
 </div>
@@ -185,6 +201,22 @@
 	}
 	.dn-gigs__month :global(.dn-section-head) {
 		margin-bottom: 1rem;
+	}
+
+	.dn-gigs__credit {
+		max-width: 64rem;
+		margin-top: 2.5rem;
+		font-size: 0.8125rem;
+		color: var(--dn-muted);
+	}
+	.dn-gigs__credit a {
+		text-decoration: underline;
+		text-underline-offset: 0.18em;
+		transition: color 150ms;
+	}
+	.dn-gigs__credit a:hover,
+	.dn-gigs__credit a:focus-visible {
+		color: var(--dn-title);
 	}
 
 	.dn-gigs__skeleton {

@@ -29,7 +29,7 @@ use droppedneedle_kernel::http_client::{
     url_is_always_blocked_literal, url_is_non_public_literal, web_hop,
 };
 use droppedneedle_providers::executor::decode_failure;
-use droppedneedle_providers::newznab::NewznabClient;
+use droppedneedle_providers::newznab::{NewznabClient, other_error_answer, release_gone};
 use droppedneedle_providers::{PayloadKind, ProviderError, RequestPriority};
 
 pub use super::sabnzbd_models::{
@@ -73,6 +73,10 @@ pub enum SabnzbdError {
         /// The indexer's status code.
         status: u16,
     },
+    /// The indexer no longer has the release (code 300, HTTP 404 or 410):
+    /// the same link can never answer, so the release is blocklisted.
+    #[error("the indexer no longer has this release")]
+    NzbGone,
     /// The indexer is at its grab cap or asked us to slow down; the release
     /// is fine, so nothing is held against it.
     #[error("the indexer is limiting NZB grabs")]
@@ -144,6 +148,11 @@ pub enum NzbFetchError {
         /// Body snippet.
         snippet: String,
     },
+    /// The indexer no longer has the release: HTTP 404 or 410, or an
+    /// `<error code="300">` answer under any status but a refusal of the
+    /// key or a rate limit. Never addurl'd.
+    #[error("the indexer no longer has this release")]
+    Gone,
     /// The indexer answered with a non-NZB body (an error/limit page):
     /// a deterministic rejection, blocklist-worthy, never addurl'd.
     #[error("indexer returned a non-NZB body (likely an error/limit page), not an NZB")]
@@ -867,8 +876,14 @@ pub(super) async fn fetch_nzb(
     };
     let status = response.status().as_u16();
     if status >= 400 {
-        let snippet = response_snippet(response).await;
-        return Err(NzbFetchError::Definitive { status, snippet });
+        let bytes = read_capped(response, 8 * 1024).await.unwrap_or_default();
+        if release_gone_status(status, &bytes) {
+            return Err(NzbFetchError::Gone);
+        }
+        return Err(NzbFetchError::Definitive {
+            status,
+            snippet: snippet_of(&bytes),
+        });
     }
     let content_type = response
         .headers()
@@ -987,21 +1002,94 @@ pub(super) fn snippet_of(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The NZB head check: `<?xml` or `<nzb` up front, or
-/// `<nzb` anywhere in the first 512 bytes.
+/// How much of a body the NZB head check reads.
+const NZB_HEAD_BYTES: usize = 16 * 1024;
+
+/// Whether an answer to an NZB fetch says the release is gone: HTTP 404 or
+/// 410 (unless the body is an `<error>` with another code, which speaks
+/// about the request), or another 4xx that carries `<error code="300">`. A
+/// refused key (401, 403) and a rate limit (429) never are.
+fn release_gone_status(status: u16, body: &[u8]) -> bool {
+    match status {
+        404 | 410 => !other_error_answer(body),
+        401 | 403 | 429 => false,
+        400..=499 => release_gone(body),
+        _ => false,
+    }
+}
+
+/// The NZB head check, on the first [`NZB_HEAD_BYTES`] of a body: an NZB
+/// is a document whose root element is `nzb` (any prefix, any case), after
+/// its declaration, comments and doctype. A document with another root,
+/// such as an indexer's `<error>`, is not one, whatever it starts with.
+/// When the head ends before a root element shows (a prologue spanning
+/// [`NZB_HEAD_BYTES`], or text ahead of the document), the earlier test
+/// decides: `<?xml` up front when truncated at [`NZB_HEAD_BYTES`], or `<nzb`
+/// anywhere in the head.
 fn looks_like_nzb(head: &[u8]) -> bool {
-    let trimmed: Vec<u8> = head
-        .iter()
-        .skip_while(|byte| byte.is_ascii_whitespace())
-        .copied()
-        .collect();
-    let lower: Vec<u8> = trimmed
-        .iter()
-        .map(|byte| byte.to_ascii_lowercase())
-        .collect();
-    lower.starts_with(b"<?xml")
+    if let Some(root) = root_element(head) {
+        return root.eq_ignore_ascii_case(b"nzb");
+    }
+    let lower = head
+        .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+        .unwrap_or(head)
+        .trim_ascii_start()
+        .to_ascii_lowercase();
+    (head.len() == NZB_HEAD_BYTES && lower.starts_with(b"<?xml"))
         || lower.starts_with(b"<nzb")
         || lower.windows(4).any(|w| w == b"<nzb")
+}
+
+/// The local name of the first element in `head`, after a byte-order mark,
+/// white space, processing instructions (the XML declaration), comments and
+/// a doctype with its internal subset. `None` when the head ends first or
+/// is not an XML document.
+fn root_element(head: &[u8]) -> Option<&[u8]> {
+    let mut rest = head
+        .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+        .unwrap_or(head);
+    loop {
+        rest = rest.trim_ascii_start();
+        rest = rest.strip_prefix(b"<")?;
+        if let Some(after) = rest.strip_prefix(b"?") {
+            rest = after.split_at(find(after, b"?>")? + 2).1;
+        } else if let Some(after) = rest.strip_prefix(b"!--") {
+            rest = after.split_at(find(after, b"-->")? + 3).1;
+        } else if let Some(after) = rest.strip_prefix(b"!") {
+            rest = after.split_at(declaration_end(after)? + 1).1;
+        } else {
+            let name_end = rest
+                .iter()
+                .position(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))?;
+            let name = &rest[..name_end];
+            return Some(name.rsplit(|byte| *byte == b':').next().unwrap_or(name));
+        }
+    }
+}
+
+/// Where `needle` starts in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// The `>` that ends a `<!DOCTYPE ...>` declaration, past quoted text and
+/// an internal subset in brackets.
+fn declaration_end(text: &[u8]) -> Option<usize> {
+    let (mut quote, mut depth) = (None, 0_usize);
+    for (at, byte) in text.iter().enumerate() {
+        match (quote, byte) {
+            (Some(open), close) if open == *close => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(*byte),
+            (None, b'[') => depth += 1,
+            (None, b']') => depth = depth.saturating_sub(1),
+            (None, b'>') if depth == 0 => return Some(at),
+            (None, _) => {}
+        }
+    }
+    None
 }
 
 /// The one file field SABnzbd reads: field `name`, filename
@@ -1038,7 +1126,7 @@ const REMAP_WALK_BUDGET: usize = 10_000;
 /// Bound for the mount-has-files probe.
 const MOUNT_PROBE_BUDGET: usize = 5_000;
 /// History sample for mount diagnosis.
-pub(super) const DIAGNOSIS_SAMPLE: usize = 3;
+const DIAGNOSIS_SAMPLE: usize = 3;
 
 /// Client-agnostic task correlation, Usenet half.
 #[derive(Debug, Clone, Default)]
@@ -1100,9 +1188,11 @@ pub struct MountDiagnosis {
     pub completed_downloads: usize,
     /// Whether the mount holds any file at all.
     pub mount_has_files: bool,
+    /// Whether the mount root exists and this container can read it.
+    pub mount_readable: bool,
     /// Sampled completions locatable under the mount.
     pub resolvable_downloads: usize,
-    /// Sample size.
+    /// Sampled completions whose job folder is still under the mount.
     pub sampled_downloads: usize,
     /// SABnzbd's own complete dir, in its namespace.
     pub client_downloads_dir: Option<String>,
@@ -1128,9 +1218,11 @@ fn checked_nzb(
     status: u16,
     content_type: Option<String>,
 ) -> Result<Vec<u8>, NzbFetchError> {
-    let head: Vec<u8> = bytes.iter().take(512).copied().collect();
-    if looks_like_nzb(&head) {
+    if looks_like_nzb(&bytes[..bytes.len().min(NZB_HEAD_BYTES)]) {
         return Ok(bytes);
+    }
+    if release_gone(&bytes) {
+        return Err(NzbFetchError::Gone);
     }
     Err(NzbFetchError::ContentRejection {
         status,
@@ -1168,9 +1260,9 @@ fn grab_failed(error: &ProviderError) -> NzbFetchError {
         ProviderError::Invalid { .. } | ProviderError::Redirect { .. } => {
             return NzbFetchError::Refused("the indexer refused the NZB address");
         }
+        ProviderError::NotFound { .. } => return NzbFetchError::Gone,
         ProviderError::Unauthorized { .. } | ProviderError::Rejected { .. } => 401,
         ProviderError::Forbidden { .. } => 403,
-        ProviderError::NotFound { .. } => 404,
         ProviderError::Unavailable { .. } => 503,
         ProviderError::BadRequest { status, .. } | ProviderError::Server { status, .. } => *status,
         _ => 502,
@@ -1429,6 +1521,7 @@ impl SabnzbdQueue {
             Err(NzbFetchError::Definitive { status, .. }) => {
                 return Err(SabnzbdError::NzbRefused { status });
             }
+            Err(NzbFetchError::Gone) => return Err(SabnzbdError::NzbGone),
             Err(NzbFetchError::Paced { retry_after }) => {
                 return Err(SabnzbdError::NzbPaced { retry_after });
             }
@@ -1585,66 +1678,20 @@ impl SabnzbdQueue {
     /// is caught proactively. Never raises.
     pub async fn diagnose_downloads_mount(&self) -> MountDiagnosis {
         let client_dir = self.complete_dir().await;
-        let history = match self
+        let slots = self
             .client
             .history(20, None, None, self.policy.poll_timeout)
             .await
-        {
-            Ok(history) => history,
-            Err(_) => {
-                return MountDiagnosis {
-                    supported: true,
-                    completed_downloads: 0,
-                    mount_has_files: true,
-                    resolvable_downloads: 0,
-                    sampled_downloads: 0,
-                    client_downloads_dir: non_empty(client_dir),
-                };
-            }
-        };
-        let completed: Vec<&HistorySlot> = history
-            .slots
+            .map(|history| history.slots)
+            .unwrap_or_default();
+        let completed: Vec<&str> = slots
             .iter()
             .filter(|slot| {
                 slot.status.eq_ignore_ascii_case("completed") && !slot.storage.is_empty()
             })
+            .map(|slot| slot.storage.as_str())
             .collect();
-        if completed.is_empty() {
-            return MountDiagnosis {
-                supported: true,
-                completed_downloads: 0,
-                mount_has_files: true,
-                resolvable_downloads: 0,
-                sampled_downloads: 0,
-                client_downloads_dir: non_empty(client_dir),
-            };
-        }
-        let mut resolvable = 0;
-        let sample: Vec<&&HistorySlot> = completed.iter().take(DIAGNOSIS_SAMPLE).collect();
-        for slot in &sample {
-            let Some(local) = self.local_storage(&slot.storage).await else {
-                continue;
-            };
-            let mount = self.mount.clone();
-            if tokio::task::spawn_blocking(move || dir_has_file(&mount, &local))
-                .await
-                .unwrap_or(false)
-            {
-                resolvable += 1;
-            }
-        }
-        let mount = self.mount.clone();
-        let has_files = tokio::task::spawn_blocking(move || mount_has_any_file(&mount))
-            .await
-            .unwrap_or(false);
-        MountDiagnosis {
-            supported: true,
-            completed_downloads: completed.len(),
-            mount_has_files: has_files,
-            resolvable_downloads: resolvable,
-            sampled_downloads: sample.len(),
-            client_downloads_dir: non_empty(client_dir),
-        }
+        diagnose_mount(&self.mount, client_dir, &completed, "sabnzbd").await
     }
 
     async fn find_history_slot(
@@ -1722,19 +1769,6 @@ impl SabnzbdQueue {
         value
     }
 
-    /// Remap SABnzbd's `storage` (its namespace) onto the DroppedNeedle
-    /// mount by stripping the `complete_dir` prefix, basename fallback
-    /// when the prefix doesn't match. Repairs two deterministic breakages
-    /// first (issue #245): backslash paths from a Windows-native SAB, and a
-    /// mount pointed at a category subfolder via a bounded suffix walk.
-    /// A storage that names no folder below `complete_dir` (the complete
-    /// folder itself, or nothing at all) maps to nothing: the whole
-    /// downloads folder is never one job's output.
-    async fn local_storage(&self, storage: &str) -> Option<PathBuf> {
-        let complete_dir = self.complete_dir().await;
-        local_storage(&self.mount, &complete_dir, storage, "sabnzbd").await
-    }
-
     /// Cleanup-evidence mapping only when SAB's complete root is known
     /// exactly. The complete folder itself is never one job's storage, so an
     /// empty remainder maps to nothing. A job outside the complete folder is
@@ -1778,6 +1812,51 @@ pub(super) async fn mount_healthy(mount: &Path) -> bool {
     })
     .await
     .unwrap_or(false)
+}
+
+/// The mount cross-check shared by SABnzbd and NZBGet over the client's
+/// completed job folders (`storage`, newest first). A sampled job folder
+/// still under the mount proves the mount maps; one that is gone was most
+/// likely moved after import, so it is not sampled. Whether the mount root
+/// itself reads is checked even with no completions.
+pub(super) async fn diagnose_mount(
+    mount: &Path,
+    client_dir: String,
+    completed: &[&str],
+    client: &'static str,
+) -> MountDiagnosis {
+    let mount_readable = mount_healthy(mount).await;
+    let (mut sampled, mut resolvable) = (0, 0);
+    for storage in completed.iter().take(DIAGNOSIS_SAMPLE) {
+        let Some(local) = local_storage(mount, &client_dir, storage, client).await else {
+            continue;
+        };
+        let probe = mount.to_path_buf();
+        if let Some(found) = tokio::task::spawn_blocking(move || dir_has_file(&probe, &local))
+            .await
+            .unwrap_or(None)
+        {
+            sampled += 1;
+            resolvable += usize::from(found);
+        }
+    }
+    let mount_has_files = if completed.is_empty() {
+        true
+    } else {
+        let probe = mount.to_path_buf();
+        tokio::task::spawn_blocking(move || mount_has_any_file(&probe))
+            .await
+            .unwrap_or(false)
+    };
+    MountDiagnosis {
+        supported: true,
+        completed_downloads: completed.len(),
+        mount_has_files,
+        mount_readable,
+        resolvable_downloads: resolvable,
+        sampled_downloads: sampled,
+        client_downloads_dir: non_empty(client_dir),
+    }
 }
 
 /// Remap a client's job folder (its namespace) onto the DroppedNeedle mount
@@ -2095,25 +2174,28 @@ pub(super) fn suffix_walk(mount: &Path, relative: &[String]) -> Option<PathBuf> 
     best
 }
 
-/// Whether the job folder holds a file directly. The folder is placed
-/// against the mount first, so a job folder that is (or sits under) a link
-/// is never read, and a link inside it never counts as a file. Blocking.
-pub(super) fn dir_has_file(mount: &Path, folder: &Path) -> bool {
+/// Whether the job folder holds a file at any depth, or `None` when the
+/// folder is not there. The folder is placed against the mount first, so a
+/// job folder that is (or sits under) a link is never read, and a link
+/// inside it is neither followed nor counted. A folder that exists but
+/// cannot be read still proves the mount maps, so it reads as no file.
+/// Blocking.
+fn dir_has_file(mount: &Path, folder: &Path) -> Option<bool> {
     let Place::Inside(real) = place(folder, &[DownloadsFolder::new(mount.to_path_buf())]) else {
-        return false;
+        return None;
     };
-    std::fs::read_dir(real)
-        .map(|mut entries| {
-            entries.any(|entry| {
-                entry
-                    .and_then(|entry| entry.file_type())
-                    .is_ok_and(|kind| kind.is_file())
-            })
-        })
-        .unwrap_or(false)
+    match std::fs::symlink_metadata(&real) {
+        Ok(meta) if meta.is_dir() => Some(mount_has_any_file(&real)),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::debug!(%error, folder = %real.display(), "job folder unreadable");
+            Some(false)
+        }
+    }
 }
 
-pub(super) fn mount_has_any_file(mount: &Path) -> bool {
+fn mount_has_any_file(mount: &Path) -> bool {
     let mut stack = vec![mount.to_path_buf()];
     let mut seen = 0usize;
     while let Some(current) = stack.pop() {
@@ -2152,6 +2234,80 @@ mod tests {
             posix_parts("/complete/../../etc/./job\\..\\x"),
             ["complete", "etc", "job", "x"]
         );
+    }
+
+    #[test]
+    fn only_a_document_rooted_in_nzb_looks_like_one() {
+        const DOCTYPE: &str = r#"<!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">"#;
+        let long_comment = format!("<!-- {} -->", "x".repeat(2_000));
+        let truncated_prologue = format!(
+            r#"<?xml version="1.0"?><!-- {}"#,
+            "x".repeat(NZB_HEAD_BYTES)
+        );
+        let nzbs = [
+            r#"<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file/></nzb>"#.to_owned(),
+            format!(r#"<?xml version="1.0" encoding="utf-8"?>{DOCTYPE}<nzb>"#),
+            format!("<?xml version=\"1.0\"?>\r\n{DOCTYPE}\r\n<nzb>"),
+            format!("\u{feff}<?xml version=\"1.0\"?>{DOCTYPE}<nzb>"),
+            "  \n<?XML version=\"1.0\"?><NZB>".to_owned(),
+            r#"<?xml version="1.0"?><n:nzb xmlns:n="http://www.newzbin.com/DTD/2003/nzb">"#
+                .to_owned(),
+            r#"<?xml version="1.0"?><!-- <error code="300"/> --><nzb>"#.to_owned(),
+            format!(r#"<?xml version="1.0"?>{long_comment}{DOCTYPE}<nzb>"#),
+            r#"<?xml version="1.0"?><!DOCTYPE nzb [ <!ENTITY a "x>y"> ]><nzb>"#.to_owned(),
+            // The head fills NZB_HEAD_BYTES inside the prologue: the earlier test decides.
+            truncated_prologue[..NZB_HEAD_BYTES].to_owned(),
+            "text ahead <nzb>".to_owned(),
+        ];
+        for nzb in &nzbs {
+            assert!(looks_like_nzb(nzb.as_bytes()), "{nzb:.80}");
+        }
+        let others = [
+            r#"<?xml version="1.0" encoding="UTF-8"?><error code="300" description="No such item"/>"#.to_owned(),
+            "<?xml version=\"1.0\"?>\n<error code=\"300\"/>".to_owned(),
+            "\u{feff}<?xml version=\"1.0\"?><ERROR code=\"300\"/>".to_owned(),
+            r#"<?xml version="1.0"?><newznab:error code="300"/>"#.to_owned(),
+            format!(r#"<?xml version="1.0"?>{long_comment}<error code="300"/>"#),
+            r#"<?xml version="1.0"?>No such item"#.to_owned(),
+            r#"<?xml version="1.0"?><rss><nzb/></rss>"#.to_owned(),
+            "<html><body>API limit reached</body></html>".to_owned(),
+            r#"{"error":"nzb"}"#.to_owned(),
+            String::new(),
+        ];
+        for other in &others {
+            assert!(!looks_like_nzb(other.as_bytes()), "{other:.80}");
+        }
+    }
+
+    #[test]
+    fn a_missing_release_is_told_from_a_refusal() {
+        let gone = br#"<?xml version="1.0"?><error code="300" description="No such item"/>"#;
+        let key =
+            br#"<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>"#;
+        let limit =
+            br#"<?xml version="1.0"?><error code="500" description="Request limit reached"/>"#;
+        let disabled =
+            br#"<?xml version="1.0"?><error code="410" description="Indexer is disabled"/>"#;
+        for (status, body, expected) in [
+            (404, &b""[..], true),
+            (410, b"", true),
+            (404, b"<html>", true),
+            (400, gone, true),
+            (422, gone, true),
+            (404, limit, false),
+            (404, key, false),
+            (410, disabled, false),
+            (410, limit, false),
+            (400, key, false),
+            (400, b"", false),
+            (401, gone, false),
+            (403, gone, false),
+            (429, gone, false),
+            (500, gone, false),
+            (503, gone, false),
+        ] {
+            assert_eq!(release_gone_status(status, body), expected, "{status}");
+        }
     }
 
     #[test]

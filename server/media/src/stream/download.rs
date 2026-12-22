@@ -47,9 +47,9 @@ use super::framing::{
 };
 use super::gateway::OUTSIDE_MESSAGE;
 use super::local_files::{
-    AlbumFiles, CatalogFile, LibraryFiles, LocateError, LocatedFile, PathRefusal,
+    AlbumFiles, CatalogFile, LibraryFiles, LocateError, LocatedFile, PathRefusal, RestrictedTrack,
 };
-use droppedneedle_auth::{Role, User};
+use droppedneedle_auth::{Principal, Role, User};
 use droppedneedle_kernel::error::ApiError;
 use droppedneedle_kernel::mount::{Routes, routes};
 use droppedneedle_kernel::runtime_config::Live;
@@ -213,29 +213,32 @@ pub async fn download_track(
 ) -> Result<Response, ApiError> {
     require_allowed(&state, user.role())?;
     let library = &state.library;
-    let (_, file) = library
-        .locate_track(&id)
-        .await
-        .map_err(|error| match error {
-            LocateError::Unknown => DownloadError::NotFound("Track file not found"),
-            LocateError::Refused(PathRefusal::Missing) => {
-                DownloadError::NotFound("Track file not found on disk")
-            }
-            LocateError::Refused(PathRefusal::Outside) => {
-                tracing::warn!(track_id = %id, "download refused: file resolves outside the library roots");
-                DownloadError::Forbidden(OUTSIDE_MESSAGE)
-            }
-            LocateError::Internal(cause) => DownloadError::internal(cause),
-        })?;
-    let opened = file.clone();
-    let (handle, metadata) = tokio::task::spawn_blocking(move || {
-        let handle = opened.open()?;
-        let metadata = handle.metadata()?;
-        Ok::<_, std::io::Error>((handle, metadata))
-    })
-    .await
-    .map_err(DownloadError::internal)?
-    .map_err(|_| DownloadError::NotFound("Track file not found on disk"))?;
+    let located = if user.restricted() {
+        match library
+            .track_for_restricted(user.user_id(), &id)
+            .await
+            .map_err(DownloadError::internal)?
+        {
+            RestrictedTrack::Allowed(catalog) => library.open_catalog_file(catalog).await,
+            RestrictedTrack::Refused | RestrictedTrack::NotFound => Err(LocateError::Unknown),
+        }
+    } else {
+        library.locate_track(&id).await
+    };
+    let opened = located.map_err(|error| match error {
+        LocateError::Unknown => DownloadError::NotFound("Track file not found"),
+        LocateError::Refused(PathRefusal::Missing) => {
+            DownloadError::NotFound("Track file not found on disk")
+        }
+        LocateError::Refused(PathRefusal::Outside) => {
+            tracing::warn!(track_id = %id, "download refused: file resolves outside the library roots");
+            DownloadError::Forbidden(OUTSIDE_MESSAGE)
+        }
+        LocateError::Internal(cause) => DownloadError::internal(cause),
+    })?;
+    let file = opened.located;
+    let handle = opened.file;
+    let metadata = opened.metadata;
     let size = metadata.len();
     let etag = file_etag(&metadata);
     let conditions = StreamConditions::from_headers(&request_headers);
@@ -294,7 +297,7 @@ pub async fn download_album(
 ) -> Result<Response, ApiError> {
     require_allowed(&state, user.role())?;
     let library = &state.library;
-    Ok(album_archive(library, &id).await?)
+    Ok(album_archive(library, &user, &id).await?)
 }
 
 /// An album's streamable files as a ZIP, by MusicBrainz release-group (or
@@ -324,7 +327,7 @@ pub async fn download_album_by_mbid(
         .await
         .map_err(DownloadError::internal)?
         .ok_or(DownloadError::NotFound("Album or track files not found"))?;
-    Ok(album_archive(library, &album_id).await?)
+    Ok(album_archive(library, &user, &album_id).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -337,11 +340,7 @@ fn locate(
     registry: &RootRegistry,
     file: &CatalogFile,
 ) -> Result<(LocatedFile, u64, i64), PathRefusal> {
-    let located = super::local_files::resolve(registry, file)?;
-    let metadata = located
-        .open()
-        .and_then(|opened| opened.metadata())
-        .map_err(|_| PathRefusal::Missing)?;
+    let (located, _opened, metadata) = super::local_files::resolve_opened(registry, file)?;
     let modified = metadata
         .modified()
         .ok()
@@ -356,14 +355,19 @@ struct Member {
     file: LocatedFile,
 }
 
-/// Plan, then stream, one album archive.
-async fn album_archive(library: &LibraryFiles, album_id: &str) -> Result<Response, DownloadError> {
-    let album = library
-        .catalog()
-        .album(album_id)
-        .await
-        .map_err(DownloadError::internal)?
-        .ok_or(DownloadError::NotFound("Album or track files not found"))?;
+/// Plan, then stream, one album archive of the tracks `user` may play.
+async fn album_archive(
+    library: &LibraryFiles,
+    user: &Principal,
+    album_id: &str,
+) -> Result<Response, DownloadError> {
+    let album = if user.restricted() {
+        library.album_for_restricted(user.user_id(), album_id).await
+    } else {
+        library.catalog().album(album_id).await
+    }
+    .map_err(DownloadError::internal)?
+    .ok_or(DownloadError::NotFound("Album or track files not found"))?;
     let library = library.clone();
     let album_id = album_id.to_owned();
     let (archive_name, members) =

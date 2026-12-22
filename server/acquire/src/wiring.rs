@@ -88,7 +88,6 @@ use droppedneedle_library::removal::Mutations;
 use droppedneedle_media::playback::listening::ListeningStore;
 use droppedneedle_plugins::host::PluginHost;
 use droppedneedle_providers::Providers;
-use droppedneedle_providers::preview::PreviewClient;
 use tokio::sync::watch;
 
 /// Every loop [`AcquireSetup::spawn_loops`] starts, by job name.
@@ -101,6 +100,7 @@ pub const ACQUIRE_LOOPS: &[&str] = &[
     crate::held::PRUNE_JOB,
     crate::import_folder::IMPORT_FOLDER_JOB,
     crate::downloads::worker::DOWNLOAD_WORKER_JOB,
+    crate::downloads::worker::DOWNLOAD_POLL_JOB,
     crate::probes::PROBE_JOB,
     crate::readiness::SOURCE_WATCH_JOB,
     crate::spotify_sync::due::DUE_JOB,
@@ -150,6 +150,11 @@ impl ClientLives {
         ]
     }
 
+    /// The stored revision of the download policy section.
+    pub(crate) fn policy_revision(&self) -> i64 {
+        self.policy.revision()
+    }
+
     /// The sections as saved right now.
     pub(crate) fn read(&self) -> ClientSettings {
         let indexers = self
@@ -163,12 +168,18 @@ impl ClientLives {
         // A client section that does not read is an unconfigured client.
         // The download policy is never its defaults: without it nothing
         // searches or downloads.
+        // Capture revision before reading the policy so a concurrent save can
+        // only ever leave a conservatively older revision attached to the read.
+        let policy_rev = self.policy.revision();
+        let policy = self.policy.read().map(|policy| (**policy).clone());
+        let policy_revision = policy.is_some().then_some(policy_rev);
         ClientSettings {
             slskd: (**self.slskd.read().unwrap_or_default()).clone(),
             sabnzbd: (**self.sabnzbd.read().unwrap_or_default()).clone(),
             indexers,
             prowlarr: (**self.prowlarr.read().unwrap_or_default()).clone(),
-            policy: self.policy.read().map(|policy| (**policy).clone()),
+            policy,
+            policy_revision,
             backend: **self.backend.read().unwrap_or_default(),
             library_roots: self
                 .library
@@ -734,7 +745,6 @@ impl DeemixNeighbours {
 pub struct DeemixWiring {
     pub(crate) session: Arc<DeemixSession>,
     pub(crate) checks: Arc<DeemixChecks>,
-    pub(crate) previews: PreviewClient,
     pub(crate) policy: Live<DownloadPolicy>,
     pub(crate) neighbours: MountNeighbours,
     pub(crate) clock: Arc<dyn Clock>,
@@ -743,15 +753,14 @@ pub struct DeemixWiring {
 
 impl DeemixWiring {
     /// Over the platform's settings, folders, clock and the factory's
-    /// client that follows no redirect, with Deezer's barcode lookups
-    /// through `previews`.
-    pub fn build(platform: &Platform, previews: PreviewClient) -> Self {
+    /// client that follows no redirect.
+    pub fn build(platform: &Platform, probe_wake: Arc<watch::Sender<u64>>) -> Self {
         Self::over(
             &platform.settings,
             platform.http.no_redirect().clone(),
             platform.clock.clone(),
-            previews,
             AppFolders::of(platform),
+            probe_wake,
         )
     }
 
@@ -761,8 +770,8 @@ impl DeemixWiring {
         store: &ConfigStore,
         no_redirect: reqwest::Client,
         clock: Arc<dyn Clock>,
-        previews: PreviewClient,
         folders: AppFolders,
+        probe_wake: Arc<watch::Sender<u64>>,
     ) -> Self {
         let neighbours = DeemixNeighbours {
             library: store.live(),
@@ -794,9 +803,9 @@ impl DeemixWiring {
                 store.live(),
                 checked,
                 store.live(),
+                probe_wake,
             )),
             session,
-            previews,
             policy: store.live(),
             neighbours: Arc::new(move || neighbours.sets()),
             clock,
@@ -832,7 +841,8 @@ impl AcquireSetup {
         );
         let staging_root = config.imports_dir();
         let quota = Arc::new(QuotaLedger::new(config_store.live(), db.clone()));
-        let deemix = DeemixWiring::build(platform, ports.providers.previews.clone());
+        let probe_wake = Arc::new(watch::Sender::new(0));
+        let deemix = DeemixWiring::build(platform, probe_wake.clone());
         let deemix_checks = deemix.checks().clone();
         let clients = Arc::new(LiveClients::new(
             platform.http.no_redirect().clone(),
@@ -986,6 +996,7 @@ impl AcquireSetup {
                 landing: landing.clone(),
                 plugins: ports.plugins,
                 targets: clients.targets().clone(),
+                probe_wake: probe_wake.clone(),
             },
         ));
         let search_jobs = Arc::new(SearchJobs::new(
@@ -1055,7 +1066,7 @@ impl AcquireSetup {
             probe_cache,
             readiness,
             source_notices,
-            probe_wake: Arc::new(watch::Sender::new(0)),
+            probe_wake,
             prune,
             events,
             landing,
@@ -1091,6 +1102,7 @@ impl AcquireSetup {
                 self.flows.sweep_deps.policy.clone(),
                 self.dispatch.clone(),
             ),
+            self.probe_cache.clone(),
         )
     }
 
@@ -1153,6 +1165,8 @@ impl AcquireSetup {
             self.probe_cache.clone(),
             self.clients.clone(),
             &self.probe_wake,
+            self.events.clone(),
+            self.worker.clone(),
         )?;
         crate::readiness::spawn_source_watch(
             supervisor,

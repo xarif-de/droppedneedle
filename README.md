@@ -43,6 +43,7 @@ One container. No Lidarr.
 - **Downloads** through your slskd, your SABnzbd or NZBGet with Newznab indexers or Prowlarr, your Deemix for Deezer, or a plugin. It scores the candidates, verifies every file and holds what it isn't sure of.
 - **Wanted and upgrades**: failed and partial album requests are searched again until a verified copy shows up, and a better copy replaces a worse one.
 - **Your library**, scanned and identified against MusicBrainz and AcoustID without renaming or retagging anything. Browse, search, rate and play it.
+- **A library each**: everyone sees their own albums or the whole server, adds what the server holds in one press with no download, and an admin can make a person's adds wait for approval.
 - **Library Management**: Picard-style tags, artwork and file naming behind a preview, with undo. Automatic management waits until you turn it on.
 - **Drop imports** for music you bought elsewhere: drag in a zip or loose files.
 - **Discovery**: a weekly set of picks with real reasons, editable taste groups, Daily Mixes, endless radio and By ear powered by optional local sound analysis, new releases, library gaps, a weekly mix, upcoming gigs in your cities, Your year in review, and charts on Home.
@@ -119,8 +120,8 @@ Then open [http://localhost:8688](http://localhost:8688).
 **3. First run.**
 
 1. Create the first admin account. This happens once, and opens the setup guide.
-2. The guide shows the music folders and download clients it found, such as `/data/music` or slskd at `http://slskd:5030`. Each "Set up" opens the usual settings form with that filled in: add the API key, Test and Save. Nothing changes until you save. You can reopen it from the setup checklist under Settings > Download Client.
-3. Anything it didn't find: add your library path under Settings > Library, using the in-container path (e.g. `/data/music`), and your download client under Settings > Download Client, then Test and Save.
+2. The guide shows the music folders and download clients it found, such as `/data/music` or slskd at `http://slskd:5030`. Each "Set up" opens the usual settings form with that filled in: add the API key, Test and Save. Nothing changes until you save. You can reopen it from Settings > Health > Setup guide.
+3. Anything it didn't find: add your library path under Settings > Library, using the in-container path (e.g. `/data/music`), and your download client under Settings > Sources, then Test and Save.
 4. Press Scan for changes on Settings > Library. The scan reads and identifies files without renaming or retagging anything.
 5. Search the catalog, open an album, and Request it. Watch it land live on the Downloads page.
 
@@ -147,8 +148,9 @@ Follow [Upgrading from v2](docs/upgrading-from-v2.md), and read [What changed in
 - [Download clients](docs/download-clients.md): slskd, SABnzbd, NZBGet, Deemix and drop imports.
 - [Accounts and sign-in](docs/accounts-and-sign-in.md): roles, single sign-on, Plex and Jellyfin sign-in, recovery.
 - [Connect your music app](docs/connect-your-app.md): Subsonic and Jellyfin apps.
-- [Your library](docs/library.md) and [Library Management](docs/library-management.md).
+- [Your library](docs/your-library.md), [The library](docs/library.md) and [Library Management](docs/library-management.md).
 - [Requests and downloads](docs/downloads.md) and [Discovery](docs/discovery.md).
+- [Custom cards](docs/custom-cards.md): your own Home cards, built from blocks or written as code.
 - [Reverse proxy and security](docs/reverse-proxy-and-security.md) and [Backups and restore](docs/backups-and-restore.md).
 - [Troubleshooting](docs/troubleshooting.md).
 - [Plugins](PLUGINS.md) and [Writing a plugin](docs/writing-a-plugin.md).
@@ -176,4 +178,4 @@ DroppedNeedle is [AGPL-3.0](LICENSE). Copyright (c) 2025 DroppedNeedle and contr
 
 The Docker image bundles [FFmpeg](https://ffmpeg.org) under the LGPL, built with libmp3lame and libopus, to transcode FLAC, MP3, Ogg Vorbis, Opus, AAC, ALAC and WAV. Its license files, configure line and source are in `/usr/share/doc/ffmpeg/` inside the image, and libmp3lame's Debian source is in `/usr/share/doc/ffmpeg/lame/`.
 
-The licenses of the Rust crates, bundled MusiCNN sound analysis model and web UI packages DroppedNeedle is built from are in `/usr/share/doc/droppedneedle/` inside the image (`NOTICES-server.txt` and `NOTICES-web-ui.txt`), beside DroppedNeedle's own `LICENSE`.
+The licenses of the Rust crates, bundled MusiCNN sound analysis model, share page fonts and web UI packages DroppedNeedle is built from are in `/usr/share/doc/droppedneedle/` inside the image (`NOTICES-server.txt` and `NOTICES-web-ui.txt`), beside DroppedNeedle's own `LICENSE`.

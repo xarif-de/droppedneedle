@@ -9,8 +9,8 @@ use lofty::file::TaggedFile;
 use super::document::{FieldDocument, FieldRead, collect_reads, values_or_absent};
 use super::id3_bytes::{
     DeepId3, FrameStatus, Id3FrameTruth, Id3TextTruth, comment_description, comment_owned,
-    decode_lang_text, decode_uslt, parse_id3_deep, people_pairs, people_sources, performer_pair,
-    performer_text, role_owns,
+    decode_lang_text, decode_uslt, norm_text_key, parse_id3_deep, people_pairs, people_sources,
+    performer_pair, performer_text, role_owns,
 };
 use super::id3_edit::{self, Id3Edit};
 use super::id3_upgrade::{
@@ -48,9 +48,10 @@ impl TagFormat for Id3 {
     /// A v2.3 tag that is mixed or receives multi-valued text/`TXXX` edits
     /// becomes the ID3v2.4 tag it is saved as: edits resolve to v2.4 homes,
     /// and the verify expects version 2.4.
-    /// Exact-identical duplicate text frames and exact byte-identical raw
-    /// frames, pictures included, are deduplicated losslessly before upgrade
-    /// so upgrade, apply, and verify all see the single surviving frame.
+    /// Duplicate text frames with equal values and status (`TXXX` descriptions
+    /// compared case-insensitively) and exact byte-identical raw frames,
+    /// pictures included, are deduplicated losslessly before upgrade so
+    /// upgrade, apply, and verify all see the single surviving frame.
     fn prepare(tag: DeepId3) -> Result<DeepId3, Refusal> {
         Self::prepare_for_edits(tag, &[])
     }
@@ -78,12 +79,7 @@ impl TagFormat for Id3 {
         }
         let edited_keys: Vec<String> = edits.iter().map(Id3Edit::key).collect();
         for key in &tag.conflicting_text_keys {
-            let covered = edited_keys.iter().any(|edited| {
-                edited == key
-                    || (key.starts_with("TXXX:")
-                        && edited.starts_with("TXXX:")
-                        && edited[5..].eq_ignore_ascii_case(&key[5..]))
-            });
+            let covered = edited_keys.iter().any(|edited| same_key(edited, key));
             if !covered {
                 return Err(Refusal::NoByteInventory {
                     detail: format!("duplicate conflicting {key} frames cannot be preserved"),
@@ -130,9 +126,10 @@ impl TagFormat for Id3 {
         a.key() == b.key()
     }
 
-    /// A text, user text or `UFID` edit whose frame already holds its
-    /// values (or that removes a frame the tag lacks) changes nothing;
-    /// dropping it keeps the frame's status flags.
+    /// A text, user text, `UFID` or lyrics edit whose frame already holds
+    /// its values (or that removes a frame the tag lacks) changes nothing;
+    /// dropping it keeps the frame's status flags, and lyrics their
+    /// language.
     fn unchanged(tag: &DeepId3, edit: &Id3Edit) -> bool {
         match edit {
             Id3Edit::Text { id, values } => {
@@ -182,7 +179,12 @@ impl TagFormat for Id3 {
                     _ => false,
                 }
             }
-            Id3Edit::Lyrics { .. } | Id3Edit::Raw { .. } => false,
+            Id3Edit::Lyrics { frame } => match (id3_read(tag, TagField::Lyrics), frame) {
+                (FieldRead::Absent, None) => true,
+                (FieldRead::Values(held), Some((_, _, text))) => held == [text.as_str()],
+                _ => false,
+            },
+            Id3Edit::Raw { .. } => false,
         }
     }
 
@@ -252,31 +254,66 @@ impl Id3 {
     }
 }
 
-/// Deduplicate exact-identical text frames (non-conflicting, matching status)
-/// and exact byte-identical raw frames (matching status), pictures included,
-/// keeping the last copy of each duplicate so surviving frame order matches
-/// lofty's `FrameList::insert` (for example, interleaved `[A, B, A]` pictures
-/// keep `[B, A]`). `verify_id3` then proves zero information loss. Two
-/// pictures that differ only in text encoding are not byte-identical and
+/// Deduplicate non-conflicting text frames with matching status (the `TXXX`
+/// dedup key folds the description to ASCII lower case, so equal-value case
+/// variants merge, preferring a canonical `TagField` `TXXX` spelling when
+/// present and the first occurrence in file order otherwise) and exact
+/// byte-identical raw frames (matching status), pictures included, keeping
+/// the last copy of each duplicate raw frame so surviving frame order
+/// matches lofty's `FrameList::insert` (for example, interleaved `[A, B, A]`
+/// pictures keep `[B, A]`). `verify_id3` then proves zero information loss.
+/// Two pictures that differ only in text encoding are not byte-identical and
 /// stay two.
 fn dedup_identical_frames(tag: &mut DeepId3) {
     let mut keep = vec![false; tag.frames.len()];
     {
-        let mut seen_text: std::collections::HashSet<(String, FrameStatus)> =
-            std::collections::HashSet::new();
         let mut seen_raw: std::collections::HashSet<(&str, &[u8], FrameStatus)> =
             std::collections::HashSet::new();
         for (index, frame) in tag.frames.iter().enumerate().rev() {
-            keep[index] = if frame.text.is_some() {
-                let key = frame_key(frame);
-                if tag.conflicting_text_keys.contains(&key) {
-                    true
-                } else {
-                    seen_text.insert((key, frame.status))
+            if frame.text.is_none() {
+                keep[index] =
+                    seen_raw.insert((frame.id.as_str(), frame.payload.as_slice(), frame.status));
+            }
+        }
+        let is_canonical = |frame: &Id3FrameTruth| {
+            frame
+                .text
+                .as_ref()
+                .and_then(|text| text.desc.as_deref())
+                .is_some_and(|desc| {
+                    TagField::ALL.into_iter().any(|field| {
+                        [false, true].into_iter().any(|v23| {
+                            matches!(field.id3(v23), Id3Target::User(canonical) if canonical == desc)
+                        })
+                    })
+                })
+        };
+        let mut winners: std::collections::HashMap<(String, FrameStatus), (usize, bool)> =
+            std::collections::HashMap::new();
+        for (index, frame) in tag.frames.iter().enumerate() {
+            if frame.text.is_none() {
+                continue;
+            }
+            let key = frame_key(frame);
+            if tag.is_conflicting_key(&key) {
+                keep[index] = true;
+                continue;
+            }
+            let dedup_key = (norm_text_key(frame), frame.status);
+            let canonical = is_canonical(frame);
+            match winners.get_mut(&dedup_key) {
+                None => {
+                    winners.insert(dedup_key, (index, canonical));
+                    keep[index] = true;
                 }
-            } else {
-                seen_raw.insert((frame.id.as_str(), frame.payload.as_slice(), frame.status))
-            };
+                Some((winner, winner_canonical)) if canonical && !*winner_canonical => {
+                    keep[*winner] = false;
+                    *winner = index;
+                    *winner_canonical = true;
+                    keep[index] = true;
+                }
+                Some(_) => {}
+            }
         }
     }
     let mut index = 0;
@@ -811,6 +848,15 @@ fn split_ufid(payload: &[u8]) -> (&str, &[u8]) {
 // Verify: untouched stays byte-identical, edits land exactly.
 // ---------------------------------------------------------------------------
 
+/// Whether an edit keyed `edited` rewrites the frames keyed `held`: the
+/// same key, with `TXXX` descriptions matched case-insensitively.
+pub(super) fn same_key(edited: &str, held: &str) -> bool {
+    match (edited.strip_prefix("TXXX:"), held.strip_prefix("TXXX:")) {
+        (Some(edited), Some(held)) => edited.eq_ignore_ascii_case(held),
+        _ => edited == held,
+    }
+}
+
 /// A frame's identity for comparison: `TXXX:<description>`,
 /// `UFID:<owner>`, or the frame id.
 pub(super) fn frame_key(frame: &Id3FrameTruth) -> String {
@@ -842,7 +888,7 @@ fn verify_id3(
         && edits.iter().all(|edit| match edit {
             Id3Edit::Text { values, .. } | Id3Edit::User { values, .. } => values.is_empty(),
             Id3Edit::Ufid { value, .. } => value.is_none(),
-            Id3Edit::Lyrics { text } => text.is_none(),
+            Id3Edit::Lyrics { frame } => frame.is_none(),
             Id3Edit::Raw { payloads, .. } => payloads.is_empty(),
         });
     match (had_tag, before, after) {
@@ -944,11 +990,11 @@ fn verify_id3(
                     landed.len() == 1 && landed[0].payload == payload
                 }
             },
-            Id3Edit::Lyrics { text } => match text {
+            Id3Edit::Lyrics { frame } => match frame {
                 None => landed.is_empty(),
-                Some(text) => {
+                Some(frame) => {
                     landed.len() == 1
-                        && decode_uslt(&landed[0].payload).ok().as_deref() == Some(text.as_str())
+                        && decode_lang_text(&landed[0].payload).ok().as_ref() == Some(frame)
                 }
             },
             Id3Edit::Raw { id, payloads } => {

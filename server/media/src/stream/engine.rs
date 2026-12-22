@@ -116,8 +116,20 @@ pub struct StreamOpen {
     pub key: String,
     /// Lease principal (the session user id).
     pub user_id: String,
+    /// The caller may play only what their library holds approved (the
+    /// playback rule): a local read checks it before taking a lease. Every
+    /// other caller plays any track, at no cost.
+    pub restricted: bool,
     /// Transcode hints from the query string.
     pub params: StreamParams,
+    /// Refuse a HEAD of a transcode with [`StreamFault::Capacity`] while no
+    /// ffmpeg slot is free. The web player sets it: it sends one after its
+    /// GET failed, to hear why, so the HEAD looks at the slots and does not
+    /// wait as a GET does (a slot that came free meanwhile would read as a
+    /// file that does not play). Music apps never set it: some send a HEAD
+    /// before the GET, often while their last stream is still closing, and
+    /// that GET waits for the slot and plays.
+    pub head_checks_slots: bool,
 }
 
 /// Body chunks of a streamed response.
@@ -131,8 +143,6 @@ pub type SpanOpener = Box<dyn FnOnce(u64, u64) -> ChunkStream + Send>;
 pub enum MediaBody {
     /// The whole object in memory.
     Bytes(Vec<u8>),
-    /// A local file, read by range when the response streams.
-    File(super::local_files::LocatedFile),
     /// An already-opened local file handle, read by range from the pinned inode.
     OpenFile(std::fs::File),
     /// Live transcode output, chunk by chunk.
@@ -148,7 +158,6 @@ impl std::fmt::Debug for MediaBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
-            Self::File(located) => write!(f, "File({})", located.path.display()),
             Self::OpenFile(_) => f.write_str("OpenFile"),
             Self::Chunks(_) => f.write_str("Chunks"),
             Self::Spans(_) => f.write_str("Spans"),
@@ -196,6 +205,9 @@ pub enum StreamFault {
     },
     /// Direct or transcode leases exhausted. Routes answer 429 + Retry-After.
     Capacity,
+    /// The playback rule refuses the track to this caller. Every protocol
+    /// answers it as an unknown id, and nothing else is tried for it.
+    Refused,
     /// The source failed the read.
     Upstream {
         /// Which source failed.

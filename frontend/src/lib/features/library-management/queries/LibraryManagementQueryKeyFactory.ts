@@ -49,6 +49,8 @@ export const LibraryManagementQueryKeyFactory = {
 		[...LibraryManagementQueryKeyFactory.user(userId), 'sample-receipt', fingerprint] as const,
 	scriptPreview: (kind: string, source: string) =>
 		key(ADMIN, 'library-management', 'script-preview', kind, source),
+	namingRulesPreview: (fingerprint: string) =>
+		key(ADMIN, 'library-management', 'naming-rules-preview', fingerprint),
 	settings: (userId: UserId) =>
 		[...LibraryManagementQueryKeyFactory.user(userId), 'settings'] as const,
 	profile: (userId: UserId, profileId: string) =>
@@ -93,12 +95,13 @@ export const LibraryManagementQueryKeyFactory = {
 		userId: UserId,
 		jobId: string,
 		limit: number,
-		scope: ManagementItemScope | undefined
+		scope: ManagementItemScope | undefined,
+		failed: boolean
 	) =>
 		[
 			...LibraryManagementQueryKeyFactory.operation(userId, jobId),
 			'results',
-			{ limit, scope: scope ?? null }
+			{ limit, scope: scope ?? null, failed }
 		] as const,
 	recovery: (userId: UserId) =>
 		[...LibraryManagementQueryKeyFactory.user(userId), 'recovery'] as const,

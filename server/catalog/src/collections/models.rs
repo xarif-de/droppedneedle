@@ -8,6 +8,7 @@ use utoipa::{IntoParams, ToSchema};
 pub use super::rotation::RotationIdea;
 use super::state::AutoDownloadState;
 use super::store::ratings::RatedKind;
+use crate::local::models::LibraryPlace;
 
 // Playlists.
 
@@ -105,6 +106,16 @@ pub struct PlaylistTrack {
     /// The MusicBrainz recording `source_type` gave for this entry, when
     /// known.
     pub recording_mbid: Option<String>,
+    /// The live library album its file is on, when the song resolved to
+    /// the library: what Add names.
+    #[serde(default)]
+    pub local_album_id: Option<String>,
+    /// Where that album stands in the caller's library, on a playlist's
+    /// detail; absent where a read did not work it out (the player apps'),
+    /// and `not_held` for a song with no library file. A restricted
+    /// person's own song `waiting` does not play until approved.
+    #[serde(default)]
+    pub place: Option<crate::local::models::LibraryPlace>,
 }
 
 /// Where a playlist came from, as the server tells it.
@@ -623,6 +634,13 @@ pub struct TrackIdentifier {
     pub artist_name: String,
     /// Album name.
     pub album_name: String,
+    /// The library file, when the track is one: its other copies are the
+    /// files of its verified recording.
+    #[serde(default)]
+    pub local_track_id: Option<String>,
+    /// The recording a track with no library file names.
+    #[serde(default)]
+    pub recording_mbid: Option<String>,
 }
 
 /// Membership-check body.
@@ -638,6 +656,20 @@ pub struct CheckTracksBody {
 pub struct CheckTracksResponse {
     /// Request index (as a string) to playlist ids.
     pub membership: HashMap<String, Vec<String>>,
+    /// Request index (as a string) to the caller's editable playlists that
+    /// hold another copy of the track's recording; absent for none.
+    #[serde(default)]
+    pub other_copies: HashMap<String, Vec<HeldCopy>>,
+}
+
+/// An editable playlist holding another copy of an asked recording.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct HeldCopy {
+    /// The playlist.
+    pub playlist_id: String,
+    /// The library album of the copy it holds; `None` for an entry with
+    /// no library file.
+    pub album_title: Option<String>,
 }
 
 /// Source-resolution answer: each track id maps to its known sources.
@@ -702,6 +734,11 @@ pub struct FavoriteStatusResponse {
 pub struct SetRatingBody {
     /// 1 to 5 stars, or 0 to clear the rating.
     pub rating: u8,
+    /// Rate or clear every playable copy of the track's verified recording
+    /// with it, for the caller only. An unverified track rates just itself
+    /// and answers an empty `recording_copy_ids`. Tracks only.
+    #[serde(default)]
+    pub include_recording_copies: bool,
 }
 
 /// Rating-status answer.
@@ -714,6 +751,9 @@ pub struct RatingStatusResponse {
     pub item_id: String,
     /// The caller's rating now, 0 when cleared.
     pub rating: u8,
+    /// The copies the rating was written to when the body asked for every
+    /// copy and the track is verified, this one included; else empty.
+    pub recording_copy_ids: Vec<String>,
 }
 
 /// Rating-lookup body: local ids of each kind, at most 1000 of each.
@@ -794,9 +834,14 @@ pub struct NewReleaseItem {
     pub primary_type: Option<String>,
     /// First release date, when known.
     pub first_release_date: Option<String>,
-    /// True when the library already holds the album (only the release
-    /// log shows owned albums).
+    /// True when the server holds the album.
     pub in_library: bool,
+    /// Where the album stands in the reader's library. Only the release
+    /// log lists albums that are theirs.
+    pub place: LibraryPlace,
+    /// The copy the server holds, to Add, when the album is on the server
+    /// but not the reader's.
+    pub local_album_id: Option<String>,
 }
 
 /// Release log window: `days` 1-365 (default 30), `limit` 1-500

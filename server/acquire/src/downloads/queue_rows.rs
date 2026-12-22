@@ -15,13 +15,17 @@ use droppedneedle_kernel::db::statement::ListLen;
 use rusqlite::{OptionalExtension as _, Row, params};
 
 use super::landing_rows::ImportOutcome;
+use super::plan::TaskPlan;
 use super::sql;
 use super::state::TaskStatus;
 use super::store::{DownloadStore, NewTask, StoreError, TaskRow};
 use crate::db::{ms_from_secs_f64 as ms, secs_f64_from_ms};
+use crate::dispatch::DispatchOrigin;
+use crate::edition::EditionMode;
 use crate::held::store::{FileState, HeldRows};
 use crate::reason::Reason;
-use crate::requests::settle::relink;
+use crate::requests::settle::{clear_request_release, land_library_copy, relink};
+use crate::requests::waits;
 
 /// Tasks asked about held files per statement while clearing, well under
 /// SQLite's limit on bound values.
@@ -177,9 +181,9 @@ impl DownloadStore<'_> {
     /// Stop one task. A live task is cancelled (its attempts go to cleanup
     /// with a discard disposition). A failed or short task is marked
     /// cancelled so the retry sweep skips it, and files kept for "Retry
-    /// import" go to cleanup. Either way the owner's
-    /// wanted watch on the album stops too, so it cannot start the task
-    /// again (issue #255: one action, no hidden second switch).
+    /// import" go to cleanup. Either way the owner no longer waits for the
+    /// album, and their wanted watch on it stops too, so it cannot start the
+    /// task again (issue #255: one action, no hidden second switch).
     pub fn stop_task(&self, task: &TaskRow, now: f64) -> Result<Stopped, StoreError> {
         let outcome = match task.status {
             TaskStatus::Queued | TaskStatus::Downloading | TaskStatus::Processing => {
@@ -202,11 +206,14 @@ impl DownloadStore<'_> {
             }
             TaskStatus::Completed | TaskStatus::Cancelled => Stopped::AlreadySettled,
         };
-        if outcome != Stopped::AlreadySettled && !task.release_group_mbid.is_empty() {
-            self.conn.execute(
-                sql::STOP_WATCH.text(),
-                params![task.release_group_mbid, task.user_id],
-            )?;
+        if outcome != Stopped::AlreadySettled {
+            waits::end_for_owner(self, task)?;
+            if !task.release_group_mbid.is_empty() {
+                self.conn.execute(
+                    sql::STOP_WATCH.text(),
+                    params![task.release_group_mbid, task.user_id],
+                )?;
+            }
         }
         Ok(outcome)
     }
@@ -254,14 +261,25 @@ impl DownloadStore<'_> {
     /// another download or the library already has its album. With a live
     /// download, the requests that followed `task` follow that one, as a
     /// new ask for the album would (a cancelled task's rows too: only a
-    /// person's retry asks for that). Answers whether the task stopped; a
-    /// task already cancelled stays as it is.
+    /// person's retry asks for that). An album the library holds lands for
+    /// the people waiting for it. Answers whether the task stopped; a task
+    /// already cancelled stays as it is.
     pub fn stop_retries(
         &self,
         task: &TaskRow,
         why: &RetryStop,
         now: f64,
     ) -> Result<bool, StoreError> {
+        // An upgrade means the library holds the album, and it may place
+        // nothing: that copy lands now rather than waiting for it.
+        let held = match why {
+            RetryStop::InLibrary => true,
+            RetryStop::Downloading(live) => {
+                let live = self.get_task(live)?;
+                live.is_some_and(|live| live.origin == DispatchOrigin::Upgrade)
+                    || self.retry_already_held(task)?
+            }
+        };
         let (outcome, log) = match why {
             RetryStop::Downloading(live) => {
                 relink(self.conn, &task.id, live)?;
@@ -279,6 +297,9 @@ impl DownloadStore<'_> {
             sql::STOP_RETRIES_BECAUSE.text(),
             params![task.id, ms(now), outcome.code(), log],
         )?;
+        if held && let Some(key) = task.request_key() {
+            land_library_copy(self.conn, &key, &task.release_group_mbid, ms(now))?;
+        }
         Ok(changed > 0)
     }
 
@@ -293,12 +314,22 @@ impl DownloadStore<'_> {
         source: &TaskRow,
         successor: &NewTask,
         now: f64,
+        drop_edition_pin: bool,
     ) -> Result<bool, StoreError> {
         if self.get_task(&successor.id)?.is_some() {
             return Ok(false);
         }
-        let details = self.task_details(&source.id)?;
-        let plan = self.task_plan(&source.id)?.for_successor();
+        let mut details = self.task_details(&source.id)?;
+        let mut plan = self.task_plan(&source.id)?.for_successor();
+        if drop_edition_pin {
+            details.release_mbid = None;
+            plan.release_mbid = None;
+            plan.redirected_from = None;
+            plan.planned_album = None;
+            plan.album_wanted.clear();
+            plan.edition_mode = Some(EditionMode::AnyOfGroup);
+            plan.release_preferred = true;
+        }
         if source.download_type == "track" {
             let recording = source.recording_mbid.clone().unwrap_or_default();
             self.insert_track_task(successor, &recording, now)?;
@@ -308,12 +339,17 @@ impl DownloadStore<'_> {
         self.set_task_details(&successor.id, &details, now)?;
         self.set_task_plan(&successor.id, &plan, now)?;
         relink(self.conn, &source.id, &successor.id)?;
+        waits::follow_retry(self.conn, &source.id, &successor.id)?;
+        if drop_edition_pin {
+            clear_request_release(self.conn, &successor.id)?;
+        }
         Ok(true)
     }
 
     /// Hide at `now` the settled tasks Downloads > History shows that will
-    /// not run again, for one owner or, with `None`, for everyone. Answers
-    /// how many were hidden.
+    /// not run again, for one owner or, with `None`, for everyone, and
+    /// optionally narrowed to one album (`release_group_mbid`). Answers how
+    /// many were hidden.
     ///
     /// Completed, cancelled, partial and failed tasks are hidden, upgrades
     /// included, except a task waiting on a held file (its own, or for a
@@ -326,15 +362,26 @@ impl DownloadStore<'_> {
     pub fn clear_history(
         &self,
         owner: Option<&str>,
+        release_group_mbid: Option<&str>,
         retry_max: i64,
         retries: impl Fn(&TaskRow) -> bool,
         now: f64,
     ) -> Result<i64, StoreError> {
-        let shown: Vec<String> = self
-            .conn
-            .prepare_cached(sql::SHOWN_SETTLED_TASK_IDS.text())?
-            .query_map(params![owner], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
+        let shown: Vec<String> = match release_group_mbid {
+            Some(mbid) => self
+                .conn
+                .prepare_cached(sql::SHOWN_SETTLED_TASK_IDS_FOR_ALBUM.text())?
+                .query_map(params![mbid, owner], |row| row.get(0))?
+                .collect::<Result<_, _>>()?,
+            None => self
+                .conn
+                .prepare_cached(sql::SHOWN_SETTLED_TASK_IDS.text())?
+                .query_map(params![owner], |row| row.get(0))?
+                .collect::<Result<_, _>>()?,
+        };
+        if shown.is_empty() {
+            return Ok(0);
+        }
         let rows = HeldRows::new(self.conn);
         let mut stays = HashSet::new();
         for chunk in shown.chunks(HELD_CHECK_CHUNK) {
@@ -356,12 +403,39 @@ impl DownloadStore<'_> {
         Ok(hidden)
     }
 
-    /// Remove one quarantine entry, so its release may be tried again.
-    /// Answers false when no such entry exists.
+    /// Remove every quarantine row in the group of `id` (older rows included),
+    /// so the whole blocked copy may be tried again. Answers false when no row
+    /// with `id` exists.
     pub fn delete_quarantine(&self, id: i64) -> Result<bool, StoreError> {
-        let removed = self
+        let Some(key) = self
             .conn
-            .execute(sql::DELETE_QUARANTINE.text(), params![id])?;
+            .query_row(
+                sql::QUARANTINE_GROUP_KEY.text(),
+                params![id],
+                sql::QuarantineGroupKey::read,
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let removed = if key.group_key.starts_with("row:") {
+            self.conn
+                .execute(sql::DELETE_QUARANTINE_BY_ID.text(), params![id])?
+        } else if let Some(rg) = key
+            .release_group_mbid
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            self.conn.execute(
+                sql::DELETE_QUARANTINE_GROUP_BY_RG.text(),
+                params![rg, key.group_key],
+            )?
+        } else {
+            self.conn.execute(
+                sql::DELETE_QUARANTINE_GROUP_NO_RG.text(),
+                params![key.group_key],
+            )?
+        };
         Ok(removed > 0)
     }
 
@@ -377,6 +451,7 @@ impl DownloadStore<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct TaskExtras {
     pub release_mbid: Option<String>,
+    pub edition_pinned: bool,
     pub release_track_mbid: Option<String>,
     pub artist_mbid: Option<String>,
     pub track_title: Option<String>,
@@ -407,10 +482,46 @@ impl QueueTask {
     /// Decode one `download_tasks` row with the queue view's extras, over
     /// the table's one mapper.
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let task = TaskRow::from_row(row)?;
+        let release_mbid: Option<String> = row.get("release_mbid")?;
+        let plan_json: Option<String> = row.get("plan_json")?;
+        let has_details_release = release_mbid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let edition_pinned = if task.download_type == "album" {
+            match plan_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(json) => match TaskPlan::decode(json) {
+                    Ok(plan) => {
+                        let has_plan_release = plan
+                            .release_mbid
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        plan.edition_mode(release_mbid.as_deref()) == EditionMode::Pinned
+                            && (has_details_release || has_plan_release)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            task_id = %task.id,
+                            %error,
+                            "download task plan_json unreadable when deriving edition_pinned"
+                        );
+                        has_details_release
+                    }
+                },
+                None => has_details_release,
+            }
+        } else {
+            false
+        };
         Ok(Self {
-            task: TaskRow::from_row(row)?,
+            task,
             extras: TaskExtras {
-                release_mbid: row.get("release_mbid")?,
+                release_mbid,
+                edition_pinned,
                 release_track_mbid: row.get("release_track_mbid")?,
                 artist_mbid: row.get("artist_mbid")?,
                 track_title: row.get("track_title")?,
@@ -604,10 +715,9 @@ impl DownloadStore<'_> {
                 .query_row(sql::ACTIVITY_COUNTS.text(), params![owner], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?;
-        // What the Downloads page lists: the viewer's own, plus the import
-        // folder's owner-less entries for an admin.
-        let held_count =
-            HeldRows::new(self.conn).count_open(Some(viewer.user_id.as_str()), viewer.admin)?;
+        // What the Downloads page lists: every user's open held entries (and
+        // owner-less import-folder ones) for an admin, or the viewer's own.
+        let held_count = HeldRows::new(self.conn).count_open(owner, viewer.admin)?;
         let mut stmt = self.conn.prepare_cached(sql::LANDED_ALBUMS.text())?;
         let landed = stmt
             .query_map(params![owner], |row| row.get::<_, String>(0))?

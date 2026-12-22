@@ -383,6 +383,152 @@ async fn a_direct_nzb_refusal_never_falls_back_to_addurl() {
     );
 }
 
+/// A release the indexer no longer has is told from every other failed
+/// grab on a direct link: code 300 under a 2xx or a 4xx, and 404 and 410,
+/// are `Gone`; a refused key, a limit, an outage or any other 4xx are
+/// still a plain refusal, and an error page that is not code 300 is still a
+/// rejected body. Both clients carry the verdict.
+#[tokio::test]
+async fn a_direct_nzb_link_tells_a_gone_release_from_other_failures() {
+    use axum::http::{StatusCode, Uri};
+    use droppedneedle_acquire::usenet::nzbget::NzbgetError;
+
+    const GONE: &str =
+        r#"<?xml version="1.0" encoding="UTF-8"?><error code="300" description="No such item"/>"#;
+    const KEY: &str =
+        r#"<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>"#;
+    const LIMIT: &str =
+        r#"<?xml version="1.0"?><error code="500" description="Request limit reached"/>"#;
+    const DISABLED: &str =
+        r#"<?xml version="1.0"?><error code="410" description="Indexer is disabled"/>"#;
+    const NO_FUNCTION: &str =
+        r#"<?xml version="1.0"?><error code="202" description="No such function"/>"#;
+    const NZB: &str = r#"<?xml version="1.0" encoding="utf-8"?><!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd"><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"/>"#;
+
+    // `/<status>/<body>`: the status and the named body, whatever the link.
+    let router = axum::Router::new().fallback(axum::routing::get(|uri: Uri| async move {
+        let mut parts = uri.path().trim_matches('/').split('/');
+        let status = parts.next().and_then(|raw| raw.parse::<u16>().ok());
+        let body = match parts.next() {
+            Some("gone") => GONE,
+            Some("key") => KEY,
+            Some("limit") => LIMIT,
+            Some("disabled") => DISABLED,
+            Some("html") => "<html><title>Not found</title></html>",
+            Some("json") => r#"{"error":"gone"}"#,
+            Some("function") => NO_FUNCTION,
+            Some("nzb") => NZB,
+            _ => "",
+        };
+        (
+            StatusCode::from_u16(status.unwrap_or(500)).expect("status"),
+            body,
+        )
+    }));
+    let (base, _server) = serve_loopback(router).await.expect("link serves");
+    let mock = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(mock.router()).await.expect("mock serves");
+    let mount = temp_dir("gone-direct");
+    let client = sab_client(&sab_base);
+    let queue = queue_for(&mock, &sab_base, mount.to_path_buf());
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Nzb,
+        Gone,
+        Refused(u16),
+        Rejected,
+    }
+    let cases = [
+        ("200/nzb", Seen::Nzb),
+        ("200/gone", Seen::Gone),
+        ("200/function", Seen::Rejected),
+        ("200/key", Seen::Rejected),
+        ("404/none", Seen::Gone),
+        ("410/none", Seen::Gone),
+        ("404/html", Seen::Gone),
+        ("410/json", Seen::Gone),
+        ("410/gone", Seen::Gone),
+        // A 404 or 410 whose body is an indexer error of another code speaks
+        // about the request, not the release.
+        ("404/limit", Seen::Refused(404)),
+        ("404/key", Seen::Refused(404)),
+        ("410/disabled", Seen::Refused(410)),
+        ("410/function", Seen::Refused(410)),
+        ("400/gone", Seen::Gone),
+        ("409/gone", Seen::Gone),
+        ("400/none", Seen::Refused(400)),
+        ("400/key", Seen::Refused(400)),
+        ("401/gone", Seen::Refused(401)),
+        ("403/gone", Seen::Refused(403)),
+        ("429/gone", Seen::Refused(429)),
+        ("500/gone", Seen::Refused(500)),
+        ("503/none", Seen::Refused(503)),
+    ];
+    for (path, expected) in cases {
+        let url = format!("{base}/{path}");
+        let seen = match client.fetch_nzb(&url, TIMEOUT).await {
+            Ok(_) => Seen::Nzb,
+            Err(NzbFetchError::Gone) => Seen::Gone,
+            Err(NzbFetchError::Definitive { status, .. }) => Seen::Refused(status),
+            Err(NzbFetchError::ContentRejection { .. }) => Seen::Rejected,
+            Err(other) => panic!("{path}: {other:?}"),
+        };
+        assert_eq!(seen, expected, "{path}");
+    }
+
+    // SABnzbd and NZBGet each name it, and hand the client nothing.
+    for path in ["200/gone", "404/none", "410/none", "400/gone"] {
+        let url = format!("{base}/{path}");
+        let err = queue
+            .enqueue_album("t-gone", Some(&url), NzbGrab::Direct, None, None, None)
+            .await
+            .expect_err("the release is gone");
+        assert!(matches!(err, SabnzbdError::NzbGone), "{path}: {err:?}");
+        assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+    }
+    for path in ["404/limit", "410/disabled"] {
+        let url = format!("{base}/{path}");
+        let err = queue
+            .enqueue_album("t-gone", Some(&url), NzbGrab::Direct, None, None, None)
+            .await
+            .expect_err("the grab fails");
+        assert!(
+            matches!(err, SabnzbdError::NzbRefused { .. }),
+            "{path}: {err:?}"
+        );
+    }
+    assert!(mock.state().add_file_requests.is_empty());
+    assert!(mock.state().add_url_requests.is_empty());
+
+    let nzbget = droppedneedle_testkit::nzbget::NzbgetMock::new();
+    let (nzbget_base, _nzbget_server) = serve_loopback(nzbget.router()).await.expect("serves");
+    let nzbget_queue = usenet::nzbget::NzbgetQueue::new(
+        usenet::nzbget::NzbgetClient::new(
+            http(),
+            grab_http(),
+            public_grab_http(),
+            &nzbget_base,
+            "",
+            "",
+            3,
+            Duration::from_millis(1),
+        ),
+        &nzbget_base,
+        mount.join("nzbget"),
+        test_policy(),
+    );
+    for path in ["200/gone", "404/none", "410/none"] {
+        let url = format!("{base}/{path}");
+        let err = nzbget_queue
+            .enqueue_album("t-gone", Some(&url), NzbGrab::Direct, None, None, None)
+            .await
+            .expect_err("the release is gone");
+        assert!(matches!(err, NzbgetError::NzbGone), "{path}: {err:?}");
+    }
+    assert!(nzbget.calls_to("append").is_empty());
+}
+
 /// A native indexer's grab that its client refuses by policy is a definite
 /// answer: the URL is never handed to SABnzbd's addurl.
 #[tokio::test]
@@ -771,7 +917,8 @@ async fn sab_abort_and_discard_ownership() {
 
 /// A job's output is read only from its own folder: a job folder that is
 /// a link (here to the downloads folder itself) is not read by the
-/// diagnosis, so it never counts as resolvable; and a job whose storage is
+/// diagnosis, and a link inside a job folder is not a file, so neither
+/// counts as resolvable; and a job whose storage is
 /// SABnzbd's complete folder itself names no job folder, so nothing in the
 /// downloads folder is read as that job's output, though other jobs' files
 /// sit there.
@@ -782,21 +929,20 @@ async fn sab_job_output_never_reaches_past_its_folder() {
         let mount = temp_dir("diag-link");
         write_file(&mount.join("loose.flac"), b"FLAC");
         std::os::unix::fs::symlink(".", mount.join("evil")).expect("link");
+        std::fs::create_dir(mount.join("linkonly")).expect("dir");
+        std::os::unix::fs::symlink("../loose.flac", mount.join("linkonly/track.flac"))
+            .expect("link");
         let mock = SabnzbdMock::new();
-        mock.history_job(
-            "nzo-evil",
-            "evil",
-            "Completed",
-            "/data/Downloads/complete/evil",
-            4,
-            "",
-        );
+        for job in ["evil", "linkonly"] {
+            let storage = format!("/data/Downloads/complete/{job}");
+            mock.history_job(&format!("nzo-{job}"), job, "Completed", &storage, 4, "");
+        }
         let (base, _server) = serve_loopback(mock.router()).await.expect("mock serves");
         let queue = queue_for(&mock, &base, mount.to_path_buf());
 
         let diagnosis = queue.diagnose_downloads_mount().await;
-        assert_eq!(diagnosis.sampled_downloads, 1, "linked job folder");
-        assert_eq!(diagnosis.resolvable_downloads, 0, "linked job folder");
+        assert_eq!(diagnosis.sampled_downloads, 1, "linked job folder unread");
+        assert_eq!(diagnosis.resolvable_downloads, 0, "a link is not a file");
     }
 
     let mount = temp_dir("complete-root");
@@ -894,10 +1040,29 @@ async fn sab_materialization_and_mount() {
     assert_eq!(diagnosis.sampled_downloads, 1);
     assert_eq!(diagnosis.resolvable_downloads, 1);
     assert!(diagnosis.mount_has_files);
+    assert!(diagnosis.mount_readable);
     assert_eq!(
         diagnosis.client_downloads_dir.as_deref(),
         Some("/data/Downloads/complete")
     );
+
+    // Newer jobs: one moved out after import (not sampled), one with its
+    // file in a subfolder, one holding only empty folders.
+    write_file(&mount.join("nested/album/track.flac"), b"FLAC");
+    std::fs::create_dir_all(mount.join("empty/sub")).expect("empty dirs");
+    mock.state().history_slots.clear();
+    for job in ["moved", "nested", "empty"] {
+        let storage = format!("/data/Downloads/complete/{job}");
+        mock.history_job(&format!("nzo-{job}"), job, "Completed", &storage, 4, "");
+    }
+    let diagnosis = queue.diagnose_downloads_mount().await;
+    assert_eq!(diagnosis.completed_downloads, 3);
+    assert_eq!(diagnosis.sampled_downloads, 2, "moved job not sampled");
+    assert_eq!(diagnosis.resolvable_downloads, 1, "file at any depth");
+    // A wrong mount: no job folder there, and the root does not read.
+    let diagnosis = broken.diagnose_downloads_mount().await;
+    assert_eq!(diagnosis.sampled_downloads, 0);
+    assert!(!diagnosis.mount_readable);
 
     let health = queue.health_check().await;
     assert_eq!(health.status, "ok");
@@ -1574,7 +1739,8 @@ async fn newznab_query_ladder() {
     )]);
     let hits = indexer
         .search_album("Drake", "Honestly, Nevermind", None, USER)
-        .await;
+        .await
+        .hits;
     assert_eq!(hits.len(), 1);
     assert!(hits[0].usenet.title.contains("Honestly_Nevermind"));
     let queries: Vec<String> = log.calls().iter().map(|call| call.q.clone()).collect();
@@ -1584,16 +1750,18 @@ async fn newznab_query_ladder() {
     );
 
     // A genuinely empty (but punctuated) query runs both rungs, then gives up.
-    let hits = indexer.search_album("x,", "xyzzynomatch", None, USER).await;
-    assert!(hits.is_empty());
+    let search = indexer.search_album("x", "xyzzynomatch,", None, USER).await;
+    assert!(search.hits.is_empty());
+    assert!(search.complete);
     assert_eq!(log.calls().len(), 4);
 
-    // German spelling fold: all lowercase/uppercase umlauts and ß/ẞ, skipping
-    // the punctuation rung when there is no punctuation to strip.
+    // Diacritic and German spelling folds: ASCII diacritic fold first, then
+    // German umlaut/ß spelling fold, skipping punctuation when none exists.
     let before = log.calls().len();
     let hits = indexer
         .search_album("ä ö ü ß", "Ä Ö Ü ẞ xyzzynomatch", None, USER)
-        .await;
+        .await
+        .hits;
     assert!(hits.is_empty());
     let queries: Vec<String> = log.calls()[before..]
         .iter()
@@ -1603,15 +1771,17 @@ async fn newznab_query_ladder() {
         queries,
         vec![
             "ä ö ü ß Ä Ö Ü ẞ xyzzynomatch",
+            "a o u ss A O U SS xyzzynomatch",
             "ae oe ue ss Ae Oe Ue SS xyzzynomatch",
         ]
     );
 
-    // NFD decomposed umlauts (u + combining diaeresis) compose before folding.
+    // NFD decomposed umlauts (u + combining diaeresis) fold to ASCII, then German spelling.
     let before = log.calls().len();
     let hits = indexer
         .search_album("Marteria", "Zum Glu\u{0308}ck nfd xyzzynomatch", None, USER)
-        .await;
+        .await
+        .hits;
     assert!(hits.is_empty());
     let queries: Vec<String> = log.calls()[before..]
         .iter()
@@ -1621,19 +1791,19 @@ async fn newznab_query_ladder() {
         queries,
         vec![
             "Marteria Zum Glu\u{0308}ck nfd xyzzynomatch",
+            "Marteria Zum Gluck nfd xyzzynomatch",
             "Marteria Zum Glueck nfd xyzzynomatch",
         ]
     );
 
-    // Clean ASCII, already-folded text (idempotence), and non-German NFD
-    // accents fire no retry rungs.
+    // Clean ASCII and already-folded text fire no retry rungs, while non-German
+    // NFD accents retry once with ASCII diacritics folded.
     for (artist, album) in [
         ("Plain", "xyzzynomatch"),
         ("Marteria", "Zum Glueck idempotent xyzzynomatch"),
-        ("Cafe\u{0301}", "xyzzynomatch"),
     ] {
         let before = log.calls().len();
-        let hits = indexer.search_album(artist, album, None, USER).await;
+        let hits = indexer.search_album(artist, album, None, USER).await.hits;
         assert!(hits.is_empty());
         assert_eq!(
             log.calls().len() - before,
@@ -1641,12 +1811,27 @@ async fn newznab_query_ladder() {
             "no retry for {artist} {album}"
         );
     }
+    let before = log.calls().len();
+    let hits = indexer
+        .search_album("Cafe\u{0301}", "xyzzynomatch", None, USER)
+        .await
+        .hits;
+    assert!(hits.is_empty());
+    let queries: Vec<String> = log.calls()[before..]
+        .iter()
+        .map(|call| call.q.clone())
+        .collect();
+    assert_eq!(
+        queries,
+        vec!["Cafe\u{0301} xyzzynomatch", "Cafe xyzzynomatch"]
+    );
 
-    // Umlaut-only query skips the punctuation rung and tries German spelling once.
+    // Umlaut-only query skips punctuation and tries ASCII then German spelling.
     let before = log.calls().len();
     let hits = indexer
         .search_album("Marteria", "Zum Glück xyzzynomatch", None, USER)
-        .await;
+        .await
+        .hits;
     assert!(hits.is_empty());
     let queries: Vec<String> = log.calls()[before..]
         .iter()
@@ -1656,6 +1841,7 @@ async fn newznab_query_ladder() {
         queries,
         vec![
             "Marteria Zum Glück xyzzynomatch",
+            "Marteria Zum Gluck xyzzynomatch",
             "Marteria Zum Glueck xyzzynomatch",
         ]
     );
@@ -1664,7 +1850,8 @@ async fn newznab_query_ladder() {
     let before = log.calls().len();
     let hits = indexer
         .search_album("Mötley Crüe", "Honestly, Nevermind", None, USER)
-        .await;
+        .await
+        .hits;
     assert_eq!(hits.len(), 1);
     let queries: Vec<String> = log.calls()[before..]
         .iter()
@@ -1678,11 +1865,12 @@ async fn newznab_query_ladder() {
         ]
     );
 
-    // Punctuated umlaut title that stays cleanly empty falls through to German spelling.
+    // Punctuated umlaut title that stays cleanly empty tries punctuation, ASCII, then German.
     let before = log.calls().len();
     let hits = indexer
         .search_album("Mötley Crüe", "xyzzynomatch,", None, USER)
-        .await;
+        .await
+        .hits;
     assert!(hits.is_empty());
     let queries: Vec<String> = log.calls()[before..]
         .iter()
@@ -1693,6 +1881,7 @@ async fn newznab_query_ladder() {
         vec![
             "Mötley Crüe xyzzynomatch,",
             "Mötley Crüe xyzzynomatch",
+            "Motley Crue xyzzynomatch",
             "Moetley Cruee xyzzynomatch",
         ]
     );
@@ -1713,10 +1902,11 @@ async fn newznab_query_ladder() {
         Duration::from_secs(300),
         TIMEOUT,
     );
-    let hits = prowlarr
+    let search = prowlarr
         .search_album("Mötley Crüe", "Girls, Girls, Girls", TIMEOUT)
         .await;
-    assert!(hits.is_empty());
+    assert!(search.hits.is_empty());
+    assert!(search.complete);
     let p_queries: Vec<String> = prowlarr_log
         .calls()
         .iter()
@@ -1727,6 +1917,7 @@ async fn newznab_query_ladder() {
         vec![
             "Mötley Crüe Girls, Girls, Girls",
             "Mötley Crüe Girls Girls Girls",
+            "Motley Crue Girls Girls Girls",
             "Moetley Cruee Girls Girls Girls",
         ]
     );
@@ -1742,10 +1933,11 @@ async fn newznab_query_ladder() {
         "L",
         1,
     )]);
-    let hits = indexer
+    let search = indexer
         .search_album("Drake", "Honestly, Nevermind", None, USER)
         .await;
-    assert!(hits.is_empty());
+    assert!(search.hits.is_empty());
+    assert!(!search.complete);
     assert_eq!(log.calls().len(), 1);
 
     // The retry rung forces t=search even when caps offers t=music.
@@ -1761,7 +1953,8 @@ async fn newznab_query_ladder() {
     )]);
     let hits = indexer
         .search_album("Drake", "Honestly, Nevermind", None, USER)
-        .await;
+        .await
+        .hits;
     assert_eq!(hits.len(), 1);
     let recorded = log.calls();
     let kinds: Vec<&str> = recorded.iter().map(|call| call.kind.as_str()).collect();
@@ -1793,7 +1986,8 @@ async fn newznab_fanout() {
     ]);
     let hits = indexer
         .search_album("Radiohead", "In Rainbows", None, USER)
-        .await;
+        .await
+        .hits;
     let flac: Vec<_> = hits
         .iter()
         .filter(|hit| hit.usenet.title.contains("REETKEVER"))
@@ -1802,7 +1996,7 @@ async fn newznab_fanout() {
     assert_eq!(flac[0].usenet.grabs, Some(999), "priority copy wins");
     assert!(hits.iter().any(|hit| hit.usenet.title.contains("MP3-320")));
 
-    // One member erroring (auth) never fails the pool.
+    // One member erroring (auth) never fails the pool, and marks it incomplete.
     let bad_log = NewznabMock::new();
     let (bad_base, _bad) = serve_loopback(bad_log.router(NewznabScenario::AuthError))
         .await
@@ -1811,10 +2005,11 @@ async fn newznab_fanout() {
         entry_for(newznab_client(&bad_base, "bad", "Bad"), "bad", "Bad", 0),
         entry_for(newznab_client(&ds_base, "ds", "DS"), "ds", "DS", 1),
     ]);
-    let hits = indexer
+    let search = indexer
         .search_album("Radiohead", "In Rainbows", None, USER)
         .await;
-    assert_eq!(hits.len(), 3);
+    assert_eq!(search.hits.len(), 3);
+    assert!(!search.complete);
 
     // A dead caps fetch keeps the indexer on permissive defaults.
     let dead_log = NewznabMock::new();
@@ -1829,11 +2024,12 @@ async fn newznab_fanout() {
     )]);
     let hits = indexer
         .search_album("Radiohead", "In Rainbows", None, USER)
-        .await;
+        .await
+        .hits;
     assert_eq!(hits.len(), 3);
     assert_eq!(dead_log.calls()[0].kind, "search");
 
-    // Backoff: after a 429 the member sits out the next search.
+    // Backoff: after a 429 the member sits out the next search, both incomplete.
     let lim_log = NewznabMock::new();
     let (lim_base, _lim) = serve_loopback(lim_log.router(NewznabScenario::Http429))
         .await
@@ -1844,14 +2040,17 @@ async fn newznab_fanout() {
         "L",
         1,
     )]);
-    assert!(indexer.search_album("a", "b", None, USER).await.is_empty());
-    assert!(indexer.search_album("a", "b", None, USER).await.is_empty());
+    let first_429 = indexer.search_album("a", "b", None, USER).await;
+    assert!(first_429.hits.is_empty() && !first_429.complete);
+    let second_429 = indexer.search_album("a", "b", None, USER).await;
+    assert!(second_429.hits.is_empty() && !second_429.complete);
     assert_eq!(lim_log.calls().len(), 1);
 
     // Cache: a repeat query never re-hits the indexer.
     let hits = indexer
         .search_album("Radiohead", "In Rainbows", None, USER)
-        .await;
+        .await
+        .hits;
     assert!(hits.is_empty());
     let before = ds_log.calls().len();
     let indexer = newznab_indexer(vec![entry_for(
@@ -1864,6 +2063,7 @@ async fn newznab_fanout() {
         indexer
             .search_album("Radiohead", "In Rainbows", None, USER)
             .await
+            .hits
             .len(),
         3
     );
@@ -1871,9 +2071,28 @@ async fn newznab_fanout() {
         indexer
             .search_album("Radiohead", "In Rainbows", None, USER)
             .await
+            .hits
             .len(),
         3
     );
+    assert_eq!(ds_log.calls().len(), before + 1);
+
+    // Two identical searches at once (two songs of one album) share one call.
+    let indexer = newznab_indexer(vec![entry_for(
+        newznab_client(&ds_base, "ds", "DS"),
+        "ds",
+        "DS",
+        1,
+    )]);
+    indexer
+        .search_album("Drake", "Honestly, Nevermind", None, USER)
+        .await;
+    let before = ds_log.calls().len();
+    let (first, second) = tokio::join!(
+        indexer.search_album("Radiohead", "In Rainbows", None, USER),
+        indexer.search_album("Radiohead", "In Rainbows", None, USER),
+    );
+    assert_eq!((first.hits.len(), second.hits.len()), (3, 3));
     assert_eq!(ds_log.calls().len(), before + 1);
 
     assert!(indexer.is_configured());
@@ -2121,34 +2340,7 @@ async fn hostile_bodies_are_refused() {
 /// Stands in for an API key. Anything that prints it has leaked a URL.
 const MARKER: &str = "MARKERKEY7f3a91";
 
-type LogBuffer = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
-
-/// Collect this thread's log output until the guard drops.
-fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
-    struct Capture(LogBuffer);
-    impl std::io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("log buffer").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buffer = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer({
-            let buffer = buffer.clone();
-            move || Capture(buffer.clone())
-        })
-        .with_max_level(tracing::level_filters::LevelFilter::TRACE)
-        .finish();
-    (buffer, tracing::subscriber::set_default(subscriber))
-}
-
-fn logged(buffer: &LogBuffer) -> String {
-    String::from_utf8_lossy(&buffer.lock().expect("log buffer")).into_owned()
-}
+use crate::common::logs::{capture_guard as capture_logs, read_captured as logged};
 
 /// The error as a log line, a stored reason or a debug dump would show it.
 fn shown(error: &(impl std::fmt::Display + std::fmt::Debug)) -> String {
@@ -2227,13 +2419,10 @@ async fn transport_errors_never_carry_the_url() {
     assert!(!shown(&err).contains(MARKER), "newznab: {}", shown(&err));
 
     let indexer = newznab_indexer(vec![entry_for(client(), "dead", "Dead", 0)]);
-    assert!(
-        indexer
-            .search_album("Radiohead", "In Rainbows", None, USER)
-            .await
-            .is_empty(),
-        "newznab"
-    );
+    let dead = indexer
+        .search_album("Radiohead", "In Rainbows", None, USER)
+        .await;
+    assert!(dead.hits.is_empty() && !dead.complete, "newznab");
     let text = logged(&logs);
     assert!(
         text.contains("newznab indexer search failed"),
@@ -2258,13 +2447,10 @@ async fn transport_errors_never_carry_the_url() {
         Duration::from_secs(300),
         TIMEOUT,
     );
-    assert!(
-        indexer
-            .search_album("Radiohead", "In Rainbows", TIMEOUT)
-            .await
-            .is_empty(),
-        "prowlarr"
-    );
+    let dead = indexer
+        .search_album("Radiohead", "In Rainbows", TIMEOUT)
+        .await;
+    assert!(dead.hits.is_empty() && !dead.complete, "prowlarr");
     let text = logged(&logs);
     assert!(text.contains("prowlarr search failed"), "prowlarr: {text}");
     assert!(!text.contains(MARKER), "prowlarr: {text}");
@@ -2813,4 +2999,332 @@ async fn a_failover_names_its_new_source_and_is_never_a_pick() {
         Some("peer-1"),
         "the task names the peer it gave way to"
     );
+}
+
+#[tokio::test]
+async fn newznab_cache_key_post_caps_avoids_duplicate_t_search_calls_and_falls_back_cleanly() {
+    use axum::Router;
+    use axum::extract::Query;
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    const EMPTY_RSS: &str = r#"<?xml version="1.0"?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel></channel></rss>"#;
+    const ONE_HIT_RSS: &str = r#"<?xml version="1.0"?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><item><title>Portishead - Dummy (1994) [FLAC]</title><guid>dummy-1</guid><enclosure url="http://idx.invalid/nzb/1" length="300000000" type="application/x-nzb"/><newznab:attr name="category" value="3040"/><newznab:attr name="size" value="300000000"/></item></channel></rss>"#;
+    const MUSIC_YEAR_CAPS: &str = r#"<?xml version="1.0"?><caps><limits max="100" default="100"/><searching><search available="yes" supportedParams="q"/><audio-search available="yes" supportedParams="q,artist,album,year"/></searching><categories/></caps>"#;
+    const SEARCH_ONLY_CAPS: &str = r#"<?xml version="1.0"?><caps><limits max="100" default="100"/><searching><search available="yes" supportedParams="q"/><audio-search available="no" supportedParams=""/></searching><categories/></caps>"#;
+    const ERR_202: &str =
+        r#"<?xml version="1.0"?><error code="202" description="No such function (music)"/>"#;
+
+    let xml = |body: &'static str| ([(header::CONTENT_TYPE, "application/rss+xml")], body);
+
+    // Indexer A supports t=music with year, returns empty on Rung 0 & Rung 1, hits on Rung 2 (t=search).
+    let a_calls: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let a_log = Arc::clone(&a_calls);
+    let (a_base, _a_srv) = serve_loopback(Router::new().route(
+        "/api",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let a_log = Arc::clone(&a_log);
+            async move {
+                let kind = params.get("t").cloned().unwrap_or_default();
+                if kind == "caps" {
+                    return xml(MUSIC_YEAR_CAPS).into_response();
+                }
+                let q = params.get("q").cloned().unwrap_or_default();
+                let year = params.get("year").cloned().unwrap_or_default();
+                a_log.lock().expect("lock").push((kind.clone(), q, year));
+                if kind == "search" {
+                    xml(ONE_HIT_RSS).into_response()
+                } else {
+                    xml(EMPTY_RSS).into_response()
+                }
+            }
+        }),
+    ))
+    .await
+    .expect("serve A");
+
+    // Indexer B only supports t=search and returns empty.
+    let b_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_log = Arc::clone(&b_calls);
+    let (b_base, _b_srv) = serve_loopback(Router::new().route(
+        "/api",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let b_log = Arc::clone(&b_log);
+            async move {
+                let kind = params.get("t").cloned().unwrap_or_default();
+                if kind == "caps" {
+                    return xml(SEARCH_ONLY_CAPS).into_response();
+                }
+                let q = params.get("q").cloned().unwrap_or_default();
+                b_log.lock().expect("lock").push((kind, q));
+                xml(EMPTY_RSS).into_response()
+            }
+        }),
+    ))
+    .await
+    .expect("serve B");
+
+    let indexer = newznab_indexer(vec![
+        entry_for(newznab_client(&a_base, "a", "A"), "a", "A", 1),
+        entry_for(newznab_client(&b_base, "b", "B"), "b", "B", 2),
+    ]);
+
+    let hits = indexer
+        .search_album("Portishead", "Dummy", Some(1994), USER)
+        .await
+        .hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        *a_calls.lock().expect("lock"),
+        vec![
+            ("music".to_owned(), String::new(), "1994".to_owned()),
+            ("music".to_owned(), String::new(), String::new()),
+            (
+                "search".to_owned(),
+                "Portishead Dummy".to_owned(),
+                String::new()
+            ),
+        ]
+    );
+    assert_eq!(
+        *b_calls.lock().expect("lock"),
+        vec![("search".to_owned(), "Portishead Dummy".to_owned())],
+        "t=search-only indexer hits its own post-caps cache on Rung 1 and Rung 2"
+    );
+
+    // Repeat search hits cached empty Rung 0 on both indexers and preserves
+    // FanOutMeta so it still escalates to Rung 1 & Rung 2 with 0 new HTTP calls.
+    let repeat = indexer
+        .search_album("Portishead", "Dummy", Some(1994), USER)
+        .await
+        .hits;
+    assert_eq!(repeat.len(), 1);
+    assert_eq!(a_calls.lock().expect("lock").len(), 3);
+    assert_eq!(b_calls.lock().expect("lock").len(), 1);
+
+    // Cached empty Rung 0 still escalates to Rung 1 when Rung 1 was previously uncached
+    // (e.g., Rung 1 failed on first call, succeeded on second call).
+    const ERR_100: &str =
+        r#"<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>"#;
+    let d_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let d_log = Arc::clone(&d_calls);
+    let d_fail_rung1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let d_flag = Arc::clone(&d_fail_rung1);
+    let (d_base, _d_srv) = serve_loopback(Router::new().route(
+        "/api",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let d_log = Arc::clone(&d_log);
+            let d_flag = Arc::clone(&d_flag);
+            async move {
+                let kind = params.get("t").cloned().unwrap_or_default();
+                if kind == "caps" {
+                    return xml(MUSIC_YEAR_CAPS).into_response();
+                }
+                let year = params.get("year").cloned().unwrap_or_default();
+                d_log
+                    .lock()
+                    .expect("lock")
+                    .push((kind.clone(), year.clone()));
+                if kind == "music" && !year.is_empty() {
+                    return xml(EMPTY_RSS).into_response();
+                }
+                if d_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    return xml(ERR_100).into_response();
+                }
+                xml(ONE_HIT_RSS).into_response()
+            }
+        }),
+    ))
+    .await
+    .expect("serve D");
+    let d_indexer = newznab_indexer(vec![entry_for(
+        newznab_client(&d_base, "d", "D"),
+        "d",
+        "D",
+        1,
+    )]);
+    let first = d_indexer
+        .search_album("Portishead", "Dummy", Some(1994), USER)
+        .await;
+    assert!(first.hits.is_empty() && !first.complete);
+    d_fail_rung1.store(false, std::sync::atomic::Ordering::SeqCst);
+    let second = d_indexer
+        .search_album("Portishead", "Dummy", Some(1994), USER)
+        .await;
+    assert!(second.complete);
+    assert_eq!(
+        second.hits.len(),
+        1,
+        "cached empty Rung 0 must preserve FanOutMeta and escalate to Rung 1"
+    );
+    let d_recorded = d_calls.lock().expect("lock").clone();
+    assert_eq!(
+        d_recorded
+            .iter()
+            .filter(|(kind, year)| kind == "music" && year == "1994")
+            .count(),
+        1,
+        "Rung 0 served from cache on second call: {d_recorded:?}"
+    );
+
+    // Indexer C returning 202 UNKNOWN_FUNCTION caches under (id, query, None, false),
+    // sets used_music = false, and does not re-run t=search on Rung 2.
+    let c_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let c_log = Arc::clone(&c_calls);
+    let (c_base, _c_srv) = serve_loopback(Router::new().route(
+        "/api",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let c_log = Arc::clone(&c_log);
+            async move {
+                let kind = params.get("t").cloned().unwrap_or_default();
+                if kind == "caps" {
+                    return xml(MUSIC_YEAR_CAPS).into_response();
+                }
+                let q = params.get("q").cloned().unwrap_or_default();
+                c_log.lock().expect("lock").push((kind.clone(), q));
+                if kind == "music" {
+                    xml(ERR_202).into_response()
+                } else {
+                    xml(EMPTY_RSS).into_response()
+                }
+            }
+        }),
+    ))
+    .await
+    .expect("serve C");
+
+    let ac_indexer = newznab_indexer(vec![
+        entry_for(newznab_client(&a_base, "a2", "A2"), "a2", "A2", 1),
+        entry_for(newznab_client(&c_base, "c", "C"), "c", "C", 2),
+    ]);
+    let hits = ac_indexer
+        .search_album("Portishead", "Dummy", Some(1994), USER)
+        .await
+        .hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        *c_calls.lock().expect("lock"),
+        vec![
+            ("music".to_owned(), String::new()),
+            ("search".to_owned(), "Portishead Dummy".to_owned()),
+        ],
+        "202 fallback disables audio-search in caps_cache and caches under (id, query, None, false) so Rung 1 and Rung 2 make 0 extra calls"
+    );
+
+    // Repeat search hits the cached t=search entry on indexer C with 0 extra HTTP calls.
+    let repeat_hits = ac_indexer
+        .search_album("Portishead", "Dummy", Some(1994), USER)
+        .await
+        .hits;
+    assert_eq!(repeat_hits.len(), 1);
+    assert_eq!(
+        c_calls.lock().expect("lock").len(),
+        2,
+        "repeat search must hit indexer C's cached t=search result with 0 extra HTTP calls"
+    );
+}
+
+#[tokio::test]
+async fn newznab_and_prowlarr_use_primary_artist_diacritics_and_stripped_album_fallbacks() {
+    let log = NewznabMock::new();
+    let (base, _server) = serve_loopback(log.router(NewznabScenario::DrunkenSlug))
+        .await
+        .expect("mock serves");
+    let indexer = newznab_indexer(vec![entry_for(
+        newznab_client(&base, "ds", "DS"),
+        "ds",
+        "DS",
+        1,
+    )]);
+
+    // Primary artist strips featured guests, then escalates through ASCII
+    // diacritic fold and edition-stripped album title.
+    let hits = indexer
+        .search_album(
+            "Sigur Rós feat. Guest",
+            "Ágætis byrjun xyzzynomatch (Deluxe Edition)",
+            None,
+            USER,
+        )
+        .await
+        .hits;
+    assert!(hits.is_empty());
+    let queries: Vec<String> = log.calls().iter().map(|call| call.q.clone()).collect();
+    assert_eq!(
+        queries,
+        vec![
+            "Sigur Rós Ágætis byrjun xyzzynomatch (Deluxe Edition)",
+            "Sigur Ros Agaetis byrjun xyzzynomatch (Deluxe Edition)",
+            "Sigur Rós Ágætis byrjun xyzzynomatch",
+            "Sigur Ros Agaetis byrjun xyzzynomatch",
+        ]
+    );
+
+    // Track search also uses primary_artist.
+    let before = log.calls().len();
+    let hits = indexer
+        .search_track("Artist feat. Guest", "xyzzynomatch", USER)
+        .await
+        .hits;
+    assert!(hits.is_empty());
+    let track_queries: Vec<String> = log.calls()[before..]
+        .iter()
+        .map(|call| call.q.clone())
+        .collect();
+    assert_eq!(track_queries, vec!["Artist xyzzynomatch"]);
+
+    // Prowlarr follows the same primary_artist + diacritic + stripped album ladder.
+    let prowlarr_log = ProwlarrMock::new();
+    let (p_base, _p_server) = serve_loopback(prowlarr_log.router(ProwlarrScenario {
+        torrents_only: true,
+        ..ProwlarrScenario::default()
+    }))
+    .await
+    .expect("mock serves");
+    let prowlarr = usenet::prowlarr::ProwlarrIndexer::new(
+        Some(prowlarr_client(&p_base)),
+        vec![3000],
+        true,
+        Duration::from_secs(300),
+        Duration::from_secs(300),
+        TIMEOUT,
+    );
+    let hits = prowlarr
+        .search_album(
+            "Sigur Rós feat. Guest",
+            "Ágætis byrjun (Deluxe Edition)",
+            TIMEOUT,
+        )
+        .await
+        .hits;
+    assert!(hits.is_empty());
+    let p_queries: Vec<String> = prowlarr_log
+        .calls()
+        .iter()
+        .map(|call| call.query.clone())
+        .collect();
+    assert_eq!(
+        p_queries,
+        vec![
+            "Sigur Rós Ágætis byrjun (Deluxe Edition)",
+            "Sigur Ros Agaetis byrjun (Deluxe Edition)",
+            "Sigur Rós Ágætis byrjun",
+            "Sigur Ros Agaetis byrjun",
+        ]
+    );
+
+    let before = prowlarr_log.calls().len();
+    let hits = prowlarr
+        .search_track("Artist feat. Guest", "Song Name", TIMEOUT)
+        .await
+        .hits;
+    assert!(hits.is_empty());
+    let p_track_queries: Vec<String> = prowlarr_log.calls()[before..]
+        .iter()
+        .map(|call| call.query.clone())
+        .collect();
+    assert_eq!(p_track_queries, vec!["Artist Song Name"]);
 }

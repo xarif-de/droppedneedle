@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { HistoryRequester } from '$lib/features/requests/queries/historyQuery';
 	import { goto } from '$app/navigation';
 	import ListPageHeader from '$lib/ui/ListPageHeader.svelte';
 	import { page } from '$app/state';
@@ -42,6 +43,14 @@
 		const url = new URL(page.url);
 		url.searchParams.set('tab', tab);
 		void goto(url, { replaceState: true, noScroll: true, keepFocus: true });
+	}
+
+	// Active and History share the requester filter; History starts over on each pick.
+	let requester = $state<HistoryRequester | ''>('');
+	let requesterPicks = $state(0);
+	function pickRequester(value: HistoryRequester | '') {
+		requester = value;
+		requesterPicks += 1;
 	}
 
 	// The header's counts show on every tab, so the page reads the list itself.
@@ -173,8 +182,13 @@
 			{/each}
 		</div>
 
-		<ActiveTab active={activeTab === 'active'} />
-		<HistoryTab active={activeTab === 'history'} oncount={(n) => (counts.history = n)} />
+		<ActiveTab bind:requester={() => requester, pickRequester} active={activeTab === 'active'} />
+		<HistoryTab
+			bind:requester={() => requester, pickRequester}
+			{requesterPicks}
+			active={activeTab === 'history'}
+			oncount={(n) => (counts.history = n)}
+		/>
 		<WantedTab active={activeTab === 'wanted'} oncount={(n) => (counts.wanted = n)} />
 		{#if authStore.isAdmin}
 			<ApprovalsTab

@@ -7,29 +7,34 @@
 //! `summary_json` in `O(album tracks)`.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use droppedneedle_kernel::db::Lane;
 use droppedneedle_kernel::runtime_config::sections::UnmatchedAlbumsPolicy;
 
-use super::duplicates::safe_relative;
-use super::enrich::PlanEnrichmentMode;
+use super::duplicates::{
+    apply_alternate_destination, apply_keep_existing, check_alternate_extension,
+    hash_existing_file, safe_relative,
+};
+use super::enrich::LiveSources;
 use super::models::{
-    DuplicateAction, Eligibility, ItemDiff, JobMode, ManagementError, PlannedAlbum, PlannedItem,
-    RecycleFirst, ReplanAction, Selection, SelectionKind, Summary, album_will_fetch_on_apply,
-    classify_album_bucket, classify_album_risk,
+    DuplicateAction, Eligibility, ItemDiff, JobIntent, JobMode, ManagementError, PinnedProfile,
+    PlannedAlbum, PlannedItem, ReplanAction, Selection, SelectionKind, Summary,
+    album_will_fetch_on_apply, classify_album_bucket, classify_album_risk,
 };
 use super::planner::{self, ClaimedDestinations, PlanContext};
 use super::profile::CompiledScripts;
 use super::reasons::{self, ItemReason};
 use super::selection::{self, AlbumScope};
-use super::service::{Management, PREVIEW_EXPIRED, STALE_REVISION, expired_unapplied, stale};
-use super::store;
+use super::service::{
+    Management, ManagementParts, PREVIEW_EXPIRED, STALE_REVISION, expired_unapplied, stale,
+};
+use super::store::{self, Snapshot};
 use super::takeover;
 use crate::jobs::{self, ManagementPhase, OperationState};
 use crate::publish::planner::{CollisionGate, PlanKind};
-use crate::publish::{PublishError, collision_key};
+use crate::publish::{PublishError, Sandbox, collision_key};
 use crate::scan::models::EffectivePolicy;
+use crate::scan::roots::RootRegistry;
 
 /// Outcome of an inline single-album re-plan.
 #[derive(Debug, Clone)]
@@ -37,6 +42,66 @@ pub struct ReplanAlbumResult {
     pub album: PlannedAlbum,
     pub summary: Summary,
     pub operation_row_revision: i64,
+}
+
+/// What planning one album of a stored preview again owns: its folder's
+/// pinned rules and their scripts, the publish sandbox and the live
+/// folder registry. [`Self::context`] lends them to a plan.
+pub(super) struct Replanner {
+    pinned: PinnedProfile,
+    scripts: CompiledScripts,
+    sandbox: Sandbox,
+    registry: RootRegistry,
+}
+
+impl Replanner {
+    /// Plan as the stored preview did: its folder, tag edit and job, at
+    /// `wide`, asking `live` sources live and hashing every file.
+    pub(super) fn context<'a>(
+        &'a self,
+        parts: &'a ManagementParts,
+        snapshot: &'a Snapshot,
+        intent: &'a JobIntent,
+        wide: bool,
+        live: LiveSources,
+    ) -> PlanContext<'a> {
+        PlanContext {
+            parts,
+            pinned: &self.pinned,
+            scripts: &self.scripts,
+            sandbox: &self.sandbox,
+            registry: &self.registry,
+            target_root: snapshot.target_root_id.as_deref(),
+            manage_unconfirmed: planner::manage_unconfirmed(parts),
+            tag_edit: intent.tag_edit.as_ref(),
+            job_id: &snapshot.job.id,
+            analysis_until: std::time::Instant::now() + planner::RUN_ANALYSIS_BUDGET,
+            analysis_spent: std::sync::Mutex::default(),
+            wide,
+            activation_dry_run: false,
+            live,
+            persist_side_effects: true,
+            hash_source_files: true,
+            defer_unmanaged_hash: false,
+            force_local_tags: false,
+            persisted_blobs: std::sync::Mutex::default(),
+            folders: std::sync::Mutex::default(),
+        }
+    }
+}
+
+/// Whether a stored preview was a wide one: more than one album, or a
+/// folder, an artist or a filter whatever it held.
+pub(super) fn preview_was_wide(snapshot: &Snapshot) -> Result<bool, ManagementError> {
+    let selection: Selection = serde_json::from_str(&snapshot.selection_json)?;
+    let summary = snapshot.summary();
+    Ok(snapshot.intent().direct_apply
+        || matches!(
+            selection.kind,
+            SelectionKind::Roots | SelectionKind::Artists | SelectionKind::Filter
+        )
+        || (selection.kind == SelectionKind::Albums && selection.ids.len() > 1)
+        || (summary.bundle_count + summary.organized_album_count) > 1)
 }
 
 fn skipped_by_user_reason() -> ItemReason {
@@ -56,6 +121,17 @@ fn multi_track_recycle_incoming_reason() -> ItemReason {
 }
 
 impl Management {
+    pub(super) fn replanner(&self, pinned: PinnedProfile) -> Result<Replanner, ManagementError> {
+        Ok(Replanner {
+            scripts: CompiledScripts::new(&pinned),
+            pinned,
+            sandbox: self.parts.publishing.publish_sandbox().map_err(|error| {
+                ManagementError::Conflict(format!("No library folder can be written: {error}"))
+            })?,
+            registry: self.parts.core.live_registry(),
+        })
+    }
+
     /// Re-plan a single album in place inside a ready preview job. Blocking.
     pub fn replan_preview_album(
         &self,
@@ -107,15 +183,7 @@ impl Management {
 
         let pinned_base = Self::pinned(&snapshot)?;
         let intent = snapshot.intent();
-        let selection: Selection = serde_json::from_str(&snapshot.selection_json)?;
-        let snapshot_summary = snapshot.summary();
-        let preview_was_wide = intent.direct_apply
-            || matches!(
-                selection.kind,
-                SelectionKind::Roots | SelectionKind::Artists | SelectionKind::Filter
-            )
-            || (selection.kind == SelectionKind::Albums && selection.ids.len() > 1)
-            || (snapshot_summary.bundle_count + snapshot_summary.organized_album_count) > 1;
+        let preview_was_wide = preview_was_wide(&snapshot)?;
         let skip_cross_bundle_collisions = matches!(action, ReplanAction::SkipAlbum);
 
         let mut new_items = match action {
@@ -218,41 +286,21 @@ impl Management {
                     ReplanAction::SkipAlbum => None,
                 };
 
-                let scripts = CompiledScripts::new(&pinned);
-                let sandbox = self.parts.publishing.publish_sandbox().map_err(|error| {
-                    ManagementError::Conflict(format!("No library folder can be written: {error}"))
-                })?;
-                let registry = self.parts.core.live_registry();
-                let enrichment_mode = if intent.fetch_online {
-                    PlanEnrichmentMode::LiveFetch
+                let replanner = self.replanner(pinned)?;
+                let live = if intent.fetch_online {
+                    LiveSources::ALL
                 } else {
-                    PlanEnrichmentMode::LocalCacheOnly
+                    LiveSources::NONE
                 };
                 let override_external_edit = matches!(action, ReplanAction::OverrideExternalEdit);
-                let target_root = if matches!(action, ReplanAction::NormalizeTags) {
-                    None
-                } else {
-                    snapshot.target_root_id.as_deref()
-                };
                 let ctx = PlanContext {
-                    parts: &self.parts,
-                    pinned: &pinned,
-                    scripts: &scripts,
-                    sandbox: &sandbox,
-                    registry: &registry,
-                    target_root,
-                    manage_unconfirmed: planner::manage_unconfirmed(&self.parts),
-                    tag_edit: intent.tag_edit.as_ref(),
-                    job_id,
-                    analysis_until: std::time::Instant::now() + planner::RUN_ANALYSIS_BUDGET,
-                    wide,
-                    activation_dry_run: false,
-                    enrichment_mode,
-                    persist_side_effects: true,
-                    hash_source_files: true,
-                    defer_unmanaged_hash: false,
+                    target_root: if matches!(action, ReplanAction::NormalizeTags) {
+                        None
+                    } else {
+                        snapshot.target_root_id.as_deref()
+                    },
                     force_local_tags,
-                    persisted_blobs: std::sync::Mutex::default(),
+                    ..replanner.context(&self.parts, &snapshot, &intent, wide, live)
                 };
 
                 if let Some(dup_action) = collision_action {
@@ -423,6 +471,8 @@ impl Management {
                 summary.ready_bundle_count = buckets.ready;
                 summary.needs_call_bundle_count = buckets.needs_call;
                 summary.organized_bundle_count = buckets.organized;
+                summary.deferred_bundle_count = buckets.deferred;
+                summary.deferred_no_change_bundle_count = buckets.deferred_no_change;
                 store::update_snapshot_summary(tx, job_id, &summary, commit_now)?;
                 store::bump_plan_changed(tx, job_id)?;
 
@@ -493,7 +543,7 @@ impl Management {
                 continue;
             };
             if !seen.insert(collision_key(&plan.dest_root, &plan.dest_rel)) {
-                item.block(reasons::position_collision());
+                item.block(reasons::position_collision(Some(&plan.dest_rel)));
                 continue;
             }
             if plan.kind == PlanKind::SamePath
@@ -513,10 +563,17 @@ impl Management {
             }
             match CollisionGate::check_item_with_freed(ctx.sandbox, &plan, &freed) {
                 Ok(()) => {}
-                Err(PublishError::Collision(_)) => {
-                    collided_indices.push(idx);
+                Err(PublishError::Collision(detail)) => {
+                    if let Some(folder) = &detail.folder_case {
+                        item.block(reasons::folder_case_collision(
+                            &folder.wanted,
+                            &folder.existing,
+                        ));
+                    } else {
+                        collided_indices.push(idx);
+                    }
                 }
-                Err(error) => item.block(planner::path_reason_for(&error)),
+                Err(error) => item.block(planner::path_reason_for(&error, Some(&plan.dest_rel))),
             }
         }
 
@@ -525,55 +582,27 @@ impl Management {
         for idx in collided_indices {
             let item = &mut items[idx];
             match action {
-                DuplicateAction::KeepExisting => {
-                    item.desired.plan = None;
-                    item.dest_root = Some(item.source_root.clone());
-                    item.dest_rel = Some(item.source_rel.clone());
-                    item.diff = ItemDiff::default();
-                    item.facts
-                        .warnings
-                        .push("Both files stay where they are; nothing is written.".to_owned());
-                    item.eligibility = Eligibility::Warning;
-                }
+                DuplicateAction::KeepExisting => apply_keep_existing(item),
                 DuplicateAction::KeepIncomingAlternate => {
                     if multi_collide {
-                        item.block(reasons::position_collision());
+                        let dest_rel = item.dest_rel.clone();
+                        item.block(reasons::position_collision(dest_rel.as_deref()));
                         continue;
                     }
                     let alternate = alternate_relative_path.unwrap_or_default().to_owned();
-                    let same_extension = Path::new(&alternate)
-                        .extension()
-                        .map(|ext| ext.to_ascii_lowercase())
-                        == Path::new(&item.source_rel)
-                            .extension()
-                            .map(|ext| ext.to_ascii_lowercase());
-                    if !same_extension {
-                        item.block(ItemReason {
-                            code: "PATH_INVALID".to_owned(),
-                            message: "The other path must keep the file's extension.".to_owned(),
-                            action: "Pick a name that ends like the file does.".to_owned(),
-                        });
-                    } else if let Some(plan) = item.desired.plan.as_mut() {
+                    if let Err(reason) = check_alternate_extension(&alternate, &item.source_rel) {
+                        item.block(reason);
+                    } else if let Some(plan) = item.desired.plan.as_ref() {
                         let old_key = collision_key(&plan.dest_root, &plan.dest_rel);
                         let new_key = collision_key(&plan.dest_root, &alternate);
                         let changed_key = new_key != old_key;
                         if changed_key && !seen.insert(new_key) {
-                            item.block(reasons::position_collision());
+                            item.block(reasons::position_collision(Some(&alternate)));
                         } else {
                             if changed_key {
                                 seen.remove(&old_key);
                             }
-                            plan.dest_rel = alternate.clone();
-                            plan.kind = if plan.source_root == plan.dest_root
-                                && plan.source_rel == plan.dest_rel
-                            {
-                                PlanKind::SamePath
-                            } else {
-                                PlanKind::Move
-                            };
-                            item.dest_rel = Some(alternate);
-                            item.diff.path_changed = plan.kind == PlanKind::Move;
-                            planner::check_destination(ctx, item);
+                            apply_alternate_destination(ctx, item, alternate);
                         }
                     }
                 }
@@ -582,27 +611,7 @@ impl Management {
                         item.block(multi_track_recycle_incoming_reason());
                         continue;
                     }
-                    let bytes_needed = item
-                        .desired
-                        .plan
-                        .as_ref()
-                        .map_or(item.estimated_bytes, |plan| plan.fingerprint.size);
-                    match self.preflight_recycle_bin(&item.source_root, bytes_needed) {
-                        Ok(bin) => {
-                            item.desired.plan = None;
-                            item.desired.recycle_incoming = true;
-                            item.dest_root = None;
-                            item.dest_rel = None;
-                            item.diff = ItemDiff::default();
-                            item.diff.path_changed = true;
-                            item.facts.warnings.push(format!(
-                                "This file moves to the recycle bin at {}; the file in its way stays.",
-                                bin.display()
-                            ));
-                            item.eligibility = Eligibility::Warning;
-                        }
-                        Err(reason) => item.block(reason),
-                    }
+                    self.apply_recycle_incoming_plan(item);
                 }
                 DuplicateAction::RecycleExistingKeepIncoming => {
                     let Some(plan) = item.desired.plan.as_ref() else {
@@ -610,13 +619,9 @@ impl Management {
                     };
                     let dest_root = plan.dest_root.clone();
                     let dest_rel = plan.dest_rel.clone();
-                    let existing = ctx
-                        .sandbox
-                        .resolve_no_symlink(&dest_root, &dest_rel)
-                        .ok()
-                        .and_then(|path| crate::publish::paths::hash_regular_file(&path).ok());
-                    let Some(hashed) = existing else {
-                        item.block(reasons::path_collision(false));
+                    let Some(hashed) = hash_existing_file(ctx.sandbox, &dest_root, &dest_rel)
+                    else {
+                        item.block(reasons::path_collision(false, Some(&dest_rel)));
                         continue;
                     };
                     let tracked = self.parts.db.read_blocking(
@@ -627,22 +632,7 @@ impl Management {
                             )?)
                         },
                     )?;
-                    match self.preflight_recycle_bin(&dest_root, hashed.size) {
-                        Ok(bin) => {
-                            item.desired.recycle_first = Some(RecycleFirst {
-                                root_id: dest_root,
-                                relative_path: dest_rel.clone(),
-                                sha256: hashed.sha256,
-                                local_track_id: tracked,
-                            });
-                            item.facts.warnings.push(format!(
-                                "This file takes the place of {dest_rel}, which moves to the recycle bin at {} once this file is in place.",
-                                bin.display()
-                            ));
-                            item.eligibility = Eligibility::Warning;
-                        }
-                        Err(reason) => item.block(reason),
-                    }
+                    self.apply_recycle_existing_plan(item, dest_root, dest_rel, hashed, tracked);
                 }
             }
         }

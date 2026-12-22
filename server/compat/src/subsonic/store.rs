@@ -16,8 +16,10 @@ use crate::settings::LiveSettings;
 use crate::shares::CompatShares;
 use crate::sound::CompatSound;
 use crate::subsonic::advanced;
+use crate::subsonic::changed::LibraryChanged;
 use crate::subsonic::ids::{IdKind, without_cover_version};
 use crate::subsonic::picture::PictureSigner;
+use crate::subsonic::principal::CompatProfile;
 use crate::subsonic::records::{
     AlbumSort, BookmarkRecord, ClientInfo, LastScan, NowPlayingRow, PlaylistDetail, PlaylistEntry,
     PlaylistRecord, PlaylistSummary, QueueState, ScanStatusData, TranscodeDecisionData,
@@ -28,12 +30,17 @@ use crate::subsonic::views::{
 };
 use droppedneedle_auth::users::UsersDeps;
 use droppedneedle_catalog::collections::service::{SavedPlaylist, Visible};
+use droppedneedle_catalog::collections::smart_playlists::app::{
+    AppSmartPlaylist, AppSmartPlaylists,
+};
 use droppedneedle_catalog::collections::store::ratings::{ItemRating, RatedKind};
+use droppedneedle_catalog::jam::JamService;
 use droppedneedle_catalog::local::player::{
     AlbumArtistCredit, AlbumIds, AlbumOrder, AlbumQuery, PlayerAlbum, PlayerIds, PlayerTrack,
     TrackOrder, TrackQuery,
 };
 use droppedneedle_catalog::local::stores::ArtistRecord;
+use droppedneedle_catalog::local::view::LibraryView;
 use droppedneedle_kernel::runtime_config::Crypto;
 use droppedneedle_library::scan::Counter;
 use droppedneedle_library::scan::models::{ScanKind, ScanRequest, ScanTrigger};
@@ -69,7 +76,7 @@ fn rated_kind(kind: IdKind) -> Option<RatedKind> {
         IdKind::Artist => Some(RatedKind::Artist),
         IdKind::Album => Some(RatedKind::Album),
         IdKind::Track => Some(RatedKind::Track),
-        IdKind::Playlist | IdKind::Genre => None,
+        IdKind::Playlist | IdKind::SmartPlaylist | IdKind::Jam | IdKind::Genre => None,
     }
 }
 
@@ -79,6 +86,8 @@ fn kind_name(kind: IdKind) -> &'static str {
         IdKind::Album => "album",
         IdKind::Track => "track",
         IdKind::Playlist => "playlist",
+        IdKind::SmartPlaylist => "smart_playlist",
+        IdKind::Jam => "jam",
         IdKind::Genre => "genre",
     }
 }
@@ -115,7 +124,7 @@ fn view_track(track: PlayerTrack, local_first: bool) -> ViewTrack {
         track_number: track.track_number,
         disc_number: track.disc_number,
         year: track.year,
-        genre: (!track.genres.is_empty()).then(|| track.genres.join(";")),
+        genres: track.genres,
         file_size_bytes: track.file_size_bytes,
         file_format: Some(track.format),
         relative_path: Some(track.relative_path),
@@ -188,7 +197,7 @@ fn view_album(album: PlayerAlbum, ids: &PlayerIds, local_first: bool) -> ViewAlb
         starred_at: None,
         rating: None,
         year: record.year,
-        genre: album.genre,
+        genres: album.genres,
         is_compilation: Some(record.is_compilation),
         musicbrainz_album_id,
         musicbrainz_artist_id: record.artist_mbid,
@@ -244,6 +253,16 @@ fn saved_record(saved: SavedPlaylist) -> PlaylistRecord {
     }
 }
 
+/// What a read of some tracks by id keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The caller's own library: a list of theirs, such as their stars.
+    Library,
+    /// Every track: one named by id, as a playlist, a queue or a share
+    /// names its songs, which play whoever's album they are on.
+    Any,
+}
+
 /// Production Subsonic store (see module docs).
 #[derive(Clone)]
 pub struct SubsonicStore {
@@ -258,9 +277,11 @@ pub struct SubsonicStore {
     share_links: ShareSigner,
     settings: LiveSettings,
     caller: Option<String>,
-    /// The library's change counter and when this server first saw it,
-    /// milliseconds: what apps read as `lastModified`.
-    revision_seen: Arc<std::sync::Mutex<(i64, i64)>>,
+    /// The caller's own library, which every list keeps.
+    view: Option<LibraryView>,
+    /// When each caller's library last changed: what apps read as
+    /// `lastModified`.
+    changed: Arc<LibraryChanged>,
 }
 
 impl SubsonicStore {
@@ -286,8 +307,14 @@ impl SubsonicStore {
             crypto,
             settings,
             caller: None,
-            revision_seen: Arc::new(std::sync::Mutex::new((-1, 0))),
+            view: None,
+            changed: Arc::default(),
         }
+    }
+
+    /// The Jams people are in.
+    pub fn jams(&self) -> &JamService {
+        &self.library.jams
     }
 
     /// Share links.
@@ -439,11 +466,29 @@ impl SubsonicStore {
 
 impl SubsonicStore {
     /// The store scoped to one authenticated caller, so catalog reads can
-    /// carry the caller's starred dates and play counts.
-    pub fn for_caller(&self, user_id: &str) -> Self {
+    /// carry the caller's starred dates and play counts, and its lists keep
+    /// the caller's own library.
+    pub fn for_caller(&self, caller: &CompatProfile) -> Self {
         Self {
-            caller: Some(user_id.to_owned()),
+            caller: Some(caller.user_id.clone()),
+            view: Some(caller.view()),
             ..self.clone()
+        }
+    }
+
+    /// The caller's own library. A list read before a caller is known
+    /// fails, never shows the whole library.
+    fn view(&self) -> Result<&LibraryView, CompatError> {
+        self.view
+            .as_ref()
+            .ok_or_else(|| CompatError::Internal("a library list with no caller".to_owned()))
+    }
+
+    /// What a read of some ids keeps: the caller's library, or every one.
+    fn kept(&self, kept: Kept) -> Result<LibraryView, CompatError> {
+        match kept {
+            Kept::Library => self.view().cloned(),
+            Kept::Any => Ok(LibraryView::everything()),
         }
     }
 
@@ -462,7 +507,7 @@ impl SubsonicStore {
     ) -> Result<Vec<ViewArtist>, CompatError> {
         let artists = self
             .library
-            .album_artist_page(query, false, limit as u64, offset as u64)
+            .album_artist_page(self.view()?, query, false, limit as u64, offset as u64)
             .await?;
         self.artists_for_caller(artists).await
     }
@@ -479,7 +524,13 @@ impl SubsonicStore {
         // adds artists.
         let artists = self
             .library
-            .album_artist_page(query, query.is_none(), limit as u64, offset as u64)
+            .album_artist_page(
+                self.view()?,
+                query,
+                query.is_none(),
+                limit as u64,
+                offset as u64,
+            )
             .await?;
         self.artists_for_caller(artists).await
     }
@@ -493,26 +544,20 @@ impl SubsonicStore {
         };
         let tracks = self
             .library
-            .track_page(&query, TrackOrder::Title, 500, 0)
+            .track_page(self.view()?, &query, TrackOrder::Title, 500, 0)
             .await?;
         self.tracks_for_caller(tracks).await
     }
 
-    /// When the library last changed, for `lastModified`: the time, in
-    /// milliseconds, this server first saw the library's current change
-    /// counter. Apps read it as a date (#696). It lives in memory, so after
-    /// a restart it starts again at the first read and apps sync once.
+    /// When the caller's library last changed, for `lastModified`: the
+    /// time, in milliseconds, this server first saw its current change key
+    /// ([`crate::subsonic::changed`]).
     pub async fn get_library_changed_at(&self) -> Result<i64, CompatError> {
-        let revision = self.library.revision().await?;
-        let mut seen = self
-            .revision_seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen.0 != revision {
-            // Always later than the last one, so an echo never hides a change.
-            *seen = (revision, self.users.clock.now_ms().max(seen.1 + 1));
-        }
-        Ok(seen.1)
+        let view = self.view()?;
+        let (revision, library) = self.library.revision(view).await?;
+        Ok(self
+            .changed
+            .at(view.user_id(), revision, library, self.users.clock.now_ms()))
     }
 
     /// Artist plus its albums, or None.
@@ -520,7 +565,8 @@ impl SubsonicStore {
         &self,
         artist_mbid: &str,
     ) -> Result<Option<(ViewArtist, Vec<ViewAlbum>)>, CompatError> {
-        let Some(artist) = self.library.artist(artist_mbid).await? else {
+        let view = self.view()?;
+        let Some(artist) = self.library.artist(view, artist_mbid).await? else {
             return Ok(None);
         };
         let query = AlbumQuery {
@@ -529,7 +575,7 @@ impl SubsonicStore {
         };
         let albums = self
             .library
-            .album_page(&query, AlbumOrder::Title, u64::MAX >> 1, 0)
+            .album_page(view, &query, AlbumOrder::Title, u64::MAX >> 1, 0)
             .await?;
         let Some(artist) = self.artists_for_caller(vec![artist]).await?.pop() else {
             return Ok(None);
@@ -599,9 +645,11 @@ impl SubsonicStore {
         Ok(self.tracks_for_caller(vec![track]).await?.pop())
     }
 
-    /// Tracks by file ids (missing ids absent from the map).
+    /// Tracks by file ids (missing ids absent from the map), as `kept`
+    /// keeps them.
     pub async fn get_tracks_by_file_ids(
         &self,
+        kept: Kept,
         file_ids: &[String],
     ) -> Result<HashMap<String, ViewTrack>, CompatError> {
         let mut unique = file_ids.to_vec();
@@ -612,7 +660,7 @@ impl SubsonicStore {
         }
         let mut out = HashMap::with_capacity(unique.len());
         for chunk in unique.chunks(500) {
-            let tracks = self.library.tracks_by_ids(chunk).await?;
+            let tracks = self.library.tracks_by_ids(&self.kept(kept)?, chunk).await?;
             for view in self.tracks_for_caller(tracks).await? {
                 out.insert(view.file_id.clone(), view);
             }
@@ -620,8 +668,8 @@ impl SubsonicStore {
         Ok(out)
     }
 
-    /// Artists by id in the order asked, skipping missing ids, without loading
-    /// their albums.
+    /// Artists by id in the order asked, skipping missing ids and those the
+    /// caller's library leaves out, without loading their albums.
     pub async fn get_artists_by_ids(
         &self,
         artist_ids: &[String],
@@ -634,7 +682,7 @@ impl SubsonicStore {
         }
         let mut by_id = HashMap::with_capacity(unique.len());
         for chunk in unique.chunks(500) {
-            let artists = self.library.artists_by_ids(chunk).await?;
+            let artists = self.library.artists_by_ids(self.view()?, chunk).await?;
             for view in self.artists_for_caller(artists).await? {
                 by_id.insert(view.artist_mbid.clone(), view);
             }
@@ -646,7 +694,8 @@ impl SubsonicStore {
     }
 
     /// Albums with at least one streamable track, by id in the order asked,
-    /// without loading their tracks.
+    /// skipping those the caller's library leaves out, without loading their
+    /// tracks.
     pub async fn get_albums_by_ids(
         &self,
         album_ids: &[String],
@@ -661,7 +710,7 @@ impl SubsonicStore {
         for chunk in unique.chunks(500) {
             let albums: Vec<PlayerAlbum> = self
                 .library
-                .albums_in_order(chunk)
+                .albums_in_order(self.view()?, chunk)
                 .await?
                 .into_iter()
                 .filter(|album| album.record.track_count > 0)
@@ -695,7 +744,7 @@ impl SubsonicStore {
         };
         let tracks = self
             .library
-            .track_page(&query, order, limit as u64, offset as u64)
+            .track_page(self.view()?, &query, order, limit as u64, offset as u64)
             .await?;
         self.tracks_for_caller(tracks).await
     }
@@ -706,7 +755,7 @@ impl SubsonicStore {
         &self,
         query: &str,
     ) -> Result<Option<Vec<ViewTrack>>, CompatError> {
-        match self.library.song_link_tracks(query).await? {
+        match self.library.song_link_tracks(self.view()?, query).await? {
             Some(tracks) => Ok(Some(self.tracks_for_caller(tracks).await?)),
             None => Ok(None),
         }
@@ -752,7 +801,7 @@ impl SubsonicStore {
         };
         let albums = self
             .library
-            .album_page(&query, order, limit as u64, offset as u64)
+            .album_page(self.view()?, &query, order, limit as u64, offset as u64)
             .await?;
         self.albums_for_caller(albums).await
     }
@@ -773,12 +822,13 @@ impl SubsonicStore {
         };
         let tracks = self
             .library
-            .track_page(&query, TrackOrder::Random, count as u64, 0)
+            .track_page(self.view()?, &query, TrackOrder::Random, count as u64, 0)
             .await?;
         self.tracks_for_caller(tracks).await
     }
 
-    /// Recent (`frequent=false`) or frequent history albums.
+    /// Recent (`frequent=false`) or frequent history albums: the caller's
+    /// own plays of albums their library keeps.
     pub async fn get_history_albums(
         &self,
         user_id: &str,
@@ -786,11 +836,15 @@ impl SubsonicStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<ViewAlbum>, CompatError> {
+        let view = self.view()?;
         let ids = self
             .library
-            .history_albums(user_id, frequent, limit as u64, offset as u64)
+            .history_albums(view, user_id, frequent, limit as u64, offset as u64)
             .await?;
-        let albums = self.library.albums_in_order(&ids).await?;
+        let albums = self
+            .library
+            .albums_in_order(&LibraryView::everything(), &ids)
+            .await?;
         self.albums_for_caller(albums).await
     }
 
@@ -815,7 +869,7 @@ impl SubsonicStore {
             if found.len() >= wanted {
                 break;
             }
-            found.extend(self.library.albums_in_order(chunk).await?);
+            found.extend(self.library.albums_in_order(self.view()?, chunk).await?);
         }
         let albums = found.into_iter().skip(offset).take(limit).collect();
         self.albums_for_caller(albums).await
@@ -836,7 +890,7 @@ impl SubsonicStore {
             if albums.len() >= wanted {
                 break;
             }
-            albums.extend(self.library.albums_in_order(chunk).await?);
+            albums.extend(self.library.albums_in_order(self.view()?, chunk).await?);
         }
         let page = albums.into_iter().skip(offset).take(limit).collect();
         self.albums_for_caller(page).await
@@ -846,7 +900,7 @@ impl SubsonicStore {
     pub async fn get_genres(&self) -> Result<Vec<ViewGenre>, CompatError> {
         Ok(self
             .library
-            .genres()
+            .genres(self.view()?)
             .await?
             .into_iter()
             .map(|genre| ViewGenre {
@@ -870,7 +924,13 @@ impl SubsonicStore {
         };
         let tracks = self
             .library
-            .track_page(&query, TrackOrder::Album, limit as u64, offset as u64)
+            .track_page(
+                self.view()?,
+                &query,
+                TrackOrder::Album,
+                limit as u64,
+                offset as u64,
+            )
             .await?;
         self.tracks_for_caller(tracks).await
     }
@@ -894,6 +954,22 @@ impl SubsonicStore {
             }
             _ => Ok(Some(id.to_owned())),
         }
+    }
+
+    /// Track ids as they are now, in order: the old id of a missing track
+    /// that continued into another becomes the one that holds it, and an id
+    /// nothing holds is kept. One read per 500 ids; both queue savers and
+    /// the playlist writes map ids through here.
+    pub async fn current_tracks(&self, file_ids: Vec<String>) -> Result<Vec<String>, CompatError> {
+        let now = self
+            .library
+            .catalog
+            .current_ids(kind_name(IdKind::Track), &file_ids)
+            .await?;
+        Ok(file_ids
+            .into_iter()
+            .map(|id| now.get(&id).cloned().unwrap_or(id))
+            .collect())
     }
 
     /// Whether an album, artist or track is in the library under exactly
@@ -932,7 +1008,7 @@ impl SubsonicStore {
             let present = match kind {
                 // Never a favourite or rating target: `setRating` refuses
                 // the kind whatever this answers.
-                IdKind::Playlist => false,
+                IdKind::Playlist | IdKind::SmartPlaylist | IdKind::Jam => false,
                 IdKind::Genre => true,
                 other => existing
                     .get(kind_name(*other))
@@ -959,7 +1035,7 @@ impl SubsonicStore {
         let pool = (count.max(1) * 4) as u64;
         let tracks = self
             .library
-            .track_page(&query, TrackOrder::Newest, pool, 0)
+            .track_page(self.view()?, &query, TrackOrder::Newest, pool, 0)
             .await?;
         let ids = tracks
             .iter()
@@ -980,21 +1056,25 @@ impl SubsonicStore {
         &self.library.sound
     }
 
-    /// Up to `count` tracks that sound like `seed` for `user_id`, in a
-    /// station's walking order; empty while the engine does not answer.
+    /// Up to `count` tracks of the caller's library that sound like
+    /// `seed`, in a station's walking order; empty while the engine does
+    /// not answer.
     pub async fn sound_similar(
         &self,
-        user_id: &str,
         seed: SoundSeed<'_>,
         count: usize,
     ) -> Result<Vec<ViewTrack>, CompatError> {
-        let ids = self.library.sound_similar(user_id, seed, count).await?;
+        let ids = self
+            .library
+            .sound_similar(self.view()?, seed, count)
+            .await?;
         self.get_tracks_in_order(&ids).await
     }
 
-    /// Tracks by file id, in the order asked; missing ids drop out.
+    /// The tracks of the caller's library by file id, in the order asked;
+    /// missing ids and those their library leaves out drop out.
     pub async fn get_tracks_in_order(&self, ids: &[String]) -> Result<Vec<ViewTrack>, CompatError> {
-        let tracks = self.library.tracks_in_order(ids).await?;
+        let tracks = self.library.tracks_in_order(self.view()?, ids).await?;
         self.tracks_for_caller(tracks).await
     }
 
@@ -1005,7 +1085,10 @@ impl SubsonicStore {
         artist_mbid: &str,
         count: usize,
     ) -> Result<Vec<ViewArtist>, CompatError> {
-        let artists = self.library.similar_artists(artist_mbid, count).await?;
+        let artists = self
+            .library
+            .similar_artists(self.view()?, artist_mbid, count)
+            .await?;
         self.artists_for_caller(artists).await
     }
 
@@ -1022,22 +1105,37 @@ impl SubsonicStore {
         };
         let tracks = self
             .library
-            .track_page(&query, TrackOrder::Random, count as u64, 0)
+            .track_page(self.view()?, &query, TrackOrder::Random, count as u64, 0)
             .await?;
         self.tracks_for_caller(tracks).await
     }
 
+    /// Saved smart playlists, as apps see them.
+    pub fn smart(&self) -> &AppSmartPlaylists {
+        &self.library.smart
+    }
+
+    /// Cover of a saved smart playlist the caller owns, tiled like an
+    /// ordinary playlist's; `None` when it is not theirs or has no cover.
+    pub async fn smart_cover(
+        &self,
+        view: &LibraryView,
+        id: &str,
+    ) -> Result<Option<ImageBytes>, CompatError> {
+        self.library.smart_cover(view, id).await
+    }
+
     /// The playlists the user may read, with streamable counts (#181).
     /// `owner_name` is the owner's chosen name, the only one another user
-    /// may see; the owner's own reads use their username.
+    /// may see; the owner's own reads use their username. Also returns
+    /// the caller's saved smart playlists when the Connect Apps switch is
+    /// on.
     pub async fn get_all_playlists(
         &self,
-        user_id: &str,
-    ) -> Result<Vec<PlaylistSummary>, CompatError> {
-        Ok(self
-            .library
-            .playlists(user_id)
-            .await?
+    ) -> Result<(Vec<PlaylistSummary>, Vec<AppSmartPlaylist>), CompatError> {
+        let playlists = self.library.playlists(self.view()?).await?;
+        let summaries = playlists
+            .shared
             .iter()
             .map(|visible| PlaylistSummary {
                 record: record(visible),
@@ -1047,7 +1145,8 @@ impl SubsonicStore {
                 song_count: visible.row.streamable_count as i64,
                 duration: visible.row.streamable_duration.round() as i64,
             })
-            .collect())
+            .collect();
+        Ok((summaries, playlists.smart))
     }
 
     /// The chosen name of the owner of a playlist that is someone else's
@@ -1298,6 +1397,16 @@ impl SubsonicStore {
         ) {
             tracing::warn!(file_id, state, "compat playback report was refused");
         }
+        if state != "stopped" {
+            let report = droppedneedle_catalog::jam::AppReport {
+                track_id: file_id.to_owned(),
+                position_ms: (state != "starting").then_some(position_ms),
+                playing: state != "paused",
+            };
+            if let Err(error) = self.jams().app_plays(user_id, client, report).await {
+                tracing::warn!(%error, "jam could not take app playback report");
+            }
+        }
         Ok(())
     }
 
@@ -1306,7 +1415,7 @@ impl SubsonicStore {
         Ok(self.queues.get_queue(user_id).await?)
     }
 
-    /// Replace the saved play queue.
+    /// Replace the saved play queue; when it was saved, unix milliseconds.
     pub async fn replace_play_queue(
         &self,
         user_id: &str,
@@ -1314,18 +1423,19 @@ impl SubsonicStore {
         current_index: Option<usize>,
         position_ms: i64,
         changed_by_client: &str,
-    ) -> Result<(), CompatError> {
-        Ok(self
-            .queues
+    ) -> Result<i64, CompatError> {
+        let now_ms = self.users.clock.now_ms();
+        self.queues
             .replace_queue(
                 user_id,
                 file_ids,
                 current_index,
                 position_ms,
                 changed_by_client,
-                self.users.clock.now_ms(),
+                now_ms,
             )
-            .await?)
+            .await?;
+        Ok(now_ms)
     }
 
     /// Bookmarks for the user.

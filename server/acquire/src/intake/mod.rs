@@ -109,6 +109,13 @@ pub struct Target {
     /// `(disc, position)` of owned tracks the download asked for again
     /// ("Get missing tracks" below the cutoff): compared for an upgrade.
     pub asked: Vec<(u32, u32)>,
+    /// Require the import to rewrite tags on disk (e.g. retagging a
+    /// content-equivalent sibling pressing to the pinned edition).
+    pub require_tag_write: bool,
+    /// Hold reason used when `require_tag_write` is refused due to read-only
+    /// tags or `EffectivePolicy::LocalMetadata` (defaults to
+    /// [`Reason::NotChosenEdition`]).
+    pub read_only_tag_reason: Option<Reason>,
 }
 
 /// Files to place, all from one origin and so one plan.
@@ -121,6 +128,9 @@ pub struct IntakeBatch {
     /// The user the work is done for; replaced tracks are recorded as
     /// theirs. `None` for work that belongs to no user.
     pub owner: Option<String>,
+    /// The people whose libraries the album joins once the files land
+    /// (see [`crate::landing::ports::ImportRequest::holders`]).
+    pub holders: Vec<droppedneedle_library::holdings::Holder>,
     /// Files that came with the album and are none of its music (covers,
     /// cue sheets, logs). The library files those its patterns name beside
     /// the music it places.

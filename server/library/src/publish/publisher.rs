@@ -308,9 +308,22 @@ pub(super) fn commit_bundle(
     // placements (bumping row_revision once) and adopt new tracks.
     let mut moved_albums: Vec<(&str, &str)> = Vec::new();
     let mut synced_album_tracks: Vec<crate::scan::sqlite_store::PublishedAlbumTrack> = Vec::new();
+    // Adopted albums by the people whose libraries they join.
+    let mut held_for: Vec<(&[crate::holdings::Holder], Vec<String>)> = Vec::new();
     for (track, written) in commit.tracks.iter().zip(&written) {
         if let Some(adoption) = &track.adopt {
-            let joined = adopt_track(conn, track, adoption)?;
+            let (joined, album_id) = adopt_track(conn, track, adoption)?;
+            if !adoption.holders.is_empty() {
+                let holders = adoption.holders.as_slice();
+                match held_for.iter_mut().find(|(those, _)| *those == holders) {
+                    Some((_, albums)) => {
+                        if !albums.contains(&album_id) {
+                            albums.push(album_id);
+                        }
+                    }
+                    None => held_for.push((holders, vec![album_id])),
+                }
+            }
             if let Some(identity) = &track.identity {
                 imported.push(crate::identity::ImportedFile {
                     track_id: &track.track_id,
@@ -376,9 +389,8 @@ pub(super) fn commit_bundle(
             }
             moved_albums.push((&track.track_id, &track.root_id));
         }
-        conn.execute(
-            crate::publish::sql::COMMIT_BUNDLE.text(),
-            rusqlite::params![
+        conn.prepare_cached(crate::publish::sql::COMMIT_BUNDLE.text())?
+            .execute(rusqlite::params![
                 track.track_id,
                 track.root_id,
                 track.fingerprint,
@@ -386,8 +398,10 @@ pub(super) fn commit_bundle(
                 crate::clock::ms(now),
                 written,
                 track.placed_stat
-            ],
-        )?;
+            ])?;
+    }
+    for (holders, albums) in held_for {
+        crate::holdings::land(conn, &albums, holders, crate::clock::ms(now))?;
     }
     if !synced_album_tracks.is_empty() {
         crate::scan::sqlite_store::sync_published_album_groupings(conn, &synced_album_tracks, now)?;
@@ -395,11 +409,12 @@ pub(super) fn commit_bundle(
     // Pass 3: update album root_id after every track in the bundle has
     // moved, so cross-root album moves always see all sibling tracks in the
     // new root.
-    for (track_id, root_id) in moved_albums {
-        conn.execute(
-            crate::publish::sql::MOVE_ALBUM_ROOT.text(),
-            rusqlite::params![track_id, root_id],
-        )?;
+    if !moved_albums.is_empty() {
+        let mut move_album_root =
+            conn.prepare_cached(crate::publish::sql::MOVE_ALBUM_ROOT.text())?;
+        for (track_id, root_id) in moved_albums {
+            move_album_root.execute(rusqlite::params![track_id, root_id])?;
+        }
     }
     for (album, (release, files)) in &placing {
         crate::edition::choice::place_imported(tx, album, release, files, now, retargeter)?;
@@ -723,7 +738,7 @@ fn adopt_track(
     conn: &Connection,
     track: &TrackCommit,
     adoption: &super::planner::Adoption,
-) -> Result<Option<JoinedAlbum>, PublishError> {
+) -> Result<(Option<JoinedAlbum>, String), PublishError> {
     use crate::scan::sqlite_store::Adopted;
 
     let joined = match &adoption.join {
@@ -772,33 +787,29 @@ fn adopt_track(
             album_id: joined.as_ref().map(|joined| joined.album_id.as_str()),
         },
     )?;
-    if adopted != track.track_id {
+    if adopted.track_id != track.track_id {
         return Err(PublishError::Catalog(
             format!(
-                "imported file took track {adopted}, not the planned {}",
-                track.track_id
+                "imported file took track {}, not the planned {}",
+                adopted.track_id, track.track_id
             )
             .into(),
         ));
     }
     if joined.is_some() {
-        conn.execute(
-            crate::publish::sql::LOCK_TRACK_MEMBERSHIP.text(),
-            rusqlite::params![adopted],
-        )?;
+        conn.prepare_cached(crate::publish::sql::LOCK_TRACK_MEMBERSHIP.text())?
+            .execute(rusqlite::params![adopted.track_id])?;
     }
     // Provenance, as v2 recorded it: how the file came in, and which
     // download (if any) brought it.
-    conn.execute(
-        crate::publish::sql::SET_TRACK_INGEST.text(),
-        rusqlite::params![
-            adopted,
+    conn.prepare_cached(crate::publish::sql::SET_TRACK_INGEST.text())?
+        .execute(rusqlite::params![
+            adopted.track_id,
             adoption.download_task_id,
             adoption.source_path,
             adoption.ingest_source
-        ],
-    )?;
-    Ok(joined)
+        ])?;
+    Ok((joined, adopted.album_id))
 }
 
 /// Read each adopted file of a commit before its transaction: what the
@@ -2232,6 +2243,12 @@ impl<P: SpaceProbe> PublishRun<'_, P> {
                             )
                         });
                     if needs_heal {
+                        let dest_root = self.sandbox.root_dir(&item.dest_root)?;
+                        let planned_before = item.adopt.is_none().then_some((
+                            dest_root,
+                            item.track_id.as_str(),
+                            &before,
+                        ));
                         let (saved, snap, raw_blob) = super::staging::stage_normalized_tags(
                             &temp,
                             item.format,
@@ -2239,6 +2256,7 @@ impl<P: SpaceProbe> PublishRun<'_, P> {
                             pictures.as_deref(),
                             original_bytes,
                             &item.fingerprint.sha256,
+                            planned_before,
                         )
                         .map_err(|error| {
                             error
@@ -2248,6 +2266,34 @@ impl<P: SpaceProbe> PublishRun<'_, P> {
                         captured_raw_header = Some((snap, raw_blob));
                         saved
                     } else {
+                        let is_existing_vorbis = item.adopt.is_none()
+                            && matches!(
+                                item.format,
+                                crate::tags::AudioFormat::Flac
+                                    | crate::tags::AudioFormat::Ogg
+                                    | crate::tags::AudioFormat::Opus
+                            );
+                        let original_bytes = if is_existing_vorbis && original_bytes.is_none() {
+                            Some(std::fs::read(&temp)?)
+                        } else {
+                            original_bytes
+                        };
+                        if is_existing_vorbis
+                            && let Some(bytes) = original_bytes.as_deref()
+                            && crate::tags::save::file_has_non_utf8_vorbis(item.format, bytes)
+                        {
+                            let (snap, raw_blob) =
+                                crate::tags::save::raw_header::capture_raw_header(
+                                    item.format,
+                                    bytes,
+                                )
+                                .map_err(|refusal| {
+                                    PublishError::TagRefused(refusal.to_string().into())
+                                        .track(&item.track_id)
+                                        .file(&item.source_root, &item.source_rel)
+                                })?;
+                            captured_raw_header = Some((snap, raw_blob));
+                        }
                         super::staging::stage_tags_with_bytes(
                             &temp,
                             &item.managed_updates,

@@ -39,6 +39,8 @@ use crate::{
     admin::AdminSetup,
     app::create_app_with_web,
     appearance::store::AppearanceStore,
+    cards::wiring::CardsSetup,
+    layouts::wiring::LayoutsSetup,
     settings::{
         effects::{Effects, LiveSaveEffects},
         wiring::SettingsSetup,
@@ -88,6 +90,7 @@ use droppedneedle_kernel::{
 use droppedneedle_library::wiring::{LibraryServices, LibrarySetup};
 use droppedneedle_media::history::{HistoryParts, HistoryStore};
 use droppedneedle_media::playback::listening::ListeningStore;
+use droppedneedle_media::playback::presence;
 use droppedneedle_media::playback::sqlite::PlaybackStore;
 use droppedneedle_media::{
     MediaSetup,
@@ -199,8 +202,9 @@ pub fn sign_in_links(platform: &Platform) -> MediaLinks {
 pub struct Built {
     /// The app, ready to serve.
     pub router: Router,
-    /// The dependencies the router serves from.
-    pub state: AppState,
+    /// The dependencies the router serves from, boxed because they are over
+    /// 30 KB and every future holding a [`Built`] would carry them.
+    pub state: Box<AppState>,
     /// The background work, for [`serve`] to stop.
     pub background: Background,
 }
@@ -285,7 +289,9 @@ pub async fn run(
             }
         }
     };
-    let built = build_on(config, outbound, lock, code, recent).await?;
+    // Boxed: the wiring's future is over 40 KB, which this one and every
+    // future awaiting it would carry.
+    let built = Box::pin(build_on(config, outbound, lock, code, recent)).await?;
     Ok(serve(listener, built.router, built.background, signal).await)
 }
 
@@ -312,7 +318,14 @@ pub async fn build_with(config: AppConfig, outbound: Outbound) -> Result<Built, 
             interrupted: true, ..
         } => return Err(BootRefusal::Interrupted.into()),
     };
-    build_on(config, outbound, lock, None, RecentProblems::new()).await
+    Box::pin(build_on(
+        config,
+        outbound,
+        lock,
+        None,
+        RecentProblems::new(),
+    ))
+    .await
 }
 
 /// [`build_with`] under `data_lock`, both of a server's locks. `setup_seed`
@@ -529,7 +542,11 @@ pub(crate) async fn build_on(
             collections: collections_state,
             catalog,
             artwork,
-            library_files: LibraryFiles::new(db.clone(), library.core.root_source()),
+            library_files: LibraryFiles::new(
+                db.clone(),
+                p.clock.clone(),
+                library.core.root_source(),
+            ),
             download_readiness: Arc::new(acquire.readiness.clone()),
             cover_warm,
             jobs: queues.queue().clone(),
@@ -598,7 +615,7 @@ pub(crate) async fn build_on(
         scans.clone(),
         handlers,
     );
-    let appearance = AppearanceStore::new(db.clone(), p.clock.clone());
+    let appearance = AppearanceStore::new(db.clone(), p.clock.clone(), p.ids.clone());
     let disk = crate::admin::disk::disk_watch(p);
     let admin = AdminSetup::new(
         auth.users.clone(),
@@ -636,6 +653,13 @@ pub(crate) async fn build_on(
             Ok(())
         })
         .map_err(|error| stage("media workers")(error.to_string()))?;
+    let live = media.playback.presence.clone();
+    supervisor
+        .one_shot(presence::JOB_NAME, move |ctx| async move {
+            live.run(ctx.token().clone()).await;
+            Ok(())
+        })
+        .map_err(|error| stage("now playing list")(error.to_string()))?;
 
     let grace = config.shutdown_grace;
     // Every publishing bundle took the hub when it was built, so what the
@@ -649,6 +673,8 @@ pub(crate) async fn build_on(
         db.clone(),
         config_store.live(),
     ));
+    let layouts = LayoutsSetup::build(p);
+    let cards = CardsSetup::build(p);
     let state = AppState::new(
         p.ids.clone(),
         config.clone(),
@@ -660,6 +686,8 @@ pub(crate) async fn build_on(
         compat,
         admin,
         settings,
+        layouts,
+        cards,
         setup,
         jobs.clone(),
         plugins,
@@ -671,7 +699,7 @@ pub(crate) async fn build_on(
     let router = create_app_with_web(state.clone(), web);
     Ok(Built {
         router,
-        state,
+        state: Box::new(state),
         background: Background::new(
             grace,
             supervisor.clone(),
@@ -811,6 +839,12 @@ fn build_job_handlers(
                 catalog_setup.collections.clone(),
             ),
         )
+        .with(
+            droppedneedle_catalog::collections::rating_sharing::job::SPEC,
+            droppedneedle_catalog::collections::rating_sharing::job::ShareJobs::new(
+                catalog_setup.collections.clone(),
+            ),
+        )
         .with(library_removal::SPEC, album_cleanup)
 }
 
@@ -836,6 +870,9 @@ fn build_settings_and_effects(
             jobs.events_kick(),
             Arc::new(move || download_worker.wake()),
             Arc::new(move || roots_library.roots_saved()),
+            p.events.clone(),
+            p.settings.live(),
+            p.settings.live(),
         )),
     );
     if supervisor

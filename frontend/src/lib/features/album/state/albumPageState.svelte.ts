@@ -1,3 +1,4 @@
+import { mayPlay } from '$lib/features/library/state/place';
 import { untrack } from 'svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { useQueryClient } from '@tanstack/svelte-query';
@@ -87,8 +88,8 @@ export interface FetchedEditionRow extends EditionTrackRow {
 export interface SourceCallbacks {
 	onPlayAll: () => void;
 	onShuffle: () => void;
-	onAddAllToQueue: () => void;
-	onPlayAllNext: () => void;
+	/** The source's songs, for its queue items. */
+	queueItems: () => QueueItem[];
 	onAddAllToPlaylist: () => void;
 }
 
@@ -318,7 +319,7 @@ export function createAlbumPageState(
 	// keyed both ways so a track row can find its held candidate the same way owned files match;
 	// asked whether or not a download source is on, as held files outlast one
 	const heldQuery = getHeldEntriesQuery(
-		() => ({ releaseGroupMbid: albumIdGetter() }),
+		() => ({ releaseGroupMbid: albumIdGetter(), all: authStore.isAdmin }),
 		() => !!albumIdGetter()
 	);
 	const heldFiles = $derived(
@@ -557,6 +558,9 @@ export function createAlbumPageState(
 		) ?? null
 	);
 	const switchEdition = createSwitchRequestedEditionMutation();
+	function clearEditionPin(): void {
+		if (!isRequested) pickedRelease = null;
+	}
 	const editionPick = $derived.by((): EditionRequestPick | null => {
 		if (!album || inLibrary || libraryInLibrary || !authStore.isTrusted) return null;
 		if (isRequested && !liveRequest) return null;
@@ -584,7 +588,8 @@ export function createAlbumPageState(
 					message: answer.message,
 					type: answer.status === 'downloading' ? 'info' : 'success'
 				});
-			}
+			},
+			clear: !isRequested ? clearEditionPin : undefined
 		};
 	});
 
@@ -632,6 +637,8 @@ export function createAlbumPageState(
 	// while the rows follow the plan the files carry the edition's numbering.
 	// With no plan, or a plan that keeps nothing, every held file plays.
 	const localMatchForPlayback = $derived.by(() => {
+		// Waiting for approval, or theirs only to ask for: nothing plays yet.
+		if (!mayPlay(libraryStatus?.place)) return null;
 		if (localMatch && editionRows && localOnEdition.length > 0) {
 			return { ...localMatch, tracks: localOnEdition };
 		}
@@ -682,7 +689,8 @@ export function createAlbumPageState(
 		resolvedJellyfin: RemoteTrack | null,
 		resolvedNavidrome: RemoteTrack | null = null,
 		resolvedPlex: RemoteTrack | null = null,
-		onShare?: () => void
+		onShare?: () => void,
+		onFindCopies?: () => void
 	): MenuItem[] {
 		if (!album) return [];
 		return getTrackContextMenuItemsImpl(
@@ -697,7 +705,8 @@ export function createAlbumPageState(
 			authStore.isTrusted
 				? (fileId: string) => openRemoveFileDialog(fileId, track.title)
 				: undefined,
-			onShare
+			onShare,
+			onFindCopies
 		);
 	}
 

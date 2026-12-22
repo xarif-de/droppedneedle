@@ -138,6 +138,9 @@ pub struct TrackIdentity {
     pub local_track_id: String,
     pub provider: String,
     pub recording_mbid: Option<String>,
+    /// The release the track is placed on: set exactly when
+    /// `release_track_mbid` is.
+    pub release_mbid: Option<String>,
     pub release_track_mbid: Option<String>,
     pub decision_source: DecisionSource,
     pub row_revision: u64,
@@ -188,23 +191,6 @@ pub struct PriorTrackIdentity {
     pub decision_source: Option<DecisionSource>,
     pub attempt_id: Option<String>,
     pub selected_at: Option<f64>,
-}
-
-/// A retired local id that keeps resolving to its survivor, so favorites
-/// and play history never break.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Alias {
-    pub retired_id: String,
-    pub surviving_id: String,
-    pub kind: AliasKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[allow(clippy::enum_variant_names)]
-pub enum AliasKind {
-    MergedAlbum,
-    MergedArtist,
 }
 
 /// One durable identification queue job.
@@ -308,36 +294,6 @@ droppedneedle_kernel::spelled!(ReviewState {
     Dismissed => "dismissed",
     Excluded => "excluded",
 });
-
-/// Identity summary: the whole case for one album on one card.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IdentityBrief {
-    pub local_album_id: String,
-    pub identity: Option<AlbumIdentity>,
-    pub outcome: Option<IdentificationOutcome>,
-    pub reason_code: String,
-    pub revisable: bool,
-    pub protected_source: Option<DecisionSource>,
-    pub candidates: Vec<CandidateEvidence>,
-    pub pending_review_id: Option<String>,
-    pub aliases: Vec<Alias>,
-}
-
-impl IdentityBrief {
-    pub fn unresolved(local_album_id: &str, reason_code: &str) -> Self {
-        Self {
-            local_album_id: local_album_id.to_owned(),
-            identity: None,
-            outcome: None,
-            reason_code: reason_code.to_owned(),
-            revisable: true,
-            protected_source: None,
-            candidates: Vec::new(),
-            pending_review_id: None,
-            aliases: Vec::new(),
-        }
-    }
-}
 
 /// Local album facts the matcher reads: tags plus embedded provider ids.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

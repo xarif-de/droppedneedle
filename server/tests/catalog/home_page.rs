@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use droppedneedle_catalog::artwork::cache::ArtworkCache;
 use droppedneedle_catalog::discover::facts::KeptFacts;
 use droppedneedle_catalog::discover::genre::GenrePages;
 use droppedneedle_catalog::discover::genre::artwork::GenreArt;
@@ -26,12 +27,19 @@ use droppedneedle_catalog::discover::models::{
 use droppedneedle_catalog::discover::page::shelves::shelf_of;
 use droppedneedle_catalog::discover::page::{DiscoverPages, PageInputs};
 use droppedneedle_catalog::discover::queue::store::QueueDb;
-use droppedneedle_kernel::clock::SystemClock;
+use droppedneedle_catalog::local::store::LocalCatalog;
+use droppedneedle_catalog::local::stores::{After, AlbumFilter, AlbumSort};
+use droppedneedle_catalog::local::view::LibraryView;
+use droppedneedle_kernel::clock::{Clock, SystemClock};
 use droppedneedle_kernel::db::{DbError, Lane};
 use droppedneedle_kernel::test_support::ManualClock;
 use droppedneedle_library::sound::SoundSearch;
 
 use crate::discover_queue::{Script, after_commits};
+
+fn test_covers(dir: &crate::common::ScratchDir, clock: Arc<dyn Clock>) -> ArtworkCache {
+    ArtworkCache::new(dir.join("covers"), 1024 * 1024, clock)
+}
 
 const OWNED_RG: &str = "0a1b2c3d-0000-4000-8000-000000000001";
 const OTHER_RG: &str = "0a1b2c3d-0000-4000-8000-000000000002";
@@ -162,14 +170,17 @@ async fn home_and_genre_pages_build_from_library_and_listening() {
         LiveHome::new(HomeInputs {
             listening: listening.clone(),
             db: runtime.db().clone(),
+            catalog: LocalCatalog::new(db.clone()),
             clock: clock.clone(),
             integrations: integrations(),
             art: art.clone(),
             warm: warm.clone(),
+            covers: test_covers(&dir, clock.clone()),
             discover: DiscoverPages::new(PageInputs {
                 listening: listening.clone(),
                 queue_db: QueueDb::new(db.clone()),
                 db: db.clone(),
+                catalog: LocalCatalog::new(db.clone()),
                 clock,
                 advanced: settings.live(),
                 integrations: integrations(),
@@ -178,12 +189,13 @@ async fn home_and_genre_pages_build_from_library_and_listening() {
                 sound: SoundSearch::new(db.clone(), settings.live()),
             }),
             forgets: Default::default(),
+            personalization: settings.live(),
         })
     };
     let home = home_over();
 
     // First visit: library shelves at once, the rest building.
-    let first = home.page("user-1").await;
+    let first = home.page(&crate::common::whole_view("user-1")).await;
     assert!(first.refreshing);
     let Some(SectionItem::Album(recent)) =
         shelf_of(&first.sections, SectionKey::RecentlyAdded).and_then(|shelf| shelf.items.first())
@@ -193,14 +205,14 @@ async fn home_and_genre_pages_build_from_library_and_listening() {
     assert_eq!(recent.local_id.as_deref(), Some("al1"));
     assert_eq!(
         recent.cover_url.as_deref(),
-        Some("/api/v3/library/albums/al1/artwork?size=500&v=3")
+        Some("/api/v3/covers/album/al1?size=500&v=3")
     );
     assert!(shelf_of(&first.sections, SectionKey::RecentlyPlayed).is_some());
     assert!(shelf_of(&first.sections, SectionKey::TrendingArtists).is_none());
 
     // The build ends by saving its shelves, a commit.
     let page = after_commits(&db, "the home build kept its shelves", || async {
-        let page = home.page("user-1").await;
+        let page = home.page(&crate::common::whole_view("user-1")).await;
         shelf_of(&page.sections, SectionKey::TrendingArtists)
             .is_some()
             .then_some(page)
@@ -231,14 +243,14 @@ async fn home_and_genre_pages_build_from_library_and_listening() {
     );
 
     // A restart serves the built shelves at once, without a build.
-    let restarted = home_over().page("user-1").await;
+    let restarted = home_over().page(&crate::common::whole_view("user-1")).await;
     assert!(!restarted.refreshing, "the saved shelves are fresh");
     assert!(shelf_of(&restarted.sections, SectionKey::TrendingArtists).is_some());
     assert!(shelf_of(&restarted.sections, SectionKey::RecentlyPlayed).is_some());
 
     // The genre page: owned and popular rows side by side.
     let genre = GenrePages::new(db.clone(), listening, art.clone(), warm)
-        .detail("Shoegaze", 50, 0, 0)
+        .detail(&crate::common::whole_view("user-1"), "Shoegaze", 50, 0, 0)
         .await;
     let library = genre.library.expect("library lane");
     assert_eq!(library.albums[0].local_id.as_deref(), Some("al1"));
@@ -264,7 +276,12 @@ async fn home_and_genre_pages_build_from_library_and_listening() {
         })
         .await
         .expect("art row removed");
-    assert_eq!(art.one("Shoegaze").await.kind, ArtworkKind::Gradient);
+    assert_eq!(
+        art.one(&crate::common::whole_view("user-1"), "Shoegaze")
+            .await
+            .kind,
+        ArtworkKind::Gradient
+    );
 }
 
 /// Home over a ListenBrainz user whose weekly playlist is dated `date`,
@@ -303,14 +320,17 @@ async fn home_shows_weekly(date: &str) -> bool {
     let home = LiveHome::new(HomeInputs {
         listening: listening.clone(),
         db: db.clone(),
+        catalog: LocalCatalog::new(db.clone()),
         clock: clock.clone(),
         integrations: integrations(),
         art: Arc::new(GenreArt::new(HomeLibrary::new(db.clone()))),
         warm: warm.clone(),
+        covers: test_covers(&dir, clock.clone()),
         discover: DiscoverPages::new(PageInputs {
             listening,
             queue_db: QueueDb::new(db.clone()),
             db: db.clone(),
+            catalog: LocalCatalog::new(db.clone()),
             clock,
             advanced: settings.live(),
             integrations: integrations(),
@@ -319,10 +339,11 @@ async fn home_shows_weekly(date: &str) -> bool {
             sound: SoundSearch::new(db.clone(), settings.live()),
         }),
         forgets: Default::default(),
+        personalization: settings.live(),
     });
-    home.page("user-1").await;
+    home.page(&crate::common::whole_view("user-1")).await;
     let page = after_commits(&db, "the home build kept its shelves", || async {
-        let page = home.page("user-1").await;
+        let page = home.page(&crate::common::whole_view("user-1")).await;
         shelf_of(&page.sections, SectionKey::TrendingArtists)
             .is_some()
             .then_some(page)
@@ -410,14 +431,17 @@ async fn top_albums_after_plays(albums: usize) -> ((String, Vec<String>), usize)
     let home = LiveHome::new(HomeInputs {
         listening: listening.clone(),
         db: db.clone(),
+        catalog: LocalCatalog::new(db.clone()),
         clock: clock.clone(),
         integrations: integrations(),
         art: Arc::new(GenreArt::new(HomeLibrary::new(db.clone()))),
         warm: warm.clone(),
+        covers: test_covers(&dir, clock.clone()),
         discover: DiscoverPages::new(PageInputs {
             listening,
             queue_db: QueueDb::new(db.clone()),
             db: db.clone(),
+            catalog: LocalCatalog::new(db.clone()),
             clock,
             advanced: settings.live(),
             integrations: integrations(),
@@ -426,10 +450,11 @@ async fn top_albums_after_plays(albums: usize) -> ((String, Vec<String>), usize)
             sound: SoundSearch::new(db.clone(), settings.live()),
         }),
         forgets: Default::default(),
+        personalization: settings.live(),
     });
-    home.page("user-1").await;
+    home.page(&crate::common::whole_view("user-1")).await;
     let page = after_commits(&db, "the home build kept its shelves", || async {
-        let page = home.page("user-1").await;
+        let page = home.page(&crate::common::whole_view("user-1")).await;
         shelf_of(&page.sections, SectionKey::TrendingArtists)
             .is_some()
             .then_some(page)
@@ -545,14 +570,17 @@ async fn home_teaser_is_the_next_pick_and_anniversaries_are_home() {
     let home = LiveHome::new(HomeInputs {
         listening: listening.clone(),
         db: db.clone(),
+        catalog: LocalCatalog::new(db.clone()),
         clock: clock.clone(),
         integrations: integrations(),
         art: Arc::new(GenreArt::new(HomeLibrary::new(db.clone()))),
         warm: warm.clone(),
+        covers: test_covers(&dir, clock.clone()),
         discover: DiscoverPages::new(PageInputs {
             listening,
             queue_db: QueueDb::new(db.clone()),
             db: db.clone(),
+            catalog: LocalCatalog::new(db.clone()),
             clock,
             advanced: settings.live(),
             integrations: integrations(),
@@ -561,10 +589,11 @@ async fn home_teaser_is_the_next_pick_and_anniversaries_are_home() {
             sound: SoundSearch::new(db.clone(), settings.live()),
         }),
         forgets: Default::default(),
+        personalization: settings.live(),
     });
 
     // The first visit answers before any provider shelf is built.
-    let first = home.page("user-1").await;
+    let first = home.page(&crate::common::whole_view("user-1")).await;
     assert!(first.refreshing);
     assert!(shelf_of(&first.sections, SectionKey::TrendingArtists).is_none());
     let teaser = first.discover_preview.expect("a set is out");
@@ -582,7 +611,7 @@ async fn home_teaser_is_the_next_pick_and_anniversaries_are_home() {
     assert_eq!(teaser.albums.len(), 3, "2 of 3 this week");
     assert_eq!(teaser.next_set_at, week + 7 * 86_400_000);
     let a_week_on = week + 8 * 86_400_000;
-    let kept = weekly::teaser(&db, "user-1", a_week_on)
+    let kept = weekly::teaser(&db, &crate::common::whole_view("user-1"), a_week_on)
         .await
         .expect("the teaser reads")
         .and_then(|teaser| teaser.next);
@@ -626,14 +655,14 @@ async fn home_teaser_is_the_next_pick_and_anniversaries_are_home() {
     .await
     .expect("answers");
     let all = home
-        .page("user-1")
+        .page(&crate::common::whole_view("user-1"))
         .await
         .discover_preview
         .expect("the set is still out");
     assert_eq!(all.next, None, "every pick answered");
     assert_eq!(all.albums.len(), 3, "the week's albums, for the covers");
     assert_eq!(
-        weekly::teaser(&db, "user-1", a_week_on)
+        weekly::teaser(&db, &crate::common::whole_view("user-1"), a_week_on)
             .await
             .expect("the teaser reads"),
         None,
@@ -641,7 +670,9 @@ async fn home_teaser_is_the_next_pick_and_anniversaries_are_home() {
     );
 
     assert_eq!(
-        home.page("user-2").await.discover_preview,
+        home.page(&crate::common::whole_view("user-2"))
+            .await
+            .discover_preview,
         None,
         "no set, no teaser"
     );
@@ -655,13 +686,13 @@ async fn home_shows_only_this_weeks_playlist() {
     assert!(home_shows_weekly("2026-09-21T00:00:00+00:00").await);
 }
 
-/// Latest Releases reads across the whole library ordered by release year
-/// descending (breaking ties by newest added), skips untagged years,
+/// Latest Releases reads across the whole library by original release date,
+/// agrees with All Albums and the decade shelves, skips undated albums,
 /// retired albums and albums without indexed tracks, sits in YourLibrary
 /// between LibraryAlbums and Anniversaries, and hides when switched off in
 /// section preferences.
 #[tokio::test]
-async fn home_latest_releases_orders_whole_library_by_year_and_respects_toggle() {
+async fn home_latest_releases_orders_by_original_date_and_respects_toggle() {
     let dir = crate::common::ScratchDir::new("home-latest-releases");
     let runtime = crate::common::scratch_runtime(&dir.join("app.db")).await;
     let db = runtime.db().clone();
@@ -740,7 +771,15 @@ async fn home_latest_releases_orders_whole_library_by_year_and_respects_toggle()
          album_title, album_title_folded, file_format, availability, ingest_source, \
          imported_at, membership_source) VALUES ('t-missing', 'al-missing', 'r1', \
          '/music/missing.flac', 'missing.flac', 'h-missing', 1, 1, 's-missing', 'Song', 'song', \
-         'Missing Track Album', 'missing track album', 'flac', 'missing', 'scan', 1, 'automatic');";
+         'Missing Track Album', 'missing track album', 'flac', 'missing', 'scan', 1, 'automatic'); \
+         UPDATE local_albums SET year = 2016, original_release_date = '1976-08-25' \
+         WHERE id = 'al-old-1'; \
+         UPDATE local_albums SET year = NULL, original_release_date = '1982' \
+         WHERE id = 'al-old-2'; \
+         UPDATE local_albums SET year = 2026, original_release_date = '2025-11' \
+         WHERE id = 'al-tie-early'; \
+         UPDATE local_albums SET original_release_date = '2025-06-20' WHERE id = 'al-tie-late'; \
+         UPDATE local_albums SET original_release_date = 'unknown' WHERE id = 'al-newest';";
 
     db.write(Lane::Foreground, "latest releases seed", move |tx| {
         tx.execute_batch(&seed).map_err(DbError::from)
@@ -765,14 +804,17 @@ async fn home_latest_releases_orders_whole_library_by_year_and_respects_toggle()
     let home = LiveHome::new(HomeInputs {
         listening: listening.clone(),
         db: db.clone(),
+        catalog: LocalCatalog::new(db.clone()),
         clock: clock.clone(),
         integrations: integrations(),
         art: Arc::new(GenreArt::new(HomeLibrary::new(db.clone()))),
         warm: warm.clone(),
+        covers: test_covers(&dir, clock.clone()),
         discover: DiscoverPages::new(PageInputs {
             listening,
             queue_db: QueueDb::new(db.clone()),
             db: db.clone(),
+            catalog: LocalCatalog::new(db.clone()),
             clock,
             advanced: settings.live(),
             integrations: integrations(),
@@ -781,9 +823,10 @@ async fn home_latest_releases_orders_whole_library_by_year_and_respects_toggle()
             sound: SoundSearch::new(db.clone(), settings.live()),
         }),
         forgets: Default::default(),
+        personalization: settings.live(),
     });
 
-    let page = home.page("user-1").await;
+    let page = home.page(&crate::common::whole_view("user-1")).await;
     let section = page
         .sections
         .iter()
@@ -813,20 +856,20 @@ async fn home_latest_releases_orders_whole_library_by_year_and_respects_toggle()
             _ => None,
         })
         .collect();
-    assert_eq!(albums.len(), 15);
+    assert_eq!(albums.len(), 19);
     assert_eq!(
         &albums[..4],
         &[
             ("Brand New".to_owned(), Some("2026".to_owned())),
-            ("Tie Late".to_owned(), Some("2025".to_owned())),
             ("Tie Early".to_owned(), Some("2025".to_owned())),
+            ("Tie Late".to_owned(), Some("2025".to_owned())),
             ("Catalog 16".to_owned(), Some("1996".to_owned())),
         ],
-        "reads across the whole library by release year desc, ties by newest added"
+        "original dates beat reissue years, including when only the month is known"
     );
     assert_eq!(
         albums.last(),
-        Some(&("Catalog 5".to_owned(), Some("1985".to_owned())))
+        Some(&("Catalog 1".to_owned(), Some("1976".to_owned())))
     );
     for forbidden in ["Untagged Year", "Retired Album", "Missing Track Album"] {
         assert!(
@@ -835,20 +878,594 @@ async fn home_latest_releases_orders_whole_library_by_year_and_respects_toggle()
         );
     }
 
-    db.write(Lane::Foreground, "hide latest releases", |tx| {
+    let anniversaries: Vec<(String, Option<String>)> =
+        shelf_of(&page.sections, SectionKey::Anniversaries)
+            .expect("anniversaries shelf")
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SectionItem::Album(album) => {
+                    Some((album.title.clone(), album.release_date.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        anniversaries,
+        [
+            ("Catalog 1".to_owned(), Some("1976".to_owned())),
+            ("Catalog 6".to_owned(), Some("1986".to_owned())),
+            ("Catalog 16".to_owned(), Some("1996".to_owned())),
+        ],
+        "anniversaries use original release year (1976 turning 50 before 1986 turning 40 and 1996 turning 30)"
+    );
+
+    let catalog = LocalCatalog::new(db.clone());
+    let filter = AlbumFilter::default();
+    let first = catalog
+        .list_albums(
+            &LibraryView::everything(),
+            &filter,
+            AlbumSort::Year,
+            true,
+            2,
+            &After::default(),
+        )
+        .await
+        .expect("newest albums");
+    let after = After {
+        key: first.next,
+        ..After::default()
+    };
+    let rest = catalog
+        .list_albums(
+            &LibraryView::everything(),
+            &filter,
+            AlbumSort::Year,
+            true,
+            20,
+            &after,
+        )
+        .await
+        .expect("continue original-date order");
+    let titles: Vec<_> = first
+        .items
+        .iter()
+        .chain(&rest.items)
+        .map(|a| a.title.as_str())
+        .collect();
+    assert!(
+        titles[..albums.len()]
+            .iter()
+            .copied()
+            .eq(albums.iter().map(|a| a.0.as_str()))
+    );
+    assert_eq!(titles.last(), Some(&"Untagged Year"));
+
+    let oldest_first = catalog
+        .list_albums(
+            &LibraryView::everything(),
+            &filter,
+            AlbumSort::Year,
+            false,
+            2,
+            &After::default(),
+        )
+        .await
+        .expect("oldest albums first page");
+    let oldest_after = After {
+        key: oldest_first.next,
+        ..After::default()
+    };
+    let oldest_rest = catalog
+        .list_albums(
+            &LibraryView::everything(),
+            &filter,
+            AlbumSort::Year,
+            false,
+            20,
+            &oldest_after,
+        )
+        .await
+        .expect("continue oldest original-date order");
+    let oldest_titles: Vec<_> = oldest_first
+        .items
+        .iter()
+        .chain(&oldest_rest.items)
+        .map(|a| a.title.as_str())
+        .collect();
+    assert!(
+        oldest_titles[..albums.len()]
+            .iter()
+            .copied()
+            .eq(albums.iter().rev().map(|a| a.0.as_str()))
+    );
+    assert_eq!(oldest_titles.last(), Some(&"Untagged Year"));
+
+    let decades = catalog
+        .decades(&LibraryView::everything())
+        .await
+        .expect("decades");
+    assert_eq!((decades[0].decade, decades[0].album_count), (1970, 1));
+    assert!(!decades.iter().any(|shelf| shelf.decade == 2010));
+    let filter = AlbumFilter {
+        decade: Some(1970),
+        ..AlbumFilter::default()
+    };
+    let decade = catalog
+        .list_albums(
+            &LibraryView::everything(),
+            &filter,
+            AlbumSort::Year,
+            false,
+            20,
+            &After::default(),
+        )
+        .await
+        .expect("1970s albums");
+    assert_eq!(decade.total, 1);
+    assert_eq!(
+        (decade.items[0].id.as_str(), decade.items[0].year),
+        ("al-old-1", Some(1976))
+    );
+
+    let hide_latest = serde_json::json!({
+        "version": 1,
+        "show_year_in_review": true,
+        "items": [],
+        "hidden": ["latest_releases"]
+    })
+    .to_string();
+    db.write(Lane::Foreground, "hide latest releases", move |tx| {
         tx.execute(
-            "INSERT INTO app_section_prefs (user_id, page, section_key, enabled, updated_at) \
-             VALUES ('user-1', 'home', 'latest_releases', 0, 1)",
-            [],
+            "INSERT INTO app_page_layouts (user_id, page, revision, document_json, updated_at) \
+             VALUES ('user-1', 'home', 1, ?1, 1)",
+            [&hide_latest],
         )?;
         Ok::<_, DbError>(())
     })
     .await
     .expect("disable latest releases");
 
-    let hidden = home.page("user-1").await;
+    let hidden = home.page(&crate::common::whole_view("user-1")).await;
     assert!(
         shelf_of(&hidden.sections, SectionKey::LatestReleases).is_none(),
-        "switched off in section prefs hides Latest Releases"
+        "hidden in Home page layout suppresses Latest Releases"
+    );
+}
+
+#[tokio::test]
+async fn home_layout_skipping_zero_lb_calls_local_covers_and_24_row_cap() {
+    use droppedneedle_catalog::discover::engine::weekly::{SetDay, day_on_or_before};
+
+    let dir = crate::common::ScratchDir::new("home-layout-skip");
+    let runtime = crate::common::scratch_runtime(&dir.join("app.db")).await;
+    let db = runtime.db().clone();
+    let now = 1_790_000_000_000_i64;
+    let week = day_on_or_before(now, SetDay::DEFAULT);
+
+    let mut seed = String::from(
+        "INSERT INTO auth_users (id, display_name, role, created_at) \
+         VALUES ('user-1', 'Ada', 'user', 0), ('user-2', 'Bo', 'user', 0); \
+         INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) \
+         VALUES ('a1', 'Aurora', 'aurora', 'group', 1, 1);",
+    );
+    for n in 1..=26_i64 {
+        let year = 1995 + n;
+        seed += &format!(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_name, album_artist_name_folded, album_artist_id, grouping_source, \
+             created_at, updated_at, year) \
+             VALUES ('al-{n}', 'r1', 'g-{n}', 'Album {n}', 'album {n}', 'Aurora', 'aurora', \
+             'a1', 'automatic', {n}, {n}, {year}); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             album_title, album_title_folded, file_format, availability, ingest_source, \
+             imported_at, membership_source) VALUES ('t-{n}', 'al-{n}', 'r1', '/m/t-{n}.flac', \
+             't-{n}.flac', 'h-{n}', 1, 1, 's-{n}', 'Track {n}', 'track {n}', 'Album {n}', \
+             'album {n}', 'flac', 'indexed', 'scan', 1, 'automatic');"
+        );
+    }
+    seed += &format!(
+        "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at, \
+          retired_into_artist_id) VALUES \
+          ('a-old', 'Aurora Old', 'aurora old', 'group', 1, 1, 'a1'), \
+          ('a-guest', 'Guest Soloist', 'guest soloist', 'person', 1, 1, NULL); \
+         INSERT INTO local_artist_external_identities \
+          (local_artist_id, provider, provider_artist_id, decision_source, selected_at) VALUES \
+          ('a-guest', 'musicbrainz', '66666666-6666-6666-6666-666666666666', 'manual', 1), \
+          ('00000000-0000-4000-8000-000000000001', 'musicbrainz', \
+           '89ad4ac3-39f7-470e-963a-56509c546377', 'manual', 1); \
+         INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+          album_artist_name, album_artist_name_folded, album_artist_id, grouping_source, \
+          created_at, updated_at, year, retired_into_album_id) VALUES \
+          ('al-old', 'r1', 'g-old', 'Album 2 Old', 'album 2 old', 'Aurora', 'aurora', \
+           'a-old', 'automatic', 2, 2, 1997, 'al-2'), \
+          ('al-va', 'r1', 'g-va', 'Compilation Hits', 'compilation hits', 'Various Artists', \
+           'various artists', '00000000-0000-4000-8000-000000000001', 'automatic', 3, 3, 2005, NULL); \
+         INSERT INTO local_album_external_identities \
+          (local_album_id, provider, release_group_mbid, decision_source, selected_at) VALUES \
+          ('al-3', 'musicbrainz', '55555555-5555-5555-5555-555555555555', 'manual', 1); \
+         INSERT INTO local_album_artwork (local_album_id, source, version, updated_at) \
+          VALUES ('al-1', 'folder', 4, 1), ('al-2', 'folder', 9, 1); \
+         INSERT INTO library_play_history (id, user_id, local_track_id, local_album_id, \
+          local_artist_id, release_group_mbid, track_name, artist_name, album_name, played_at) VALUES \
+          ('p-local', 'user-1', 't-1', 'al-1', 'a1', NULL, 'Track 1', 'Aurora', 'Album 1', {now}), \
+          ('p-merged', 'user-1', 't-2', 'al-old', 'a-old', NULL, 'Track 2', 'Aurora', 'Album 2', {t2}), \
+          ('p-retired-only', 'user-1', NULL, 'al-old', 'a-old', NULL, 'Track 2 Ghost', 'Aurora', 'Album 2', {t3}), \
+          ('p-dead-rg', 'user-1', NULL, NULL, NULL, '55555555-5555-5555-5555-555555555555', \
+           'Dead Cover Track', 'Someone', 'Dead Cover Album', {t4}), \
+          ('p-va-track', 'user-1', NULL, 'al-va', 'a-guest', NULL, 'Guest Cut', 'Guest Soloist', \
+           'Compilation Hits', {t5}), \
+          ('p-va-only', 'user-1', NULL, 'al-va', NULL, NULL, 'VA Cut', 'Various Artists', \
+           'Compilation Hits', {t6}), \
+          ('p-dead-local', 'user-1', 't-3', 'al-3', 'a1', '55555555-5555-5555-5555-555555555555', \
+           'Track 3', 'Aurora', 'Album 3', {t7}); \
+         INSERT INTO catalog_weekly_sets (user_id, week_start_at, built_at, plays_counted, \
+         seeds, shelf_artists, shelf_albums, linked, tastes) \
+         VALUES ('user-1', {week}, {week}, 40, 3, 1, 3, 0, '[]'); \
+         INSERT INTO catalog_weekly_set_picks (user_id, week_start_at, pick_no, \
+         release_group_mbid_lower, release_group_mbid, title, artist_mbid, artist_name, \
+         primary_type, first_release_date, reason_line, evidence) VALUES ('user-1', {week}, 1, \
+         '{OTHER_RG}', '{OTHER_RG}', 'Pick 1', '{OTHER_ARTIST}', 'Someone', 'Album', '2020-01-01', \
+         'Reason', '{{}}');",
+        t2 = now - 1000,
+        t3 = now - 2000,
+        t4 = now - 3000,
+        t5 = now - 4000,
+        t6 = now - 5000,
+        t7 = now - 6000,
+    );
+    db.write(Lane::Foreground, "home layout seed", move |tx| {
+        tx.execute_batch(&seed).map_err(DbError::from)
+    })
+    .await
+    .expect("seed");
+
+    let script = Arc::new(Script {
+        weekly: Some(crate::discover_page::weekly_playlist(
+            "2026-09-21T00:00:00+00:00",
+        )),
+        user_albums: vec![ListenedAlbum {
+            release_group_mbid: Some(OTHER_RG.to_owned()),
+            title: "Elsewhere".to_owned(),
+            artist_name: "Everyone".to_owned(),
+            artist_mbid: Some(OTHER_ARTIST.to_owned()),
+            listen_count: 30,
+        }],
+        ..home_script()
+    });
+    let network: Arc<Script> = Arc::clone(&script);
+    let listening = ListeningData::new(
+        network,
+        droppedneedle_providers::Providers::closed().cache,
+        KeptFacts::new(db.clone(), Arc::new(SystemClock)),
+    );
+    let settings = crate::common::config_store(&dir);
+    let integrations = || {
+        droppedneedle_catalog::discover::content::IntegrationSettings::new(
+            &settings,
+            Arc::new(crate::common::bundles::NoDownloadSource),
+        )
+    };
+    let clock = Arc::new(ManualClock::at(now));
+    let warm = crate::common::bundles::cover_warm_at(&db, clock.clone());
+    let covers = test_covers(&dir, clock.clone());
+    covers
+        .put_miss(
+            "caa:release-group:55555555-5555-5555-5555-555555555555:500",
+            3600,
+        )
+        .await;
+    let home = LiveHome::new(HomeInputs {
+        listening: listening.clone(),
+        db: db.clone(),
+        catalog: LocalCatalog::new(db.clone()),
+        clock: clock.clone(),
+        integrations: integrations(),
+        art: Arc::new(GenreArt::new(HomeLibrary::new(db.clone()))),
+        warm: warm.clone(),
+        covers,
+        discover: DiscoverPages::new(PageInputs {
+            listening,
+            queue_db: QueueDb::new(db.clone()),
+            db: db.clone(),
+            catalog: LocalCatalog::new(db.clone()),
+            clock,
+            advanced: settings.live(),
+            integrations: integrations(),
+            warm,
+            forgets: Default::default(),
+            sound: SoundSearch::new(db.clone(), settings.live()),
+        }),
+        forgets: Default::default(),
+        personalization: settings.live(),
+    });
+
+    // Hide all 6 provider shelves + discover_preview_card in user-1's personal Home layout.
+    // Also place `recently_added` in BOTH `items` and `hidden` plus non-string entries in
+    // `hidden`: `items` must win over `hidden` and non-string entries must be ignored.
+    let hide_providers_doc = serde_json::json!({
+        "version": 1,
+        "show_year_in_review": true,
+        "items": [
+            { "kind": "builtin", "id": "bi_recently_added", "widget": "recently_added", "width": "full" }
+        ],
+        "hidden": [
+            "recently_added",
+            42,
+            null,
+            "popular_albums",
+            "trending_artists",
+            "weekly_exploration",
+            "your_top_albums",
+            "genre_list",
+            "favorite_artists",
+            "discover_preview_card"
+        ]
+    })
+    .to_string();
+    db.write(Lane::Foreground, "hide providers", move |tx| {
+        tx.execute(
+            "INSERT INTO app_page_layouts (user_id, page, revision, document_json, updated_at) \
+             VALUES ('user-1', 'home', 1, ?1, 1)",
+            [&hide_providers_doc],
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .expect("insert layout");
+
+    let page = home.page(&crate::common::whole_view("user-1")).await;
+    assert!(
+        !page.refreshing,
+        "hiding all 6 provider shelves must not kick off a background refresh"
+    );
+    assert!(
+        page.discover_preview.is_none(),
+        "hiding discover_preview_card must skip loading the discover teaser"
+    );
+    assert!(
+        home.warm("user-1").await,
+        "warm must return true when all 6 provider shelves are hidden so scheduler keeps normal cadence"
+    );
+    let lb_calls = script.sitewide_artist_reads.load(Ordering::SeqCst)
+        + script.sitewide_album_reads.load(Ordering::SeqCst)
+        + script.user_album_reads.load(Ordering::SeqCst)
+        + script.loved_reads.load(Ordering::SeqCst)
+        + script.genre_reads.load(Ordering::SeqCst)
+        + script.weekly_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        lb_calls, 0,
+        "zero ListenBrainz calls when all 6 provider shelves are hidden"
+    );
+
+    // 24-row cap on Home library shelves (26 albums seeded -> 24 returned), and `items` won
+    // over `hidden` for `recently_added` even with non-string entries in `hidden`.
+    let recent = shelf_of(&page.sections, SectionKey::RecentlyAdded).expect("recently added");
+    assert_eq!(recent.items.len(), 24, "RecentlyAdded serves up to 24 rows");
+    let Some(SectionItem::Album(newest_artless)) = recent.items.first() else {
+        panic!("expected Album item in RecentlyAdded");
+    };
+    assert_eq!(newest_artless.local_id.as_deref(), Some("al-26"));
+    assert_eq!(
+        newest_artless.cover_url, None,
+        "artless unlinked local album omits cover_url"
+    );
+    let latest = shelf_of(&page.sections, SectionKey::LatestReleases).expect("latest releases");
+    assert_eq!(
+        latest.items.len(),
+        24,
+        "LatestReleases serves up to 24 rows"
+    );
+    assert_eq!(
+        droppedneedle_catalog::discover::new_releases::ON_HOME,
+        14,
+        "Home NewFromYourArtists cap supports a 3-row Full widget"
+    );
+
+    // RecentlyPlayed attaches local artwork cover_url on local-only plays, resolves merged
+    // albums/artists (both via live track and via retired_into_*), and omits known-missing
+    // release-group fallback cover URLs.
+    let played = shelf_of(&page.sections, SectionKey::RecentlyPlayed).expect("recently played");
+    let tracks: Vec<&droppedneedle_catalog::discover::models::TrackRef> = played
+        .items
+        .iter()
+        .map(|item| match item {
+            SectionItem::Track(track) => track,
+            other => panic!("expected Track item in RecentlyPlayed, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(tracks.len(), 7);
+    assert_eq!(
+        tracks[0].cover_url.as_deref(),
+        Some("/api/v3/covers/album/al-1?size=250&v=4"),
+        "local-only play carries local album artwork cover_url"
+    );
+    assert_eq!(tracks[0].local_album_id.as_deref(), Some("al-1"));
+    assert_eq!(tracks[0].local_artist_id.as_deref(), Some("a1"));
+
+    assert_eq!(
+        tracks[1].local_album_id.as_deref(),
+        Some("al-2"),
+        "play whose track moved onto survivor album prefers live track's album"
+    );
+    assert_eq!(tracks[1].local_artist_id.as_deref(), Some("a1"));
+    assert_eq!(
+        tracks[1].cover_url.as_deref(),
+        Some("/api/v3/covers/album/al-2?size=250&v=9")
+    );
+
+    assert_eq!(
+        tracks[2].local_album_id.as_deref(),
+        Some("al-2"),
+        "trackless play on retired album follows retired_into_album_id to survivor"
+    );
+    assert_eq!(tracks[2].local_artist_id.as_deref(), Some("a1"));
+    assert_eq!(
+        tracks[2].cover_url.as_deref(),
+        Some("/api/v3/covers/album/al-2?size=250&v=9")
+    );
+
+    assert_eq!(
+        tracks[3].cover_url, None,
+        "known-missing release-group fallback cover URL is omitted"
+    );
+
+    assert_eq!(tracks[4].local_album_id.as_deref(), Some("al-va"));
+    assert_eq!(
+        tracks[4].local_artist_id.as_deref(),
+        Some("a-guest"),
+        "track on a VA compilation links to the track's own artist, not Various Artists"
+    );
+    assert_eq!(
+        tracks[4].artist_id.as_deref(),
+        Some("66666666-6666-6666-6666-666666666666")
+    );
+
+    assert_eq!(tracks[5].local_album_id.as_deref(), Some("al-va"));
+    assert_eq!(
+        tracks[5].cover_url, None,
+        "artless unlinked local play omits cover_url"
+    );
+    assert_eq!(
+        tracks[5].local_artist_id, None,
+        "play resolving to Various Artists must not leak a local artist link"
+    );
+    assert_eq!(
+        tracks[5].artist_id, None,
+        "play resolving to Various Artists must not leak a MusicBrainz artist id"
+    );
+
+    assert_eq!(tracks[6].local_album_id.as_deref(), Some("al-3"));
+    assert_eq!(
+        tracks[6].cover_url, None,
+        "local play without local art omits cover_url when its release group is in missing_covers"
+    );
+
+    // Hiding all built-in shelves empties page.sections completely and skips all local reads.
+    let hide_all_doc = serde_json::json!({
+        "version": 1,
+        "show_year_in_review": true,
+        "items": [],
+        "hidden": [
+            "popular_albums",
+            "trending_artists",
+            "weekly_exploration",
+            "your_top_albums",
+            "genre_list",
+            "favorite_artists",
+            "recently_played",
+            "recently_added",
+            "new_from_your_artists",
+            "library_artists",
+            "library_albums",
+            "latest_releases",
+            "anniversaries",
+            "discover_preview_card"
+        ]
+    })
+    .to_string();
+    db.write(Lane::Foreground, "hide all home builtins", move |tx| {
+        tx.execute(
+            "UPDATE app_page_layouts SET document_json = ?1 WHERE user_id = 'user-1' AND page = 'home'",
+            [&hide_all_doc],
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .expect("update layout");
+
+    let empty = home.page(&crate::common::whole_view("user-1")).await;
+    assert!(empty.sections.is_empty());
+    assert!(empty.discover_preview.is_none());
+    assert!(!empty.refreshing);
+
+    // PersonalizationMode::Force overrides user-1's personal row with the shared house layout.
+    let shared_doc = serde_json::json!({
+        "version": 1,
+        "show_year_in_review": true,
+        "items": [],
+        "hidden": [
+            "popular_albums",
+            "trending_artists",
+            "weekly_exploration",
+            "your_top_albums",
+            "genre_list",
+            "favorite_artists",
+            "library_artists",
+            "library_albums",
+            "latest_releases",
+            "anniversaries",
+            "new_from_your_artists",
+            "discover_preview_card"
+        ]
+    })
+    .to_string();
+    db.write(Lane::Foreground, "seed shared house layout", move |tx| {
+        tx.execute(
+            "INSERT INTO app_shared_page_layouts (page, revision, document_json, updated_at) \
+             VALUES ('home', 1, ?1, 1)",
+            [&shared_doc],
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .expect("insert shared layout");
+
+    settings
+        .save(
+            droppedneedle_kernel::runtime_config::sections::Personalization {
+                mode: droppedneedle_kernel::runtime_config::sections::PersonalizationMode::Force,
+            },
+        )
+        .await
+        .expect("save force mode");
+
+    let forced = home.page(&crate::common::whole_view("user-1")).await;
+    let forced_keys: Vec<SectionKey> = forced.sections.iter().map(|s| s.key).collect();
+    assert_eq!(
+        forced_keys,
+        vec![SectionKey::RecentlyPlayed, SectionKey::RecentlyAdded],
+        "Force mode applies shared house layout over user-1's personal row"
+    );
+    assert!(!forced.refreshing);
+
+    // PersonalizationMode::HouseDefault lets rowless user-2 inherit shared layout while
+    // user-1 keeps their own empty personal layout.
+    settings
+        .save(droppedneedle_kernel::runtime_config::sections::Personalization {
+            mode: droppedneedle_kernel::runtime_config::sections::PersonalizationMode::HouseDefault,
+        })
+        .await
+        .expect("save house_default mode");
+
+    assert!(
+        home.page(&crate::common::whole_view("user-1"))
+            .await
+            .sections
+            .is_empty(),
+        "user-1 keeps personal layout in house_default mode"
+    );
+    let inherited = home.page(&crate::common::whole_view("user-2")).await;
+    assert!(
+        shelf_of(&inherited.sections, SectionKey::RecentlyAdded).is_some(),
+        "rowless user-2 inherits shared house layout in house_default mode"
+    );
+    assert!(
+        shelf_of(&inherited.sections, SectionKey::LibraryArtists).is_none(),
+        "rowless user-2 inherits shared house hidden sections"
+    );
+    assert!(!inherited.refreshing);
+
+    let total_lb_calls = script.sitewide_artist_reads.load(Ordering::SeqCst)
+        + script.sitewide_album_reads.load(Ordering::SeqCst)
+        + script.user_album_reads.load(Ordering::SeqCst)
+        + script.loved_reads.load(Ordering::SeqCst)
+        + script.genre_reads.load(Ordering::SeqCst)
+        + script.weekly_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        total_lb_calls, 0,
+        "still zero ListenBrainz calls across all checks"
     );
 }

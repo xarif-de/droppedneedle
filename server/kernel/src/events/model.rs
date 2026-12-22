@@ -8,9 +8,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use super::jam::{JamChanged, JamNotice};
+use crate::layouts::PageKey;
+use crate::runtime_config::sections::{CodeCardsPolicy, PersonalizationMode};
+
 /// One live session, already privacy-projected (same JSON as the
 /// `discover` now-playing shape, so clients see no difference).
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct NowPlayingEntry {
     /// Session key (`user_id:device`).
     pub id: String,
@@ -33,7 +37,7 @@ pub struct NowPlayingEntry {
     pub is_paused: bool,
     /// Playback source.
     pub source: String,
-    /// Position in milliseconds, when known.
+    /// Position in milliseconds when this was sent, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_ms: Option<i64>,
     /// Track length in milliseconds, when known.
@@ -85,14 +89,26 @@ pub mod names {
     pub const SEARCH_JOB_UPDATED: &str = "search_job_updated";
     /// An admin decided the user's approval card.
     pub const REQUESTS_DECIDED: &str = "requests_decided";
+    /// The user's library changed by someone else's act.
+    pub const LIBRARY_CHANGED: &str = "library_changed";
+    /// An app or the web player saved the user's play queue.
+    pub const PLAY_QUEUE_CHANGED: &str = "play_queue_changed";
+    /// The Jam the user is in changed.
+    pub const JAM_CHANGED: &str = "jam_changed";
+    /// The user is invited to a Jam, or is no longer in one.
+    pub const JAM_NOTICE: &str = "jam_notice";
     /// The download queue changed (a task was added, moved status,
     /// switched source or was removed, or a held file came or went).
     pub const DOWNLOADS_CHANGED: &str = "downloads.changed";
     /// Library image precache progress moved.
     pub const CACHE_SYNC: &str = "cache.sync";
+    /// An admin changed the page personalization policy.
+    pub const LAYOUT_POLICY_CHANGED: &str = "layout.policy_changed";
+    /// An admin changed or reset the shared house layout, or reset users to it.
+    pub const LAYOUT_SHARED_CHANGED: &str = "layout.shared_changed";
 
     /// Every event name the stream sends.
-    pub const ALL: [&str; 18] = [
+    pub const ALL: [&str; 24] = [
         STREAM_HELLO,
         ACTIVITY_CHANGED,
         NOW_PLAYING,
@@ -109,18 +125,27 @@ pub mod names {
         DOWNLOAD_PROGRESS,
         SEARCH_JOB_UPDATED,
         REQUESTS_DECIDED,
+        LIBRARY_CHANGED,
+        PLAY_QUEUE_CHANGED,
+        JAM_CHANGED,
+        JAM_NOTICE,
         DOWNLOADS_CHANGED,
         CACHE_SYNC,
+        LAYOUT_POLICY_CHANGED,
+        LAYOUT_SHARED_CHANGED,
     ];
 }
 
-/// `stream.hello`: sent once immediately when an SSE stream opens so a
-/// reconnecting tab can tell whether any events occurred while it was hidden.
+/// Where the event stream has got to. Sent as `stream.hello` when a stream
+/// opens, so a reconnecting tab can tell whether any events occurred while it
+/// was hidden, and as the answer to a now-playing heartbeat, so a tab can
+/// tell that its stream has died.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct StreamHello {
     /// Random identifier for this server boot (changes on restart).
     pub epoch: String,
-    /// Monotonic count of events published on this boot up to stream open.
+    /// Number of the newest event of this boot: of any event in
+    /// `stream.hello`, of those meant for the caller in a heartbeat's answer.
     pub seq: u64,
 }
 
@@ -146,6 +171,12 @@ pub enum StreamEvent {
     /// To everyone: library image precache progress.
     #[serde(rename = "cache.sync")]
     CacheSync(CacheSyncProgress),
+    /// To everyone: the page personalization policy changed.
+    #[serde(rename = "layout.policy_changed")]
+    LayoutPolicyChanged(LayoutPolicyChanged),
+    /// To everyone: the shared house layout changed or users were reset to it.
+    #[serde(rename = "layout.shared_changed")]
+    LayoutSharedChanged(LayoutSharedChanged),
     /// To one user: the wanted watcher found new candidates.
     #[serde(rename = "wanted_new_candidates")]
     WantedNewCandidates(WantedNotice),
@@ -185,6 +216,19 @@ pub enum StreamEvent {
     /// To one user: an admin decided their approval card.
     #[serde(rename = "requests_decided")]
     RequestsDecided(RequestsDecided),
+    /// To one user: an admin decided their asks, added albums to their
+    /// library, or changed their library setting.
+    #[serde(rename = "library_changed")]
+    LibraryChanged(LibraryChanged),
+    /// To one user: an app or the web player saved their play queue.
+    #[serde(rename = "play_queue_changed")]
+    PlayQueueChanged(PlayQueueChanged),
+    /// To one user: the Jam they are in changed.
+    #[serde(rename = "jam_changed")]
+    JamChanged(JamChanged),
+    /// To one user: they are invited to a Jam, or no longer in one.
+    #[serde(rename = "jam_notice")]
+    JamNotice(JamNotice),
 }
 
 /// A fresh id the web UI uses to drop an event it has already shown (a
@@ -287,6 +331,48 @@ pub struct RequestsDecided {
     pub approved: u32,
     /// Albums rejected.
     pub rejected: u32,
+}
+
+/// Why a person's library changed by someone else's act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryChangeReason {
+    /// An admin approved or declined their asks to add albums.
+    AsksDecided,
+    /// An admin added albums to their library.
+    AdminAdded,
+    /// An admin changed which albums their library shows, or whether their
+    /// adds wait.
+    SettingChanged,
+}
+
+/// `library_changed`: someone else changed the user's library. One event
+/// per act, never one per album; the web UI refetches the library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct LibraryChanged {
+    /// Id for de-duplication.
+    pub event_id: String,
+    /// What happened.
+    pub reason: LibraryChangeReason,
+    /// Albums now in their library by this act.
+    pub added: u32,
+    /// Asks an admin declined; those albums are back on the server to ask
+    /// for again.
+    pub declined: u32,
+    /// The album, when the act named exactly one.
+    pub album_id: Option<String>,
+    /// That album's title.
+    pub album_title: Option<String>,
+}
+
+/// `play_queue_changed`: an app or the web player saved the user's play
+/// queue, the one every player of theirs resumes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct PlayQueueChanged {
+    /// When it was saved, unix milliseconds.
+    pub changed_at: i64,
+    /// The app that saved it, as it names itself.
+    pub changed_by: String,
 }
 
 /// `playlist_imported`: an imported playlist has its tracks.
@@ -447,8 +533,30 @@ pub struct CacheSyncProgress {
     pub processed_albums: u64,
 }
 
+/// `layout.policy_changed`: an admin saved the personalization mode or custom
+/// card policy. Sent to everyone so open tabs refresh their effective layout
+/// and edit affordances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LayoutPolicyChanged {
+    /// The active personalization mode.
+    pub mode: PersonalizationMode,
+    /// The active code cards policy.
+    pub code_cards_policy: CodeCardsPolicy,
+}
+
+/// `layout.shared_changed`: an admin saved or reset the shared house layout,
+/// or reset everyone to the house layout. Sent to everyone so open tabs
+/// refresh their effective layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LayoutSharedChanged {
+    /// The page whose shared layout changed.
+    pub page: PageKey,
+    /// Current revision of the shared layout (`0` after reset to built-in default).
+    pub revision: i64,
+}
+
 /// One event for one user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UserNotice {
     /// `wanted_new_candidates`.
     WantedNewCandidates(WantedNotice),
@@ -476,6 +584,14 @@ pub enum UserNotice {
     SearchJobUpdated(SearchJobUpdated),
     /// `requests_decided`.
     RequestsDecided(RequestsDecided),
+    /// `library_changed`.
+    LibraryChanged(LibraryChanged),
+    /// `play_queue_changed`.
+    PlayQueueChanged(PlayQueueChanged),
+    /// `jam_changed`.
+    JamChanged(Box<JamChanged>),
+    /// `jam_notice`.
+    JamNotice(JamNotice),
 }
 
 impl UserNotice {
@@ -495,6 +611,10 @@ impl UserNotice {
             Self::DownloadProgress(_) => names::DOWNLOAD_PROGRESS,
             Self::SearchJobUpdated(_) => names::SEARCH_JOB_UPDATED,
             Self::RequestsDecided(_) => names::REQUESTS_DECIDED,
+            Self::LibraryChanged(_) => names::LIBRARY_CHANGED,
+            Self::PlayQueueChanged(_) => names::PLAY_QUEUE_CHANGED,
+            Self::JamChanged(_) => names::JAM_CHANGED,
+            Self::JamNotice(_) => names::JAM_NOTICE,
         }
     }
 
@@ -513,6 +633,10 @@ impl UserNotice {
             Self::DownloadProgress(payload) => serde_json::to_string(payload),
             Self::SearchJobUpdated(payload) => serde_json::to_string(payload),
             Self::RequestsDecided(payload) => serde_json::to_string(payload),
+            Self::LibraryChanged(payload) => serde_json::to_string(payload),
+            Self::PlayQueueChanged(payload) => serde_json::to_string(payload),
+            Self::JamChanged(payload) => serde_json::to_string(payload),
+            Self::JamNotice(payload) => serde_json::to_string(payload),
         }
     }
 }
@@ -529,6 +653,10 @@ pub enum Event {
     DownloadsChanged(DownloadsChanged),
     /// `cache.sync`, for everyone.
     CacheSync(CacheSyncProgress),
+    /// `layout.policy_changed`, for everyone.
+    LayoutPolicyChanged(LayoutPolicyChanged),
+    /// `layout.shared_changed`, for everyone.
+    LayoutSharedChanged(LayoutSharedChanged),
     /// A notice for one user only.
     User {
         /// Who receives it.
@@ -594,6 +722,18 @@ impl Frame {
                 Audience::Everyone,
                 Replay::State,
                 names::CACHE_SYNC,
+                serde_json::to_string(&payload)?,
+            ),
+            Event::LayoutPolicyChanged(payload) => (
+                Audience::Everyone,
+                Replay::Notice,
+                names::LAYOUT_POLICY_CHANGED,
+                serde_json::to_string(&payload)?,
+            ),
+            Event::LayoutSharedChanged(payload) => (
+                Audience::Everyone,
+                Replay::Notice,
+                names::LAYOUT_SHARED_CHANGED,
                 serde_json::to_string(&payload)?,
             ),
             Event::User { user_id, notice } => (

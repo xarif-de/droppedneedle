@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 
 import { setAudioDecks } from '$lib/features/player/playback/audioElement';
@@ -8,87 +8,9 @@ import { queryClient } from '$lib/queries/QueryClient';
 import { authStore } from '$lib/stores/authStore.svelte';
 import { toastStore } from '$lib/stores/toast';
 import { fakeApi, type FakeApi } from '$lib/test/api';
+import { fakeDeck, type FakeDeck } from '$lib/test/audio';
 import { crossfade } from './crossfade.svelte';
 import { playerStore } from './player.svelte';
-
-const MEDIA_ERR_NETWORK = 2;
-
-interface FakeDeck {
-	element: HTMLAudioElement;
-	/** What it was asked to play, in order. */
-	plays: string[];
-	playing(): boolean;
-	/** Moves the play head and says so, as the element does a few times a second. */
-	at(seconds: number): void;
-	fail(): void;
-}
-
-// A deck that loads at once, holds whatever position it is given and plays
-// when asked, 200 seconds long. Emptying it stops it, as on a real element.
-function fakeDeck(): FakeDeck {
-	const element = new Audio();
-	let src = '';
-	let time = 0;
-	let paused = true;
-	let ready = 0;
-	let error: { code: number } | null = null;
-	const plays: string[] = [];
-	Object.defineProperty(element, 'src', {
-		get: () => src,
-		set: (url: string) => {
-			src = url;
-			paused = true;
-			ready = 0;
-			time = 0;
-			error = null;
-		}
-	});
-	Object.defineProperty(element, 'currentTime', {
-		get: () => time,
-		set: (t: number) => (time = t)
-	});
-	Object.defineProperty(element, 'duration', { get: () => (src ? 200 : NaN) });
-	Object.defineProperty(element, 'paused', { get: () => paused });
-	Object.defineProperty(element, 'readyState', { get: () => ready });
-	Object.defineProperty(element, 'error', { get: () => error });
-	element.load = () => {
-		const loading = src;
-		if (!loading) return;
-		setTimeout(() => {
-			if (src !== loading) return;
-			ready = 4;
-			element.dispatchEvent(new Event('canplay'));
-		}, 1);
-	};
-	element.play = async () => {
-		const playing = src;
-		plays.push(playing);
-		paused = false;
-		element.dispatchEvent(new Event('play'));
-		setTimeout(() => {
-			if (src === playing && !paused) element.dispatchEvent(new Event('playing'));
-		}, 2);
-	};
-	element.pause = () => {
-		if (paused) return;
-		paused = true;
-		element.dispatchEvent(new Event('pause'));
-	};
-	return {
-		element,
-		plays,
-		playing: () => !paused && src !== '',
-		at(seconds) {
-			time = seconds;
-			element.dispatchEvent(new Event('timeupdate'));
-		},
-		fail() {
-			error = { code: MEDIA_ERR_NETWORK };
-			paused = true;
-			element.dispatchEvent(new Event('error'));
-		}
-	};
-}
 
 // Jellyfin tracks, so each play opens a session the server hears about.
 function track(id: string, albumId: string, trackNumber: number): QueueItem {
@@ -314,13 +236,17 @@ describe('the next track on the second deck', () => {
 	});
 
 	it('crossfades on the length the element reads when the catalog gives another', async () => {
-		crossfade.setSeconds(6);
+		// By a fade borrowed for a while. Their own setting, here and stored, is not touched.
+		crossfade.borrow({ seconds: 6, smart: false, insideAlbums: false });
+		onTestFinished(() => crossfade.borrow(null));
 		const one = { ...track('one', 'first', 1), duration: 197 };
 		await playUntilPreloaded([one, track('two', 'second', 1)]);
 
 		a.at(194);
 
 		await expect.poll(() => b.plays).toEqual([stream('two')]);
+		expect(crossfade.seconds).toBe(0);
+		expect(localStorage.getItem('droppedneedle_player_crossfade:deck-user')).toBeNull();
 	});
 
 	it('joins the last track to the first under Repeat: queue', async () => {
@@ -361,7 +287,7 @@ describe('the next track on the second deck', () => {
 	it('drops the preload when the queue changes what plays next', async () => {
 		await playUntilPreloaded([track('one', 'album', 1), track('two', 'album', 2)]);
 
-		playerStore.playNext(track('other', 'album', 5));
+		playerStore.playMultipleNext([track('other', 'album', 5)]);
 
 		await expect.poll(() => b.element.src).toBe('');
 		a.at(181);

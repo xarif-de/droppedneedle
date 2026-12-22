@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use droppedneedle_kernel::events::StreamHello;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -194,6 +195,12 @@ pub struct PlaybackEventRequest {
     pub source: PlaySource,
     /// When the playback started, unix seconds.
     pub started_at: i64,
+    /// What the sender's own clock said as it sent this, unix milliseconds.
+    /// The server then files the start by its own clock however wrong that
+    /// one is. Up to a minute behind, the report may only have been on its
+    /// way: that much is left as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_ms: Option<i64>,
     /// Time heard in milliseconds, seeks left out.
     pub listened_ms: i64,
     /// Track length in milliseconds, when known.
@@ -225,6 +232,12 @@ pub struct ScrobbleSubmitRequest {
     pub artist_name: String,
     /// Play time, unix seconds.
     pub timestamp: i64,
+    /// What the sender's own clock said as it sent this, unix milliseconds.
+    /// The server then files the start by its own clock however wrong that
+    /// one is. Up to a minute behind, the report may only have been on its
+    /// way: that much is left as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_ms: Option<i64>,
     /// Album title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_name: Option<String>,
@@ -334,6 +347,17 @@ pub struct NowPlayingHeartbeat {
     pub duration_ms: Option<i64>,
 }
 
+/// The answer to a heartbeat.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct HeartbeatAnswer {
+    /// Where the event stream has got to for the caller.
+    #[serde(flatten)]
+    pub newest: StreamHello,
+    /// The server's time as it answered, unix milliseconds, so a page that
+    /// plays knows how far off its own clock is.
+    pub now_ms: i64,
+}
+
 /// Query for clearing presence: which device stopped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NowPlayingDeleteQuery {
@@ -371,6 +395,10 @@ pub struct ScrobblePreferences {
     /// Forward plays to ListenBrainz.
     #[serde(default)]
     pub scrobble_to_listenbrainz: bool,
+    /// Read-only: at least one admin-listed scrobble server is active for
+    /// this caller. Set from the same read as the preferences.
+    #[serde(default)]
+    pub scrobble_to_servers: bool,
     /// Navidrome owns external forwarding for Navidrome plays.
     #[serde(default = "default_navidrome_delegation")]
     pub navidrome_handles_external_scrobbles: bool,

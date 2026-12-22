@@ -31,20 +31,22 @@ use serde::de::DeserializeOwned;
 
 use crate::RequestPriority;
 use crate::cache::{CacheKey, Policy, ProviderCacheStore, Source};
+use crate::client::header_safe_token;
 use crate::degradation::{IntegrationStatus, record_current};
 use crate::error::{PayloadKind, ProviderError, TransportKind, retry_delay_from_headers};
 use crate::executor::{
-    Answer, Backoff, DownloadError, Executor, Reply, Request, Spec, Url, standard_classify,
+    Answer, Backoff, DownloadError, Executor, Reply, Request, Spec, USER_COOLDOWN_WAIT, Url,
+    standard_classify,
 };
 
 use self::history::HistoryListen;
 pub use self::models::ExportStatus;
 use self::models::{
-    ArtistPopularityAnswer, ExportAnswer, ExportListAnswer, ListenCountAnswer, ListenItem,
-    ListensAnswer, ListensPageAnswer, ListensPageItem, RecordingMetadataAnswer,
-    RecordingPopularityAnswer, ReleaseGroupEntry, ReleaseGroupMetadataAnswer,
-    ReleaseGroupPopularityAnswer, ScoredSimilarArtistsAnswer, TagItem, TopRecordingRow,
-    TopRecordingsAnswer, TopReleaseGroupRow, TopReleaseGroupsAnswer, ValidateTokenAnswer,
+    ArtistPopularityAnswer, ExportAnswer, ExportListAnswer, ListenCountAnswer, ListensPageAnswer,
+    ListensPageItem, RecordingPopularityAnswer, ReleaseGroupEntry, ReleaseGroupMetadataAnswer,
+    ReleaseGroupPopularityAnswer, ScoredSimilarArtistsAnswer, SubmitAnswer, SubmitStatus, TagItem,
+    TopRecordingRow, TopRecordingsAnswer, TopReleaseGroupRow, TopReleaseGroupsAnswer,
+    ValidateTokenAnswer,
 };
 
 pub mod history;
@@ -76,12 +78,12 @@ pub const RECORDING_POPULARITY_BATCH: usize = RELEASE_GROUP_POPULARITY_BATCH;
 /// Local ceiling on release-group ids per metadata GET: a local safety
 /// bound, not an upstream limit.
 pub const RELEASE_GROUP_BATCH: usize = 25;
-/// Local ceiling on recording ids per metadata POST.
-pub const RECORDING_BATCH: usize = 50;
+/// Local ceiling on recording ids per metadata POST. ListenBrainz takes
+/// `MAX_ITEMS_PER_GET` ids a call, 1,000 (its API docs, "Metadata" and the
+/// constants under "Core", read 2026-12-13); 300 is one Weekly Mix's lookup.
+pub const RECORDING_BATCH: usize = 300;
 /// Local ceiling on ids per genre-batch call.
 pub const MAX_GENRE_IDS: usize = 500;
-/// Longest token accepted for a header.
-pub const MAX_TOKEN_LEN: usize = 1024;
 /// The provider name errors carry, and the ListenBrainz rate row.
 pub const SOURCE: &str = "listenbrainz";
 /// The provider name and health key of labs reads, so a labs failure never
@@ -94,6 +96,13 @@ pub const LABS_SOURCE: &str = "listenbrainz-labs";
 pub const LABS_REST: Duration = Duration::from_secs(10 * 60);
 /// How long they rest once labs says it no longer offers the dataset.
 pub const LABS_RETIRED_REST: Duration = Duration::from_secs(3_600);
+/// How long ListenBrainz rests after it answered with a web page. The page
+/// names no wait and came and went within minutes (seen 2026-12-13), so this
+/// is our own pick. A minute is past the 30 seconds one background call
+/// may take, so no call asks twice, and the row then sends at most one
+/// request a minute while the page is up; asking again soon after it clears
+/// works, since a background call waits the rest of the minute out.
+const WEB_PAGE_REST: Duration = Duration::from_secs(60);
 /// Largest labs answer read: a list holds at most 100 rows, 21 KB for
 /// Radiohead (recorded 2026-11-22).
 const MAX_LABS_BODY_BYTES: usize = 1024 * 1024;
@@ -119,6 +128,14 @@ pub const UNUSABLE_LABS_ADDRESS: &str = "the ListenBrainz labs address is not us
 /// `x-mb-gateway`, for every read from one address), which does not clear
 /// in seconds: it rests the bucket from a minute, doubling while they keep
 /// coming, up to fifteen minutes.
+///
+/// Since 2026-11 the service at times answers 200 with a web page that a
+/// browser must pass ("Verifying your browser") in place of JSON, with or
+/// without a token. Nothing was read or taken, so it is
+/// [`ProviderError::Unavailable`] for [`WEB_PAGE_REST`], never an answer. The
+/// API words its own refusals in JSON (listenbrainz-server
+/// `webserver/errors.py`, read 2026-12-13), so a 4xx that is a web page says
+/// nothing about the token or the listen and is read the same way.
 pub static SPEC: Spec = Spec {
     source: SOURCE,
     health_key: SOURCE,
@@ -180,6 +197,18 @@ fn classify_as(provider: &'static str, answer: &Answer<'_>) -> Result<(), Provid
     // Passed back: the caller of the export request reads it.
     if export_pending(reply) {
         return Ok(());
+    }
+    // Labs words its own 400 as a web page.
+    let refused = provider == SOURCE && (400..500).contains(&status) && status != 429;
+    if reply.is_web_page() && ((200..300).contains(&status) || refused) {
+        tracing::info!(
+            provider,
+            "ListenBrainz answered with a web page, not the API's answer"
+        );
+        return Err(ProviderError::Unavailable {
+            provider,
+            retry_after: Some(WEB_PAGE_REST),
+        });
     }
     if status == 500 && String::from_utf8_lossy(reply.bytes()).contains("currently disabled") {
         return Err(ProviderError::Disabled {
@@ -284,26 +313,6 @@ impl std::fmt::Debug for ListenBrainzCredentials {
             )
             .finish()
     }
-}
-
-/// One listen. Track and artist names are identity: a listen without them
-/// is skipped, so placeholder text never flows into the library.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listen {
-    /// Track title.
-    pub track_name: String,
-    /// Artist name.
-    pub artist_name: String,
-    /// Listen time, unix seconds.
-    pub listened_at: i64,
-    /// Recording MBID, from the MBID mapping or the additional info.
-    pub recording_mbid: Option<String>,
-    /// Release title.
-    pub release_name: Option<String>,
-    /// Release MBID, from the MBID mapping or the additional info.
-    pub release_mbid: Option<String>,
-    /// Artist MBIDs.
-    pub artist_mbids: Option<Vec<String>>,
 }
 
 /// The most listens one listens read may ask for: the documented maximum.
@@ -569,40 +578,6 @@ impl ListenBrainzClient {
         &self.executor
     }
 
-    /// Recent listens for a user (`GET /1/user/{user}/listens`, at most 100
-    /// per call). An empty username answers empty without touching the
-    /// wire. Items missing track or artist names are skipped.
-    ///
-    /// # Errors
-    ///
-    /// The typed failure of the call.
-    pub async fn user_listens(
-        &self,
-        username: &str,
-        count: u32,
-        creds: &ListenBrainzCredentials,
-        priority: RequestPriority,
-    ) -> Result<Vec<Listen>, ProviderError> {
-        if username.is_empty() {
-            return Ok(Vec::new());
-        }
-        let count = count.min(100).to_string();
-        let request = self.get(
-            &["1", "user", username, "listens"],
-            &[("count", &count)],
-            creds,
-        )?;
-        let Some(answer) = self.read::<ListensAnswer>(request, priority).await? else {
-            return Ok(Vec::new());
-        };
-        Ok(answer
-            .payload
-            .listens
-            .into_iter()
-            .filter_map(listen)
-            .collect())
-    }
-
     /// The listens of `username` after `min_ts` (unix seconds, not
     /// including it), at most `count` of them and never more than
     /// [`MAX_LISTENS_PAGE`]: the oldest ones after it, answered newest
@@ -769,8 +744,8 @@ impl ListenBrainzClient {
     }
 
     /// Resolve recording MBIDs to release-group MBIDs (`POST
-    /// /1/metadata/recording/` with `inc=release`). Input dedupes, wire
-    /// calls batch at 50, and MBIDs absent from the answer are left out.
+    /// /1/metadata/recording/` with `inc=release`). MBIDs absent from the
+    /// answer are left out.
     ///
     /// # Errors
     ///
@@ -781,32 +756,12 @@ impl ListenBrainzClient {
         creds: &ListenBrainzCredentials,
         priority: RequestPriority,
     ) -> Result<HashMap<String, String>, ProviderError> {
-        let mut unique: Vec<&str> = Vec::new();
-        for mbid in recording_mbids {
-            if !mbid.is_empty() && !unique.contains(&mbid.as_str()) {
-                unique.push(mbid.as_str());
-            }
-        }
-        unique.sort_unstable();
-        let mut resolved: HashMap<String, String> = HashMap::new();
-        for batch in unique.chunks(RECORDING_BATCH) {
-            let body = serde_json::json!({"recording_mbids": batch, "inc": "release"});
-            let request = self.post(&["1", "metadata", "recording"], &body, creds)?;
-            // A read sent as POST: sending it twice is safe.
-            let request = request.trailing_slash().idempotent(true);
-            let Some(mut answer) = self
-                .read_unconfirmed::<RecordingMetadataAnswer>(request, priority)
-                .await?
-            else {
-                continue;
-            };
-            for mbid in batch {
-                if let Some(release) = answer.remove(*mbid).and_then(|metadata| metadata.release) {
-                    resolved.insert((*mbid).to_owned(), release.release_group_mbid);
-                }
-            }
-        }
-        Ok(resolved)
+        Ok(self
+            .recording_metadata(recording_mbids, "release", creds, priority)
+            .await?
+            .into_iter()
+            .filter_map(|(mbid, metadata)| Some((mbid, metadata.release?.release_group_mbid)))
+            .collect())
     }
 
     /// [`recording_release_groups`](Self::recording_release_groups) through
@@ -1008,6 +963,37 @@ impl ListenBrainzClient {
     }
 
     /// Public listen and listener counts for recording MBIDs (`POST
+    /// /1/popularity/recording`), anonymous, at most
+    /// [`RECORDING_POPULARITY_BATCH`] a call. Rows with no listen count are
+    /// omitted.
+    ///
+    /// # Errors
+    ///
+    /// The typed failure of the first batch that failed.
+    pub async fn recording_popularity(
+        &self,
+        recording_mbids: &[String],
+        priority: RequestPriority,
+    ) -> Result<HashMap<String, RecordingCounts>, ProviderError> {
+        let mut unique = unique_trimmed(recording_mbids);
+        unique.sort_unstable();
+        let mut counts = HashMap::new();
+        for batch in unique.chunks(RECORDING_POPULARITY_BATCH) {
+            let rows = self.fetch_recording_popularity(batch, priority).await?;
+            counts.extend(rows.into_iter().filter_map(|row| {
+                let listens = u64::try_from(row.total_listen_count?).ok()?;
+                // ListenBrainz answers both counts or neither.
+                let listeners = row
+                    .total_user_count
+                    .and_then(|count| u64::try_from(count).ok())
+                    .unwrap_or(0);
+                Some((row.recording_mbid, RecordingCounts { listens, listeners }))
+            }));
+        }
+        Ok(counts)
+    }
+
+    /// Public listen and listener counts for recording MBIDs (`POST
     /// /1/popularity/recording`), anonymous, kept row by row under
     /// [`recording_counts_key`]: search and album pages read the same rows,
     /// so a recording is read once whichever asks first. Only the ids with
@@ -1028,22 +1014,7 @@ impl ListenBrainzClient {
                 recording_mbids,
                 recording_counts_key,
                 Policy::LISTENBRAINZ_RECORDING,
-                |missing| async move {
-                    let mut counts = HashMap::new();
-                    for batch in missing.chunks(RECORDING_POPULARITY_BATCH) {
-                        let rows = self.fetch_recording_popularity(batch, priority).await?;
-                        counts.extend(rows.into_iter().filter_map(|row| {
-                            let listens = u64::try_from(row.total_listen_count?).ok()?;
-                            // ListenBrainz answers both counts or neither.
-                            let listeners = row
-                                .total_user_count
-                                .and_then(|count| u64::try_from(count).ok())
-                                .unwrap_or(0);
-                            Some((row.recording_mbid, RecordingCounts { listens, listeners }))
-                        }));
-                    }
-                    Ok(counts)
-                },
+                |missing| async move { self.recording_popularity(&missing, priority).await },
             )
             .await
     }
@@ -1185,6 +1156,13 @@ impl ListenBrainzClient {
         read
     }
 
+    /// Whether ListenBrainz rests for longer than a person would wait, so a
+    /// background call sent now would first wait the rest out.
+    #[must_use]
+    pub fn resting(&self) -> bool {
+        self.executor.limiter().cooling_for() > USER_COOLDOWN_WAIT
+    }
+
     /// How long labs reads still rest, if they do.
     pub fn labs_rest(&self) -> Option<Duration> {
         let until = (*self
@@ -1309,12 +1287,15 @@ impl ListenBrainzClient {
 
     /// Submit listens for the token's account (`POST /1/submit-listens`).
     /// `listens` is the JSON document. Sent once: a submission is never
-    /// repeated here, the caller's queue decides about another try.
+    /// repeated here, the caller's queue decides about another try. It
+    /// counts as taken only when the answer says so.
     ///
     /// # Errors
     ///
     /// [`ProviderError::Invalid`] for a token that cannot ride in a header
-    /// (nothing is sent), otherwise the typed failure of the call.
+    /// (nothing is sent), [`ProviderError::Payload`] for a success that does
+    /// not say the listens were taken, otherwise the typed failure of the
+    /// call.
     pub async fn submit_listens(
         &self,
         token: &str,
@@ -1327,7 +1308,11 @@ impl ListenBrainzClient {
             return Err(invalid("a submission needs a token"));
         }
         let request = with_headers(request.header("accept", "application/json"), Some(token))?;
-        self.send(request, priority).await.map(|_| ())
+        let reply = self.send(request, priority).await?;
+        let SubmitAnswer {
+            status: SubmitStatus::Ok,
+        } = decode(&reply)?;
+        Ok(())
     }
 
     /// Check one username and token pair: with a token, the token
@@ -1572,40 +1557,10 @@ fn labs_invalid(reason: &'static str) -> ProviderError {
     }
 }
 
-/// Whether a token may ride in a header: non-empty, at most 1024 chars, all
-/// printable ASCII.
-fn header_safe_token(token: &str) -> bool {
-    if token.is_empty() || token.len() > MAX_TOKEN_LEN {
-        return false;
-    }
-    token
-        .chars()
-        .all(|char| ('\u{21}'..='\u{7e}').contains(&char))
-}
-
 /// Non-blank trimmed text, or `None`.
 fn non_blank(text: Option<String>) -> Option<String> {
     text.map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())
-}
-
-/// One listen. Recording and release MBIDs prefer the MBID mapping and fall
-/// back to the additional info.
-fn listen(item: ListenItem) -> Option<Listen> {
-    let meta = item.track_metadata;
-    let track_name = meta.track_name.filter(|name| !name.trim().is_empty())?;
-    let artist_name = meta.artist_name.filter(|name| !name.trim().is_empty())?;
-    let mapping = meta.mbid_mapping.unwrap_or_default();
-    let additional = meta.additional_info.unwrap_or_default();
-    Some(Listen {
-        track_name,
-        artist_name,
-        listened_at: item.listened_at,
-        recording_mbid: non_blank(mapping.recording_mbid).or(additional.recording_mbid),
-        release_name: meta.release_name,
-        release_mbid: non_blank(mapping.release_mbid).or(additional.release_mbid),
-        artist_mbids: mapping.artist_mbids,
-    })
 }
 
 /// One artist top-release-group row: a blank MBID or a missing count skips

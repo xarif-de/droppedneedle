@@ -39,6 +39,7 @@ pub mod corrections;
 pub mod duplicates;
 pub mod edition;
 pub mod edition_prefs;
+pub mod holdings;
 pub mod http;
 pub mod identify;
 pub mod identity;
@@ -67,6 +68,7 @@ pub mod service;
 pub mod settings;
 pub mod settings_models;
 pub mod sound;
+mod sweep;
 pub mod tags;
 pub mod wiring;
 

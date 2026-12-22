@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { mayPlay } from '$lib/features/library/state/place';
 	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
@@ -18,6 +19,7 @@
 	import ForgetAlbumModal from './ForgetAlbumModal.svelte';
 	import RemoveTrackFileDialog from './RemoveTrackFileDialog.svelte';
 	import AddToPlaylistModal from '$lib/features/playlists/components/AddToPlaylistModal.svelte';
+	import TrackCopiesDialog from './TrackCopiesDialog.svelte';
 	import { ApiError } from '$lib/api/errors';
 	import { createAlbumPageState } from '../state/albumPageState.svelte';
 	import { createTrackPopularity } from '../state/trackPopularity.svelte';
@@ -132,14 +134,21 @@
 		Boolean(localAlbumQuery.data && localAlbumQuery.data.track_count === 0)
 	);
 	const shareLink = createShareLink();
+	// The track whose other copies are shown, '' while none.
+	let copiesTrackId = $state('');
+	const verifiedTrackIds = $derived(new Set(albumState.localMatch?.verified_track_ids ?? []));
+	// An album waiting for approval, or off a restricted person's library:
+	// its local files neither play nor queue.
+	const localPlays = $derived(mayPlay(albumState.libraryStatus?.place));
 	const trackMenuItems: typeof albumState.getTrackContextMenuItems = (
 		track,
-		resolvedLocal,
+		heldLocal,
 		resolvedJellyfin,
 		resolvedNavidrome = null,
 		resolvedPlex = null
-	) =>
-		albumState.getTrackContextMenuItems(
+	) => {
+		const resolvedLocal = localPlays ? heldLocal : null;
+		return albumState.getTrackContextMenuItems(
 			track,
 			resolvedLocal,
 			resolvedJellyfin,
@@ -147,8 +156,12 @@
 			resolvedPlex,
 			shareLink.can && resolvedLocal
 				? () => void shareLink.share('track', resolvedLocal.track_file_id)
+				: undefined,
+			resolvedLocal && verifiedTrackIds.has(resolvedLocal.track_file_id)
+				? () => (copiesTrackId = resolvedLocal.track_file_id)
 				: undefined
 		);
+	};
 	const canForgetEmpty = $derived(
 		Boolean(authStore.isAdmin && openCopyEmpty && localAlbumQuery.data?.can_forget)
 	);
@@ -393,6 +406,7 @@
 			mbTrackCount={albumState.tracksInfo?.total_tracks ?? 0}
 			releaseGroupMbid={album.musicbrainz_id}
 			{localAlbumId}
+			place={albumState.libraryStatus?.place}
 			{localCopies}
 			noLocalFiles={openCopyEmpty}
 			onshare={shareLink.can && localAlbumId && localAlbumQuery.data && !openCopyEmpty
@@ -560,6 +574,9 @@
 					{#if editionNote}
 						<p class="text-sm text-info">{editionNote}</p>
 					{/if}
+					{#if albumState.libraryStatus?.place === 'waiting'}
+						<p class="text-sm text-muted">Plays once an admin approves it.</p>
+					{/if}
 					<PaperPanel>
 						{#snippet head()}
 							<AlbumSourceBars
@@ -614,7 +631,7 @@
 							youtubeEnabled={integrations.current.youtube}
 							youtubeApiConfigured={integrations.current.youtube_api}
 							jellyfinEnabled={integrations.current.jellyfin}
-							localfilesEnabled={integrations.current.localfiles}
+							localfilesEnabled={integrations.current.localfiles && localPlays}
 							navidromeEnabled={integrations.current.navidrome}
 							plexEnabled={integrations.current.plex}
 							libraryTracksByRecording={albumState.libraryTracksByRecording}
@@ -761,7 +778,13 @@
 		bind:open={organizeFilesOpen}
 		albumId={organizeFilesAlbumId}
 		albumTitle={organizeFilesAlbumTitle}
+		hasMusicBrainzLink={Boolean(albumState.album?.musicbrainz_id)}
+		releaseGroupMbid={albumState.album?.musicbrainz_id ?? null}
 	/>
+{/if}
+
+{#if copiesTrackId}
+	<TrackCopiesDialog trackId={copiesTrackId} onclose={() => (copiesTrackId = '')} />
 {/if}
 
 {#if forgetDialogOpen && localAlbumQuery.data}

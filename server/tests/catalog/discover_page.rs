@@ -1118,7 +1118,13 @@ async fn one_similar_answer_leads_every_list_in_one_order() {
     };
 
     let artist_page = catalog
-        .similar_artists("user-1", SEED, 15, None, RequestPriority::UserInitiated)
+        .similar_artists(
+            &crate::common::whole_view("user-1"),
+            SEED,
+            15,
+            None,
+            RequestPriority::UserInitiated,
+        )
         .await
         .expect("the artist page's similar artists");
     let names: Vec<&str> = artist_page
@@ -1137,7 +1143,7 @@ async fn one_similar_answer_leads_every_list_in_one_order() {
     settled_page(&rig, &app, "the page was built").await;
 
     let album_page = catalog
-        .similar_albums("user-1", &mbid('a', 1), SEED, 5)
+        .similar_albums(&crate::common::whole_view("user-1"), &mbid('a', 1), SEED, 5)
         .await
         .expect("the album page's similar albums");
     let by: Vec<&str> = album_page
@@ -1150,7 +1156,6 @@ async fn one_similar_answer_leads_every_list_in_one_order() {
 
     let mix = shared::similar_artists(
         &KeptFacts::new(rig.platform.db.clone(), rig.platform.clock.clone()),
-        &providers.cache,
         &providers.listenbrainz,
         SEED,
         10,
@@ -1186,7 +1191,13 @@ async fn one_similar_answer_leads_every_list_in_one_order() {
         );
     };
     let artist_page = catalog
-        .similar_artists("user-1", SEED, 15, None, RequestPriority::UserInitiated)
+        .similar_artists(
+            &crate::common::whole_view("user-1"),
+            SEED,
+            15,
+            None,
+            RequestPriority::UserInitiated,
+        )
         .await
         .expect("the artist page's similar artists");
     let names: Vec<&str> = artist_page
@@ -1200,7 +1211,7 @@ async fn one_similar_answer_leads_every_list_in_one_order() {
         "the artist page"
     );
     let album_page = catalog
-        .similar_albums("user-1", &mbid('a', 1), SEED, 5)
+        .similar_albums(&crate::common::whole_view("user-1"), &mbid('a', 1), SEED, 5)
         .await
         .expect("the album page's similar albums");
     left_out(
@@ -1266,7 +1277,6 @@ async fn a_kept_list_answers_and_a_failed_labs_read_rests_labs() {
     let read = |artist: &'static str| {
         shared::similar_artists(
             &facts,
-            &providers.cache,
             &providers.listenbrainz,
             artist,
             100,
@@ -1361,7 +1371,6 @@ async fn labs_reads_rest_after_a_failure_with_the_cache_off() {
     let pass = || {
         shared::similar_artists_each(
             &facts,
-            &providers.cache,
             &providers.listenbrainz,
             &artists,
             10,
@@ -1412,7 +1421,6 @@ async fn a_failed_count_read_keeps_the_list() {
     let read = || {
         shared::similar_artists(
             &facts,
-            &providers.cache,
             &providers.listenbrainz,
             RADIOHEAD,
             3,

@@ -35,12 +35,13 @@
 //! joins a background fetch, which queues behind every page at the
 //! archive; it starts its own. A fetch that
 //! outlasts [`WARM_WAIT`] keeps running in the background while the web
-//! route answers 202 ("warming"), which the frontend polls.
+//! route answers 202 ("warming"), which the frontend polls. An original
+//! may take up to [`ORIGINAL_DEADLINE`] to arrive, background originals
+//! at most [`ORIGINAL_PERMITS`] at a time.
 //!
-//! Artist images come from TheAudioDB's artist thumbnail, else the Deezer
-//! picture and then the Commons portrait of the one Wikidata item carrying
-//! the artist's MBID, matched by exact id. A page reads TheAudioDB from the
-//! cache only; a miss queues a background fill (see [`warm`]) and the page
+//! Artist images come from TheAudioDB's artist thumbnail, else the Commons
+//! portrait of the one Wikidata item carrying the artist's MBID, matched by
+//! exact id. A page reads TheAudioDB from the cache only; a miss queues a background fill (see [`warm`]) and the page
 //! goes on to Wikidata. A Commons portrait keeps its author and licence in
 //! its cache record, which the credit route reads. The catalog names the
 //! candidate URLs through
@@ -74,9 +75,14 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use crate::artwork::covers::{CoverArt, CoverBytes, CoverLookup, CoverOrigin};
+use crate::artwork::covers::{
+    CoverArt, CoverBytes, CoverLookup, CoverOrigin, CoverRefreshOutcome, RefreshCoverError,
+    RefreshCoverResult, RefreshCoverTarget,
+};
 use crate::local::stores::StoreError;
-use droppedneedle_providers::coverart::{ArtworkBytes, DownloadSize, EntityKind};
+use droppedneedle_providers::coverart::{
+    ArtworkBytes, DownloadSize, EntityKind, ORIGINAL_DEADLINE,
+};
 use droppedneedle_providers::musicbrainz::is_valid_mbid;
 use droppedneedle_providers::wikidata::CommonsImage;
 use droppedneedle_providers::{PayloadKind, ProviderError, RequestPriority, Singleflight};
@@ -100,6 +106,8 @@ pub const PAGE_SETTLE: Duration = Duration::from_secs(2);
 pub const WARM_WAIT: Duration = Duration::from_millis(2_500);
 /// How long compat clients (which cannot poll) wait for an archive fetch.
 pub const COMPAT_WAIT: Duration = Duration::from_secs(20);
+/// Total time budget for an explicit admin per-album Cover Art Archive refresh.
+pub const REFRESH_WAIT: Duration = Duration::from_secs(20);
 /// The archive said it has no cover: ask again after seven days.
 pub const MISS_TTL_SECS: u64 = 7 * 24 * 3600;
 /// A source could not be asked (down, refusing, or resting after
@@ -111,6 +119,16 @@ pub const UNUSABLE_TTL_SECS: u64 = 900;
 /// Longest one archive fetch runs, waits for its turn included, once no
 /// page waits on it. Past it the fetch ends and counts as unreachable.
 pub const FLIGHT_LIMIT: Duration = Duration::from_secs(30);
+/// [`FLIGHT_LIMIT`] for an original, timed from its download slot (see
+/// [`ORIGINAL_PERMITS`]): the provider's [`ORIGINAL_DEADLINE`] and a
+/// little more, so the call ends (and is counted) there first.
+pub const ORIGINAL_FLIGHT_LIMIT: Duration = Duration::from_secs(ORIGINAL_DEADLINE.as_secs() + 5);
+/// Background originals downloading at once: each may hold up to
+/// [`MAX_REMOTE_BYTES`] for up to [`ORIGINAL_DEADLINE`], so a run over many
+/// albums waits its turn rather than holding hundreds of megabytes. The
+/// wait for a turn is not timed; a person's ask (one per click) and
+/// thumbnails never wait for one.
+pub const ORIGINAL_PERMITS: usize = 2;
 /// [`FLIGHT_LIMIT`] for an artist image resolve, which asks several
 /// providers in turn.
 pub const ARTIST_FLIGHT_LIMIT: Duration = Duration::from_secs(60);
@@ -132,7 +150,7 @@ const MOSAIC_CANDIDATES: usize = 8;
 /// fetch keeps going in the background).
 pub const PRECACHE_WAIT: Duration = Duration::from_secs(60);
 /// Artist images resolved at once. Each resolve asks Wikidata, which takes
-/// one request at a time, and then Deezer or Commons (MusicBrainz too when
+/// one request at a time, and then Wikimedia Commons (MusicBrainz too when
 /// Wikidata has no match), so more would only queue.
 pub const ARTIST_RESOLVE_PERMITS: usize = 4;
 
@@ -144,7 +162,16 @@ pub struct KnownMissing<'a> {
     cache: Option<&'a ArtworkCache>,
 }
 
-impl KnownMissing<'_> {
+impl<'a> KnownMissing<'a> {
+    /// What `cache` knows is missing, read from memory. Starts the background
+    /// index load on first call and answers false until it is ready.
+    #[must_use]
+    pub fn from_cache(cache: &'a ArtworkCache) -> Self {
+        Self {
+            cache: cache.loaded_or_start().then_some(cache),
+        }
+    }
+
     /// Whether the release-group route answers 404 for the 250 and 500
     /// px covers: the archive's "no art" answer for the 500 file (which
     /// both sizes share) is fresh and no TheAudioDB thumbnail stands in.
@@ -156,12 +183,30 @@ impl KnownMissing<'_> {
             return false;
         };
         is_valid_mbid(&mbid)
-            && cache.knows_missing(&format!(
-                "caa:{}:{mbid}:{}",
-                EntityKind::ReleaseGroup.path(),
-                DownloadSize::Size500.label()
+            && cache.knows_missing(&caa_key(
+                EntityKind::ReleaseGroup,
+                &mbid,
+                DownloadSize::Size500,
             ))
             && !cache.holds(&audiodb_cover_key(&mbid))
+    }
+
+    /// Whether the release route answers 404 for the 250 and 500 px covers:
+    /// the archive's "no art" answer for the 500 file (or the release's
+    /// shared miss marker) is fresh.
+    #[must_use]
+    pub fn release_cover(&self, mbid: &str) -> bool {
+        let mbid = mbid.trim().to_ascii_lowercase();
+        let Some(cache) = self.cache else {
+            return false;
+        };
+        if !is_valid_mbid(&mbid) {
+            return false;
+        }
+        let key_500 = caa_key(EntityKind::Release, &mbid, DownloadSize::Size500);
+        !cache.holds(&key_500)
+            && (cache.knows_missing(&key_500)
+                || cache.knows_missing(&caa_miss_key(EntityKind::Release, &mbid)))
     }
 
     /// Whether the artist route answers 404: the artist's "no picture"
@@ -211,8 +256,8 @@ impl ArtistImageCandidate {
 /// Candidate artist images, best first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtistImageCandidates {
-    /// Pictures to try in order: TheAudioDB thumbnail, then the Deezer
-    /// picture, then the Commons portrait.
+    /// Pictures to try in order: TheAudioDB thumbnail, then the Wikimedia
+    /// Commons portrait.
     pub images: Vec<ArtistImageCandidate>,
     /// A source could not answer, so "no image" is not settled yet and is
     /// asked again sooner.
@@ -258,6 +303,7 @@ pub struct ArtworkService {
     resizes: Singleflight<Option<Rendition>>,
     mosaics: Singleflight<MosaicBuild>,
     resize_permits: Arc<tokio::sync::Semaphore>,
+    original_permits: Arc<tokio::sync::Semaphore>,
     images: Arc<dyn RemoteImages>,
     artist_source: Arc<dyn ArtistImageSource>,
     artist_flights: Singleflight<Fetched>,
@@ -268,6 +314,19 @@ pub struct ArtworkService {
 /// running, or the archive could not be asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoverPending;
+
+/// The archive could not answer, so it is safe to use another source while
+/// keeping a missing result retryable.
+struct ArchiveUnavailable;
+
+/// Which local art a cover lookup may draw from.
+#[derive(Clone, Copy)]
+enum LocalArtScope<'a> {
+    /// Any local album linked to the queried MBID (`release-group` / `release` routes).
+    ByMbid,
+    /// Strictly the queried local album's own art, never borrowing a sibling copy's.
+    Exact(Option<&'a LocalArt>),
+}
 
 /// What one fetch or resolve learned.
 #[derive(Debug, Clone)]
@@ -331,6 +390,7 @@ impl ArtworkService {
             resizes: Singleflight::new(),
             mosaics: Singleflight::new(),
             resize_permits: Arc::new(tokio::sync::Semaphore::new(RESIZE_PERMITS)),
+            original_permits: Arc::new(tokio::sync::Semaphore::new(ORIGINAL_PERMITS)),
             images,
             artist_source,
             artist_flights: Singleflight::new(),
@@ -353,9 +413,7 @@ impl ArtworkService {
     /// index is loaded it knows nothing, and the first call starts the load
     /// in the background, so a page never waits on the disk.
     pub fn known_missing(&self) -> KnownMissing<'_> {
-        KnownMissing {
-            cache: self.cache.loaded_or_start().then_some(&self.cache),
-        }
+        KnownMissing::from_cache(&self.cache)
     }
 
     /// The credit stored with the artist's image, while the image is held.
@@ -384,17 +442,17 @@ impl ArtworkService {
         )
     }
 
-    /// Fill the artist's background-only sources (TheAudioDB). A stored image
-    /// is kept until the cache lets it go, so when a portrait blob is already
-    /// on disk nothing is asked from MusicBrainz or TheAudioDB.
+    /// Fill the artist's background-only sources (TheAudioDB) so its metadata
+    /// cache row is populated, then skip portrait resolution when a blob is
+    /// already cached on disk.
     pub async fn fill_artist_image(&self, artist_mbid: &str) {
+        if !self.artist_source.fill(artist_mbid).await {
+            return;
+        }
         let key = artist_key(artist_mbid);
         if let Some(KeyEntry::Hit { hash, .. }) = self.cache.key(&key).await
             && self.cache.has_blob(&hash).await
         {
-            return;
-        }
-        if !self.artist_source.fill(artist_mbid).await {
             return;
         }
         self.resolve_artist_original(
@@ -416,9 +474,10 @@ impl ArtworkService {
             return true;
         }
         if self
-            .settled(&format!(
-                "caa:{}:{mbid}:500",
-                EntityKind::ReleaseGroup.path()
+            .settled(&caa_key(
+                EntityKind::ReleaseGroup,
+                &mbid,
+                DownloadSize::Size500,
             ))
             .await
         {
@@ -426,6 +485,186 @@ impl ArtworkService {
         }
         self.settled(&caa_miss_key(EntityKind::ReleaseGroup, &mbid))
             .await
+    }
+
+    /// Evict only this album's cached Cover Art Archive entries and miss
+    /// markers, then ask the archive at user priority for fresh front art,
+    /// choosing the file as Library Management does ([`Self::remote_cover`]),
+    /// so the reported hash is the cover it then uses. No fetch begun before
+    /// the eviction answers (flights are keyed by cache generation).
+    pub async fn refresh_album_cover(
+        &self,
+        target: RefreshCoverTarget,
+    ) -> Result<RefreshCoverResult, RefreshCoverError> {
+        let explicit_release = normalize_optional_mbid(target.release_mbid, "release_mbid")?;
+        let explicit_group =
+            normalize_optional_mbid(target.release_group_mbid, "release_group_mbid")?;
+        let local_album_id = target
+            .local_album_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        if local_album_id.is_none() && explicit_release.is_none() && explicit_group.is_none() {
+            return Err(RefreshCoverError::InvalidInput(
+                "Provide at least one of local_album_id, release_mbid, or release_group_mbid."
+                    .to_owned(),
+            ));
+        }
+        let (release_mbid, release_group_mbid, has_local_art) = if let Some(album_id) =
+            local_album_id
+        {
+            let Some(identities) =
+                self.local
+                    .album_cover_identities(&album_id)
+                    .await
+                    .map_err(|error| {
+                        RefreshCoverError::Store(StoreError::db("album cover identities", error))
+                    })?
+            else {
+                return Err(RefreshCoverError::NotFound);
+            };
+            let db_release = identities
+                .release_mbid
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| is_valid_mbid(id));
+            let db_group = identities
+                .release_group_mbid
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| is_valid_mbid(id));
+            (
+                db_release.or(explicit_release),
+                db_group.or(explicit_group),
+                identities.has_local_art,
+            )
+        } else {
+            let mut local = false;
+            if let Some(mbid) = explicit_release.as_deref() {
+                local = self
+                    .local
+                    .by_release(mbid)
+                    .await
+                    .map_err(|error| {
+                        RefreshCoverError::Store(StoreError::db("release local art lookup", error))
+                    })?
+                    .is_some();
+            }
+            if !local && let Some(mbid) = explicit_group.as_deref() {
+                local = self
+                    .local
+                    .by_release_group(mbid)
+                    .await
+                    .map_err(|error| {
+                        RefreshCoverError::Store(StoreError::db(
+                            "release group local art lookup",
+                            error,
+                        ))
+                    })?
+                    .is_some();
+            }
+            (explicit_release, explicit_group, local)
+        };
+
+        let prefer_local_cover_art = self.prefers_local_art();
+        let result = |outcome, cover_hash| {
+            Ok(RefreshCoverResult {
+                outcome,
+                has_local_art,
+                prefer_local_cover_art,
+                cover_hash,
+            })
+        };
+        if release_mbid.is_none() && release_group_mbid.is_none() {
+            return result(CoverRefreshOutcome::Unlinked, None);
+        }
+
+        let mut keys = Vec::new();
+        for (entity, mbid) in [
+            (EntityKind::Release, release_mbid.as_deref()),
+            (EntityKind::ReleaseGroup, release_group_mbid.as_deref()),
+        ] {
+            if let Some(mbid) = mbid {
+                for size in [
+                    DownloadSize::Full,
+                    DownloadSize::Size1200,
+                    DownloadSize::Size500,
+                    DownloadSize::Size250,
+                ] {
+                    keys.push(caa_key(entity, mbid, size));
+                }
+                keys.push(caa_miss_key(entity, mbid));
+            }
+        }
+        self.cache.forget_keys(&keys).await;
+
+        let deadline = tokio::time::Instant::now() + REFRESH_WAIT;
+        if let Some(rel) = release_mbid.as_deref() {
+            match self
+                .refresh_cover(EntityKind::Release, rel, None, deadline)
+                .await
+            {
+                Ok(CoverLookup::Found(cover)) => {
+                    if let Some(rg) = release_group_mbid.as_deref()
+                        && deadline > tokio::time::Instant::now()
+                    {
+                        let _ = self
+                            .refresh_cover(EntityKind::ReleaseGroup, rg, Some("500"), deadline)
+                            .await;
+                    }
+                    return result(CoverRefreshOutcome::Found, Some(cover.hash));
+                }
+                Ok(CoverLookup::Missing) => {}
+                Ok(CoverLookup::Warming) | Err(ArchiveUnavailable) => {
+                    return result(CoverRefreshOutcome::Unavailable, None);
+                }
+            }
+        }
+
+        if let Some(rg) = release_group_mbid.as_deref() {
+            match self
+                .refresh_cover(EntityKind::ReleaseGroup, rg, None, deadline)
+                .await
+            {
+                Ok(CoverLookup::Found(cover)) => {
+                    let rg_500_key = caa_key(EntityKind::ReleaseGroup, rg, DownloadSize::Size500);
+                    let rg_500_gen = self.cache.key_generation(&rg_500_key);
+                    let sized = self.sized(cover.clone(), Some("500")).await;
+                    let _ = self
+                        .cache
+                        .put_if_generation(
+                            &rg_500_key,
+                            rg_500_gen,
+                            sized.bytes,
+                            &sized.content_type,
+                        )
+                        .await;
+                    return result(CoverRefreshOutcome::Found, Some(cover.hash));
+                }
+                Ok(CoverLookup::Missing) => {
+                    return result(CoverRefreshOutcome::Missing, None);
+                }
+                Ok(CoverLookup::Warming) | Err(ArchiveUnavailable) => {
+                    return result(CoverRefreshOutcome::Unavailable, None);
+                }
+            }
+        }
+
+        result(CoverRefreshOutcome::Missing, None)
+    }
+
+    /// [`Self::remote_cover`] for [`Self::refresh_album_cover`], at user
+    /// priority until `deadline`. A fetch still running then goes on and
+    /// lands in the cache; the refresh reports the archive unavailable.
+    async fn refresh_cover(
+        &self,
+        entity: EntityKind,
+        mbid: &str,
+        size: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<CoverLookup, ArchiveUnavailable> {
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let cover = self.remote_cover(entity, mbid, size, wait, RequestPriority::ImageFetch);
+        tokio::time::timeout(wait, cover)
+            .await
+            .unwrap_or(Ok(CoverLookup::Warming))
     }
 
     /// Fetch and cache a release group's 500 px cover now (the precache
@@ -447,8 +686,10 @@ impl ArtworkService {
     /// A release's front cover (its release group's when the release has
     /// none) at `size` (`None` for the original), through the cache and
     /// the fallbacks the pages use. Library Management embeds it and writes
-    /// it next to the album. `Err` when an archive fetch is still running.
-    /// The archive is asked at `priority`.
+    /// it next to the album. `Err` when an archive fetch is still running:
+    /// the release group's cover, which may show another edition, is never
+    /// used while the release's own answer is pending. The archive is asked
+    /// at `priority`.
     pub async fn front_cover(
         &self,
         release_mbid: &str,
@@ -456,7 +697,6 @@ impl ArtworkService {
         size: Option<&str>,
         priority: RequestPriority,
     ) -> Result<Option<CoverBytes>, CoverPending> {
-        let mut warming = false;
         for (entity, mbid) in [
             (EntityKind::Release, release_mbid),
             (EntityKind::ReleaseGroup, release_group_mbid),
@@ -466,11 +706,11 @@ impl ArtworkService {
                 .await
             {
                 CoverLookup::Found(cover) => return Ok(Some(cover)),
-                CoverLookup::Warming => warming = true,
+                CoverLookup::Warming => return Err(CoverPending),
                 CoverLookup::Missing => {}
             }
         }
-        if warming { Err(CoverPending) } else { Ok(None) }
+        Ok(None)
     }
 
     /// The archive's front cover for exactly this release, at full size,
@@ -492,9 +732,9 @@ impl ArtworkService {
             .remote_cover(EntityKind::Release, &mbid, None, PRECACHE_WAIT, priority)
             .await
         {
-            CoverLookup::Found(cover) => Ok(Some(cover)),
-            CoverLookup::Missing => Ok(None),
-            CoverLookup::Warming => Err(CoverPending),
+            Ok(CoverLookup::Found(cover)) => Ok(Some(cover)),
+            Ok(CoverLookup::Missing) => Ok(None),
+            Ok(CoverLookup::Warming) | Err(ArchiveUnavailable) => Err(CoverPending),
         }
     }
 
@@ -555,42 +795,37 @@ impl ArtworkService {
         self.peek_remote_cover(EntityKind::Release, &mbid).await
     }
 
-    /// Cache-only check for one archive cover (original size only, zero disk
-    /// writes): `Some(Some(cover))` on hit, `Some(None)` on unexpired miss,
-    /// `None` when uncached or unreachable.
+    /// Cache-only check for one archive cover at full size, read as
+    /// [`Self::remote_cover`] asks it (zero disk writes): `Some(Some(cover))`
+    /// on hit, `Some(None)` on unexpired miss, `None` when uncached or
+    /// unreachable.
     async fn peek_remote_cover(
         &self,
         entity: EntityKind,
         mbid: &str,
     ) -> Option<Option<CoverBytes>> {
-        let (file, _) = archive_source(None);
-        let key = format!("caa:{}:{mbid}:{}", entity.path(), file.label());
-        let shared_miss = caa_miss_key(entity, mbid);
-        match self.cache.key(&key).await {
-            Some(KeyEntry::Hit { hash, content_type }) => {
-                if let Some(bytes) = self.cache.blob(&hash).await {
-                    return Some(Some(CoverBytes {
-                        bytes,
-                        content_type,
-                        source: CAA_SOURCE.to_owned(),
-                        origin: CoverOrigin::Remote,
-                        hash,
-                        version: None,
-                    }));
+        let now = self.cache.unix_now();
+        for file in [DownloadSize::Full, DownloadSize::Size1200] {
+            match self.cache.key(&caa_key(entity, mbid, file)).await {
+                Some(KeyEntry::Hit { hash, content_type }) => {
+                    if let Some(bytes) = self.cache.blob(&hash).await {
+                        return Some(Some(archive_cover(bytes, content_type, hash)));
+                    }
                 }
+                // The original could not be used: its 1200 rendition stands in.
+                Some(KeyEntry::Miss { until }) if until > now && file == DownloadSize::Full => {
+                    continue;
+                }
+                Some(KeyEntry::Miss { until }) if until > now => return Some(None),
+                _ => {}
             }
-            Some(KeyEntry::Miss { until }) if until > self.cache.unix_now() => {
-                return Some(None);
-            }
-            _ => {}
+            break;
         }
-        if matches!(
-            self.cache.key(&shared_miss).await,
-            Some(KeyEntry::Miss { until }) if until > self.cache.unix_now()
-        ) {
-            return Some(None);
-        }
-        None
+        matches!(
+            self.cache.key(&caa_miss_key(entity, mbid)).await,
+            Some(KeyEntry::Miss { until }) if until > now
+        )
+        .then_some(None)
     }
 
     /// Whether TheAudioDB's thumbnail for a release group is settled.
@@ -781,19 +1016,41 @@ impl ArtworkService {
         wait: Duration,
         priority: RequestPriority,
     ) -> CoverLookup {
+        self.cover_for_mbid(entity, mbid, size, wait, priority, LocalArtScope::ByMbid)
+            .await
+    }
+
+    async fn cover_for_mbid(
+        &self,
+        entity: EntityKind,
+        mbid: &str,
+        size: Option<&str>,
+        wait: Duration,
+        priority: RequestPriority,
+        local_scope: LocalArtScope<'_>,
+    ) -> CoverLookup {
         let mbid = mbid.trim().to_ascii_lowercase();
         if !is_valid_mbid(&mbid) {
             return CoverLookup::Missing;
         }
         let prefer_local = prefers_local(&self.settings);
-        if prefer_local && let Some(cover) = self.local_for(entity, &mbid, size).await {
+        if prefer_local
+            && let Some(cover) = self.local_cover(entity, &mbid, size, local_scope).await
+        {
             return CoverLookup::Found(cover);
         }
-        match self.remote_cover(entity, &mbid, size, wait, priority).await {
-            CoverLookup::Missing => {}
-            other => return other,
-        }
-        if !prefer_local && let Some(cover) = self.local_for(entity, &mbid, size).await {
+        let archive_unavailable = match self.remote_cover(entity, &mbid, size, wait, priority).await
+        {
+            Ok(CoverLookup::Missing) => false,
+            // Compat callers cannot poll. After their longer wait, a known
+            // local cover still gives them something to show.
+            Ok(CoverLookup::Warming) if wait == COMPAT_WAIT => false,
+            Ok(cover) => return cover,
+            Err(ArchiveUnavailable) => true,
+        };
+        if !prefer_local
+            && let Some(cover) = self.local_cover(entity, &mbid, size, local_scope).await
+        {
             return CoverLookup::Found(cover);
         }
         if entity == EntityKind::ReleaseGroup
@@ -807,7 +1064,62 @@ impl ArtworkService {
         {
             return CoverLookup::Found(self.sized(cover, size).await);
         }
-        CoverLookup::Missing
+        if archive_unavailable && wait != COMPAT_WAIT {
+            CoverLookup::Warming
+        } else {
+            CoverLookup::Missing
+        }
+    }
+
+    async fn local_cover(
+        &self,
+        entity: EntityKind,
+        mbid: &str,
+        size: Option<&str>,
+        local_scope: LocalArtScope<'_>,
+    ) -> Option<CoverBytes> {
+        match local_scope {
+            LocalArtScope::ByMbid => self.local_for(entity, mbid, size).await,
+            LocalArtScope::Exact(Some(art)) => self.serve_local(art, size).await,
+            LocalArtScope::Exact(None) => None,
+        }
+    }
+
+    async fn album_cover_lookup(
+        &self,
+        album_id: &str,
+        size: Option<&str>,
+        wait: Duration,
+    ) -> Result<CoverLookup, StoreError> {
+        let Some(context) = self
+            .local
+            .album(album_id)
+            .await
+            .map_err(|error| StoreError::db("album art lookup", error))?
+        else {
+            return Ok(CoverLookup::Missing);
+        };
+        if let Some(group) = context.release_group_mbid.as_deref()
+            && is_valid_mbid(group.trim())
+        {
+            return Ok(self
+                .cover_for_mbid(
+                    EntityKind::ReleaseGroup,
+                    group,
+                    size,
+                    wait,
+                    RequestPriority::ImageFetch,
+                    LocalArtScope::Exact(context.local.as_ref()),
+                )
+                .await);
+        }
+        Ok(if let Some(art) = &context.local {
+            self.serve_local(art, size)
+                .await
+                .map_or(CoverLookup::Missing, CoverLookup::Found)
+        } else {
+            CoverLookup::Missing
+        })
     }
 
     async fn local_for(
@@ -833,7 +1145,9 @@ impl ArtworkService {
     /// A scan-recorded art row at `size` (`None` is full size). A sized
     /// request is answered from the rendition recorded for the file's
     /// current stat without opening the file. Otherwise the file is read
-    /// and scaled down once, and only the rendition is cached.
+    /// and scaled down once, and only the rendition is cached. A folder
+    /// image gone since the scan gives way to [`LocalArt::stand_in`], kept
+    /// under no version or rendition key, so no page holds on to it.
     async fn serve_local(&self, art: &LocalArt, size: Option<&str>) -> Option<CoverBytes> {
         let stamp_key = match size.and_then(|size| size.parse::<u32>().ok()) {
             Some(max) => local_art_stamp(art)
@@ -851,17 +1165,24 @@ impl ArtworkService {
                 ..cover
             });
         }
-        let (bytes, content_type) = read_local_art(art).await?;
+        let ((bytes, content_type), source, version) = match read_local_art(art).await {
+            Some(read) => (read, art.source.clone(), Some(art.version)),
+            None => {
+                let stand_in = art.stand_in()?;
+                (read_local_art(&stand_in).await?, stand_in.source, None)
+            }
+        };
         let original = CoverBytes {
             hash: sha256_hex(&bytes),
             bytes,
             content_type: content_type.to_owned(),
-            source: art.source.clone(),
+            source,
             origin: CoverOrigin::Local,
-            version: Some(art.version),
+            version,
         };
         let cover = self.sized(original, size).await;
         if let Some(key) = stamp_key
+            && version.is_some()
             && self.cache.has_blob(&cover.hash).await
         {
             self.cache
@@ -994,7 +1315,10 @@ impl ArtworkService {
 
     /// Archive cover through the cache, waiting up to `wait`. A 250 or 375
     /// is made from the 500 file, so the three sizes share one fetch and one
-    /// "no art" answer.
+    /// "no art" answer. An original the archive sent but that cannot be
+    /// used (too large, say) gives way to its 1200 rendition; a release
+    /// with no front is already known for every size, so it costs no
+    /// second call.
     async fn remote_cover(
         &self,
         entity: EntityKind,
@@ -1002,14 +1326,20 @@ impl ArtworkService {
         size: Option<&str>,
         wait: Duration,
         priority: RequestPriority,
-    ) -> CoverLookup {
+    ) -> Result<CoverLookup, ArchiveUnavailable> {
         let (file, scaled) = archive_source(size);
-        match self.archive_file(entity, mbid, file, wait, priority).await {
+        let mut found = self.archive_file(entity, mbid, file, wait, priority).await;
+        if file == DownloadSize::Full && matches!(found, Ok(CoverLookup::Missing)) {
+            found = self
+                .archive_file(entity, mbid, DownloadSize::Size1200, wait, priority)
+                .await;
+        }
+        Ok(match found? {
             CoverLookup::Found(cover) if scaled => {
                 CoverLookup::Found(self.sized(cover, size).await)
             }
             other => other,
-        }
+        })
     }
 
     /// One archive file (the original or a thumbnail width) through the
@@ -1023,28 +1353,21 @@ impl ArtworkService {
         size: DownloadSize,
         wait: Duration,
         priority: RequestPriority,
-    ) -> CoverLookup {
+    ) -> Result<CoverLookup, ArchiveUnavailable> {
         let remote = self.remote.clone();
-        let key = format!("caa:{}:{mbid}:{}", entity.path(), size.label());
+        let key = caa_key(entity, mbid, size);
         let shared_miss = caa_miss_key(entity, mbid);
         match self.cache.key(&key).await {
             Some(KeyEntry::Hit { hash, content_type }) => {
                 if let Some(bytes) = self.cache.blob(&hash).await {
-                    return CoverLookup::Found(CoverBytes {
-                        bytes,
-                        content_type,
-                        source: CAA_SOURCE.to_owned(),
-                        origin: CoverOrigin::Remote,
-                        hash,
-                        version: None,
-                    });
+                    return Ok(CoverLookup::Found(archive_cover(bytes, content_type, hash)));
                 }
             }
             Some(KeyEntry::Miss { until }) if until > self.cache.unix_now() => {
-                return CoverLookup::Missing;
+                return Ok(CoverLookup::Missing);
             }
             Some(KeyEntry::Unreachable { until }) if until > self.cache.unix_now() => {
-                return CoverLookup::Warming;
+                return Err(ArchiveUnavailable);
             }
             _ => {}
         }
@@ -1052,7 +1375,7 @@ impl ArtworkService {
             self.cache.key(&shared_miss).await,
             Some(KeyEntry::Miss { until }) if until > self.cache.unix_now()
         ) {
-            return CoverLookup::Missing;
+            return Ok(CoverLookup::Missing);
         }
         let flights = self.flights.clone();
         let cache = self.cache.clone();
@@ -1062,18 +1385,40 @@ impl ArtworkService {
         } else {
             "background"
         };
-        let flight_key = format!("{class}:{key}");
+        // Generations move only when keys are forgotten or the cache is
+        // cleared, so a fetch begun before that (whose answer the cache
+        // turns away) is never joined after it.
+        let key_gen = cache.key_generation(&key);
+        let miss_gen = cache.key_generation(&shared_miss);
+        let flight_key = format!("{class}:{key}:{key_gen}");
+        let limit = if size == DownloadSize::Full {
+            ORIGINAL_FLIGHT_LIMIT
+        } else {
+            FLIGHT_LIMIT
+        };
+        let turns = (size == DownloadSize::Full && !priority.is_user_facing())
+            .then(|| self.original_permits.clone());
         // A page asking again (a poll) while its fetch runs is answered at
         // once rather than waiting out another `wait`. Only the web routes,
         // which poll a 202; compat callers wait and join the flight.
         if priority.is_user_facing() && wait <= WARM_WAIT && flights.is_running(&flight_key).await {
-            return CoverLookup::Warming;
+            return Ok(CoverLookup::Warming);
         }
         // Spawned so a fetch the caller stops waiting for still lands in
         // the cache for the next request.
         let flight = tokio::spawn(async move {
             flights
                 .run(&flight_key, move || async move {
+                    // The semaphore is never closed, so a turn always comes.
+                    let _turn = match &turns {
+                        Some(turns) => turns.acquire().await.ok(),
+                        None => None,
+                    };
+                    // Forgotten or cleared while it waited: the cache would
+                    // turn the answer away, so the archive is not asked.
+                    if cache.key_generation(&key) != key_gen {
+                        return Ok(Fetched::Unreachable);
+                    }
                     let fetch = fetch_and_store(
                         remote.as_ref(),
                         &cache,
@@ -1084,12 +1429,16 @@ impl ArtworkService {
                             priority,
                         },
                         &key,
+                        key_gen,
+                        miss_gen,
                     );
-                    Ok(match tokio::time::timeout(FLIGHT_LIMIT, fetch).await {
+                    Ok(match tokio::time::timeout(limit, fetch).await {
                         Ok(fetched) => fetched,
                         Err(_) => {
                             tracing::debug!(mbid = %mbid, "cover fetch ran out of time");
-                            cache.put_unreachable(&key, OUTAGE_TTL_SECS).await;
+                            cache
+                                .put_unreachable_if_generation(&key, key_gen, OUTAGE_TTL_SECS)
+                                .await;
                             Fetched::Unreachable
                         }
                     })
@@ -1097,16 +1446,19 @@ impl ArtworkService {
                 .await
         });
         match tokio::time::timeout(wait, flight).await {
-            Ok(Ok(Ok(fetched))) => fetched.lookup(),
+            Ok(Ok(Ok(fetched))) => match fetched.as_ref() {
+                Fetched::Unreachable => Err(ArchiveUnavailable),
+                other => Ok(other.lookup()),
+            },
             Ok(Ok(Err(error))) => {
                 tracing::warn!(%error, "cover fetch failed");
-                CoverLookup::Missing
+                Ok(CoverLookup::Missing)
             }
             Ok(Err(error)) => {
                 tracing::error!(%error, "cover fetch task failed");
-                CoverLookup::Missing
+                Ok(CoverLookup::Missing)
             }
-            Err(_) => CoverLookup::Warming,
+            Err(_) => Ok(CoverLookup::Warming),
         }
     }
 }
@@ -1240,12 +1592,15 @@ struct CoverFetch<'a> {
 }
 
 /// One archive fetch: store the bytes, a miss marker, or an unreachable
-/// marker.
+/// marker, guarded by the key and shared-miss generations captured when the
+/// fetch began so a stale flight never overwrites a refreshed entry.
 async fn fetch_and_store(
     remote: &dyn RemoteCovers,
     cache: &ArtworkCache,
     fetch: CoverFetch<'_>,
     key: &str,
+    key_gen: u64,
+    miss_gen: u64,
 ) -> Fetched {
     let CoverFetch {
         entity,
@@ -1255,22 +1610,21 @@ async fn fetch_and_store(
     } = fetch;
     match remote.front(entity, mbid, size, priority).await {
         Ok(Some(art)) => {
-            let hash = cache
-                .put(Some(key), art.bytes.clone(), &art.content_type)
-                .await;
-            Fetched::Found(CoverBytes {
-                bytes: art.bytes,
-                content_type: art.content_type,
-                source: CAA_SOURCE.to_owned(),
-                origin: CoverOrigin::Remote,
-                hash,
-                version: None,
-            })
+            let hash = match cache
+                .put_if_generation(key, key_gen, art.bytes.clone(), &art.content_type)
+                .await
+            {
+                Some(hash) => hash,
+                None => sha256_hex(&art.bytes),
+            };
+            Fetched::Found(archive_cover(art.bytes, art.content_type, hash))
         }
         Ok(None) => {
-            cache.put_miss(key, MISS_TTL_SECS).await;
             cache
-                .put_miss(&caa_miss_key(entity, mbid), MISS_TTL_SECS)
+                .put_miss_if_generation(key, key_gen, MISS_TTL_SECS)
+                .await;
+            cache
+                .put_miss_if_generation(&caa_miss_key(entity, mbid), miss_gen, MISS_TTL_SECS)
                 .await;
             Fetched::Missing
         }
@@ -1278,11 +1632,11 @@ async fn fetch_and_store(
             tracing::warn!(%error, entity = entity.path(), mbid, "cover art archive fetch failed");
             match failure_marker(&error) {
                 Marker::Unreachable(ttl) => {
-                    cache.put_unreachable(key, ttl).await;
+                    cache.put_unreachable_if_generation(key, key_gen, ttl).await;
                     Fetched::Unreachable
                 }
                 Marker::Miss(ttl) => {
-                    cache.put_miss(key, ttl).await;
+                    cache.put_miss_if_generation(key, key_gen, ttl).await;
                     Fetched::Missing
                 }
             }
@@ -1464,10 +1818,43 @@ async fn resolve_artist(
     }
 }
 
+/// Cover Art Archive bytes as a cover.
+fn archive_cover(bytes: Vec<u8>, content_type: String, hash: String) -> CoverBytes {
+    CoverBytes {
+        bytes,
+        content_type,
+        source: CAA_SOURCE.to_owned(),
+        origin: CoverOrigin::Remote,
+        hash,
+        version: None,
+    }
+}
+
+/// Cache key for one Cover Art Archive file.
+fn caa_key(entity: EntityKind, mbid: &str, size: DownloadSize) -> String {
+    format!("caa:{}:{mbid}:{}", entity.path(), size.label())
+}
+
 /// Shared size-independent Cover Art Archive miss key: a 404 means the entity
 /// has no front cover at any resolution.
 fn caa_miss_key(entity: EntityKind, mbid: &str) -> String {
     format!("caa:{}:{mbid}:miss", entity.path())
+}
+
+fn normalize_optional_mbid(
+    value: Option<String>,
+    field: &str,
+) -> Result<Option<String>, RefreshCoverError> {
+    let Some(raw) = value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if !is_valid_mbid(&lower) {
+        return Err(RefreshCoverError::InvalidInput(format!(
+            "{field} must be a valid MusicBrainz UUID."
+        )));
+    }
+    Ok(Some(lower))
 }
 
 /// The archive file a validated size (`250`, `375`, `500`, `1200`, or
@@ -1543,41 +1930,21 @@ impl CoverArt for ArtworkService {
         size: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<CoverBytes>, StoreError>> {
         Box::pin(async move {
-            let context = match self.local.album(album_id).await {
-                Ok(Some(context)) => context,
-                Ok(None) => return Ok(None),
-                Err(error) => {
-                    return Err(StoreError::db("album art lookup", error));
-                }
-            };
-            let prefer_local = prefers_local(&self.settings);
-            if prefer_local
-                && let Some(art) = &context.local
-                && let Some(cover) = self.serve_local(art, size).await
-            {
-                return Ok(Some(cover));
-            }
-            if let Some(group) = &context.release_group_mbid {
-                let group = group.trim().to_ascii_lowercase();
-                if is_valid_mbid(&group)
-                    && let CoverLookup::Found(cover) = self
-                        .remote_cover(
-                            EntityKind::ReleaseGroup,
-                            &group,
-                            size,
-                            COMPAT_WAIT,
-                            RequestPriority::ImageFetch,
-                        )
-                        .await
-                {
-                    return Ok(Some(cover));
-                }
-            }
-            Ok(match &context.local {
-                Some(art) if !prefer_local => self.serve_local(art, size).await,
-                _ => None,
-            })
+            Ok(
+                match self.album_cover_lookup(album_id, size, COMPAT_WAIT).await? {
+                    CoverLookup::Found(cover) => Some(cover),
+                    CoverLookup::Warming | CoverLookup::Missing => None,
+                },
+            )
         })
+    }
+
+    fn preferred_album_cover<'a>(
+        &'a self,
+        album_id: &'a str,
+        size: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<CoverLookup, StoreError>> {
+        Box::pin(self.album_cover_lookup(album_id, size, WARM_WAIT))
     }
 
     fn local_album_art<'a>(
@@ -1614,5 +1981,12 @@ impl CoverArt for ArtworkService {
                 }
             }
         })
+    }
+
+    fn refresh_album_cover<'a>(
+        &'a self,
+        target: RefreshCoverTarget,
+    ) -> BoxFuture<'a, Result<RefreshCoverResult, RefreshCoverError>> {
+        Box::pin(ArtworkService::refresh_album_cover(self, target))
     }
 }

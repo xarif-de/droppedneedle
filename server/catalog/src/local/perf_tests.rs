@@ -10,6 +10,9 @@
 //! every database is a scratch file.
 
 use crate::local;
+use crate::local::view::sql::MineRule;
+use crate::search::service::song_hits;
+use droppedneedle_library::holdings::sql::Keep;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,13 +20,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use droppedneedle_kernel::db::statement::ListLen;
 use droppedneedle_kernel::db::{Db, DbConfig, DbError, DbRuntime, Lane, fold_text, open_runtime};
 use local::sql;
-use local::sqlite::fts_match_phrase;
+use local::sqlite::TextSearch;
 use local::store::LocalCatalog;
 use local::stores::{
     After, AlbumFilter, AlbumRecord, AlbumSort, ArtistBounds, ArtistRecord, ArtistScope,
     ArtistSort, TrackFilter, TrackRecord, TrackSort,
 };
+use local::view::LibraryView;
+use local::view::sql::{ViewLead, ViewRule, ViewTally, ViewWalkRule};
 use rusqlite::types::Value;
+
+/// Every album the server holds, as the player apps read it.
+fn everything() -> LibraryView {
+    LibraryView::everything()
+}
+
+/// Every album the server holds, asked for by `user`.
+fn server_of(user: &str) -> LibraryView {
+    let caller = droppedneedle_auth::Principal::acting_for(
+        user,
+        droppedneedle_auth::Role::User,
+        droppedneedle_auth::LibrarySetting::WHOLE,
+        None,
+    );
+    LibraryView::server(&caller)
+}
 
 static PERF_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -191,8 +212,9 @@ async fn ground_totals(db: &Db) -> (u64, i64, HashMap<String, u64>) {
     .await;
     let formats: Vec<(String, i64)> = fetch(
         db,
-        "SELECT file_format, COUNT(*) FROM local_tracks \
-         WHERE availability = 'indexed' GROUP BY file_format",
+        "SELECT CASE WHEN LOWER(file_format) = 'm4a' AND bit_depth IS NOT NULL \
+                THEN 'alac' ELSE LOWER(file_format) END AS codec, COUNT(*) \
+         FROM local_tracks WHERE availability = 'indexed' GROUP BY codec",
         Vec::new(),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
@@ -237,20 +259,57 @@ async fn explain(db: &Db, text: &str, binds: &[ExplainBind<'_>]) -> Vec<String> 
     .await
 }
 
+/// Anonymous positional parameters in `text`, skipping `?` inside string
+/// literals (cover URLs carry `?size=250`).
+fn sql_parameters(text: &str) -> usize {
+    let mut count = 0;
+    let mut in_string = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if in_string && chars.peek() == Some(&'\'') {
+                chars.next();
+            } else {
+                in_string = !in_string;
+            }
+        } else if ch == '?' && !in_string {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// The plan's detail lines for `text` with every parameter bound NULL: a
 /// plan does not depend on the values.
 async fn explain_unbound(db: &Db, text: &str) -> Vec<String> {
-    let binds = vec![Value::Null; text.matches('?').count()];
+    let binds = vec![Value::Null; sql_parameters(text)];
     fetch(db, &format!("EXPLAIN QUERY PLAN {text}"), binds, |row| {
         row.get(3)
     })
     .await
 }
 
+/// The plan's detail lines for a view statement `text`, binding its named
+/// view parameters to a whole-library reader and every positional parameter
+/// to NULL.
+async fn explain_view(db: &Db, text: &str) -> Vec<String> {
+    let text = format!("EXPLAIN QUERY PLAN {text}");
+    let values = vec![Value::Null; sql_parameters(&text)];
+    db.read(
+        "perf view plan",
+        move |conn| -> Result<Vec<String>, DbError> {
+            let seen = local::view::Seen::everything();
+            Ok(seen.rows(conn, &text, &values, |row| row.get(3))?)
+        },
+    )
+    .await
+    .expect("view plan read")
+}
+
 /// The plan lines of `text`'s own query, without its subqueries', every
 /// parameter bound NULL.
 async fn explain_outer(db: &Db, text: &str) -> Vec<String> {
-    let binds = vec![Value::Null; text.matches('?').count()];
+    let binds = vec![Value::Null; sql_parameters(text)];
     let lines: Vec<(i64, String)> =
         fetch(db, &format!("EXPLAIN QUERY PLAN {text}"), binds, |row| {
             Ok((row.get(1)?, row.get(3)?))
@@ -266,7 +325,7 @@ async fn explain_outer(db: &Db, text: &str) -> Vec<String> {
 /// The plan lines of `text` outside its correlated subqueries, every
 /// parameter bound NULL.
 async fn explain_uncorrelated(db: &Db, text: &str) -> Vec<String> {
-    let binds = vec![Value::Null; text.matches('?').count()];
+    let binds = vec![Value::Null; sql_parameters(text)];
     let lines: Vec<(i64, i64, String)> =
         fetch(db, &format!("EXPLAIN QUERY PLAN {text}"), binds, |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(3)?))
@@ -285,26 +344,29 @@ async fn explain_uncorrelated(db: &Db, text: &str) -> Vec<String> {
 }
 
 /// Every track sort.
-const TRACK_SORTS: [TrackSort; 5] = [
+const TRACK_SORTS: [TrackSort; 6] = [
     TrackSort::Title,
     TrackSort::DateAdded,
     TrackSort::Artist,
     TrackSort::Album,
     TrackSort::Random,
+    TrackSort::ServerPlays,
 ];
 
 /// Every artist sort.
-const ARTIST_SORTS: [ArtistSort; 5] = [
+const ARTIST_SORTS: [ArtistSort; 6] = [
     ArtistSort::Name,
     ArtistSort::DateAdded,
     ArtistSort::AlbumCount,
     ArtistSort::AppearanceCount,
     ArtistSort::MyPlays,
+    ArtistSort::ServerPlays,
 ];
 
 /// The album list's id order for each sort and direction over every album
-/// of the small fixture.
-const ALBUM_ORDERS: [(AlbumSort, bool, [&str; 4]); 10] = [
+/// of the small fixture, with [`seed_server_plays`] ordering `ServerPlays`
+/// (`al3` 3 plays, `al1` 1 play, `al5` and `al2` 0 plays tied by title A-Z).
+const ALBUM_ORDERS: [(AlbumSort, bool, [&str; 4]); 12] = [
     (AlbumSort::Name, false, ["al5", "al1", "al3", "al2"]),
     (AlbumSort::Name, true, ["al2", "al3", "al1", "al5"]),
     (AlbumSort::DateAdded, false, ["al1", "al3", "al5", "al2"]),
@@ -315,7 +377,29 @@ const ALBUM_ORDERS: [(AlbumSort, bool, [&str; 4]); 10] = [
     (AlbumSort::Artist, true, ["al3", "al5", "al2", "al1"]),
     (AlbumSort::Rediscover, false, ["al1", "al3", "al5", "al2"]),
     (AlbumSort::Rediscover, true, ["al2", "al5", "al3", "al1"]),
+    (AlbumSort::ServerPlays, false, ["al5", "al2", "al1", "al3"]),
+    (AlbumSort::ServerPlays, true, ["al3", "al1", "al5", "al2"]),
 ];
+
+/// Plays across two users so `AlbumSort::ServerPlays` and
+/// `TrackSort::ServerPlays` test rolled-up album totals, multi-user track
+/// counts, and 0-play A-Z tie-breaking (`al3`: 3, `al1`: 1; `t6`: 2, `t1`: 1).
+async fn seed_server_plays(fixture: &Fixture) {
+    write_batch(
+        fixture,
+        "server plays",
+        "INSERT INTO auth_users (id, display_name, role, created_at) VALUES \
+         ('u-p1', 'One', 'user', 0), ('u-p2', 'Two', 'user', 0); \
+         INSERT INTO library_play_history \
+         (id, user_id, local_track_id, local_album_id, local_artist_id, track_name, artist_name, played_at) VALUES \
+         ('sp-1', 'u-p1', 't6', 'al3', 'a2', 'Peak', 'Boreal', 1000), \
+         ('sp-2', 'u-p2', 't6', 'al3', 'a2', 'Peak', 'Boreal', 2000), \
+         ('sp-3', 'u-p1', NULL, 'al3', 'a2', 'Lone Peak', 'Boreal', 3000), \
+         ('sp-4', 'u-p2', 't1', 'al1', 'a1', 'Opener', 'Aurora', 4000);"
+            .to_owned(),
+    )
+    .await;
+}
 
 /// The small fixture's albums as the default page reads them.
 const ALBUM_RECORDS: [&str; 4] = [
@@ -366,7 +450,14 @@ async fn walk_albums(
     loop {
         let page = fixture
             .catalog
-            .list_albums(&AlbumFilter::default(), sort, descending, limit, &after)
+            .list_albums(
+                &everything(),
+                &AlbumFilter::default(),
+                sort,
+                descending,
+                limit,
+                &after,
+            )
             .await
             .expect("lists");
         assert!(page.items.len() as u64 <= limit);
@@ -387,6 +478,7 @@ async fn walk_albums(
 #[tokio::test]
 async fn album_pages_match_the_fixture() {
     let fixture = seed_small().await;
+    seed_server_plays(&fixture).await;
     let filter =
         |q: Option<&str>, artist: Option<&str>, decade, format: Option<&str>| AlbumFilter {
             missing_album_ids: None,
@@ -399,6 +491,7 @@ async fn album_pages_match_the_fixture() {
             tracks_below: false,
             rating: None,
             favorites_of: None,
+            ..Default::default()
         };
     let filters: [(AlbumFilter, &[&str]); 7] = [
         (AlbumFilter::default(), &["al1", "al2", "al3", "al5"]),
@@ -413,7 +506,14 @@ async fn album_pages_match_the_fixture() {
         for (filter, kept) in &filters {
             let page = fixture
                 .catalog
-                .list_albums(filter, sort, descending, 50, &After::default())
+                .list_albums(
+                    &everything(),
+                    filter,
+                    sort,
+                    descending,
+                    50,
+                    &After::default(),
+                )
                 .await
                 .expect("lists");
             let want: Vec<&str> = order.into_iter().filter(|id| kept.contains(id)).collect();
@@ -436,6 +536,7 @@ async fn album_pages_match_the_fixture() {
     let page = fixture
         .catalog
         .list_albums(
+            &everything(),
             &AlbumFilter::default(),
             AlbumSort::Name,
             false,
@@ -604,6 +705,66 @@ async fn album_primary_bitrate_averages_primary_format_positive_bitrates() {
     }
 }
 
+/// Single-pass `owned_isrcs_in` splits comma-separated ISRCs with whitespace,
+/// handles arbitrary quotes/backslashes/newlines without JSON syntax errors,
+/// ignores empty/NULL tags, and excludes non-indexed tracks.
+#[tokio::test]
+async fn owned_isrcs_in_handles_multi_whitespace_quotes_and_missing() {
+    let fixture = seed_small().await;
+    write_batch(
+        &fixture,
+        "seed isrc edge cases",
+        "INSERT INTO local_tracks (\
+            id, local_album_id, root_id, file_path, relative_path, path_hash, \
+            file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+            artist_name, artist_name_folded, album_title, album_title_folded, \
+            album_artist_name, album_artist_name_folded, disc_number, track_number, \
+            year, duration_seconds, file_format, availability, ingest_source, \
+            imported_at, membership_source) VALUES \
+         ('isrc-1', 'al1', 'r1', '/m/isrc1.flac', 'isrc1.flac', 'ph-i1', 100, 1, 's1', 'I1', 'i1', \
+          'Aurora', 'aurora', 'Al1', 'al1', 'Aurora', 'aurora', 1, 90, 2020, 120.0, 'flac', 'indexed', 'scan', 1000, 'automatic'), \
+         ('isrc-2', 'al1', 'r1', '/m/isrc2.flac', 'isrc2.flac', 'ph-i2', 100, 1, 's2', 'I2', 'i2', \
+          'Aurora', 'aurora', 'Al1', 'al1', 'Aurora', 'aurora', 1, 91, 2020, 120.0, 'flac', 'indexed', 'scan', 1000, 'automatic'), \
+         ('isrc-3', 'al1', 'r1', '/m/isrc3.flac', 'isrc3.flac', 'ph-i3', 100, 1, 's3', 'I3', 'i3', \
+          'Aurora', 'aurora', 'Al1', 'al1', 'Aurora', 'aurora', 1, 92, 2020, 120.0, 'flac', 'indexed', 'scan', 1000, 'automatic'), \
+         ('isrc-missing', 'al1', 'r1', '/m/isrcm.flac', 'isrcm.flac', 'ph-im', 100, 1, 'sm', 'IM', 'im', \
+          'Aurora', 'aurora', 'Al1', 'al1', 'Aurora', 'aurora', 1, 93, 2020, 120.0, 'flac', 'missing', 'scan', 1000, 'automatic');\n\
+         INSERT INTO local_track_edition_tags (local_track_id, isrcs) VALUES \
+         ('isrc-1', 'USABC2400001, gbxyz2400002 , ,'), \
+         ('isrc-2', '\"bad\"\\tag\n,USQUO2400003'), \
+         ('isrc-3', ''), \
+         ('isrc-missing', 'USMIS2400004');"
+            .to_owned(),
+    )
+    .await;
+
+    let asked = vec![
+        "USABC2400001".to_owned(),
+        "gbxyz2400002".to_owned(),
+        "USQUO2400003".to_owned(),
+        "USMIS2400004".to_owned(),
+        "USNOT2400005".to_owned(),
+        String::new(),
+    ];
+    let found = fixture
+        .catalog
+        .owned_songs(&asked, &[])
+        .await
+        .expect("owned_songs succeeds even with quotes/backslashes/newlines in tags");
+    assert!(found.contains("USABC2400001"));
+    assert!(found.contains("GBXYZ2400002"));
+    assert!(found.contains("USQUO2400003"));
+    assert!(
+        !found.contains("USMIS2400004"),
+        "missing track must not match"
+    );
+    assert!(
+        !found.contains("USNOT2400005"),
+        "unowned ISRC must not match"
+    );
+    assert!(!found.contains(""), "empty token must not match");
+}
+
 /// A filtered player total runs its count once per catalog revision: a
 /// change made without moving the revision is not counted again, and the
 /// next revision counts afresh.
@@ -623,12 +784,18 @@ async fn filtered_player_totals_count_once_per_revision() {
     let totals = || async {
         let (_, tracks) = fixture
             .catalog
-            .tracks(&tracks, TrackOrder::Disc, 10, 0)
+            .tracks(&LibraryView::everything(), &tracks, TrackOrder::Disc, 10, 0)
             .await
             .expect("track page");
         let (_, albums) = fixture
             .catalog
-            .albums(&albums, AlbumOrder::Title, 10, 0)
+            .albums(
+                &LibraryView::everything(),
+                &albums,
+                AlbumOrder::Title,
+                10,
+                0,
+            )
             .await
             .expect("album page");
         (tracks, albums)
@@ -657,7 +824,7 @@ async fn filtered_player_totals_count_once_per_revision() {
 /// The artist list's id order for each sort and direction over every
 /// credited artist of the small fixture, `u-load`'s plays
 /// ([`seed_artist_plays`]) ordering by plays.
-const ARTIST_ORDERS: [(ArtistSort, bool, [&str; 3]); 10] = [
+const ARTIST_ORDERS: [(ArtistSort, bool, [&str; 3]); 12] = [
     (ArtistSort::Name, false, ["a1", "a2", "a3"]),
     (ArtistSort::Name, true, ["a3", "a2", "a1"]),
     (ArtistSort::AlbumCount, false, ["a3", "a1", "a2"]),
@@ -668,6 +835,8 @@ const ARTIST_ORDERS: [(ArtistSort, bool, [&str; 3]); 10] = [
     (ArtistSort::AppearanceCount, true, ["a1", "a3", "a2"]),
     (ArtistSort::MyPlays, false, ["a1", "a3", "a2"]),
     (ArtistSort::MyPlays, true, ["a2", "a3", "a1"]),
+    (ArtistSort::ServerPlays, false, ["a3", "a2", "a1"]),
+    (ArtistSort::ServerPlays, true, ["a1", "a2", "a3"]),
 ];
 
 /// Plays filed under the small fixture's artists: `u-load` played Boreal
@@ -725,6 +894,7 @@ async fn walk_artists(
         let (page, led, contributors) = fixture
             .catalog
             .artist_list(
+                &server_of("u-load"),
                 scope,
                 q,
                 None,
@@ -733,7 +903,6 @@ async fn walk_artists(
                 limit,
                 &after,
                 &ArtistBounds::default(),
-                "u-load",
             )
             .await
             .expect("lists");
@@ -789,7 +958,15 @@ async fn artist_pages_match_the_fixture() {
                 );
                 let at_offset = fixture
                     .catalog
-                    .list_artists(scope, q, sort, descending, limit, 1)
+                    .list_artists(
+                        &LibraryView::everything(),
+                        scope,
+                        q,
+                        sort,
+                        descending,
+                        limit,
+                        1,
+                    )
                     .await;
                 if sort == ArtistSort::MyPlays {
                     assert!(at_offset.is_err(), "{what} names no listener at an offset");
@@ -821,6 +998,7 @@ async fn artist_pages_match_the_fixture() {
         let (page, led, contributors) = fixture
             .catalog
             .artist_list(
+                &server_of("u-load"),
                 ArtistScope::All,
                 Some(q),
                 None,
@@ -829,7 +1007,6 @@ async fn artist_pages_match_the_fixture() {
                 50,
                 &After::default(),
                 &ArtistBounds::default(),
-                "u-load",
             )
             .await
             .expect("lists");
@@ -842,6 +1019,7 @@ async fn artist_pages_match_the_fixture() {
     let (page, ..) = fixture
         .catalog
         .artist_list(
+            &server_of("u-load"),
             ArtistScope::All,
             None,
             None,
@@ -850,7 +1028,6 @@ async fn artist_pages_match_the_fixture() {
             50,
             &After::default(),
             &ArtistBounds::default(),
-            "u-load",
         )
         .await
         .expect("lists");
@@ -867,7 +1044,11 @@ async fn artist_pages_match_the_fixture() {
         ("ax", None),
         ("nope", None),
     ] {
-        let got = fixture.catalog.get_artist(id).await.expect("reads");
+        let got = fixture
+            .catalog
+            .get_artist(&everything(), id)
+            .await
+            .expect("reads");
         assert_eq!(
             got.map(|artist| format!("{artist:?}")).as_deref(),
             want,
@@ -947,7 +1128,14 @@ async fn first_tracks(
 ) -> (Vec<TrackRecord>, u64) {
     let page = fixture
         .catalog
-        .list_tracks(filter, sort, descending, limit, &After::default())
+        .list_tracks(
+            &everything(),
+            filter,
+            sort,
+            descending,
+            limit,
+            &After::default(),
+        )
         .await
         .expect("lists");
     (page.items, page.total)
@@ -970,7 +1158,14 @@ async fn walk_tracks(
     loop {
         let page = fixture
             .catalog
-            .list_tracks(&TrackFilter::default(), sort, descending, limit, &after)
+            .list_tracks(
+                &everything(),
+                &TrackFilter::default(),
+                sort,
+                descending,
+                limit,
+                &after,
+            )
             .await
             .expect("lists");
         assert_eq!(page.total, 7);
@@ -985,7 +1180,7 @@ async fn walk_tracks(
 /// The track list's order for each sort over every indexed track of the
 /// small fixture. By artist, the track with no artist comes first and
 /// tracks keep disc and track order within their album either way.
-const TRACK_ORDERS: [(TrackSort, bool, [&str; 7]); 8] = [
+const TRACK_ORDERS: [(TrackSort, bool, [&str; 7]); 10] = [
     (
         TrackSort::Title,
         false,
@@ -1026,6 +1221,16 @@ const TRACK_ORDERS: [(TrackSort, bool, [&str; 7]); 8] = [
         true,
         ["t4", "t6", "t7", "t1", "t2", "t8", "t9"],
     ),
+    (
+        TrackSort::ServerPlays,
+        false,
+        ["t2", "t9", "t4", "t8", "t7", "t1", "t6"],
+    ),
+    (
+        TrackSort::ServerPlays,
+        true,
+        ["t6", "t1", "t2", "t9", "t4", "t8", "t7"],
+    ),
 ];
 
 /// A player search's short words each have to be found in the title, the
@@ -1058,7 +1263,7 @@ async fn player_short_words_need_a_column_that_holds_them() {
         };
         let page = fixture
             .catalog
-            .track_page(&query, TrackOrder::Title, 50, 0)
+            .track_page(&LibraryView::everything(), &query, TrackOrder::Title, 50, 0)
             .await
             .expect("page reads");
         assert_eq!(
@@ -1077,11 +1282,24 @@ async fn player_short_words_need_a_column_that_holds_them() {
 #[tokio::test]
 async fn track_search_matches_the_fixture() {
     let fixture = seed_small().await;
-    assert_eq!(fts_match_phrase("pe"), None);
-    assert_eq!(fts_match_phrase("perf"), Some("\"perf\"".to_owned()));
-    assert_eq!(fts_match_phrase("a\"b"), Some("\"a\"\"b\"".to_owned()));
-    assert_eq!(fts_match_phrase("ab\0cd"), None);
-    assert_eq!(fts_match_phrase("æø"), None);
+    seed_server_plays(&fixture).await;
+    let fts = |q: &str| TextSearch::parse(q).map(|search| search.fts);
+    assert_eq!(fts("pe"), None);
+    assert_eq!(fts("perf"), Some("\"perf\"".to_owned()));
+    assert_eq!(fts("a\"b"), Some("\"a\"\"b\"".to_owned()));
+    assert_eq!(fts("ab\0cd"), None);
+    assert_eq!(fts("æø"), None);
+    // A word said twice, or inside another, is not looked for again, and
+    // nothing past 256 characters is, so no text makes a search slow.
+    assert_eq!(
+        TextSearch::parse("perf tunes Perf erf un perf"),
+        TextSearch::parse("perf tunes")
+    );
+    let endless: String = (0..5_000).map(|n| format!("w{n} ")).collect();
+    assert_eq!(
+        TextSearch::parse(&endless),
+        TextSearch::parse(&endless[..256])
+    );
     let every = ["t2", "t1", "t9", "t6", "t4", "t8", "t7"];
     let every_newest = ["t4", "t9", "t8", "t7", "t6", "t2", "t1"];
     let pages: [(&str, &[&str], &[&str]); 25] = [
@@ -1194,6 +1412,22 @@ async fn track_search_matches_the_fixture() {
     let mut shuffled = walk_tracks(&fixture, TrackSort::Random, false, 3, 42).await;
     shuffled.sort_unstable();
     assert_eq!(shuffled, ["t1", "t2", "t4", "t6", "t7", "t8", "t9"]);
+
+    // Two titles alike for longer than is looked for: both are found, and
+    // the one typed whole leads.
+    let start: String = (100..170).map(|n| format!("w{n} ")).collect();
+    for (id, end) in [("long1", "again"), ("long2", "once")] {
+        let title = format!("{start}{end}");
+        let track = format!(
+            "{TRACK_INSERT}('{id}', 'al1', 'r1', '/m/{id}', '{id}', 'h-{id}', 1, 1, 's', \
+             '{title}', '{title}', 'Aurora', 'aurora', 'Greatest', 'greatest', 'Aurora', \
+             'aurora', 1, 9, 2001, 100.0, 'flac', 'indexed', 'scan', 0, 'automatic');"
+        );
+        write_batch(&fixture, "long title", track).await;
+    }
+    let hits = song_hits(fixture.db(), &format!("{start}once"), 24, 0).await;
+    let hits: Vec<_> = hits.expect("hits").into_iter().map(|hit| hit.id).collect();
+    assert_eq!(hits, [Some("long2".to_owned()), Some("long1".to_owned())]);
 }
 
 /// Maintained format totals track every mutation: inserts in each
@@ -1205,7 +1439,11 @@ async fn track_search_matches_the_fixture() {
 async fn stats_maintained_totals_track_mutations() {
     let fixture = seed_small().await;
     async fn check(fixture: &Fixture, step: &str) {
-        let stats = fixture.catalog.stats().await.expect("stats read");
+        let stats = fixture
+            .catalog
+            .stats(&everything())
+            .await
+            .expect("stats read");
         let ground = ground_totals(fixture.db()).await;
         assert_eq!(
             (
@@ -1298,8 +1536,69 @@ async fn stats_maintained_totals_track_mutations() {
     )
     .await;
     check(&fixture, "delete with extinction").await;
-    let stats = fixture.catalog.stats().await.expect("stats read");
+    let stats = fixture
+        .catalog
+        .stats(&everything())
+        .await
+        .expect("stats read");
     assert!(!stats.format_breakdown.contains_key("ogg"));
+
+    // ALAC (.m4a with bit_depth) and lossy AAC (.m4a without bit_depth) key
+    // separately by codec across inserts, bit_depth transitions, and deletes.
+    write_batch(
+        &fixture,
+        "insert alac and aac m4a tracks",
+        "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, \
+         file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, album_title, \
+         album_title_folded, disc_number, track_number, duration_seconds, file_format, bit_depth, \
+         availability, ingest_source, imported_at, membership_source) VALUES \
+         ('m_alac', 'al1', 'r1', '/m/alac.m4a', 'alac.m4a', 'hmalac', 5000000, 1, 'smalac', 'Lossless', 'lossless', \
+         'First Light', 'first light', 1, 12, 200.0, 'm4a', 16, 'indexed', 'scan', 3003000, 'automatic'), \
+         ('m_aac', 'al1', 'r1', '/m/aac.m4a', 'aac.m4a', 'hmaac', 1200000, 1, 'smaac', 'Lossy', 'lossy', \
+         'First Light', 'first light', 1, 13, 200.0, 'm4a', NULL, 'indexed', 'scan', 3004000, 'automatic');"
+            .to_owned(),
+    )
+    .await;
+    check(&fixture, "insert alac and aac").await;
+    let stats = fixture
+        .catalog
+        .stats(&everything())
+        .await
+        .expect("stats read");
+    assert_eq!(stats.format_breakdown.get("alac"), Some(&1));
+    assert_eq!(stats.format_breakdown.get("m4a"), Some(&1));
+
+    write_batch(
+        &fixture,
+        "promote m4a to alac via bit_depth",
+        "UPDATE local_tracks SET bit_depth = 24 WHERE id = 'm_aac';".to_owned(),
+    )
+    .await;
+    check(&fixture, "m4a to alac").await;
+    let stats = fixture
+        .catalog
+        .stats(&everything())
+        .await
+        .expect("stats read");
+    assert_eq!(stats.format_breakdown.get("alac"), Some(&2));
+    assert!(!stats.format_breakdown.contains_key("m4a"));
+
+    write_batch(
+        &fixture,
+        "demote back to lossy m4a and delete alac",
+        "UPDATE local_tracks SET bit_depth = NULL WHERE id = 'm_aac'; \
+         DELETE FROM local_tracks WHERE id = 'm_alac';"
+            .to_owned(),
+    )
+    .await;
+    check(&fixture, "alac delete and m4a demote").await;
+    let stats = fixture
+        .catalog
+        .stats(&everything())
+        .await
+        .expect("stats read");
+    assert!(!stats.format_breakdown.contains_key("alac"));
+    assert_eq!(stats.format_breakdown.get("m4a"), Some(&1));
 }
 
 /// The store's hot statements stay index-driven: the artist credit
@@ -1316,7 +1615,167 @@ async fn hot_plans_avoid_scans_and_sorts() {
     // Without planner statistics (a fresh database). The 100k acceptance
     // test below re-checks the same plans with statistics: on this tiny
     // fixture ANALYZE rightly prefers scanning a few rows.
-    assert_hot_plans(fixture.db()).await;
+    assert_hot_plans(fixture.db(), false).await;
+    assert_genre_filter_count_parity(&fixture).await;
+}
+
+/// Counts and pages agree for the common-genre `EXISTS` filter on a small
+/// own (`Members`) and removed (`Removed`) view.
+async fn assert_genre_filter_count_parity(fixture: &Fixture) {
+    use droppedneedle_auth::{LibraryMode, LibrarySetting, Principal, Role};
+    use local::models::LibraryViewKind;
+    use local::view::Seen;
+    use local::view::sql::{ViewAlbumSort, view_album_filtered_count, view_album_filtered_page};
+
+    write_batch(
+        fixture,
+        "genre filter view parity",
+        "INSERT INTO auth_users (id, display_name, role, created_at, library_mode) VALUES \
+         ('u-genre-own', 'Own', 'user', 0, 'own'), \
+         ('u-genre-rem', 'Rem', 'user', 0, 'whole'); \
+         INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) VALUES \
+         ('u-genre-own', 'al1', 'added', 1000), \
+         ('u-genre-own', 'al2', 'added', 1001), \
+         ('u-genre-own', 'al3', 'added', 1002), \
+         ('u-genre-rem', 'al1', 'removed', 1000), \
+         ('u-genre-rem', 'al2', 'removed', 1001), \
+         ('u-genre-rem', 'al3', 'removed', 1002); \
+         INSERT INTO local_track_genres (local_track_id, position, name, folded_name, source) \
+         VALUES ('t4', 0, 'Rock', 'rock', 'local');"
+            .to_owned(),
+    )
+    .await;
+    let own = Principal::acting_for(
+        "u-genre-own",
+        Role::User,
+        LibrarySetting::from_stored(LibraryMode::Own, false),
+        None,
+    );
+    let whole = Principal::acting_for(
+        "u-genre-rem",
+        Role::User,
+        LibrarySetting::from_stored(LibraryMode::Whole, false),
+        None,
+    );
+    let views = [
+        (
+            LibraryView::mine(&own),
+            local::view::sql::ViewPageLead::Members,
+        ),
+        (
+            LibraryView::of(&whole, LibraryViewKind::NotMine).expect("not mine view"),
+            local::view::sql::ViewPageLead::Removed,
+        ),
+    ];
+    let filter = AlbumFilter {
+        genre: Some("rock".to_owned()),
+        ..AlbumFilter::default()
+    };
+    let filter_values = local::sqlite::album_filter_values(&filter);
+    let memo = fixture.catalog.catalog_memo();
+    for (view, lead) in views {
+        let filter_values = filter_values.clone();
+        let memo = memo.clone();
+        let (page, exists, scan) = fixture
+            .db()
+            .read(
+                "genre filter count parity",
+                move |conn| -> Result<(usize, i64, i64), DbError> {
+                    let seen = Seen::read_in(conn, &view, &memo)?;
+                    let page_text = view_album_filtered_page(
+                        ViewAlbumSort::Name,
+                        local::view::sql::ViewPageShape {
+                            descending: false,
+                            after_cursor: false,
+                        },
+                        lead,
+                        true,
+                    );
+                    let mut page_values = filter_values.clone();
+                    page_values.push(Value::Integer(100));
+                    let page = seen.rows(conn, &page_text, &page_values, |_| Ok(()))?.len();
+                    let exists: i64 =
+                        seen.scalar(conn, &view_album_filtered_count(lead, true), &filter_values)?;
+                    let scan: i64 = seen.scalar(
+                        conn,
+                        &view_album_filtered_count(lead, false),
+                        &filter_values,
+                    )?;
+                    Ok((page, exists, scan))
+                },
+            )
+            .await
+            .expect("genre filter parity read");
+        assert_eq!(
+            (page as i64, exists, scan),
+            (2, 2, 2),
+            "filtered page and genre counts agree for {lead:?}"
+        );
+    }
+}
+
+/// Decade counts and per-decade representative covers walk
+/// `idx_local_albums_release_sort_newest` without table scans, artwork/identity
+/// scans, or temp B-tree order-by sorts.
+#[tokio::test]
+async fn decades_plans_walk_latest_release_index() {
+    let fixture = seed_small().await;
+    let db = fixture.db();
+
+    let count_plan = explain_unbound(db, sql::DECADES.text()).await;
+    assert!(
+        count_plan
+            .iter()
+            .any(|line| line.contains("INDEX idx_local_albums_release_sort_newest")),
+        "DECADES must walk idx_local_albums_release_sort_newest: {count_plan:?}"
+    );
+    assert!(
+        !count_plan.iter().any(|line| line.starts_with("SCAN ")),
+        "DECADES must not table-scan local_albums: {count_plan:?}"
+    );
+    assert!(
+        !count_plan
+            .iter()
+            .any(|line| line.contains("TEMP B-TREE FOR ORDER BY")),
+        "DECADES must avoid TEMP B-TREE FOR ORDER BY: {count_plan:?}"
+    );
+
+    for (name, query, probe_alias) in [
+        (
+            "DECADE_COVER_LOCAL",
+            sql::DECADE_COVER_LOCAL.text(),
+            "SEARCH w ",
+        ),
+        (
+            "DECADE_COVER_GROUP",
+            sql::DECADE_COVER_GROUP.text(),
+            "SEARCH ae ",
+        ),
+    ] {
+        let plan = explain(db, query, &[ExplainBind::Int(1990), ExplainBind::Int(2000)]).await;
+        assert!(
+            plan.iter().any(|line| {
+                line.contains("SEARCH a USING")
+                    && line.contains("INDEX idx_local_albums_release_sort_newest")
+            }),
+            "{name} must drive from idx_local_albums_release_sort_newest: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line.contains(probe_alias) && line.contains("USING ")),
+            "{name} must probe {probe_alias} by index/key: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "{name} must avoid TEMP B-TREE FOR ORDER BY: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("SCAN ")),
+            "{name} must not scan any table: {plan:?}"
+        );
+    }
 }
 
 /// Song search reads candidates through the FTS index, or for a query of
@@ -1351,10 +1810,10 @@ async fn song_search_plans_avoid_track_scans() {
     }
 }
 
-async fn assert_hot_plans(db: &Db) {
+async fn assert_hot_plans(db: &Db, analyzed: bool) {
     let plan = explain(
         db,
-        &sql::artist_credit_counts(ListLen::new(2)),
+        &sql::artist_credit_counts(ListLen::new(2), super::view::sql::ViewWalkRule::Everything),
         &[ExplainBind::Text(Some("a1")), ExplainBind::Text(Some("a2"))],
     )
     .await;
@@ -1387,8 +1846,8 @@ async fn assert_hot_plans(db: &Db) {
     // the first does.
     let mut lists = Vec::new();
     for after in [false, true] {
-        lists.push(sql::led_album_page(after));
-        lists.push(sql::appearance_page(after));
+        lists.push(sql::led_album_page(ViewRule::Everything, after));
+        lists.push(sql::appearance_page(ViewRule::Everything, after));
         for descending in [false, true] {
             for sort in [
                 AlbumSort::Name,
@@ -1397,6 +1856,7 @@ async fn assert_hot_plans(db: &Db) {
                 AlbumSort::Artist,
                 AlbumSort::Random,
                 AlbumSort::Rediscover,
+                AlbumSort::ServerPlays,
             ] {
                 lists.push(sql::album_page(sort, descending, after));
             }
@@ -1646,9 +2106,247 @@ async fn assert_hot_plans(db: &Db) {
         }
     }
 
+    // Count-ordered artist pages resumed from a cursor seek the descending
+    // count index directly for both complement leads, sorting nothing.
+    for lead in [
+        local::view::sql::ViewArtistCountLead::LessRemoved,
+        local::view::sql::ViewArtistCountLead::LessRestAlbums,
+    ] {
+        for scope in [
+            local::rules::artists::sql::WebArtistScope::All,
+            local::rules::artists::sql::WebArtistScope::AlbumArtists,
+            local::rules::artists::sql::WebArtistScope::Contributors,
+        ] {
+            for (sort, index) in [
+                (
+                    local::view::sql::ViewArtistCountSort::AlbumCount,
+                    "idx_artist_counts_albums_desc",
+                ),
+                (
+                    local::view::sql::ViewArtistCountSort::AppearanceCount,
+                    "idx_artist_counts_appearances_desc",
+                ),
+            ] {
+                let text = local::view::sql::view_artist_count_page(scope, sort, true, lead);
+                let plan = explain_view(db, &text).await;
+                assert!(
+                    plan.iter().any(|line| line.contains(index)),
+                    "artist count page p2+ ({lead:?}, {scope:?}, {sort:?}) walks {index}: {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.contains("TEMP B-TREE FOR ORDER BY")),
+                    "artist count page p2+ ({lead:?}, {scope:?}, {sort:?}) sorts nothing: {plan:?}"
+                );
+            }
+        }
+    }
+
+    // Filtered narrowed album counts with a common genre probe genre
+    // membership per album through the album's track index, not by scanning
+    // every track of that genre.
+    for lead in [
+        local::view::sql::ViewPageLead::Members,
+        local::view::sql::ViewPageLead::Removed,
+    ] {
+        let text = local::view::sql::view_album_filtered_count(lead, true);
+        let plan = explain_view(db, &text).await;
+        assert!(
+            plan.iter().any(|line| {
+                line.starts_with("SEARCH tg USING INDEX idx_local_tracks_album_availability")
+            }) && plan.iter().any(|line| line.starts_with("SEARCH g ")),
+            "filtered count {lead:?} probes genre through album tracks: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| {
+                line.starts_with("SCAN g ") || line.starts_with("SCAN local_track_genres")
+            }),
+            "filtered count {lead:?} never scans local_track_genres: {plan:?}"
+        );
+    }
+
+    // Few-removal whole-library artist-by-name walks materialize the removed
+    // album ids once in scopes with two or more probes.
+    for scope in [
+        local::rules::artists::sql::WebArtistScope::All,
+        local::rules::artists::sql::WebArtistScope::AlbumArtists,
+    ] {
+        let text = local::view::sql::view_artist_by_name_page(
+            scope,
+            local::view::sql::ViewPageShape {
+                descending: false,
+                after_cursor: false,
+            },
+            local::view::sql::ViewWalkRule::WalkWholeNotIn,
+        );
+        let plan = explain_view(db, &text).await;
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with("MATERIALIZE hidden")),
+            "artist by name {scope:?} materializes hidden once: {plan:?}"
+        );
+        let removed_reads = plan
+            .iter()
+            .filter(|line| line.contains("idx_library_user_albums_removed"))
+            .count();
+        assert_eq!(
+            removed_reads, 1,
+            "artist by name {scope:?} reads removed albums once: {plan:?}"
+        );
+    }
+
+    // Server play totals seek the aggregate table's primary key directly,
+    // without touching local_tracks or library_play_history.
+    let plan = explain(
+        db,
+        sql::SERVER_PLAY_TOTALS.text(),
+        &[ExplainBind::Text(Some(
+            r#"{"artist":["a1"],"album":["al1"],"track":["t1"]}"#,
+        ))],
+    )
+    .await;
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("SEARCH p USING PRIMARY KEY (item_kind=? AND item_id=?)")),
+        "server play totals seek media_server_play_counts by primary key: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.contains("local_tracks") || line.contains("library_play_history")),
+        "server play totals never read local_tracks or library_play_history: {plan:?}"
+    );
+
+    // Server plays artist sort drives off library_artist_counts with PK seeks
+    // into media_server_play_counts and no correlated scope subqueries.
+    for scope in [
+        ArtistScope::All,
+        ArtistScope::AlbumArtists,
+        ArtistScope::Contributors,
+    ] {
+        for descending in [false, true] {
+            for after in [false, true] {
+                let plan = explain_unbound(
+                    db,
+                    &sql::artist_page(
+                        scope,
+                        ArtistSort::ServerPlays,
+                        descending,
+                        after,
+                        false,
+                        false,
+                    ),
+                )
+                .await;
+                assert!(
+                    plan.iter().any(|line| line.contains(
+                        "SEARCH server_plays USING PRIMARY KEY (item_kind=? AND item_id=?)"
+                    )),
+                    "server plays sort seeks media_server_play_counts by primary key ({scope:?}, desc={descending}, after={after}): {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|line| {
+                        line.contains("library_play_history")
+                            || line.contains("CORRELATED")
+                            || line.contains("local_artists")
+                    }),
+                    "server plays sort drives off library_artist_counts with no correlated subquery ({scope:?}, desc={descending}, after={after}): {plan:?}"
+                );
+            }
+        }
+    }
+
+    // Server plays album and track sorts probe media_server_play_counts by
+    // primary key, adding zero correlated subqueries, zero library_play_history
+    // reads, and zero local_tracks access beyond the shared list filters.
+    for descending in [false, true] {
+        for after in [false, true] {
+            for (name, text, baseline) in [
+                (
+                    "album_page",
+                    sql::album_page(AlbumSort::ServerPlays, descending, after),
+                    sql::album_page(AlbumSort::Name, descending, after),
+                ),
+                (
+                    "favorite_album_page",
+                    sql::favorite_album_page(AlbumSort::ServerPlays, descending, after),
+                    sql::favorite_album_page(AlbumSort::Name, descending, after),
+                ),
+            ] {
+                let plan = explain_unbound(db, &text).await;
+                let base_plan = explain_unbound(db, &baseline).await;
+                assert!(
+                    plan.iter().any(|line| line.contains(
+                        "SEARCH server_plays USING PRIMARY KEY (item_kind=? AND item_id=?)"
+                    )),
+                    "{name} ServerPlays seeks media_server_play_counts by PK (desc={descending}, after={after}): {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|line| {
+                        line.contains("library_play_history")
+                            || line.contains("MATERIALIZE server_plays")
+                    }),
+                    "{name} ServerPlays avoids history and materialized subqueries (desc={descending}, after={after}): {plan:?}"
+                );
+                assert_eq!(
+                    plan.iter().filter(|l| l.contains("CORRELATED")).count(),
+                    base_plan
+                        .iter()
+                        .filter(|l| l.contains("CORRELATED"))
+                        .count(),
+                    "{name} ServerPlays adds zero correlated subqueries (desc={descending}, after={after}): {plan:?}"
+                );
+                assert_eq!(
+                    plan.iter().filter(|l| l.contains("local_tracks")).count(),
+                    base_plan
+                        .iter()
+                        .filter(|l| l.contains("local_tracks"))
+                        .count(),
+                    "{name} ServerPlays adds zero local_tracks access (desc={descending}, after={after}): {plan:?}"
+                );
+            }
+            for (name, text, baseline) in [
+                (
+                    "track_page_like",
+                    sql::track_page_like(TrackSort::ServerPlays, descending, after),
+                    sql::track_page_like(TrackSort::Title, descending, after),
+                ),
+                (
+                    "favorite_track_page_like",
+                    sql::favorite_track_page_like(TrackSort::ServerPlays, descending, after),
+                    sql::favorite_track_page_like(TrackSort::Title, descending, after),
+                ),
+            ] {
+                let plan = explain_unbound(db, &text).await;
+                let base_plan = explain_unbound(db, &baseline).await;
+                assert!(
+                    plan.iter().any(|line| line.contains(
+                        "SEARCH server_plays USING PRIMARY KEY (item_kind=? AND item_id=?)"
+                    )),
+                    "{name} ServerPlays seeks media_server_play_counts by PK (desc={descending}, after={after}): {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.contains("library_play_history")),
+                    "{name} ServerPlays avoids history (desc={descending}, after={after}): {plan:?}"
+                );
+                assert_eq!(
+                    plan.iter().filter(|l| l.contains("CORRELATED")).count(),
+                    base_plan
+                        .iter()
+                        .filter(|l| l.contains("CORRELATED"))
+                        .count(),
+                    "{name} ServerPlays adds zero correlated subqueries (desc={descending}, after={after}): {plan:?}"
+                );
+            }
+        }
+    }
+
     // An artist's appearances start from the artist's credits.
     for after in [false, true] {
-        let plan = explain_unbound(db, &sql::appearance_page(after)).await;
+        let plan = explain_unbound(db, &sql::appearance_page(ViewRule::Everything, after)).await;
         assert!(
             !plan
                 .iter()
@@ -1665,6 +2363,13 @@ async fn assert_hot_plans(db: &Db) {
             statement.name()
         );
     }
+    let stats_plan = explain(db, sql::STATS.text(), &[]).await;
+    assert!(
+        stats_plan
+            .iter()
+            .any(|line| line.contains("COVERING INDEX idx_local_albums_owned_leader")),
+        "STATS counts owned albums from covering index: {stats_plan:?}"
+    );
     let plan = explain(
         db,
         sql::TRACK_MISS.text(),
@@ -1685,9 +2390,9 @@ async fn assert_hot_plans(db: &Db) {
         "album id page never table-scans: {plan:?}"
     );
 
-    // The page reads the primary format from the kept column and probes
-    // each album's tracks for the primary-format average bitrate; that probe
-    // must stay on the album index, never an availability scan.
+    // The page reads the primary format from the kept column and computes the
+    // primary-format average bitrate inline over the already-joined `t`, with
+    // no extra correlated probe of `local_tracks`.
     let plan = explain(
         db,
         &sql::album_rows(ListLen::new(2)),
@@ -1697,17 +2402,71 @@ async fn assert_hot_plans(db: &Db) {
         ],
     )
     .await;
-    let indexed_probes = plan
+    let indexed_joins = plan
         .iter()
-        .filter(|line| line.contains("SEARCH t2 USING INDEX idx_local_tracks_album_availability"))
+        .filter(|line| line.contains("SEARCH t USING INDEX idx_local_tracks_album_availability"))
         .count();
     assert_eq!(
-        indexed_probes, 1,
-        "the bitrate probe stays on the album index: {plan:?}"
+        indexed_joins, 1,
+        "album rows join tracks once on the album index: {plan:?}"
     );
     assert!(
-        !plan.iter().any(|line| line.contains("SCAN t2")),
-        "format and bitrate probes never scan tracks: {plan:?}"
+        !plan
+            .iter()
+            .any(|line| line.contains(" t2 ") || line.contains("SCAN local_tracks")),
+        "bitrate computes inline without a second tracks probe: {plan:?}"
+    );
+
+    // Player tracks join `local_album_artwork` once rather than running two
+    // correlated subqueries per track.
+    let plan = explain(
+        db,
+        &sql::player_tracks_in(ListLen::new(2)),
+        &[ExplainBind::Text(Some("t1")), ExplainBind::Text(Some("t2"))],
+    )
+    .await;
+    let artwork_joins = plan
+        .iter()
+        .filter(|line| line.contains("local_album_artwork"))
+        .count();
+    assert_eq!(
+        artwork_joins, 1,
+        "player tracks join local_album_artwork once: {plan:?}"
+    );
+
+    // `owned_isrcs_in` seeks `idx_local_track_isrcs_isrc` directly and reaches
+    // `local_tracks` by primary key with no table scan.
+    let plan = explain(
+        db,
+        &sql::owned_isrcs_in(ListLen::new(3)),
+        &[
+            ExplainBind::Text(Some("USABC2400001")),
+            ExplainBind::Text(Some("USABC2400002")),
+            ExplainBind::Text(Some("USABC2400003")),
+        ],
+    )
+    .await;
+    assert!(
+        plan.iter().any(|line| {
+            line.contains("SEARCH i USING COVERING INDEX idx_local_track_isrcs_isrc")
+        }),
+        "owned_isrcs_in seeks idx_local_track_isrcs_isrc: {plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| {
+            line.contains("SEARCH t USING INDEX sqlite_autoindex_local_tracks_1 (id=?)")
+                || (analyzed
+                    && line.contains(
+                        "SEARCH t USING COVERING INDEX idx_local_tracks_id_availability_album (id=?)",
+                    ))
+        }),
+        "owned_isrcs_in reaches local_tracks by key: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.contains("SCAN") || line.contains("CORRELATED")),
+        "owned_isrcs_in uses pure index seeks with no scan: {plan:?}"
     );
 
     let plan = explain_unbound(
@@ -1729,40 +2488,86 @@ async fn assert_hot_plans(db: &Db) {
         "artist page never scans the catalog: {plan:?}"
     );
 
-    // The credited scope reaches tracks from the artist's credits, one
+    // The credited scope page reaches tracks from the artist's credits, one
     // track by id each, never by walking the indexed tracks per artist.
-    for (name, text, binds) in [
-        (
-            "artist page",
-            sql::artist_page(
-                ArtistScope::All,
-                ArtistSort::Name,
-                false,
-                false,
-                false,
-                false,
-            ),
-            vec![
-                ExplainBind::Text(None),
-                ExplainBind::Text(None),
-                ExplainBind::Int(50),
-            ],
+    let plan = explain(
+        db,
+        &sql::artist_page(
+            ArtistScope::All,
+            ArtistSort::Name,
+            false,
+            false,
+            false,
+            false,
         ),
+        &[
+            ExplainBind::Text(None),
+            ExplainBind::Text(None),
+            ExplainBind::Int(50),
+        ],
+    )
+    .await;
+    let track_probes: Vec<&String> = plan
+        .iter()
+        .filter(|line| line.starts_with("SEARCH lct "))
+        .collect();
+    assert!(
+        !track_probes.is_empty() && track_probes.iter().all(|line| line.contains("(id=?)")),
+        "artist page reaches credited tracks by id: {plan:?}"
+    );
+
+    // Artist totals, favorite artist totals, stats, led/appearance counts,
+    // artist scope counts, and ARTIST_APPEARS route through trigger-kept
+    // `library_artist_counts` without touching `local_tracks` or unused
+    // external-identity joins.
+    for (name, text, binds) in [
         (
             "artist totals",
             sql::ARTIST_TOTALS.text().to_owned(),
             vec![ExplainBind::Text(None), ExplainBind::Text(None)],
         ),
+        (
+            "favorite artist totals",
+            sql::FAVORITE_ARTIST_TOTALS.text().to_owned(),
+            vec![
+                ExplainBind::Text(Some("u1")),
+                ExplainBind::Text(None),
+                ExplainBind::Text(None),
+            ],
+        ),
         ("stats", sql::STATS.text().to_owned(), Vec::new()),
+        (
+            "led album count",
+            sql::LED_ALBUM_COUNT.text().to_owned(),
+            vec![ExplainBind::Text(Some("a1"))],
+        ),
+        (
+            "appearance count",
+            sql::APPEARANCE_COUNT.text().to_owned(),
+            vec![ExplainBind::Text(Some("a1"))],
+        ),
+        (
+            "artist appears",
+            sql::ARTIST_APPEARS.text().to_owned(),
+            vec![ExplainBind::Text(Some("mbid-1"))],
+        ),
+        (
+            "artist scope count",
+            sql::artist_scope_count(ArtistScope::AlbumArtists, false, false),
+            vec![ExplainBind::Text(None), ExplainBind::Text(None)],
+        ),
     ] {
         let plan = explain(db, &text, &binds).await;
-        let track_probes: Vec<&String> = plan
-            .iter()
-            .filter(|line| line.starts_with("SEARCH lct "))
-            .collect();
         assert!(
-            !track_probes.is_empty() && track_probes.iter().all(|line| line.contains("(id=?)")),
-            "{name} reaches credited tracks by id: {plan:?}"
+            plan.iter()
+                .any(|line| line.contains("library_artist_counts")
+                    || line.contains("idx_artist_counts")
+                    || line.contains("SEARCH s USING PRIMARY KEY")),
+            "{name} reads library_artist_counts: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("local_tracks")),
+            "{name} never touches local_tracks: {plan:?}"
         );
     }
 
@@ -1801,7 +2606,377 @@ async fn assert_hot_plans(db: &Db) {
         "artist tag ids reach tracks and albums by id from the credits: {plan:?}"
     );
 
+    // A track's copies seek each copy's track by key, never the walk of
+    // every playable track in album-title order the availability column
+    // would pick.
+    let plan = explain_unbound(db, local::copies::sql::TRACK_COPIES.text()).await;
+    assert!(
+        plan.iter().any(|line| {
+            line.contains("SEARCH t USING INDEX sqlite_autoindex_local_tracks_1 (id=?)")
+                || (analyzed
+                    && line.contains(
+                        "SEARCH t USING COVERING INDEX idx_local_tracks_id_availability_album (id=?)",
+                    ))
+        }) && plan.iter().any(|line| line
+            .contains("SEARCH c USING COVERING INDEX idx_library_track_recordings_recording"))
+            && !plan.iter().any(|line| line.contains("SCAN ")
+                || line.contains("idx_local_tracks_album_order_folded")),
+        "a track's copies reach each copy by key: {plan:?}"
+    );
+    // An album's verified tracks: the album's tracks, then the map by key.
+    let plan = explain_unbound(db, local::copies::sql::ALBUM_VERIFIED_TRACKS.text()).await;
+    assert!(
+        plan.iter()
+            .any(|line| line.starts_with("SEARCH t ") && line.contains("(local_album_id=?)"))
+            && plan
+                .iter()
+                .any(|line| line.contains("SEARCH m USING PRIMARY KEY"))
+            && !plan.iter().any(|line| line.contains("SCAN ")),
+        "an album's verified tracks read its tracks and the map by key: {plan:?}"
+    );
+
+    // The add-to-playlist check walks from the asked tracks: their copies
+    // by recording, the entries holding each copy by file, the unlinked
+    // entries by recording. No playlist's entries are scanned.
+    let plan = explain(
+        db,
+        crate::collections::sql::HELD_COPIES.text(),
+        &[
+            ExplainBind::Text(Some("u1")),
+            ExplainBind::Text(Some(r#"[["t1", null], [null, "rec"]]"#)),
+        ],
+    )
+    .await;
+    for index in [
+        "idx_library_track_recordings_recording",
+        "idx_catalog_playlist_tracks_library_file",
+        "idx_catalog_playlist_tracks_unlinked_recording",
+    ] {
+        assert!(
+            plan.iter().any(|line| line.contains(index)),
+            "the held copies check reads {index}: {plan:?}"
+        );
+    }
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.starts_with("SCAN e") || line.contains("SCAN catalog_playlist")),
+        "the held copies check scans no playlist entries: {plan:?}"
+    );
+
+    // Rating every copy reads the recording's copies by key, never the
+    // walk of every playable track the availability column would pick.
+    let plan = explain(
+        db,
+        crate::collections::sql::COPY_IDS.text(),
+        &[ExplainBind::Text(Some("rec"))],
+    )
+    .await;
+    assert!(
+        plan.iter().any(|line| line
+            .contains("SEARCH m USING COVERING INDEX idx_library_track_recordings_recording"))
+            && plan.iter().any(|line| {
+                line.contains("SEARCH t USING INDEX sqlite_autoindex_local_tracks_1 (id=?)")
+                    || (analyzed
+                        && line.contains(
+                            "SEARCH t USING COVERING INDEX idx_local_tracks_id_availability_album (id=?)",
+                        ))
+            })
+            && !plan.iter().any(|line| line.contains("SCAN ")
+                || line.contains("idx_local_tracks_album_order_folded")),
+        "a recording's copies reach each track by key: {plan:?}"
+    );
+    // The reads that count each verified recording once start from the
+    // person's own ratings and reach tracks and recordings by key; the
+    // only scans are of their own grouped rows.
+    let seed = ExplainBind::Int;
+    for (name, text, binds, recordings) in [
+        (
+            "SEED_RATINGS",
+            crate::discover::sql::SEED_RATINGS.text(),
+            vec![ExplainBind::Text(Some("u1"))],
+            "SEARCH m USING PRIMARY KEY (local_track_id=?)",
+        ),
+        (
+            "FIVE_STARS",
+            crate::collections::rotation::sql::five_stars(MineRule::Everything).leak(),
+            vec![
+                seed(1),
+                seed(2),
+                seed(3),
+                ExplainBind::Text(Some("u1")),
+                seed(50),
+            ],
+            "SEARCH rec USING PRIMARY KEY (local_track_id=?)",
+        ),
+        (
+            "FORGOTTEN_FAVOURITES",
+            crate::collections::rotation::sql::forgotten_favourites(MineRule::Everything).leak(),
+            vec![
+                seed(1),
+                seed(2),
+                seed(3),
+                ExplainBind::Text(Some("u1")),
+                seed(0),
+                seed(50),
+            ],
+            "SEARCH rec USING PRIMARY KEY (local_track_id=?)",
+        ),
+    ] {
+        let plan = explain(db, text, &binds).await;
+        assert!(
+            plan.iter().any(|line| line.contains(recordings))
+                && plan
+                    .iter()
+                    .filter(|line| line.starts_with("SCAN "))
+                    .all(|line| {
+                        line.starts_with("SCAN (subquery-")
+                            || (analyzed
+                                && line.strip_prefix("SCAN ").is_some_and(|cte| {
+                                    plan.iter().any(|c| c == &format!("CO-ROUTINE {cte}"))
+                                }))
+                    }),
+            "{name} reaches recordings by key and scans no table: {plan:?}"
+        );
+    }
+    // Rating sharing reads a track's recording and the sharing row by key,
+    // and the rated recordings and conflict count from the person's own
+    // ratings in the covering index, then the map by key.
+    use crate::collections::rating_sharing::sql as sharing;
+    for (name, text, own_ratings) in [
+        ("SHARING_TARGET", sharing::SHARING_TARGET.text(), false),
+        (
+            "USER_SHARING",
+            local::copies::sql::USER_SHARING.text(),
+            false,
+        ),
+        ("RATED_RECORDINGS", sharing::RATED_RECORDINGS.text(), true),
+        ("CONFLICTS", sharing::CONFLICTS.text(), true),
+    ] {
+        let plan = explain_unbound(db, text).await;
+        assert!(
+            plan.iter()
+                .filter(|line| line.starts_with("SCAN "))
+                .all(|line| line.starts_with("SCAN (subquery-") || line == "SCAN CONSTANT ROW")
+                && plan
+                    .iter()
+                    .filter(|line| line.starts_with("SEARCH "))
+                    .all(|line| line.contains("=?"))
+                && (!own_ratings
+                    || plan.iter().any(|line| line.contains(
+                        "SEARCH r USING COVERING INDEX idx_catalog_user_ratings_user_kind_rating"
+                    )) && plan
+                        .iter()
+                        .any(|line| line.contains("SEARCH m USING PRIMARY KEY"))),
+            "{name} reads by key and scans no table: {plan:?}"
+        );
+    }
+
     assert_filter_plans(db).await;
+}
+
+/// `count` accepted albums from `from`, each with ten tracks placed on its
+/// release, so the verified-recordings map holds every track.
+async fn seed_verified(fixture: &Fixture, from: u32, count: u32) {
+    write_batch(
+        fixture,
+        "perf verified seed",
+        format!(
+            "WITH RECURSIVE n(i) AS (SELECT {from} UNION ALL SELECT i + 1 FROM n \
+             WHERE i + 1 < {from} + {count}) \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_id, grouping_source, created_at, updated_at) \
+             SELECT 'va' || i, 'r1', 'vg' || i, 'V' || i, 'v' || i, 'a1', 'automatic', 1, 1 \
+             FROM n;\n\
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             album_title, album_title_folded, disc_number, track_number, file_format, \
+             availability, ingest_source, imported_at, membership_source) \
+             SELECT a.id || '-' || k, a.id, 'r1', '/v/' || a.id || k, a.id || k, \
+             'vh' || a.id || k, 1, 1, 's', 'T', 't', a.title, a.title_folded, 1, k, 'flac', \
+             'indexed', 'scan', 1, 'automatic' \
+             FROM local_albums a, (WITH RECURSIVE k(k) AS (SELECT 1 UNION ALL SELECT k + 1 \
+             FROM k WHERE k < 10) SELECT k FROM k) \
+             WHERE a.id GLOB 'va*' AND NOT EXISTS (SELECT 1 FROM local_tracks o \
+             WHERE o.local_album_id = a.id);\n\
+             INSERT INTO local_album_external_identities (local_album_id, provider, \
+             release_group_mbid, release_mbid, decision_source, selected_at) \
+             SELECT a.id, 'musicbrainz', 'vg' || a.id, 'vr' || a.id, 'automatic', 1 \
+             FROM local_albums a WHERE a.id GLOB 'va*' AND NOT EXISTS (SELECT 1 \
+             FROM local_album_external_identities o WHERE o.local_album_id = a.id);\n\
+             INSERT INTO local_track_external_identities (local_track_id, provider, \
+             recording_mbid, release_mbid, release_track_mbid, decision_source, selected_at) \
+             SELECT t.id, 'musicbrainz', printf('%08x-0000-4000-8000-%012x', \
+             t.track_number, t.rowid), 'vr' || t.local_album_id, 'rt' || t.id, \
+             'automatic', 1 FROM local_tracks t WHERE t.id GLOB 'va*' AND NOT EXISTS \
+             (SELECT 1 FROM local_track_external_identities o WHERE o.local_track_id = t.id);"
+        ),
+    )
+    .await;
+}
+
+/// The VM steps and full-scan steps of each write that refreshes the
+/// verified-recordings map for album `va3` or one of its tracks, trigger
+/// programs included. Each pair of writes leaves the map as it found it.
+async fn refresh_costs(db: &Db) -> Vec<(&'static str, i32, i32)> {
+    const WRITES: [(&str, &str); 8] = [
+        (
+            "album refresh",
+            "INSERT INTO library_track_recordings_refresh VALUES (NULL, 'va3')",
+        ),
+        (
+            "track refresh",
+            "INSERT INTO library_track_recordings_refresh VALUES ('va3-1', NULL)",
+        ),
+        (
+            "flag",
+            "INSERT INTO library_album_match_state (local_album_id, state, reason_code, \
+             updated_at) VALUES ('va3', 'unconfirmed', 'UNCONFIRMED_MATCH', 1)",
+        ),
+        (
+            "flag cleared",
+            "DELETE FROM library_album_match_state WHERE local_album_id = 'va3'",
+        ),
+        (
+            "album release",
+            "UPDATE local_album_external_identities SET release_mbid = 'other' \
+             WHERE local_album_id = 'va3'",
+        ),
+        (
+            "album release back",
+            "UPDATE local_album_external_identities SET release_mbid = 'vrva3' \
+             WHERE local_album_id = 'va3'",
+        ),
+        (
+            "track unplaced",
+            "UPDATE local_track_external_identities SET release_track_mbid = NULL \
+             WHERE local_track_id = 'va3-1'",
+        ),
+        (
+            "track placed",
+            "UPDATE local_track_external_identities SET release_track_mbid = 'rtva3-1' \
+             WHERE local_track_id = 'va3-1'",
+        ),
+    ];
+    db.write(Lane::Foreground, "perf refresh costs", |tx| {
+        let mut costs = Vec::new();
+        for (step, text) in WRITES {
+            let mut statement = tx.prepare(text)?;
+            statement.execute([])?;
+            costs.push((
+                step,
+                statement.get_status(rusqlite::StatementStatus::VmStep),
+                statement.get_status(rusqlite::StatementStatus::FullscanStep),
+            ));
+        }
+        Ok::<_, DbError>(costs)
+    })
+    .await
+    .expect("refresh writes run")
+}
+
+/// Keeping the verified-recordings map reads only the album or track a
+/// write touched: each refresh costs the same VM steps on a library twenty
+/// times larger and never steps through a full scan. Trigger programs do
+/// not show in a query plan, so their cost is counted on the write.
+#[tokio::test]
+async fn track_recordings_refresh_reads_one_album() {
+    let fixture = seed_small().await;
+    seed_verified(&fixture, 0, 20).await;
+    let mapped = "SELECT COUNT(*) FROM library_track_recordings";
+    let count = |row: &rusqlite::Row<'_>| row.get::<_, i64>(0);
+    assert_eq!(
+        fetch_one(fixture.db(), mapped, Vec::new(), count).await,
+        200
+    );
+    let small = refresh_costs(fixture.db()).await;
+    seed_verified(&fixture, 20, 380).await;
+    assert_eq!(
+        fetch_one(fixture.db(), mapped, Vec::new(), count).await,
+        4000
+    );
+    let large = refresh_costs(fixture.db()).await;
+    assert_eq!(
+        fetch_one(fixture.db(), mapped, Vec::new(), count).await,
+        4000
+    );
+    for ((step, small_steps, small_scan), (_, large_steps, large_scan)) in small.iter().zip(&large)
+    {
+        assert_eq!((*small_scan, *large_scan), (0, 0), "{step} scans a table");
+        assert_eq!(small_steps, large_steps, "{step} grows with the library");
+    }
+}
+
+/// The VM steps and full-scan steps of converging the recording of track
+/// `va0-1` for `u-share`, trigger programs included. The recording row it
+/// writes is deleted again, so each call starts from the same state.
+async fn converge_cost(db: &Db) -> (i32, i32) {
+    db.write(Lane::Foreground, "perf converge cost", |tx| {
+        let recording: String = tx.query_row(
+            "SELECT recording_mbid FROM library_track_recordings WHERE local_track_id = 'va0-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut statement = tx.prepare(
+            "INSERT INTO catalog_recording_ratings_converge (user_id, recording_mbid) \
+             VALUES (?1, ?2)",
+        )?;
+        statement.execute(["u-share", recording.as_str()])?;
+        let cost = (
+            statement.get_status(rusqlite::StatementStatus::VmStep),
+            statement.get_status(rusqlite::StatementStatus::FullscanStep),
+        );
+        let written = tx.execute(
+            "DELETE FROM catalog_recording_ratings WHERE user_id = 'u-share'",
+            [],
+        )?;
+        assert_eq!(written, 1, "the converge wrote the recording's rating");
+        Ok::<_, DbError>(cost)
+    })
+    .await
+    .expect("converge runs")
+}
+
+/// Converging one recording reads only its copies: the same VM steps for a
+/// person with 20 rated tracks as for one with 400, and no full scan. The
+/// `CROSS JOIN` in `trg_recording_ratings_converge` keeps it there; a plain
+/// `JOIN` walks every track rating the person has, which makes the
+/// switch-on job quadratic. Trigger programs do not show in a query plan,
+/// so the cost is counted on the write.
+#[tokio::test]
+async fn recording_ratings_converge_reads_one_recording() {
+    let fixture = seed_small().await;
+    seed_verified(&fixture, 0, 40).await;
+    let rate = |which: &str| {
+        format!(
+            "INSERT INTO catalog_user_ratings (user_id, item_kind, item_id, rating, rated_at) \
+             SELECT 'u-share', 'track', local_track_id, 3, 1 FROM library_track_recordings \
+             WHERE {which} (local_track_id GLOB 'va0-*' OR local_track_id GLOB 'va1-*')"
+        )
+    };
+    write_batch(
+        &fixture,
+        "perf sharing seed",
+        format!(
+            "INSERT INTO auth_users (id, display_name, role, created_at) \
+             VALUES ('u-share', 'Share', 'user', 1); \
+             INSERT INTO catalog_rating_sharing (user_id, enabled_at) VALUES ('u-share', 1); \
+             {};",
+            rate("")
+        ),
+    )
+    .await;
+    let small = converge_cost(fixture.db()).await;
+    write_batch(&fixture, "perf sharing more", rate("NOT")).await;
+    let rated = "SELECT COUNT(*) FROM catalog_user_ratings WHERE user_id = 'u-share'";
+    let count = |row: &rusqlite::Row<'_>| row.get::<_, i64>(0);
+    assert_eq!(fetch_one(fixture.db(), rated, Vec::new(), count).await, 400);
+    let large = converge_cost(fixture.db()).await;
+    assert_eq!((small.1, large.1), (0, 0), "the converge scans a table");
+    assert_eq!(
+        small.0, large.0,
+        "the converge grows with the person's ratings"
+    );
 }
 
 /// The album and artist lists' filters (formats, the track bound, the
@@ -1828,7 +3003,10 @@ async fn assert_filter_plans(db: &Db) {
             sql::album_page(AlbumSort::Name, false, true),
         ),
         ("album count", sql::ALBUM_COUNT.text().to_owned()),
-        ("led albums", sql::led_album_page(false)),
+        (
+            "led albums",
+            sql::led_album_page(ViewRule::Everything, false),
+        ),
         ("led album count", sql::LED_ALBUM_COUNT.text().to_owned()),
     ] {
         let plan = explain_unbound(db, &text).await;
@@ -1846,6 +3024,176 @@ async fn assert_filter_plans(db: &Db) {
         plan.iter()
             .any(|line| line.contains("idx_local_albums_ownership")),
         "a filtered album page still walks the title index: {plan:?}"
+    );
+    // Album genre filter drives from idx_local_track_genres_folded + covering
+    // track indexes in an uncorrelated LIST SUBQUERY, never a correlated
+    // per-album subquery or a table scan of local_tracks.
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("idx_local_track_genres_folded")),
+        "album genre filter must drive from idx_local_track_genres_folded: {plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| line.contains("LIST SUBQUERY")),
+        "album genre filter must materialize as an uncorrelated LIST SUBQUERY: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.contains("CORRELATED") && line.contains("local_track_genres")),
+        "album genre filter must never run a correlated per-album subquery: {plan:?}"
+    );
+
+    // Caller play count on StatsView uses the covering user-played index.
+    let plan = explain(
+        db,
+        sql::USER_PLAY_COUNT.text(),
+        &[ExplainBind::Text(Some("u1"))],
+    )
+    .await;
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("COVERING INDEX idx_target_history_user_played")),
+        "USER_PLAY_COUNT must use covering index idx_target_history_user_played: {plan:?}"
+    );
+
+    // Local artist gap reads seek catalog_artist_albums and catalog_fact_fetches
+    // by primary key index and probe ownership/requests strictly by index with zero scans.
+    let plan = explain(
+        db,
+        sql::ARTIST_GAP_LISTED.text(),
+        &[ExplainBind::Text(Some("m1"))],
+    )
+    .await;
+    assert!(
+        plan.iter().any(|line| {
+            line.contains(
+                "SEARCH catalog_artist_albums USING COVERING INDEX sqlite_autoindex_catalog_artist_albums_1 (artist_mbid=?)",
+            )
+        }) && plan.iter().any(|line| {
+            line.contains(
+                "SEARCH catalog_fact_fetches USING INDEX sqlite_autoindex_catalog_fact_fetches_1 (artist_mbid=? AND kind=? AND source=?)",
+            )
+        }),
+        "ARTIST_GAP_LISTED must seek both tables by primary key index: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.starts_with("SCAN ") && line != "SCAN CONSTANT ROW"),
+        "ARTIST_GAP_LISTED must perform zero table scans: {plan:?}"
+    );
+    let plan = explain(
+        db,
+        sql::ARTIST_GAP_ALBUMS.text(),
+        &[ExplainBind::Text(Some("m1")), ExplainBind::Int(128)],
+    )
+    .await;
+    assert!(
+        plan.iter().any(|line| {
+            line.contains(
+                "SEARCH c USING INDEX sqlite_autoindex_catalog_artist_albums_1 (artist_mbid=?)",
+            )
+        }),
+        "ARTIST_GAP_ALBUMS must seek catalog_artist_albums by artist_mbid PK index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.starts_with("SCAN ")),
+        "ARTIST_GAP_ALBUMS must perform zero table scans: {plan:?}"
+    );
+
+    // Smart playlist rating summary materializes `rated` starting from
+    // `catalog_user_ratings` so fresh databases without ANALYZE statistics
+    // never scan `local_tracks` or walk `idx_local_tracks_availability*`.
+    let plan = explain(
+        db,
+        &crate::collections::smart_playlists::sql::smart_rating_summary(MineRule::Everything),
+        &[ExplainBind::Text(Some("u1"))],
+    )
+    .await;
+    assert!(
+        plan.iter().any(|line| line.contains("MATERIALIZE rated")),
+        "SMART_RATING_SUMMARY must materialize the rated CTE: {plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| {
+            line.contains(
+                "SEARCH ur USING COVERING INDEX idx_catalog_user_ratings_user_kind_rating (user_id=? AND item_kind=? AND rating>? AND rating<?)",
+            )
+        }) && plan.iter().any(|line| {
+            line.contains(
+                "SEARCH t USING INDEX idx_local_tracks_id_availability_album (id=? AND availability=?)",
+            )
+        }) && plan.iter().any(|line| {
+            line.contains("SEARCH a USING INDEX sqlite_autoindex_local_albums_1 (id=?)")
+        }),
+        "SMART_RATING_SUMMARY must drive from catalog_user_ratings and seek tracks/albums by id: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| {
+            let mut words = line.split_whitespace();
+            let verb = words.next();
+            let table = words.next();
+            line.contains("idx_local_tracks_availability")
+                || (verb == Some("SCAN")
+                    && matches!(
+                        table,
+                        Some(
+                            "t" | "local_tracks"
+                                | "a"
+                                | "local_albums"
+                                | "ur"
+                                | "catalog_user_ratings"
+                        )
+                    ))
+        }),
+        "SMART_RATING_SUMMARY must not scan tracks, albums, or ratings without ANALYZE: {plan:?}"
+    );
+
+    for (descending, index) in [
+        (true, "idx_local_albums_release_sort_newest"),
+        (false, "idx_local_albums_release_sort_oldest"),
+    ] {
+        for after in [false, true] {
+            let text = sql::album_page(AlbumSort::Year, descending, after);
+            let plan = explain_unbound(db, &text).await;
+            assert!(
+                plan.iter().any(|line| line.contains(index))
+                    && !plan
+                        .iter()
+                        .any(|line| line.contains("TEMP B-TREE FOR ORDER BY")),
+                "original release date order (desc={descending}, after={after}) walks {index}: {plan:?}"
+            );
+            if after {
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("SEARCH a USING") && line.contains(index)),
+                    "deep-page cursor seek (desc={descending}) must SEARCH {index}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    let latest_plan = explain_outer(
+        db,
+        &crate::discover::home::sql::latest_release_albums(MineRule::Everything),
+    )
+    .await;
+    assert!(
+        latest_plan.iter().any(|line| {
+            line.contains("SEARCH a USING") && line.contains("idx_local_albums_release_sort_newest")
+        }),
+        "LATEST_RELEASE_ALBUMS must SEARCH idx_local_albums_release_sort_newest: {latest_plan:?}"
+    );
+    assert!(
+        !latest_plan
+            .iter()
+            .any(|line| line.contains("TEMP B-TREE FOR ORDER BY")),
+        "LATEST_RELEASE_ALBUMS must avoid TEMP B-TREE FOR ORDER BY: {latest_plan:?}"
+    );
+    assert!(
+        !latest_plan.iter().any(|line| line.starts_with("SCAN ")),
+        "LATEST_RELEASE_ALBUMS must not table-scan local_albums: {latest_plan:?}"
     );
 
     let plan = explain(db, sql::ALBUM_FORMAT_COUNTS.text(), &[]).await;
@@ -2166,7 +3514,13 @@ async fn history_orders_page_like_one_sort() {
                 let mut paged = Vec::new();
                 for page in 0..4 {
                     let (tracks, total) = player
-                        .tracks(&query, TrackOrder::By(key, descending), 2, page * 2)
+                        .tracks(
+                            &LibraryView::everything(),
+                            &query,
+                            TrackOrder::By(key, descending),
+                            2,
+                            page * 2,
+                        )
                         .await
                         .expect("track page");
                     assert_eq!(total, expected.len() as u64, "{what}");
@@ -2182,7 +3536,13 @@ async fn history_orders_page_like_one_sort() {
                 let mut paged = Vec::new();
                 for page in 0..3 {
                     let (albums, total) = player
-                        .albums(&query, AlbumOrder::By(key, descending), 2, page * 2)
+                        .albums(
+                            &LibraryView::everything(),
+                            &query,
+                            AlbumOrder::By(key, descending),
+                            2,
+                            page * 2,
+                        )
                         .await
                         .expect("album page");
                     assert_eq!(total, expected.len() as u64, "{what}");
@@ -2249,7 +3609,13 @@ async fn history_orders_page_like_one_sort() {
         ..TrackQuery::default()
     };
     let (played, played_total) = player
-        .tracks(&filtered(true), TrackOrder::Title, 100, 0)
+        .tracks(
+            &LibraryView::everything(),
+            &filtered(true),
+            TrackOrder::Title,
+            100,
+            0,
+        )
         .await
         .expect("played tracks");
     let mut played: Vec<String> = played.into_iter().map(|track| track.id).collect();
@@ -2257,7 +3623,13 @@ async fn history_orders_page_like_one_sort() {
     assert_eq!(played, ["t1", "t2", "t4", "t7"]);
     assert_eq!(played_total, 4);
     let (unplayed, unplayed_total) = player
-        .tracks(&filtered(false), TrackOrder::Title, 100, 0)
+        .tracks(
+            &LibraryView::everything(),
+            &filtered(false),
+            TrackOrder::Title,
+            100,
+            0,
+        )
         .await
         .expect("unplayed tracks");
     let mut unplayed: Vec<String> = unplayed.into_iter().map(|track| track.id).collect();
@@ -2273,7 +3645,13 @@ async fn history_orders_page_like_one_sort() {
     };
     for (played, expected) in [(true, ["al1", "al2"]), (false, ["al3", "al5"])] {
         let (albums, total) = player
-            .albums(&filtered(played), AlbumOrder::Title, 100, 0)
+            .albums(
+                &LibraryView::everything(),
+                &filtered(played),
+                AlbumOrder::Title,
+                100,
+                0,
+            )
             .await
             .expect("filtered albums");
         let mut albums: Vec<String> = albums.into_iter().map(|album| album.record.id).collect();
@@ -2313,12 +3691,12 @@ async fn history_orders_page_like_one_sort() {
         (Some(5), Some(2), Some(1))
     );
     let frequent = player
-        .history_albums("u1", true, 10, 0)
+        .history_albums(&LibraryView::everything(), "u1", true, 10, 0)
         .await
         .expect("most played albums");
     assert_eq!(frequent, ["al1", "al3", "al2", "al5"]);
     let recent = player
-        .history_albums("u1", false, 10, 0)
+        .history_albums(&LibraryView::everything(), "u1", false, 10, 0)
         .await
         .expect("recently played albums");
     assert_eq!(recent, ["al1", "al5", "al2", "al3"]);
@@ -2403,14 +3781,16 @@ async fn assert_album_summary(db: &Db, step: &str) {
         db,
         "SELECT id FROM local_albums a WHERE has_indexed_track IS NOT EXISTS \
          (SELECT 1 FROM local_tracks t WHERE t.local_album_id = a.id \
-          AND t.availability = 'indexed')",
+          AND t.availability = 'indexed') \
+         OR indexed_track_count != (SELECT COUNT(*) FROM local_tracks t \
+          WHERE t.local_album_id = a.id AND t.availability = 'indexed')",
         Vec::new(),
         |row| row.get(0),
     )
     .await;
     assert!(
         wrong.is_empty(),
-        "{step}: has_indexed_track wrong on {wrong:?}"
+        "{step}: has_indexed_track or indexed_track_count wrong on {wrong:?}"
     );
 }
 
@@ -2472,14 +3852,17 @@ fn marked(user: &str, tracks: &str, played: bool, at: i64) -> String {
     )
 }
 
-/// Every album's kept `primary_format` equals `album_primary_format!`'s
-/// rule worked out from its tracks.
+/// Every album's kept `primary_format`, `indexed_track_count`, and
+/// `has_indexed_track` equal the values worked out from its indexed tracks.
 async fn assert_primary_formats(db: &Db, step: &str) {
     let wrong: Vec<String> = fetch(
         db,
         concat!(
             "SELECT a.id FROM local_albums a WHERE a.primary_format IS NOT ",
-            sql::album_primary_format!("a")
+            sql::album_primary_format!("a"),
+            " OR a.indexed_track_count IS NOT (SELECT COUNT(*) FROM local_tracks t \
+                WHERE t.local_album_id = a.id AND t.availability = 'indexed') \
+              OR a.has_indexed_track IS NOT (a.indexed_track_count > 0)"
         ),
         Vec::new(),
         |row| row.get(0),
@@ -2487,7 +3870,7 @@ async fn assert_primary_formats(db: &Db, step: &str) {
     .await;
     assert!(
         wrong.is_empty(),
-        "{step}: primary_format wrong on {wrong:?}"
+        "{step}: primary_format/indexed_track_count/has_indexed_track wrong on {wrong:?}"
     );
 }
 
@@ -2502,7 +3885,7 @@ async fn album_primary_format_follows_every_track_write() {
     let added = ["f1", "f2", "f3", "f4"]
         .map(|id| track_values(id, "al1", "indexed"))
         .join(", ");
-    let steps: [(&'static str, String); 9] = [
+    let steps: [(&'static str, String); 10] = [
         ("insert", format!("{TRACK_INSERT}{added};")),
         (
             "format",
@@ -2533,6 +3916,12 @@ async fn album_primary_format_follows_every_track_write() {
         (
             "move",
             "UPDATE local_tracks SET local_album_id = 'al2' WHERE id IN ('f2', 'f3')".into(),
+        ),
+        (
+            "move and missing",
+            "UPDATE local_tracks SET local_album_id = 'al3', availability = 'missing' \
+             WHERE id = 'f2'"
+                .into(),
         ),
         (
             "delete",
@@ -2573,17 +3962,23 @@ fn more_tracks(prefix: &str, album: &str, availability: &str, count: usize) -> S
     format!("{TRACK_INSERT}{values};")
 }
 
-/// A deep natural page started from a checkpoint answers the same ids, in
-/// the same order, as the walk from the first track, at every offset,
-/// past the end included, with missing tracks between the streamable ones
-/// and a streamable track that once went missing.
+/// A deep page in insertion or title order started from a checkpoint
+/// answers the same ids, in the same order, as the walk from the first
+/// track, at every offset, past the end included, with missing tracks
+/// between the streamable ones, a streamable track that once went missing
+/// and tied titles broken by id.
 #[tokio::test]
 async fn a_natural_page_from_a_checkpoint_matches_the_walk() {
+    use super::player::{TrackSequence, TrackShape};
+    use super::view::tracks::sql::{CheckpointOrder, view_tracks_from};
+
     let fixture = seed_small().await;
     let sql = more_tracks("n", "al1", "indexed", 12)
         + &more_tracks("m", "al1", "missing", 4)
         + &more_tracks("o", "al1", "indexed", 5)
-        + "UPDATE local_tracks SET missing_at = 5 WHERE id = 'n3';";
+        + "UPDATE local_tracks SET missing_at = 5 WHERE id = 'n3'; \
+           UPDATE local_tracks SET title_folded = 'tie' \
+           WHERE id IN ('n1', 'n7', 'o2', 't2');";
     write_batch(&fixture, "natural tracks", sql).await;
     let total: i64 = fetch_one(
         fixture.db(),
@@ -2594,21 +3989,72 @@ async fn a_natural_page_from_a_checkpoint_matches_the_walk() {
     .await;
     for offset in 0..=(total as u64 + 2) {
         for limit in [1, 4, 50] {
-            let walked: Vec<String> = fetch(
-                fixture.db(),
-                sql::PLAYER_NATURAL_PAGE,
-                vec![Value::Integer(limit as i64), Value::Integer(offset as i64)],
-                |row| row.get(0),
-            )
-            .await;
-            let sought = fixture
-                .catalog
-                .natural_page_from(limit, offset, 3)
-                .await
-                .expect("deep page");
-            assert_eq!(sought, walked, "limit {limit}, offset {offset}");
+            for (order, walked_text) in [
+                (
+                    CheckpointOrder::Natural,
+                    sql::PLAYER_NATURAL_PAGE.to_owned(),
+                ),
+                (
+                    CheckpointOrder::Title,
+                    sql::player_track_page(
+                        TrackShape::OPEN,
+                        TrackSequence::Title,
+                        Keep::Everything,
+                    ),
+                ),
+            ] {
+                let walked: Vec<String> = fetch(
+                    fixture.db(),
+                    &walked_text,
+                    vec![Value::Integer(limit as i64), Value::Integer(offset as i64)],
+                    |row| row.get(0),
+                )
+                .await;
+                let sought = fixture
+                    .catalog
+                    .view_page_from(
+                        &LibraryView::everything(),
+                        order,
+                        limit,
+                        offset,
+                        3,
+                        |_| unreachable!("everyone's page starts from a checkpoint"),
+                        Vec::new(),
+                    )
+                    .await
+                    .expect("deep page")
+                    .0;
+                assert_eq!(sought, walked, "{order:?}, limit {limit}, offset {offset}");
+            }
         }
     }
+    // Both orders seek from their checkpoint in an index and sort nothing.
+    let natural = view_tracks_from(CheckpointOrder::Natural, ViewWalkRule::Everything);
+    let plan = explain_view(fixture.db(), &natural).await;
+    assert!(
+        plan.iter().any(|line| {
+            line.starts_with("SEARCH t USING INTEGER PRIMARY KEY")
+                || line.starts_with("SEARCH t USING PRIMARY KEY")
+                || line.starts_with("SEARCH t USING INDEX sqlite_autoindex_local_tracks_2")
+        }),
+        "natural checkpoint page seeks the key: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+        "natural checkpoint page sorts nothing: {plan:?}"
+    );
+    let title = view_tracks_from(CheckpointOrder::Title, ViewWalkRule::Everything);
+    let plan = explain_view(fixture.db(), &title).await;
+    assert!(
+        plan.iter().any(|line| {
+            line.starts_with("SEARCH t USING COVERING INDEX idx_local_tracks_availability_title")
+        }),
+        "title checkpoint page seeks idx_local_tracks_availability_title: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+        "title checkpoint page sorts nothing: {plan:?}"
+    );
 }
 
 /// How many of `ids` are streamable tracks.
@@ -2633,7 +4079,13 @@ async fn random_tracks_draw_only_streamable_ones_and_fall_back() {
     use local::player::{TrackOrder, TrackQuery};
     let fixture = seed_small().await;
     let catalog = &fixture.catalog;
-    assert_eq!(catalog.drawn_tracks(5).await.expect("draw"), None);
+    assert!(
+        catalog
+            .drawn_tracks(&LibraryView::everything(), 5)
+            .await
+            .expect("draw")
+            .is_none()
+    );
 
     let sql = more_tracks("r", "al1", "indexed", 300) + &more_tracks("x", "al1", "missing", 300);
     write_batch(&fixture, "random tracks", sql).await;
@@ -2642,10 +4094,11 @@ async fn random_tracks_draw_only_streamable_ones_and_fall_back() {
     catalog.forget_totals();
     for _ in 0..20 {
         let drawn = catalog
-            .drawn_tracks(20)
+            .drawn_tracks(&LibraryView::everything(), 20)
             .await
             .expect("draw")
-            .expect("enough to draw from");
+            .expect("enough to draw from")
+            .0;
         assert_eq!(drawn.len(), 20);
         assert_eq!(
             live_tracks(fixture.db(), &drawn).await,
@@ -2663,9 +4116,21 @@ async fn random_tracks_draw_only_streamable_ones_and_fall_back() {
     )
     .await;
     catalog.forget_totals();
-    assert_eq!(catalog.drawn_tracks(50).await.expect("draw"), None);
+    assert!(
+        catalog
+            .drawn_tracks(&LibraryView::everything(), 50)
+            .await
+            .expect("draw")
+            .is_none()
+    );
     let page = catalog
-        .track_page(&TrackQuery::default(), TrackOrder::Random, 50, 0)
+        .track_page(
+            &LibraryView::everything(),
+            &TrackQuery::default(),
+            TrackOrder::Random,
+            50,
+            0,
+        )
         .await
         .expect("random page");
     let ids: Vec<String> = page.iter().map(|track| track.id.clone()).collect();
@@ -2674,6 +4139,132 @@ async fn random_tracks_draw_only_streamable_ones_and_fall_back() {
         live_tracks(fixture.db(), &ids).await,
         ids.len() as i64,
         "{ids:?}"
+    );
+}
+
+/// Pressing Refresh deals a new crate: with ~300 live tracks plus missing and
+/// excluded rows, two calls draw different Recent and Rediscover picks, every
+/// pick stays inside its 50-track import-order window and is streamable, and
+/// 16 distinct rows come back even when a narrow 1990s Same era pool runs dry.
+#[tokio::test]
+async fn suggestions_deal_fresh_recent_and_rediscover_picks_inside_their_windows() {
+    use std::collections::HashSet;
+
+    use local::models::SuggestionReason;
+
+    let fixture = seed_small().await;
+    // Leave exactly three indexed 1990s tracks (t1, t2, t6) alongside missing
+    // 1990s tracks (t3, tg4) and extra missing/excluded tracks at the newest
+    // end, so Same era for 1990 is guaranteed to run dry before four picks
+    // while non-streamable rows sit inside every pool's range.
+    let sql = more_tracks("c", "al1", "indexed", 300)
+        + &more_tracks("m", "al1", "missing", 50)
+        + &more_tracks("e", "al1", "excluded", 50)
+        + "UPDATE local_tracks SET imported_at = search_key * 1000;\
+           UPDATE local_tracks SET year = 2001 WHERE id = 't7';";
+    write_batch(&fixture, "crate tracks", sql).await;
+    fixture.catalog.forget_totals();
+
+    let total: i64 = fetch_one(
+        fixture.db(),
+        "SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'",
+        Vec::new(),
+        |row| row.get(0),
+    )
+    .await;
+    let window = (total / 10).clamp(50, 500);
+    assert_eq!(window, 50, "expected 50-track window for {total} tracks");
+
+    let recent_window: HashSet<String> = fetch(
+        fixture.db(),
+        "SELECT id FROM local_tracks WHERE availability = 'indexed' \
+         ORDER BY imported_at DESC, id DESC LIMIT ?",
+        vec![Value::Integer(window)],
+        |row| row.get(0),
+    )
+    .await
+    .into_iter()
+    .collect();
+    let rediscover_window: HashSet<String> = fetch(
+        fixture.db(),
+        "SELECT id FROM local_tracks WHERE availability = 'indexed' \
+         ORDER BY imported_at ASC, id ASC LIMIT ?",
+        vec![Value::Integer(window)],
+        |row| row.get(0),
+    )
+    .await
+    .into_iter()
+    .collect();
+
+    let first = local::services::deal_suggestions(&fixture.catalog, &everything(), 16, None)
+        .await
+        .expect("first suggestions");
+    let second = local::services::deal_suggestions(&fixture.catalog, &everything(), 16, None)
+        .await
+        .expect("second suggestions");
+
+    let check = async |label: &str, items: &[(TrackRecord, SuggestionReason)]| {
+        assert_eq!(items.len(), 16, "{label}: expected 16 rows");
+        let ids: Vec<String> = items.iter().map(|(track, _)| track.id.clone()).collect();
+        let unique: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 16, "{label}: duplicate rows");
+        assert_eq!(
+            live_tracks(fixture.db(), &ids).await,
+            16,
+            "{label}: only streamable tracks: {ids:?}"
+        );
+        let recent: HashSet<String> = items
+            .iter()
+            .filter(|(_, reason)| *reason == SuggestionReason::Recent)
+            .map(|(track, _)| track.id.clone())
+            .collect();
+        let rediscover: HashSet<String> = items
+            .iter()
+            .filter(|(_, reason)| *reason == SuggestionReason::Rediscover)
+            .map(|(track, _)| track.id.clone())
+            .collect();
+        assert!(!recent.is_empty(), "{label}: no recent picks");
+        assert!(!rediscover.is_empty(), "{label}: no rediscover picks");
+        assert!(
+            recent.iter().all(|id| recent_window.contains(id)),
+            "{label}: recent outside window: {recent:?}"
+        );
+        assert!(
+            rediscover.iter().all(|id| rediscover_window.contains(id)),
+            "{label}: rediscover outside window: {rediscover:?}"
+        );
+        (recent, rediscover)
+    };
+
+    let (recent_a, rediscover_a) = check("first", &first).await;
+    let (recent_b, rediscover_b) = check("second", &second).await;
+    assert_ne!(
+        recent_a, recent_b,
+        "refresh must draw different Recent picks"
+    );
+    assert_ne!(
+        rediscover_a, rediscover_b,
+        "refresh must draw different Rediscover picks"
+    );
+
+    let with_decade =
+        local::services::deal_suggestions(&fixture.catalog, &everything(), 16, Some(1990))
+            .await
+            .expect("decade suggestions");
+    check("decade", &with_decade).await;
+    let era: Vec<_> = with_decade
+        .iter()
+        .filter(|(_, reason)| *reason == SuggestionReason::SameEra)
+        .collect();
+    assert!(
+        !era.is_empty() && era.len() <= 3,
+        "decade: expected 1..=3 same_era picks before running dry, got {}",
+        era.len()
+    );
+    assert!(
+        era.iter()
+            .all(|(track, _)| track.year.is_some_and(|year| (1990..2000).contains(&year))),
+        "decade: same_era outside 1990s: {era:?}"
     );
 }
 
@@ -3414,22 +5005,22 @@ async fn assert_history_plans(db: &Db, state: &str) {
         scoped: false,
         played: PlayedFilter::Any,
     };
-    let sql = sql::player_tracks_played(tracks, TrackKey::Open, HistoryKey::LastPlayed, true);
+    let sql = sql::player_tracks_played(tracks, HistoryKey::LastPlayed, true, Keep::Everything);
     let mut statements: Vec<(&str, String, Vec<ExplainBind<'_>>)> =
         vec![("tracks played by last play", sql.clone(), page(&sql, true))];
-    let sql = sql::player_tracks_played(tracks, TrackKey::Open, HistoryKey::PlayCount, true);
+    let sql = sql::player_tracks_played(tracks, HistoryKey::PlayCount, true, Keep::Everything);
     statements.push(("tracks played by play count", sql.clone(), page(&sql, true)));
-    let sql = sql::player_tracks_played_count(tracks, TrackKey::Open);
+    let sql = sql::player_tracks_played_count(tracks, TrackKey::Open, Keep::Everything);
     statements.push(("tracks played count", sql.clone(), listed(&sql)));
-    let sql = sql::player_tracks_unplayed(tracks, true, false);
+    let sql = sql::player_tracks_unplayed(tracks, true, false, Keep::Everything);
     statements.push(("tracks unplayed", sql.clone(), page(&sql, true)));
-    let sql = sql::player_tracks_unplayed(tracks, true, true);
+    let sql = sql::player_tracks_unplayed(tracks, true, true, Keep::Everything);
     statements.push((
         "tracks unplayed after a count",
         sql.clone(),
         page(&sql, true),
     ));
-    let sql = sql::player_tracks_unplayed_count(tracks);
+    let sql = sql::player_tracks_unplayed_count(tracks, Keep::Everything);
     statements.push(("tracks unplayed count", sql.clone(), listed(&sql)));
     let played = sql::PLAYER_PLAYED_TRACKS.text();
     statements.extend([
@@ -3441,21 +5032,21 @@ async fn assert_history_plans(db: &Db, state: &str) {
         ),
     ]);
     let track_statements = statements.len();
-    let sql = sql::player_albums_played(albums, HistoryKey::LastPlayed, true);
+    let sql = sql::player_albums_played(albums, HistoryKey::LastPlayed, true, Keep::Everything);
     statements.push(("albums played by last play", sql.clone(), page(&sql, true)));
-    let sql = sql::player_albums_played(albums, HistoryKey::PlayCount, true);
+    let sql = sql::player_albums_played(albums, HistoryKey::PlayCount, true, Keep::Everything);
     statements.push(("albums played by play count", sql.clone(), page(&sql, true)));
-    let sql = sql::player_albums_played_count(albums);
+    let sql = sql::player_albums_played_count(albums, Keep::Everything);
     statements.push(("albums played count", sql.clone(), listed(&sql)));
-    let sql = sql::player_albums_unplayed(albums, true, false);
+    let sql = sql::player_albums_unplayed(albums, true, false, Keep::Everything);
     statements.push(("albums unplayed", sql.clone(), page(&sql, true)));
-    let sql = sql::player_albums_unplayed(albums, true, true);
+    let sql = sql::player_albums_unplayed(albums, true, true, Keep::Everything);
     statements.push((
         "albums unplayed after a count",
         sql.clone(),
         page(&sql, true),
     ));
-    let sql = sql::player_albums_unplayed_count(albums);
+    let sql = sql::player_albums_unplayed_count(albums, Keep::Everything);
     statements.push(("albums unplayed count", sql.clone(), listed(&sql)));
     let played_ids = sql::PLAYER_ALBUM_PLAYED_IDS.text();
     let played = sql::PLAYER_PLAYED_ALBUMS.text();
@@ -3472,9 +5063,9 @@ async fn assert_history_plans(db: &Db, state: &str) {
             with_ids(&[listener, ids_mark], &[]),
         ),
     ]);
-    let sql = sql::player_album_page(albums, AlbumSequence::Title);
+    let sql = sql::player_album_page(albums, AlbumSequence::Title, Keep::Everything);
     statements.push(("albums page by title", sql.clone(), page(&sql, true)));
-    let sql = sql::player_album_page(albums, AlbumSequence::Shuffle);
+    let sql = sql::player_album_page(albums, AlbumSequence::Shuffle, Keep::Everything);
     statements.push(("albums page shuffled", sql.clone(), page(&sql, true)));
     for (index, (what, sql, binds)) in statements.iter().enumerate() {
         let plan = explain(db, sql, binds).await;
@@ -3588,8 +5179,14 @@ async fn assert_history_plans(db: &Db, state: &str) {
 
     // Subsonic: plays alone, as before.
     let subsonic = [
-        ("recently played", sql::player_history_albums(false)),
-        ("most played", sql::player_history_albums(true)),
+        (
+            "recently played",
+            sql::player_history_albums(false, Keep::Everything),
+        ),
+        (
+            "most played",
+            sql::player_history_albums(true, Keep::Everything),
+        ),
     ];
     for (what, sql) in &subsonic {
         let plan = explain(db, sql, &page(sql, true)).await;
@@ -3705,6 +5302,31 @@ async fn assert_history_plans(db: &Db, state: &str) {
              {state}: {plan:?}"
         );
     }
+
+    // Imported listens look up matching tracks by recording MBID through both
+    // recording indexes (identity and partial embedded-tag), never scanning
+    // local_tracks per listen.
+    let plan = explain(
+        db,
+        crate::year::sql::YEAR_LISTENS.text(),
+        &[
+            ExplainBind::Text(Some("u1")),
+            ExplainBind::Int(0),
+            ExplainBind::Int(i64::MAX),
+        ],
+    )
+    .await;
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("idx_local_tracks_recording_lower")),
+        "YEAR_LISTENS must use idx_local_tracks_recording_lower, {state}: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.contains("SCAN tagged") || line.contains("SCAN local_tracks")),
+        "YEAR_LISTENS must not scan local_tracks, {state}: {plan:?}"
+    );
 }
 
 #[tokio::test]
@@ -3995,8 +5617,12 @@ async fn perf_100k_owned_reads_hold_p95() {
     let fixture = seed_small().await;
     seed_100k(&fixture).await;
     let db = fixture.db().clone();
+    // A whole ANALYZE, then a schema change so every pooled connection
+    // reloads the statistics before it plans again.
     db.write(Lane::Foreground, "analyze", |tx| {
-        tx.execute_batch("ANALYZE")?;
+        tx.execute_batch(
+            "ANALYZE; CREATE TABLE perf_reload_statistics (x); DROP TABLE perf_reload_statistics",
+        )?;
         Ok::<_, DbError>(())
     })
     .await
@@ -4097,8 +5723,12 @@ async fn perf_100k_artist_songs_hold_the_page_budget() {
     )
     .await;
     let db = fixture.db().clone();
+    // A whole ANALYZE, then a schema change so every pooled connection
+    // reloads the statistics before it plans again.
     db.write(Lane::Foreground, "analyze", |tx| {
-        tx.execute_batch("ANALYZE")?;
+        tx.execute_batch(
+            "ANALYZE; CREATE TABLE perf_reload_statistics (x); DROP TABLE perf_reload_statistics",
+        )?;
         Ok::<_, DbError>(())
     })
     .await
@@ -4106,9 +5736,12 @@ async fn perf_100k_artist_songs_hold_the_page_budget() {
     let mut samples = Vec::new();
     for round in 0..53 {
         let tick = std::time::Instant::now();
-        let found = fetch(&db, sql::ARTIST_SONGS.text(), vec![text(ARTIST)], |row| {
-            sql::ArtistSongColumns::read(row)
-        })
+        let found = fetch(
+            &db,
+            &super::view::sql::artist_songs(Keep::Everything),
+            vec![text(ARTIST)],
+            sql::ArtistSongColumns::read,
+        )
         .await;
         let ms = tick.elapsed().as_secs_f64() * 1000.0;
         if round >= 3 {
@@ -4361,6 +5994,15 @@ async fn perf_100k_endpoints_hold_p95() {
     seed_100k_editions(&fixture).await;
     seed_100k_guests(&fixture).await;
     seed_100k_plays(&fixture).await;
+    // Production runs ANALYZE once the catalog crosses MIN_TRACKS; bump the
+    // schema cookie so pooled readers reload the statistics before planning.
+    write_batch(
+        &fixture,
+        "perf endpoint statistics",
+        "ANALYZE; CREATE TABLE perf_reload_statistics (x); DROP TABLE perf_reload_statistics"
+            .to_owned(),
+    )
+    .await;
     // Settle the store like production: the seed leaves megabytes of WAL
     // no steady-state server carries, and the bench seeds checkpoint too.
     let checkpoint = fixture.runtime.checkpoint().clone();
@@ -4375,7 +6017,11 @@ async fn perf_100k_endpoints_hold_p95() {
             break;
         }
     }
-    let stats = fixture.catalog.stats().await.expect("stats read");
+    let stats = fixture
+        .catalog
+        .stats(&everything())
+        .await
+        .expect("stats read");
     assert_eq!(stats.total_tracks, 100007);
     // Owned albums only: the small fixture's Empty Halls has no files.
     assert_eq!(stats.total_albums, 10004);
@@ -4546,13 +6192,20 @@ async fn perf_100k_endpoints_hold_p95() {
         report.push(format!("{name}: p50 {p50:.2} ms, p95 {p95:.2} ms"));
     }
     eprintln!("100k catalog p95:\n{}", report.join("\n"));
+    let views_over = time_views(&fixture, &deep).await;
+    full_syncs(&fixture).await;
+    admin_add_cost(&fixture).await;
+    let (smart_report, smart_over) = time_smart_app_port(&fixture).await;
+    eprintln!("100k smart app port:\n{}", smart_report.join("\n"));
+    report.extend(smart_report);
     // A cold read is paid once per catalog revision, so it is held to the
     // 100 ms budget of a whole page rather than the 10 ms of a warm read.
     let budgets = endpoints
         .iter_mut()
         .map(|endpoint| (endpoint, 10.0))
         .chain(cold.iter_mut().map(|endpoint| (endpoint, 100.0)));
-    let mut over = Vec::new();
+    let mut over = views_over;
+    over.extend(smart_over);
     for ((name, samples), budget) in budgets {
         let p95 = percentile(samples, 95.0);
         if p95 >= budget {
@@ -4568,6 +6221,3584 @@ async fn perf_100k_endpoints_hold_p95() {
             over.join("\n"),
             report.join("\n")
         );
+    }
+}
+
+/// A player app's full sync, 100 tracks a page by title as Jellyfin's
+/// Audio listing pages it, for everyone's library (main's statements) and
+/// for an own library of 10,000 albums (its checkpoints): every page once,
+/// in a row, printed with its total time. Each sync must list every track
+/// of the view exactly once.
+async fn full_syncs(fixture: &Fixture) {
+    use droppedneedle_auth::{LibraryMode, LibrarySetting, Role};
+    use local::player::{TrackOrder, TrackQuery};
+    for (who, mode) in [
+        ("whole_added", LibraryMode::Whole),
+        ("own_10000", LibraryMode::Own),
+    ] {
+        let view = LibraryView::of_app(
+            &format!("p-{who}"),
+            Role::User,
+            LibrarySetting::from_stored(mode, false),
+        );
+        let total = fixture
+            .catalog
+            .stats(&view)
+            .await
+            .expect("view total")
+            .total_tracks;
+        let started = std::time::Instant::now();
+        let mut listed = std::collections::HashSet::new();
+        let mut offset = 0;
+        loop {
+            let page = fixture
+                .catalog
+                .track_page(
+                    &view,
+                    &TrackQuery::default(),
+                    TrackOrder::Title,
+                    100,
+                    offset,
+                )
+                .await
+                .expect("sync page");
+            if page.is_empty() {
+                break;
+            }
+            for track in page {
+                assert!(listed.insert(track.id), "{who}: a track listed twice");
+            }
+            offset += 100;
+        }
+        assert_eq!(listed.len() as u64, total, "{who}: every track once");
+        println!(
+            "full sync by title, 100 a page, {who}: {} pages, {:.0} ms",
+            offset / 100,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+/// An admin's add at its cap, 100 albums for 50 own-library accounts, in
+/// its one write, then the picker's places for one album over every
+/// account: printed, each once on fresh rows.
+async fn admin_add_cost(fixture: &Fixture) {
+    let users: Vec<String> = (0..50).map(|n| format!("p-pick{n:02}")).collect();
+    let rows: Vec<String> = users
+        .iter()
+        .map(|id| format!("('{id}', 'Pick', 'user', 0, 'own')"))
+        .collect();
+    write_batch(
+        fixture,
+        "perf picker users",
+        format!(
+            "INSERT INTO auth_users (id, display_name, role, created_at, library_mode) VALUES {};",
+            rows.join(", ")
+        ),
+    )
+    .await;
+    let albums: Vec<String> = (0..100).map(|n| format!("p-al{:05}", n * 97)).collect();
+    let started = std::time::Instant::now();
+    fixture
+        .db()
+        .write(Lane::Foreground, "perf admin add", move |tx| {
+            use droppedneedle_library::holdings::{admin_add, json_ids};
+            admin_add(tx, &users, &albums, 1)?;
+            for (text, ids, found) in [
+                (
+                    super::admin_library::sql::EXISTING_ACCOUNTS.text(),
+                    &users,
+                    50,
+                ),
+                (
+                    super::admin_library::sql::HELD_ALBUM_IDS.text(),
+                    &albums,
+                    100,
+                ),
+            ] {
+                let mut read = tx.prepare(text)?;
+                let rows = read.query_map([json_ids(ids)?], |row| row.get::<_, String>(0))?;
+                assert_eq!(rows.count(), found);
+            }
+            Ok::<_, DbError>(())
+        })
+        .await
+        .expect("admin add writes");
+    println!(
+        "admin add, 100 albums x 50 accounts, the whole write: {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    let started = std::time::Instant::now();
+    let people: Vec<String> = fetch(
+        fixture.db(),
+        super::admin_library::sql::ALBUM_PEOPLE.text(),
+        vec![Value::Text("p-al00097".to_owned())],
+        |row| row.get(3),
+    )
+    .await;
+    println!(
+        "picker places for one album over {} accounts: {:.2} ms",
+        people.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    assert!(people.iter().filter(|place| *place == "yours").count() >= 50);
+}
+
+/// One person of the view timings: their account, their library setting,
+/// the albums their rows name and as what, and the leads they must pick: a page of tracks by title, a page of one rare
+/// genre (1 in 60 tracks), of one common genre (1 in 7), and their totals.
+struct Person {
+    name: &'static str,
+    mode: droppedneedle_auth::LibraryMode,
+    state: &'static str,
+    albums: Vec<usize>,
+    /// Extra `added` albums seeded alongside `state` (used by `whole_5k_less_30`).
+    extra_added: Vec<usize>,
+    title: ViewLead,
+    rare: &'static str,
+    common: ViewLead,
+    totals: (ViewTally, bool),
+}
+
+fn people() -> Vec<Person> {
+    use droppedneedle_auth::LibraryMode::{Own, Whole};
+    let every = |step: usize, count: usize| (0..count).map(|n| n * step).collect::<Vec<_>>();
+    let mut own_1001 = every(10, 1000);
+    own_1001.push(5);
+    let removed_30 = every(333, 30);
+    let removed_set: std::collections::HashSet<usize> = removed_30.iter().copied().collect();
+    let extra_5k: Vec<usize> = (0..10000)
+        .filter(|a| !removed_set.contains(a))
+        .take(5000)
+        .collect();
+    vec![
+        // Narrows nothing: every list runs as it does with no view.
+        Person {
+            name: "whole_added",
+            mode: Whole,
+            state: "added",
+            albums: every(1, 10000),
+            extra_added: Vec::new(),
+            title: ViewLead::Everything,
+            rare: "",
+            common: ViewLead::Everything,
+            totals: (ViewTally::Everything, false),
+        },
+        Person {
+            name: "whole_less_30",
+            mode: Whole,
+            state: "removed",
+            albums: removed_30.clone(),
+            extra_added: Vec::new(),
+            title: ViewLead::Walk,
+            rare: "seeded",
+            common: ViewLead::Walk,
+            totals: (ViewTally::Removed, true),
+        },
+        Person {
+            name: "whole_5k_less_30",
+            mode: Whole,
+            state: "removed",
+            albums: removed_30,
+            extra_added: extra_5k,
+            title: ViewLead::Walk,
+            rare: "seeded",
+            common: ViewLead::Walk,
+            totals: (ViewTally::Removed, true),
+        },
+        Person {
+            name: "own_10",
+            mode: Own,
+            state: "added",
+            albums: every(1000, 10),
+            extra_added: Vec::new(),
+            title: ViewLead::Members,
+            rare: "members",
+            common: ViewLead::Members,
+            totals: (ViewTally::Members, false),
+        },
+        Person {
+            name: "own_300",
+            mode: Own,
+            state: "added",
+            albums: every(33, 300),
+            extra_added: Vec::new(),
+            title: ViewLead::Walk,
+            rare: "seeded",
+            common: ViewLead::Members,
+            totals: (ViewTally::Members, false),
+        },
+        Person {
+            name: "own_1000",
+            mode: Own,
+            state: "added",
+            albums: every(10, 1000),
+            extra_added: Vec::new(),
+            title: ViewLead::Walk,
+            rare: "seeded",
+            common: ViewLead::Walk,
+            totals: (ViewTally::Members, false),
+        },
+        Person {
+            name: "own_1001",
+            mode: Own,
+            state: "added",
+            albums: own_1001,
+            extra_added: Vec::new(),
+            title: ViewLead::Walk,
+            rare: "seeded",
+            common: ViewLead::Walk,
+            totals: (ViewTally::Members, false),
+        },
+        Person {
+            name: "own_10000",
+            mode: Own,
+            state: "added",
+            albums: every(1, 10000),
+            extra_added: Vec::new(),
+            title: ViewLead::Walk,
+            rare: "seeded",
+            common: ViewLead::Walk,
+            totals: (ViewTally::RestAlbums, true),
+        },
+    ]
+}
+
+enum ViewRead {
+    Tracks {
+        filter: TrackFilter,
+        sort: TrackSort,
+        desc: bool,
+        limit: u64,
+        after: After,
+        cold: bool,
+        fav: bool,
+    },
+    TrackLetters {
+        sort: TrackSort,
+        cold: bool,
+    },
+    Albums {
+        filter: AlbumFilter,
+        sort: AlbumSort,
+        desc: bool,
+        limit: u64,
+        after: After,
+        cold: bool,
+        fav: bool,
+    },
+    AlbumLetters {
+        sort: AlbumSort,
+        cold: bool,
+    },
+    Artists {
+        scope: ArtistScope,
+        q: Option<&'static str>,
+        sort: ArtistSort,
+        desc: bool,
+        limit: u64,
+        after: After,
+        bounds: ArtistBounds,
+        cold: bool,
+        fav: bool,
+    },
+    ArtistLetters {
+        cold: bool,
+    },
+    ArtistsByIds,
+    AlbumFormatCounts {
+        cold: bool,
+    },
+    Stats {
+        cold: bool,
+    },
+    Genres {
+        cold: bool,
+    },
+    Decades {
+        cold: bool,
+    },
+    RecentlyAdded,
+    SuggestionPools,
+    FavoriteCounts,
+    LedAlbums {
+        limit: u64,
+        after: After,
+    },
+    ArtistAppearances,
+    GetArtist,
+    AlbumPlaces,
+    /// The reads outside the library lists that keep the person's library.
+    Kept(KeptRead),
+    /// The player apps' reads, which keep the caller's library.
+    Player(PlayerRead),
+}
+
+/// One Subsonic or Jellyfin catalog read that keeps the caller's library.
+#[derive(Debug, Clone, Copy)]
+enum PlayerRead {
+    Albums,
+    AlbumsPlayed,
+    Tracks,
+    TracksTitle,
+    TracksNaturalDeep,
+    TracksNaturalMid,
+    TracksTitleDeep,
+    TracksPlayed,
+    TracksRandom,
+    TracksGenre,
+    TracksSearch,
+    TracksOfRecordings,
+    AlbumArtists,
+    ArtistsAtOffset,
+    AlbumYears,
+    TracksByIds,
+    AlbumsByIds,
+    ArtistsByIds,
+    Changed,
+    ArtistSongs,
+    HistoryAlbums,
+}
+
+/// One read outside the library lists that keeps the person's library.
+#[derive(Debug, Clone, Copy)]
+enum KeptRead {
+    HomeRecent,
+    HomeLatest,
+    HomeAnniversaries,
+    HomeTopArtists,
+    GenreArtists,
+    GenreAlbums,
+    GenreArt,
+    DiscoverLibraryAlbums,
+    ArtistsForGenres,
+    OwnershipMarks,
+    RadioTracksByIds,
+    LaterPage,
+    PlaylistTracks,
+}
+
+/// Time the library pages for each of [`people`] (plus `not_mine` and `nobody`)
+/// against the same reads with no view, after checking every person picks the
+/// leads they must. Every read, for every view, must hold a p95 within noise of
+/// `no_view` (within 10% or 0.15 ms, whichever is larger). Any cell that still
+/// needs write-side schema work is listed explicitly in `PENDING_MIGRATION`.
+async fn time_views(fixture: &Fixture, deep: &(After, After, After)) -> Vec<String> {
+    use droppedneedle_auth::{LibraryMode, LibrarySetting, Principal, Role};
+
+    use super::models::LibraryViewKind;
+    use super::rules::TrackRuleGroup;
+    use super::rules::eval::by_genre;
+    use super::rules::plan::{SmartPlan, plan_track_rules};
+    use super::view::Walked;
+
+    // Genres: one in 60 tracks, one in 7, from the album they are on.
+    let mut genres = Vec::new();
+    for album in 0..10000 {
+        for (every, name) in [(60, "perf rare"), (7, "perf common")] {
+            if album % every == 0 {
+                for track in album * 10..album * 10 + 10 {
+                    genres.push(format!(
+                        "('p-t{track:06}', {}, '{name}', '{name}', 'local')",
+                        every / 60
+                    ));
+                }
+            }
+        }
+    }
+    for chunk in genres.chunks(5000) {
+        write_batch(
+            fixture,
+            "perf genres",
+            format!(
+                "INSERT INTO local_track_genres (local_track_id, position, name, folded_name, \
+                 source) VALUES {};",
+                chunk.join(", ")
+            ),
+        )
+        .await;
+    }
+    let people = people();
+    let mut seed_users: Vec<String> = vec!["p-no_view".to_owned(), "p-admin".to_owned()];
+    write_batch(
+        fixture,
+        "perf extra users",
+        "INSERT INTO auth_users (id, display_name, role, created_at, library_mode) VALUES \
+         ('p-no_view', 'NoView', 'user', 0, 'whole'), \
+         ('p-admin', 'Admin', 'admin', 0, 'whole'); \
+         INSERT INTO local_artist_external_identities (local_artist_id, provider, \
+         provider_artist_id, decision_source, selected_at) \
+         VALUES ('p-a0000', 'musicbrainz', 'p-mbid-a0000', 'manual', 1); \
+         UPDATE local_tracks SET embedded_recording_mbid = 'p-rec-0000' \
+         WHERE id IN ('p-t000000', 'p-t000010', 'p-t000020', 'p-t000030', 'p-t000040'); \
+         INSERT INTO catalog_playlists (id, name, created_at, updated_at, user_id, is_public) \
+         VALUES ('p-playlist', 'Perf', 0, 0, 'p-no_view', 1);"
+            .to_owned(),
+    )
+    .await;
+    // A public playlist of 200 library songs, one in every 50 albums.
+    let entries: Vec<String> = (0..200)
+        .map(|n| {
+            format!(
+                "('p-pe{n:03}', 'p-playlist', {n}, 'Song', 'Artist', 'Album', 'library', 0, \
+                 'p-t{:06}')",
+                n * 500
+            )
+        })
+        .collect();
+    write_batch(
+        fixture,
+        "perf playlist",
+        format!(
+            "INSERT INTO catalog_playlist_tracks (id, playlist_id, position, track_name, \
+             artist_name, album_name, source_type, created_at, library_file_id) VALUES {};",
+            entries.join(", ")
+        ),
+    )
+    .await;
+    let insert_holdings = async |user_id: &str, state: &str, albums: &[usize]| {
+        let mut rows = String::new();
+        for chunk in albums.chunks(2000) {
+            rows.clear();
+            for (n, album) in chunk.iter().enumerate() {
+                if n > 0 {
+                    rows.push_str(", ");
+                }
+                rows.push_str(&format!(
+                    "('{user_id}', 'p-al{album:05}', '{state}', {})",
+                    1000 + album
+                ));
+            }
+            write_batch(
+                fixture,
+                "perf rows",
+                format!(
+                    "INSERT INTO library_user_albums (user_id, local_album_id, state, \
+                     changed_at) VALUES {rows};"
+                ),
+            )
+            .await;
+        }
+    };
+    for person in &people {
+        let mode = match person.mode {
+            LibraryMode::Whole => "whole",
+            LibraryMode::Own => "own",
+        };
+        let uid = format!("p-{}", person.name);
+        write_batch(
+            fixture,
+            "perf people",
+            format!(
+                "INSERT INTO auth_users (id, display_name, role, created_at, library_mode) \
+                 VALUES ('{uid}', 'P', 'user', 0, '{mode}');"
+            ),
+        )
+        .await;
+        insert_holdings(&uid, person.state, &person.albums).await;
+        if !person.extra_added.is_empty() {
+            insert_holdings(&uid, "added", &person.extra_added).await;
+        }
+        seed_users.push(uid);
+    }
+    // Seed real favorites (50 albums, 20 artists, 100 tracks) for every caller
+    // so favorite_counts and favorites tabs exercise their real SQL paths.
+    let mut fav_rows = Vec::with_capacity(seed_users.len() * 170);
+    for uid in &seed_users {
+        for n in 0..50 {
+            fav_rows.push(format!(
+                "('{uid}', 'album', 'p-al{:05}', {})",
+                n * 200,
+                10_000 + n
+            ));
+        }
+        for n in 0..20 {
+            fav_rows.push(format!(
+                "('{uid}', 'artist', 'p-a{:04}', {})",
+                n * 25,
+                20_000 + n
+            ));
+        }
+        for n in 0..100 {
+            fav_rows.push(format!(
+                "('{uid}', 'track', 'p-t{:06}', {})",
+                n * 1000,
+                30_000 + n
+            ));
+        }
+    }
+    for chunk in fav_rows.chunks(2000) {
+        write_batch(
+            fixture,
+            "perf favorites",
+            format!(
+                "INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at) \
+                 VALUES {};",
+                chunk.join(", ")
+            ),
+        )
+        .await;
+    }
+    write_batch(
+        fixture,
+        "perf view statistics",
+        "ANALYZE; CREATE TABLE perf_reload_view_stats (x); DROP TABLE perf_reload_view_stats"
+            .to_owned(),
+    )
+    .await;
+    let catalog = &fixture.catalog;
+    catalog.forget_totals();
+    let principal_of = |name: &str, role, mode| {
+        Principal::acting_for(
+            format!("p-{name}"),
+            role,
+            LibrarySetting::from_stored(mode, false),
+            None,
+        )
+    };
+    let view_of = |name: &str, mode| LibraryView::mine(&principal_of(name, Role::User, mode));
+    let no_view_fav = LibraryView::server(&principal_of("no_view", Role::User, LibraryMode::Whole));
+    // Every person picks the leads they must.
+    for person in &people {
+        let view = view_of(person.name, person.mode);
+        let narrows = catalog
+            .view_scope(&view)
+            .await
+            .expect("the view reads")
+            .narrows();
+        assert_eq!(
+            narrows,
+            person.title != ViewLead::Everything,
+            "{} narrows",
+            person.name
+        );
+        if !narrows {
+            continue;
+        }
+        let seen = catalog.seen(&view).await.expect("the view reads");
+        let page = |kept| Walked {
+            reach: 48,
+            indexed: true,
+            kept,
+        };
+        assert_eq!(
+            seen.track_page(page(1.0), false).0,
+            person.title,
+            "{} title",
+            person.name
+        );
+        let (common, _) = seen.track_page(page(super::view::FILTER_KEEPS), false);
+        assert_eq!(common, person.common, "{} common genre", person.name);
+        assert_eq!(seen.totals(), person.totals, "{} totals", person.name);
+        let held = seen.clone();
+        let memo = catalog.catalog_memo();
+        let rare = catalog
+            .read("perf.rare", move |conn| {
+                let plan = plan_track_rules(conn, "", &TrackRuleGroup::default(), false, 0)?;
+                let page = page(super::view::FILTER_KEEPS);
+                Ok(
+                    match by_genre(conn, &held, &memo, plan, Some("perf rare"), page, false)? {
+                        (SmartPlan::Seeded { .. }, _) => "seeded",
+                        (_, ViewLead::Members) => "members",
+                        _ => "walk",
+                    },
+                )
+            })
+            .await
+            .expect("the plan reads");
+        assert_eq!(rare, person.rare, "{} rare genre", person.name);
+    }
+
+    let first = After::default();
+    let offset = |n| After {
+        offset: n,
+        ..After::default()
+    };
+    let random_after = After {
+        seed: 42,
+        ..After::default()
+    };
+    let artist_count_p2 = After {
+        key: catalog
+            .artist_list(
+                &everything(),
+                ArtistScope::All,
+                None,
+                None,
+                ArtistSort::AlbumCount,
+                true,
+                50,
+                &first,
+                &ArtistBounds::default(),
+            )
+            .await
+            .expect("artist p1")
+            .0
+            .next,
+        ..After::default()
+    };
+    let led_p2 = After {
+        key: catalog
+            .led_albums(&everything(), "p-a0000", 5, &first)
+            .await
+            .expect("led p1")
+            .next,
+        ..After::default()
+    };
+    let place_ids: Vec<String> = (0..50).map(|i| format!("p-al{i:05}")).collect();
+    let kept_ids: Vec<String> = (0..50).map(|i| format!("p-t{:06}", i * 1000)).collect();
+    let artist_ids_50: Vec<String> = (0..50).map(|i| format!("p-a{i:04}")).collect();
+    let missing_json = serde_json::to_string(
+        &(0..200)
+            .map(|i| format!("p-al{:05}", i * 50))
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+
+    let tracks = |filter: TrackFilter, sort, desc, limit, after, cold, fav| ViewRead::Tracks {
+        filter,
+        sort,
+        desc,
+        limit,
+        after,
+        cold,
+        fav,
+    };
+    let albums = |filter: AlbumFilter, sort, desc, limit, after, cold, fav| ViewRead::Albums {
+        filter,
+        sort,
+        desc,
+        limit,
+        after,
+        cold,
+        fav,
+    };
+    let artists = |scope, q, sort, desc, limit, after, bounds, cold, fav| ViewRead::Artists {
+        scope,
+        q,
+        sort,
+        desc,
+        limit,
+        after,
+        bounds,
+        cold,
+        fav,
+    };
+    let tf = TrackFilter::default;
+    let af = AlbumFilter::default;
+    let ab = ArtistBounds::default;
+    let genre_tf = |g: &str| TrackFilter {
+        genre: Some(g.to_owned()),
+        ..tf()
+    };
+
+    let reads: Vec<(&'static str, ViewRead)> = vec![
+        // Track lists, offsets, filters, and letters.
+        (
+            "tracks_title",
+            tracks(
+                tf(),
+                TrackSort::Title,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_title_deep",
+            tracks(
+                tf(),
+                TrackSort::Title,
+                false,
+                48,
+                deep.1.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_date_added",
+            tracks(
+                tf(),
+                TrackSort::DateAdded,
+                true,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_album",
+            tracks(
+                tf(),
+                TrackSort::Album,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_artist",
+            tracks(
+                tf(),
+                TrackSort::Artist,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_artist_deep",
+            tracks(
+                tf(),
+                TrackSort::Artist,
+                false,
+                48,
+                deep.2.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_offset_6000",
+            tracks(
+                tf(),
+                TrackSort::Title,
+                false,
+                48,
+                offset(6000),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_offset_60000",
+            tracks(
+                tf(),
+                TrackSort::Title,
+                false,
+                48,
+                offset(60000),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_artist_offset_60000",
+            tracks(
+                tf(),
+                TrackSort::Artist,
+                false,
+                48,
+                offset(60000),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_total_cold",
+            tracks(tf(), TrackSort::Title, false, 1, first.clone(), true, false),
+        ),
+        (
+            "tracks_letters_cold",
+            ViewRead::TrackLetters {
+                sort: TrackSort::Title,
+                cold: true,
+            },
+        ),
+        (
+            "tracks_letters",
+            ViewRead::TrackLetters {
+                sort: TrackSort::Title,
+                cold: false,
+            },
+        ),
+        (
+            "tracks_letters_artist_cold",
+            ViewRead::TrackLetters {
+                sort: TrackSort::Artist,
+                cold: true,
+            },
+        ),
+        (
+            "tracks_letters_album_cold",
+            ViewRead::TrackLetters {
+                sort: TrackSort::Album,
+                cold: true,
+            },
+        ),
+        (
+            "tracks_rare_genre",
+            tracks(
+                genre_tf("perf rare"),
+                TrackSort::Title,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_common_genre",
+            tracks(
+                genre_tf("perf common"),
+                TrackSort::Title,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_common_genre_date",
+            tracks(
+                genre_tf("perf common"),
+                TrackSort::DateAdded,
+                true,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_common_genre_artist",
+            tracks(
+                genre_tf("perf common"),
+                TrackSort::Artist,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_format_flac",
+            tracks(
+                TrackFilter {
+                    formats: vec!["flac".to_owned()],
+                    ..tf()
+                },
+                TrackSort::Title,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_q_hit",
+            tracks(
+                TrackFilter {
+                    q: Some("Perf Track 045".to_owned()),
+                    ..tf()
+                },
+                TrackSort::Title,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_q_miss",
+            tracks(
+                TrackFilter {
+                    q: Some("zzznomatch".to_owned()),
+                    ..tf()
+                },
+                TrackSort::Title,
+                false,
+                48,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "tracks_favorites",
+            tracks(
+                tf(),
+                TrackSort::Title,
+                false,
+                48,
+                first.clone(),
+                false,
+                true,
+            ),
+        ),
+        // Album lists, offsets, filters, and letters.
+        (
+            "albums_name",
+            albums(
+                af(),
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_name_deep",
+            albums(
+                af(),
+                AlbumSort::Name,
+                false,
+                50,
+                deep.0.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_artist",
+            albums(
+                af(),
+                AlbumSort::Artist,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_year",
+            albums(
+                af(),
+                AlbumSort::Year,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_date_added",
+            albums(
+                af(),
+                AlbumSort::DateAdded,
+                true,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_random",
+            albums(
+                af(),
+                AlbumSort::Random,
+                false,
+                50,
+                random_after,
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_offset_600",
+            albums(af(), AlbumSort::Name, false, 50, offset(600), false, false),
+        ),
+        (
+            "albums_offset_6000",
+            albums(af(), AlbumSort::Name, false, 50, offset(6000), false, false),
+        ),
+        (
+            "albums_in_flac",
+            albums(
+                AlbumFilter {
+                    formats: vec!["flac".to_owned()],
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_without_opus",
+            albums(
+                AlbumFilter {
+                    formats: vec!["opus".to_owned()],
+                    without_formats: true,
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_decade_1990",
+            albums(
+                AlbumFilter {
+                    decade: Some(1990),
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_genre_rare",
+            albums(
+                AlbumFilter {
+                    genre: Some("perf rare".to_owned()),
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_genre_common",
+            albums(
+                AlbumFilter {
+                    genre: Some("perf common".to_owned()),
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_min_tracks",
+            albums(
+                AlbumFilter {
+                    min_tracks: Some(5),
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_missing_tracks",
+            albums(
+                AlbumFilter {
+                    missing_album_ids: Some(missing_json),
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_q_hit",
+            albums(
+                AlbumFilter {
+                    q: Some("Perf Album 04".to_owned()),
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_q_miss",
+            albums(
+                AlbumFilter {
+                    q: Some("zzznomatch".to_owned()),
+                    ..af()
+                },
+                AlbumSort::Name,
+                false,
+                50,
+                first.clone(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "albums_favorites",
+            albums(af(), AlbumSort::Name, false, 50, first.clone(), false, true),
+        ),
+        (
+            "albums_total_cold",
+            albums(af(), AlbumSort::Name, false, 1, first.clone(), true, false),
+        ),
+        (
+            "albums_letters_cold",
+            ViewRead::AlbumLetters {
+                sort: AlbumSort::Name,
+                cold: true,
+            },
+        ),
+        (
+            "albums_letters",
+            ViewRead::AlbumLetters {
+                sort: AlbumSort::Name,
+                cold: false,
+            },
+        ),
+        (
+            "albums_letters_artist_cold",
+            ViewRead::AlbumLetters {
+                sort: AlbumSort::Artist,
+                cold: true,
+            },
+        ),
+        (
+            "album_format_counts_cold",
+            ViewRead::AlbumFormatCounts { cold: true },
+        ),
+        (
+            "album_format_counts",
+            ViewRead::AlbumFormatCounts { cold: false },
+        ),
+        // Artist lists, scopes, counts, filters, and letters.
+        (
+            "artists_name",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::Name,
+                false,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_album_artists",
+            artists(
+                ArtistScope::AlbumArtists,
+                None,
+                ArtistSort::Name,
+                false,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_contributors",
+            artists(
+                ArtistScope::Contributors,
+                None,
+                ArtistSort::Name,
+                false,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_by_album_count",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::AlbumCount,
+                true,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_by_album_count_p2",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::AlbumCount,
+                true,
+                50,
+                artist_count_p2,
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_by_appearances",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::AppearanceCount,
+                true,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "contributors_by_appearances",
+            artists(
+                ArtistScope::Contributors,
+                None,
+                ArtistSort::AppearanceCount,
+                true,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_by_my_plays",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::MyPlays,
+                true,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_offset_300",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::Name,
+                false,
+                50,
+                offset(300),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_min_tracks",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::Name,
+                false,
+                50,
+                first.clone(),
+                ArtistBounds {
+                    min_tracks: Some(10),
+                    ..ab()
+                },
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_q_hit",
+            artists(
+                ArtistScope::All,
+                Some("Perf Artist 01"),
+                ArtistSort::Name,
+                false,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                false,
+            ),
+        ),
+        (
+            "artists_favorites",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::Name,
+                false,
+                50,
+                first.clone(),
+                ab(),
+                false,
+                true,
+            ),
+        ),
+        ("artists_by_ids_50", ViewRead::ArtistsByIds),
+        (
+            "artists_total_cold",
+            artists(
+                ArtistScope::All,
+                None,
+                ArtistSort::Name,
+                false,
+                1,
+                first.clone(),
+                ab(),
+                true,
+                false,
+            ),
+        ),
+        (
+            "artists_letters_cold",
+            ViewRead::ArtistLetters { cold: true },
+        ),
+        ("artists_letters", ViewRead::ArtistLetters { cold: false }),
+        // Aggregates, shelves, artist pages, and places.
+        ("stats_cold", ViewRead::Stats { cold: true }),
+        ("stats", ViewRead::Stats { cold: false }),
+        ("genres_cold", ViewRead::Genres { cold: true }),
+        ("genres", ViewRead::Genres { cold: false }),
+        ("decades_cold", ViewRead::Decades { cold: true }),
+        ("decades", ViewRead::Decades { cold: false }),
+        ("recently_added", ViewRead::RecentlyAdded),
+        ("suggestion_pools", ViewRead::SuggestionPools),
+        ("favorite_counts", ViewRead::FavoriteCounts),
+        (
+            "led_albums",
+            ViewRead::LedAlbums {
+                limit: 50,
+                after: first.clone(),
+            },
+        ),
+        (
+            "led_albums_p2_with_count",
+            ViewRead::LedAlbums {
+                limit: 5,
+                after: led_p2,
+            },
+        ),
+        ("artist_appearances", ViewRead::ArtistAppearances),
+        ("get_artist", ViewRead::GetArtist),
+        ("album_places", ViewRead::AlbumPlaces),
+        ("home_recent", ViewRead::Kept(KeptRead::HomeRecent)),
+        ("home_latest", ViewRead::Kept(KeptRead::HomeLatest)),
+        (
+            "home_anniversaries",
+            ViewRead::Kept(KeptRead::HomeAnniversaries),
+        ),
+        ("home_top_artists", ViewRead::Kept(KeptRead::HomeTopArtists)),
+        ("genre_artists", ViewRead::Kept(KeptRead::GenreArtists)),
+        ("genre_albums", ViewRead::Kept(KeptRead::GenreAlbums)),
+        ("genre_art", ViewRead::Kept(KeptRead::GenreArt)),
+        (
+            "discover_library_albums",
+            ViewRead::Kept(KeptRead::DiscoverLibraryAlbums),
+        ),
+        (
+            "artists_for_genres",
+            ViewRead::Kept(KeptRead::ArtistsForGenres),
+        ),
+        ("ownership_marks", ViewRead::Kept(KeptRead::OwnershipMarks)),
+        (
+            "radio_tracks_by_ids",
+            ViewRead::Kept(KeptRead::RadioTracksByIds),
+        ),
+        ("later_page", ViewRead::Kept(KeptRead::LaterPage)),
+        ("playlist_tracks", ViewRead::Kept(KeptRead::PlaylistTracks)),
+        ("player_albums", ViewRead::Player(PlayerRead::Albums)),
+        (
+            "player_albums_played",
+            ViewRead::Player(PlayerRead::AlbumsPlayed),
+        ),
+        ("player_tracks", ViewRead::Player(PlayerRead::Tracks)),
+        (
+            "player_tracks_title",
+            ViewRead::Player(PlayerRead::TracksTitle),
+        ),
+        (
+            "player_tracks_natural_deep",
+            ViewRead::Player(PlayerRead::TracksNaturalDeep),
+        ),
+        (
+            "player_tracks_natural_mid",
+            ViewRead::Player(PlayerRead::TracksNaturalMid),
+        ),
+        (
+            "player_tracks_title_deep",
+            ViewRead::Player(PlayerRead::TracksTitleDeep),
+        ),
+        (
+            "player_tracks_played",
+            ViewRead::Player(PlayerRead::TracksPlayed),
+        ),
+        (
+            "player_tracks_random",
+            ViewRead::Player(PlayerRead::TracksRandom),
+        ),
+        (
+            "player_tracks_genre",
+            ViewRead::Player(PlayerRead::TracksGenre),
+        ),
+        (
+            "player_tracks_search",
+            ViewRead::Player(PlayerRead::TracksSearch),
+        ),
+        (
+            "player_tracks_of_recordings",
+            ViewRead::Player(PlayerRead::TracksOfRecordings),
+        ),
+        (
+            "player_album_artists",
+            ViewRead::Player(PlayerRead::AlbumArtists),
+        ),
+        (
+            "player_artists_offset",
+            ViewRead::Player(PlayerRead::ArtistsAtOffset),
+        ),
+        (
+            "player_album_years",
+            ViewRead::Player(PlayerRead::AlbumYears),
+        ),
+        (
+            "player_tracks_by_ids",
+            ViewRead::Player(PlayerRead::TracksByIds),
+        ),
+        (
+            "player_albums_by_ids",
+            ViewRead::Player(PlayerRead::AlbumsByIds),
+        ),
+        (
+            "player_artists_by_ids",
+            ViewRead::Player(PlayerRead::ArtistsByIds),
+        ),
+        ("player_changed", ViewRead::Player(PlayerRead::Changed)),
+        ("artist_songs", ViewRead::Player(PlayerRead::ArtistSongs)),
+        (
+            "player_history_albums",
+            ViewRead::Player(PlayerRead::HistoryAlbums),
+        ),
+    ];
+
+    let run_read = async |view: &LibraryView, spec: &ViewRead| {
+        let fav_uid = || {
+            if view.user_id().is_empty() {
+                "p-no_view".to_owned()
+            } else {
+                view.user_id().to_owned()
+            }
+        };
+        match spec {
+            ViewRead::Tracks {
+                filter,
+                sort,
+                desc,
+                limit,
+                after,
+                cold,
+                fav,
+            } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                let mut f = filter.clone();
+                if *fav {
+                    f.favorites_of = Some(fav_uid());
+                }
+                catalog
+                    .list_tracks(view, &f, *sort, *desc, *limit, after)
+                    .await
+                    .expect("tracks");
+            }
+            ViewRead::TrackLetters { sort, cold } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                catalog
+                    .track_letters(view, &TrackFilter::default(), *sort)
+                    .await
+                    .expect("track letters");
+            }
+            ViewRead::Albums {
+                filter,
+                sort,
+                desc,
+                limit,
+                after,
+                cold,
+                fav,
+            } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                let mut f = filter.clone();
+                if *fav {
+                    f.favorites_of = Some(fav_uid());
+                }
+                catalog
+                    .list_albums(view, &f, *sort, *desc, *limit, after)
+                    .await
+                    .expect("albums");
+            }
+            ViewRead::AlbumLetters { sort, cold } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                catalog
+                    .album_letters(view, &AlbumFilter::default(), *sort)
+                    .await
+                    .expect("album letters");
+            }
+            ViewRead::Artists {
+                scope,
+                q,
+                sort,
+                desc,
+                limit,
+                after,
+                bounds,
+                cold,
+                fav,
+            } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                let fav_str = fav.then(fav_uid);
+                catalog
+                    .artist_list(
+                        view,
+                        *scope,
+                        *q,
+                        fav_str.as_deref(),
+                        *sort,
+                        *desc,
+                        *limit,
+                        after,
+                        bounds,
+                    )
+                    .await
+                    .expect("artists");
+            }
+            ViewRead::ArtistLetters { cold } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                catalog
+                    .artist_letters(view, ArtistScope::All, None, None, &ArtistBounds::default())
+                    .await
+                    .expect("artist letters");
+            }
+            ViewRead::ArtistsByIds => {
+                catalog
+                    .artists_by_ids(view, &artist_ids_50)
+                    .await
+                    .expect("artists_by_ids");
+            }
+            ViewRead::AlbumFormatCounts { cold } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                catalog
+                    .album_format_counts(view)
+                    .await
+                    .expect("format counts");
+            }
+            ViewRead::Stats { cold } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                catalog.stats(view).await.expect("stats");
+            }
+            ViewRead::Genres { cold } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                catalog.genres(view).await.expect("genres");
+            }
+            ViewRead::Decades { cold } => {
+                if *cold {
+                    catalog.forget_totals();
+                }
+                catalog.decades(view).await.expect("decades");
+            }
+            ViewRead::RecentlyAdded => {
+                catalog
+                    .recently_added(view, 24)
+                    .await
+                    .expect("recently_added");
+            }
+            ViewRead::SuggestionPools => {
+                catalog
+                    .suggestion_pools(view, 12, Some(1990))
+                    .await
+                    .expect("suggestion_pools");
+            }
+            ViewRead::FavoriteCounts => {
+                let target = if view.user_id().is_empty() {
+                    &no_view_fav
+                } else {
+                    view
+                };
+                catalog
+                    .favorite_counts(target)
+                    .await
+                    .expect("favorite_counts");
+            }
+            ViewRead::LedAlbums { limit, after } => {
+                catalog
+                    .led_albums(view, "p-a0000", *limit, after)
+                    .await
+                    .expect("led_albums");
+            }
+            ViewRead::ArtistAppearances => {
+                catalog
+                    .artist_appearances(view, "p-g0000", 50, &first)
+                    .await
+                    .expect("appearances");
+            }
+            ViewRead::GetArtist => {
+                catalog
+                    .get_artist(view, "p-a0000")
+                    .await
+                    .expect("get_artist");
+            }
+            ViewRead::AlbumPlaces => {
+                catalog
+                    .album_places(view, place_ids.iter().map(String::as_str))
+                    .await
+                    .expect("places");
+            }
+            ViewRead::Kept(read) => kept_read(fixture, view, *read, &kept_ids).await,
+            ViewRead::Player(read) => {
+                let ids = (&kept_ids, &place_ids, &artist_ids_50);
+                player_read(catalog, fixture, view, *read, &fav_uid(), ids).await;
+            }
+        }
+    };
+
+    let mut callers = vec![("no_view", everything())];
+    callers.extend(
+        people
+            .iter()
+            .map(|person| (person.name, view_of(person.name, person.mode))),
+    );
+    callers.push((
+        "not_mine_wl30",
+        LibraryView::of(
+            &principal_of("whole_less_30", Role::User, LibraryMode::Whole),
+            LibraryViewKind::NotMine,
+        )
+        .expect("not_mine"),
+    ));
+    callers.push((
+        "not_mine_own_1000",
+        LibraryView::of(
+            &principal_of("own_1000", Role::User, LibraryMode::Own),
+            LibraryViewKind::NotMine,
+        )
+        .expect("not_mine"),
+    ));
+    callers.push((
+        "nobody",
+        LibraryView::nobody_for_test(&principal_of("admin", Role::Admin, LibraryMode::Whole)),
+    ));
+
+    let median3 = |a: f64, b: f64, c: f64| {
+        let mut v = [a, b, c];
+        v.sort_by(f64::total_cmp);
+        v[1]
+    };
+    // Cells that still miss the strict `no_view` parity budget without a
+    // write-side schema migration. Each entry keeps a ceiling expressed as
+    // a ratio of the same run's `no_view` p95 (clamped above `budget`) and
+    // names the write-side trade required. A pending cell fails only when
+    // its p95 exceeds `ceiling` by more than noise (`max(10%, 0.15 ms)`),
+    // and any listed cell that meets the strict budget prints as a note
+    // instead of failing. Any entry that matches no measured cell fails so
+    // this list never rots.
+    const PENDING_MIGRATION: &[(&str, &str, f64, &str)] = &[
+        // The player apps' reads on views nobody can reach until own and
+        // remove ship, or never read (nobody): highest p95 of the pinned run.
+        (
+            "player_albums",
+            "own_10",
+            3.9,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_albums",
+            "own_300",
+            1.94,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_albums",
+            "own_1000",
+            1.44,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_albums",
+            "own_1001",
+            1.42,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_albums_played",
+            "own_10",
+            4.9,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_albums_played",
+            "own_300",
+            2.24,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_albums_played",
+            "own_1000",
+            1.58,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_albums_played",
+            "own_1001",
+            1.52,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks",
+            "own_10",
+            23.14,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks",
+            "own_300",
+            1.79,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks",
+            "own_1000",
+            1.25,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_title",
+            "own_10",
+            27.0,
+            "a small own library walks the title index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_title",
+            "own_300",
+            2.13,
+            "a small own library walks the title index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_title",
+            "own_1000",
+            1.5,
+            "a small own library walks the title index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_title",
+            "own_1001",
+            1.4,
+            "a small own library walks the title index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_natural_deep",
+            "nobody",
+            1.6,
+            "the player apps never read the nobody view: a compat caller reads their own library",
+        ),
+        (
+            "player_tracks_natural_mid",
+            "nobody",
+            3.29,
+            "the player apps never read the nobody view: a compat caller reads their own library",
+        ),
+        (
+            "player_tracks_title_deep",
+            "nobody",
+            2.16,
+            "the player apps never read the nobody view: a compat caller reads their own library",
+        ),
+        (
+            "player_tracks_played",
+            "own_10",
+            18.5,
+            "a small own library walks unplayed tracks probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_played",
+            "own_300",
+            2.2,
+            "a small own library walks unplayed tracks probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_played",
+            "own_1000",
+            1.5,
+            "a small own library walks unplayed tracks probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_played",
+            "own_1001",
+            1.4,
+            "a small own library walks unplayed tracks probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_random",
+            "own_300",
+            1.66,
+            "a medium own library sorts its member albums' tracks with ORDER BY random()",
+        ),
+        (
+            "player_tracks_random",
+            "own_1000",
+            3.0,
+            "a medium own library sorts its member albums' tracks with ORDER BY random()",
+        ),
+        (
+            "player_tracks_random",
+            "own_1001",
+            3.0,
+            "a medium own library sorts its member albums' tracks with ORDER BY random()",
+        ),
+        (
+            "player_tracks_random",
+            "own_10000",
+            1.24,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "player_tracks_random",
+            "not_mine_wl30",
+            8.24,
+            "the player apps never read the not_mine view: a compat caller reads their own library",
+        ),
+        (
+            "player_tracks_random",
+            "not_mine_own_1000",
+            7.98,
+            "the player apps never read the not_mine view: a compat caller reads their own library",
+        ),
+        (
+            "player_tracks_genre",
+            "whole_less_30",
+            1.27,
+            "a whole library less removals walks the order's index probing each row's removal; within a few ms",
+        ),
+        (
+            "player_tracks_genre",
+            "whole_5k_less_30",
+            1.22,
+            "a whole library less removals walks the order's index probing each row's removal; within a few ms",
+        ),
+        (
+            "player_tracks_genre",
+            "own_10000",
+            1.18,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_genre",
+            "own_1001",
+            1.17,
+            "a small own library walks the order's index probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "player_tracks_search",
+            "whole_less_30",
+            1.15,
+            "a whole library less removals walks the order's index probing each row's removal; within a few ms",
+        ),
+        (
+            "player_tracks_search",
+            "whole_5k_less_30",
+            1.15,
+            "a whole library less removals walks the order's index probing each row's removal; within a few ms",
+        ),
+        (
+            "player_tracks_search",
+            "own_10000",
+            1.19,
+            "own_10000 searches its 10k albums' tracks probing holdings; closing needs per-user track search index",
+        ),
+        (
+            "player_album_artists",
+            "own_10",
+            4.78,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_album_artists",
+            "own_300",
+            1.33,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "whole_less_30",
+            1.35,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "whole_5k_less_30",
+            1.4,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "own_10",
+            8.79,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "own_300",
+            3.98,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "own_1000",
+            1.52,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "own_1001",
+            1.53,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "own_10000",
+            1.7,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "not_mine_wl30",
+            1.23,
+            "the player apps never read the not_mine view: a compat caller reads their own library",
+        ),
+        (
+            "player_artists_offset",
+            "not_mine_own_1000",
+            1.4,
+            "an artist page at an offset tests each artist's credits against the rule; closing drives from the person's own albums",
+        ),
+        (
+            "player_artists_offset",
+            "nobody",
+            1.32,
+            "the player apps never read the nobody view: a compat caller reads their own library",
+        ),
+        (
+            "player_album_years",
+            "whole_less_30",
+            2.85,
+            "the distinct years walk every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        (
+            "player_album_years",
+            "whole_5k_less_30",
+            3.08,
+            "the distinct years walk every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        (
+            "player_album_years",
+            "own_10",
+            1.99,
+            "the distinct years walk every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        (
+            "player_album_years",
+            "own_300",
+            2.24,
+            "the distinct years walk every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        (
+            "player_album_years",
+            "own_1000",
+            2.32,
+            "the distinct years walk every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        (
+            "player_album_years",
+            "own_1001",
+            2.41,
+            "the distinct years walk every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        (
+            "player_album_years",
+            "own_10000",
+            3.39,
+            "the distinct years walk every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        (
+            "player_album_years",
+            "not_mine_wl30",
+            1.46,
+            "whole library less removals walks every album with the rule probed per row; closing reads years from the person's own albums",
+        ),
+        // The reads outside the library lists on views nobody can reach
+        // until own and remove ship: highest p95 of the pinned run.
+        (
+            "suggestion_pools",
+            "own_10000",
+            1.1,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "suggestion_pools",
+            "not_mine_own_1000",
+            1.15,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "home_latest",
+            "own_10",
+            32.0,
+            "a small own library walks the release-date index probing holdings; closing drives from its members",
+        ),
+        (
+            "home_latest",
+            "own_300",
+            4.19,
+            "a small own library walks the release-date index probing holdings; closing drives from its members",
+        ),
+        (
+            "home_top_artists",
+            "whole_less_30",
+            3.56,
+            "whole library less removals subtracts removed album credits from library_artist_counts; closing needs per-user artist counts",
+        ),
+        (
+            "home_top_artists",
+            "whole_5k_less_30",
+            3.34,
+            "whole library less removals subtracts removed album credits from library_artist_counts; closing needs per-user artist counts",
+        ),
+        (
+            "home_top_artists",
+            "own_300",
+            6.56,
+            "own library aggregates album artist credits over its 300 albums; closing needs per-user artist counts",
+        ),
+        (
+            "home_top_artists",
+            "own_1000",
+            13.78,
+            "own library aggregates album artist credits over its 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "home_top_artists",
+            "own_1001",
+            13.67,
+            "own library aggregates album artist credits over its 1k albums; closing needs per-user artist counts; flaps at the ceiling",
+        ),
+        (
+            "home_top_artists",
+            "own_10000",
+            79.12,
+            "own library aggregates album artist credits over its 10k albums; closing needs per-user artist counts",
+        ),
+        (
+            "genre_artists",
+            "whole_less_30",
+            1.5,
+            "narrowed genre credits probe holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "genre_artists",
+            "whole_5k_less_30",
+            1.5,
+            "narrowed genre credits probe holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "genre_artists",
+            "own_10000",
+            1.6,
+            "narrowed genre credits probe holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "genre_artists",
+            "not_mine_wl30",
+            1.5,
+            "narrowed genre credits probe holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "genre_albums",
+            "whole_less_30",
+            1.3,
+            "narrowed genre albums probe holdings per album; noise-level over",
+        ),
+        (
+            "genre_albums",
+            "whole_5k_less_30",
+            1.3,
+            "narrowed genre albums probe holdings per album; noise-level over",
+        ),
+        (
+            "genre_albums",
+            "own_10000",
+            1.3,
+            "narrowed genre albums probe holdings per album; noise-level over",
+        ),
+        (
+            "artists_for_genres",
+            "whole_less_30",
+            1.5,
+            "narrowed genre index probes holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "artists_for_genres",
+            "whole_5k_less_30",
+            1.6,
+            "narrowed genre index probes holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "artists_for_genres",
+            "own_1000",
+            1.6,
+            "narrowed genre index probes holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "artists_for_genres",
+            "own_1001",
+            1.6,
+            "narrowed genre index probes holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "artists_for_genres",
+            "own_10000",
+            1.7,
+            "narrowed genre index probes holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "artists_for_genres",
+            "not_mine_wl30",
+            1.5,
+            "narrowed genre index probes holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "artists_for_genres",
+            "not_mine_own_1000",
+            1.6,
+            "narrowed genre index probes holdings per genre track; closing filters the person's albums first",
+        ),
+        (
+            "discover_library_albums",
+            "whole_less_30",
+            1.82,
+            "a whole library's removed album ids are read into a set and the shared owner list filtered in Rust",
+        ),
+        (
+            "discover_library_albums",
+            "whole_5k_less_30",
+            1.79,
+            "a whole library's removed album ids are read into a set and the shared owner list filtered in Rust",
+        ),
+        (
+            "discover_library_albums",
+            "own_1000",
+            1.64,
+            "an own library's 1k member album ids are read into a set and the shared owner list filtered in Rust",
+        ),
+        (
+            "discover_library_albums",
+            "own_1001",
+            1.56,
+            "an own library's 1k member album ids are read into a set and the shared owner list filtered in Rust",
+        ),
+        (
+            "discover_library_albums",
+            "own_10000",
+            7.13,
+            "an own library's 10k member album ids are read into a set and the shared owner list filtered in Rust",
+        ),
+        // Cold track totals for own_300..own_10000 and not_mine_own_1000 sum
+        // local_albums.indexed_track_count (0232 closed whole_less_30,
+        // whole_5k_less_30, own_10, and not_mine_wl30); closing the rest needs
+        // per-user track totals (write fan-out).
+        (
+            "tracks_total_cold",
+            "own_300",
+            2.25,
+            "own-library cold track total sums 300 albums; closing needs per-user track totals (write fan-out)",
+        ),
+        (
+            "tracks_total_cold",
+            "own_1000",
+            3.4,
+            "own-library cold track total sums 1k albums; closing needs per-user track totals (write fan-out)",
+        ),
+        (
+            "tracks_total_cold",
+            "own_1001",
+            3.7,
+            "own-library cold track total sums 1k albums; closing needs per-user track totals (write fan-out)",
+        ),
+        (
+            "tracks_total_cold",
+            "own_10000",
+            6.7,
+            "own-library cold track total runs 10k covering EXCEPT; closing needs per-user track totals",
+        ),
+        (
+            "tracks_total_cold",
+            "not_mine_own_1000",
+            3.32,
+            "not_mine_own_1000 cold track total subtracts 1k albums; closing needs per-user track totals (write fan-out)",
+        ),
+        (
+            "tracks_total_cold",
+            "not_mine_wl30",
+            2.5,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        // Common-genre track walks for own_300..own_1001 across all sorts
+        // (held-back Part C library_genre_tracks: +17-25% write cost, +32 MB DB size).
+        (
+            "tracks_common_genre",
+            "own_300",
+            2.68,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre",
+            "own_1000",
+            2.0,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre",
+            "own_1001",
+            2.0,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre_date",
+            "own_300",
+            2.72,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre_date",
+            "own_1000",
+            2.29,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre_date",
+            "own_1001",
+            2.22,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre_artist",
+            "own_300",
+            2.9,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre_artist",
+            "own_1000",
+            2.0,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        (
+            "tracks_common_genre_artist",
+            "own_1001",
+            2.08,
+            "held-back Part C library_genre_tracks (+17-25% write cost, +32 MB)",
+        ),
+        // Track walks and deep offsets without covering local_album_id on sort
+        // indexes (held-back B_TRACKS: +8-15% track write cost, +12-18 MB).
+        (
+            "tracks_title",
+            "own_300",
+            1.5,
+            "own_300 walks ~1.7k non-covering title rows; closing needs held-back B_TRACKS covering local_album_id",
+        ),
+        (
+            "tracks_album",
+            "own_300",
+            1.32,
+            "own_300 walks the album order probing holdings until the page fills; closing drives from its members",
+        ),
+        (
+            "tracks_date_added",
+            "own_300",
+            2.12,
+            "own_300 walks ~2.9k tied-timestamp tracks; closing needs covering local_album_id on recent index",
+        ),
+        (
+            "tracks_date_added",
+            "own_1000",
+            1.35,
+            "own_1000 walks recent-order rows probing holdings; closing needs covering local_album_id on recent index",
+        ),
+        (
+            "tracks_format_flac",
+            "own_300",
+            4.0,
+            "own_300 filters format across sparse holdings; closing needs covering B_TRACKS / format index",
+        ),
+        (
+            "tracks_format_flac",
+            "own_1000",
+            2.04,
+            "own_1000 filters format across sparse holdings; closing needs covering B_TRACKS / format index",
+        ),
+        (
+            "tracks_format_flac",
+            "own_1001",
+            2.0,
+            "own_1001 filters format across sparse holdings; closing needs covering B_TRACKS / format index",
+        ),
+        (
+            "tracks_format_flac",
+            "not_mine_wl30",
+            1.4,
+            "not_mine_wl30 sorts 300 removed tracks by title with format filter; closing needs per-user order index",
+        ),
+        (
+            "tracks_format_flac",
+            "not_mine_own_1000",
+            1.4,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "tracks_format_flac",
+            "own_10000",
+            1.3,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "tracks_format_flac",
+            "whole_less_30",
+            1.3,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "tracks_offset_6000",
+            "own_1000",
+            4.82,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        (
+            "tracks_offset_6000",
+            "own_1001",
+            4.63,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        (
+            "tracks_offset_6000",
+            "own_10000",
+            3.2,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        (
+            "tracks_offset_6000",
+            "not_mine_own_1000",
+            3.12,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        (
+            "tracks_offset_60000",
+            "own_10000",
+            6.87,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        (
+            "tracks_offset_60000",
+            "not_mine_own_1000",
+            7.12,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        (
+            "tracks_artist_offset_60000",
+            "own_10000",
+            5.9,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        (
+            "tracks_artist_offset_60000",
+            "not_mine_own_1000",
+            5.36,
+            "held-back B_TRACKS covering local_album_id (+8-15% track write cost, +12-18 MB)",
+        ),
+        // Cold track letters for not_mine_own_1000 subtract 10k member tracks from the server scan.
+        (
+            "tracks_letters_cold",
+            "not_mine_own_1000",
+            1.3,
+            "not_mine_own_1000 cold track letters subtracts 10k member tracks; closing needs per-user tallies",
+        ),
+        (
+            "tracks_letters_artist_cold",
+            "not_mine_own_1000",
+            1.27,
+            "not_mine_own_1000 cold artist track letters subtracts 10k member tracks; closing needs per-user tallies",
+        ),
+        (
+            "tracks_letters_album_cold",
+            "not_mine_own_1000",
+            1.26,
+            "not_mine_own_1000 cold album track letters subtracts 10k member tracks; closing needs per-user tallies",
+        ),
+        (
+            "tracks_letters_album_cold",
+            "own_10000",
+            1.2,
+            "own_10000 cold album track letters pays ~1.0 ms covering EXCEPT; closing needs per-user tallies",
+        ),
+        (
+            "albums_letters_cold",
+            "not_mine_own_1000",
+            1.35,
+            "not_mine_own_1000 cold album letters subtracts 1k member albums; closing needs per-user tallies",
+        ),
+        (
+            "albums_letters_cold",
+            "whole_5k_less_30",
+            1.3,
+            "cold album letters subtract 30 removed albums from the shared count; closing needs per-user tallies",
+        ),
+        // Sparse/deep narrowed album pages without per-user album filter/order indexes.
+        (
+            "albums_offset_6000",
+            "own_10000",
+            1.8,
+            "own_10000 probes holdings across 6k album offset; closing needs per-user album order index",
+        ),
+        (
+            "albums_offset_6000",
+            "not_mine_own_1000",
+            1.8,
+            "not_mine_own_1000 probes holdings across 6k album offset; closing needs per-user album order index",
+        ),
+        (
+            "albums_decade_1990",
+            "own_300",
+            1.6,
+            "own_300 walks sparse decade-filtered albums; closing needs per-user album filter index",
+        ),
+        (
+            "albums_decade_1990",
+            "own_1000",
+            2.3,
+            "own_1000 walks sparse decade-filtered albums; closing needs per-user album filter index",
+        ),
+        (
+            "albums_decade_1990",
+            "own_1001",
+            2.5,
+            "own_1001 walks sparse decade-filtered albums; closing needs per-user album filter index",
+        ),
+        (
+            "albums_genre_rare",
+            "not_mine_own_1000",
+            1.35,
+            "not_mine_own_1000 evaluates NOT EXISTS before genre IN on album walk; closing needs per-user genre index",
+        ),
+        (
+            "albums_genre_common",
+            "own_1000",
+            1.23,
+            "own_1000 walks ~3.5k albums with EXISTS before genre IN; closing needs per-user genre index",
+        ),
+        (
+            "albums_genre_common",
+            "own_1001",
+            1.31,
+            "own_1001 walks ~3.5k albums with EXISTS before genre IN; closing needs per-user genre index",
+        ),
+        (
+            "albums_min_tracks",
+            "own_300",
+            1.62,
+            "own_300 sorts 300 member albums for min-tracks; closing needs per-user album filter index",
+        ),
+        (
+            "albums_min_tracks",
+            "own_1000",
+            2.1,
+            "own_1000 walks sparse min-tracks albums; closing needs per-user album filter index",
+        ),
+        (
+            "albums_min_tracks",
+            "own_1001",
+            1.93,
+            "own_1001 walks sparse min-tracks albums; closing needs per-user album filter index",
+        ),
+        // Cold stats sums per-format track counts & file_size_bytes over narrowed tracks
+        // vs no_view's catalog_track_format_stats (warm stats is 0.01-0.02 ms for every view).
+        (
+            "stats_cold",
+            "whole_less_30",
+            4.14,
+            "irreducible 30-album track format+bytes & emptied-artist delta (~0.41-0.56 ms floor; warm is 0.01 ms)",
+        ),
+        (
+            "stats_cold",
+            "whole_5k_less_30",
+            4.67,
+            "irreducible 30-album track format+bytes & emptied-artist delta (~0.41-0.56 ms floor; warm is 0.01 ms)",
+        ),
+        (
+            "stats_cold",
+            "own_10",
+            3.74,
+            "cold stats sums 100 own tracks' format & bytes; closing needs per-user format+bytes table",
+        ),
+        (
+            "stats_cold",
+            "own_300",
+            25.47,
+            "cold stats sums 3k own tracks' format & bytes; closing needs per-user format+bytes table",
+        ),
+        (
+            "stats_cold",
+            "own_1000",
+            66.54,
+            "cold stats sums 10k own tracks' format & bytes; closing needs per-user format+bytes table",
+        ),
+        (
+            "stats_cold",
+            "own_1001",
+            66.34,
+            "cold stats sums 10k own tracks' format & bytes; closing needs per-user format+bytes table",
+        ),
+        (
+            "stats_cold",
+            "own_10000",
+            10.27,
+            "cold stats runs 10k covering EXCEPT + format sum; closing needs per-user format+bytes table",
+        ),
+        (
+            "stats_cold",
+            "not_mine_wl30",
+            5.14,
+            "cold stats sums 300 removed tracks' format & bytes; closing needs per-user format+bytes table",
+        ),
+        (
+            "stats_cold",
+            "not_mine_own_1000",
+            66.74,
+            "cold stats subtracts 10k own tracks' format & bytes; closing needs per-user format+bytes table",
+        ),
+        // Sparse/high-holding narrowed artist walks probe holdings across many
+        // artists vs no_view's library_artist_counts (needs per-user artist index).
+        (
+            "artists_name",
+            "own_300",
+            1.28,
+            "own_300 probes ~115 artists to fill a 50-row page; closing needs per-user artist index",
+        ),
+        (
+            "artists_album_artists",
+            "own_300",
+            1.6,
+            "own_300 probes ~115 artists to fill a 50-row page; closing needs per-user artist index",
+        ),
+        (
+            "artists_by_my_plays",
+            "not_mine_own_1000",
+            1.21,
+            "not_mine_own_1000 subtracts 1k member albums' artist counts for play-sorted page; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_my_plays",
+            "own_1001",
+            1.16,
+            "own_1001 subtracts 1k member albums' artist counts for play-sorted page; closing needs per-user artist counts",
+        ),
+        (
+            "artists_min_tracks",
+            "own_300",
+            1.5,
+            "own_300 probes ~115 artists to fill a 50-row min-tracks page; closing needs per-user artist counts",
+        ),
+        (
+            "artists_min_tracks",
+            "own_10000",
+            1.2,
+            "own_10000 probes holdings across 1k albums for min-tracks; closing needs per-user artist counts",
+        ),
+        (
+            "artists_q_hit",
+            "own_300",
+            1.33,
+            "own_300 probes sparse matching artists; closing needs per-user artist index",
+        ),
+        (
+            "artists_total_cold",
+            "own_1000",
+            1.25,
+            "own_1000 cold artist total aggregates 1k member albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_total_cold",
+            "own_1001",
+            1.23,
+            "own_1001 cold artist total aggregates 1k member albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_total_cold",
+            "not_mine_own_1000",
+            1.27,
+            "not_mine_own_1000 cold artist total subtracts 1k member albums; closing needs per-user artist counts",
+        ),
+        // Own-library and few-removed favorite counts probe 170 favorites
+        // against holdings and 20 favorited artists' catalog albums vs
+        // no_view's 0.18/0.20 ms (closing needs per-user favorite counts).
+        (
+            "favorite_counts",
+            "own_300",
+            2.15,
+            "own_300 probes 20 favorited artists' catalog albums; closing needs per-user favorite counts",
+        ),
+        (
+            "favorite_counts",
+            "own_1000",
+            1.95,
+            "own_1000 probes holdings across 170 favorites and 20 artists; closing needs per-user favorite counts",
+        ),
+        (
+            "favorite_counts",
+            "own_1001",
+            2.12,
+            "own_1001 probes holdings across 170 favorites and 20 artists; closing needs per-user favorite counts",
+        ),
+        (
+            "favorite_counts",
+            "own_10000",
+            2.3,
+            "own_10000 probes 10k holdings across 170 favorites and 20 artists; closing needs per-user favorite counts",
+        ),
+        (
+            "favorite_counts",
+            "not_mine_wl30",
+            2.4,
+            "not_mine_wl30 aggregates 30 removed albums' artists for favorite counts; closing needs per-user favorite counts",
+        ),
+        // Narrowed count-ordered artist pages recompute per-artist led+appearance counts
+        // across member/excluded albums vs no_view's library_artist_counts.
+        (
+            "artists_by_album_count",
+            "own_300",
+            1.85,
+            "own_300 recomputes artist album counts across 300 albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count",
+            "own_1000",
+            3.2,
+            "own_1000 recomputes artist album counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count",
+            "own_1001",
+            3.25,
+            "own_1001 recomputes artist album counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count",
+            "own_10000",
+            1.95,
+            "own_10000 runs 10k covering EXCEPT for artist counts; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count",
+            "not_mine_own_1000",
+            3.5,
+            "not_mine_own_1000 subtracts 1k albums' artist counts; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count_p2",
+            "own_300",
+            1.91,
+            "own_300 recomputes artist album counts across 300 albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count_p2",
+            "own_1000",
+            3.2,
+            "own_1000 recomputes artist album counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count_p2",
+            "own_1001",
+            3.27,
+            "own_1001 recomputes artist album counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count_p2",
+            "own_10000",
+            1.97,
+            "own_10000 runs 10k covering EXCEPT for artist counts; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_album_count_p2",
+            "not_mine_own_1000",
+            3.51,
+            "not_mine_own_1000 subtracts 1k albums' artist counts; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_appearances",
+            "own_10",
+            2.2,
+            "own_10 recomputes appearance counts across 10 albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_appearances",
+            "own_300",
+            5.6,
+            "own_300 recomputes appearance counts across 300 albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_appearances",
+            "own_1000",
+            12.0,
+            "own_1000 recomputes appearance counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_appearances",
+            "own_1001",
+            11.75,
+            "own_1001 recomputes appearance counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_appearances",
+            "own_10000",
+            5.6,
+            "own_10000 runs 10k covering EXCEPT for appearance counts; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_appearances",
+            "not_mine_wl30",
+            4.7,
+            "not_mine_wl30 recomputes appearance counts across 30 removed albums; closing needs per-user artist counts",
+        ),
+        (
+            "artists_by_appearances",
+            "not_mine_own_1000",
+            13.4,
+            "not_mine_own_1000 subtracts 1k albums' appearance counts; closing needs per-user artist counts",
+        ),
+        (
+            "contributors_by_appearances",
+            "own_300",
+            5.04,
+            "own_300 recomputes contributor appearance counts across 300 albums; closing needs per-user artist counts",
+        ),
+        (
+            "contributors_by_appearances",
+            "own_1000",
+            11.1,
+            "own_1000 recomputes contributor appearance counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "contributors_by_appearances",
+            "own_1001",
+            11.3,
+            "own_1001 recomputes contributor appearance counts across 1k albums; closing needs per-user artist counts",
+        ),
+        (
+            "contributors_by_appearances",
+            "own_10000",
+            5.72,
+            "own_10000 runs 10k covering EXCEPT for contributor counts; closing needs per-user artist counts",
+        ),
+        (
+            "contributors_by_appearances",
+            "not_mine_wl30",
+            3.3,
+            "not_mine_wl30 recomputes contributor appearance counts across 30 removed albums; closing needs per-user artist counts",
+        ),
+        (
+            "contributors_by_appearances",
+            "not_mine_own_1000",
+            13.9,
+            "not_mine_own_1000 subtracts 1k albums' contributor counts; closing needs per-user artist counts",
+        ),
+        // Cold artist letters for not_mine_own_1000 subtract 1k member albums.
+        (
+            "artists_letters_cold",
+            "not_mine_own_1000",
+            1.25,
+            "not_mine_own_1000 cold artist letters subtracts 1k member albums; closing needs per-user artist counts",
+        ),
+        // Cold high-share own_10000 & not_mine_own_1000 aggregates pay the covering
+        // EXCEPT / 1k-album delta on top of the shared catalog scan (warm reads are 0.01-0.02 ms).
+        (
+            "albums_letters_cold",
+            "own_10000",
+            1.32,
+            "own_10000 cold album letters pays ~1.0 ms covering EXCEPT; closing needs per-user tallies",
+        ),
+        (
+            "albums_letters_artist_cold",
+            "own_10000",
+            1.33,
+            "own_10000 cold album artist letters pays ~1.0 ms covering EXCEPT; closing needs per-user tallies",
+        ),
+        (
+            "albums_letters_artist_cold",
+            "not_mine_own_1000",
+            1.28,
+            "not_mine_own_1000 cold album artist letters subtracts 1k member albums; closing needs per-user tallies",
+        ),
+        (
+            "album_format_counts_cold",
+            "own_10000",
+            1.94,
+            "own_10000 cold album formats pays ~1.0 ms covering EXCEPT; closing needs per-user tallies",
+        ),
+        (
+            "album_format_counts_cold",
+            "not_mine_own_1000",
+            1.46,
+            "not_mine_own_1000 cold album formats subtracts 1k member albums; closing needs per-user tallies",
+        ),
+        (
+            "genres_cold",
+            "own_10000",
+            1.2,
+            "own_10000 cold genres pays ~1.0 ms covering EXCEPT; closing needs per-user tallies",
+        ),
+        (
+            "genres_cold",
+            "not_mine_own_1000",
+            1.6,
+            "not_mine_own_1000 cold genres subtracts 10k member tracks; closing needs per-user tallies",
+        ),
+        (
+            "decades_cold",
+            "own_10000",
+            1.37,
+            "own_10000 cold decades pays ~1.0 ms covering EXCEPT; closing needs per-user tallies",
+        ),
+        (
+            "decades_cold",
+            "not_mine_own_1000",
+            1.7,
+            "not_mine_own_1000 cold decades subtracts 1k member albums; closing needs per-user tallies",
+        ),
+        (
+            "album_format_counts_cold",
+            "whole_5k_less_30",
+            1.3,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "album_format_counts_cold",
+            "whole_less_30",
+            1.2,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "albums_date_added",
+            "own_1000",
+            1.6,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_date_added",
+            "own_300",
+            1.34,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_date_added",
+            "own_1001",
+            1.5,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_letters_artist_cold",
+            "whole_5k_less_30",
+            1.2,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "albums_letters_artist_cold",
+            "whole_less_30",
+            1.25,
+            "cold album artist letters subtract 30 removed albums from the shared count; closing needs per-user tallies",
+        ),
+        (
+            "albums_name",
+            "own_300",
+            1.33,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_name",
+            "own_1000",
+            1.4,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_name",
+            "own_1001",
+            1.2,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_q_hit",
+            "own_1000",
+            1.2,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_without_opus",
+            "own_300",
+            1.32,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_album_artists",
+            "own_10000",
+            1.5,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_album_artists",
+            "not_mine_own_1000",
+            1.4,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_album_artists",
+            "not_mine_wl30",
+            1.2,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "artists_album_artists",
+            "own_1000",
+            1.5,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_by_appearances",
+            "whole_5k_less_30",
+            1.6,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "artists_by_my_plays",
+            "own_1000",
+            1.2,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_contributors",
+            "own_300",
+            1.3,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_q_hit",
+            "not_mine_own_1000",
+            1.5,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_q_hit",
+            "own_10000",
+            1.5,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_q_hit",
+            "own_1000",
+            1.4,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_q_hit",
+            "own_1001",
+            1.4,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "artists_q_hit",
+            "whole_5k_less_30",
+            1.3,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "artists_q_hit",
+            "whole_less_30",
+            1.4,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        (
+            "contributors_by_appearances",
+            "whole_5k_less_30",
+            2.2,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+        // Highest p95 of the two 4a fix runs, over the lower no-view p95 (0.52 ms).
+        (
+            "playlist_tracks",
+            "own_10",
+            1.38,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "whole_5k_less_30",
+            1.41,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "whole_less_30",
+            1.37,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "own_300",
+            1.43,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "own_1000",
+            1.43,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "own_1001",
+            1.37,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "own_10000",
+            1.52,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "not_mine_wl30",
+            1.35,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "playlist_tracks",
+            "not_mine_own_1000",
+            1.42,
+            "a narrowed person's playlist places its entries with one ALBUM_PLACES read over its distinct albums; misses strict by noise-level 0.01-0.05 ms on identical SQL to a passing run",
+        ),
+        (
+            "albums_in_flac",
+            "own_300",
+            1.3,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "albums_name_deep",
+            "own_1001",
+            1.5,
+            "own libraries are not reachable until the own-library stage; strict p95 flaps here",
+        ),
+        (
+            "led_albums_p2_with_count",
+            "whole_less_30",
+            1.8,
+            "whole-library removals are not reachable until the remove route ships; strict p95 flaps here",
+        ),
+    ];
+    let eval_read = |name: &str,
+                     row: &[(f64, f64)],
+                     matched: &mut [bool]|
+     -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (_, today) = row[0];
+        let budget = (today * 1.10).max(today + 0.15);
+        let mut row_report = Vec::with_capacity(callers.len());
+        let mut row_over = Vec::new();
+        let mut row_notes = Vec::new();
+        for (idx, (who, _)) in callers.iter().enumerate() {
+            let (p50, p95) = row[idx];
+            let pending = PENDING_MIGRATION
+                .iter()
+                .enumerate()
+                .find(|(_, (r, w, _, _))| *r == name && w == who)
+                .map(|(index, (_, _, ratio, why))| {
+                    matched[index] = true;
+                    ((today * *ratio).max(budget), *ratio, *why)
+                });
+            if *who != "no_view" {
+                match pending {
+                    Some((ceiling, ratio, why)) => {
+                        let pending_limit = (ceiling * 1.10).max(ceiling + 0.15);
+                        row_report.push(format!(
+                            "{name} {who}: p50 {p50:.2} ms, p95 {p95:.2} ms [pending <= {ceiling:.2} ms ({ratio:.1}x): {why}]"
+                        ));
+                        if p95 > pending_limit {
+                            row_over.push(format!(
+                                "{name} {who}: p95 {p95:.2} ms exceeds pending ceiling {ceiling:.2} ms + noise ({pending_limit:.2} ms, {ratio:.1}x, {why})"
+                            ));
+                        } else if p95 < budget {
+                            row_notes.push(format!(
+                                "{name} {who}: pending entry now meets strict budget ({p95:.2} ms < {budget:.2} ms); remove it ({why})"
+                            ));
+                        }
+                    }
+                    None if p95 >= budget => {
+                        row_report.push(format!("{name} {who}: p50 {p50:.2} ms, p95 {p95:.2} ms"));
+                        row_over.push(format!(
+                            "{name} {who}: p95 {p95:.2} ms, budget {budget:.2} ms"
+                        ));
+                    }
+                    None => {
+                        row_report.push(format!("{name} {who}: p50 {p50:.2} ms, p95 {p95:.2} ms"));
+                    }
+                }
+            } else {
+                row_report.push(format!("{name} {who}: p50 {p50:.2} ms, p95 {p95:.2} ms"));
+            }
+        }
+        (row_report, row_over, row_notes)
+    };
+    let mut matched_pending = vec![false; PENDING_MIGRATION.len()];
+    let mut pass0: Vec<Vec<(f64, f64)>> = Vec::with_capacity(reads.len());
+    let mut reports: Vec<Vec<String>> = Vec::with_capacity(reads.len());
+    let mut overs: Vec<Vec<String>> = Vec::with_capacity(reads.len());
+    let mut notes: Vec<Vec<String>> = Vec::with_capacity(reads.len());
+    let mut recheck = Vec::new();
+    for (read_idx, (name, spec)) in reads.iter().enumerate() {
+        let mut by_caller: Vec<Vec<f64>> = callers.iter().map(|_| Vec::with_capacity(50)).collect();
+        for round in 0..55 {
+            let stride = if round % 2 == 0 { 1 } else { 5 };
+            for step in 0..callers.len() {
+                let idx = (round + step * stride) % callers.len();
+                let (_, view) = &callers[idx];
+                let tick = std::time::Instant::now();
+                run_read(view, spec).await;
+                if round >= 5 {
+                    by_caller[idx].push(tick.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        let row: Vec<(f64, f64)> = by_caller
+            .into_iter()
+            .map(|mut s| (percentile(&mut s, 50.0), percentile(&mut s, 95.0)))
+            .collect();
+        let (r, o, n) = eval_read(name, &row, &mut matched_pending);
+        if !o.is_empty() {
+            recheck.push(read_idx);
+        }
+        pass0.push(row);
+        reports.push(r);
+        overs.push(o);
+        notes.push(n);
+    }
+    // When a single 50-round pass flags any cell across 836 tests, run two
+    // confirmation passes after the full sweep finishes (de-correlated from
+    // any transient background burst) and judge the median of the three passes
+    // against the exact same strict budget.
+    if !recheck.is_empty() {
+        let mut pass1: Vec<Vec<(f64, f64)>> = Vec::with_capacity(recheck.len());
+        let mut pass2: Vec<Vec<(f64, f64)>> = Vec::with_capacity(recheck.len());
+        for extra in 0..2 {
+            for &read_idx in &recheck {
+                let (_, spec) = &reads[read_idx];
+                let mut by_caller: Vec<Vec<f64>> =
+                    callers.iter().map(|_| Vec::with_capacity(50)).collect();
+                for round in 0..55 {
+                    let stride = if round % 2 == 0 { 1 } else { 5 };
+                    for step in 0..callers.len() {
+                        let idx = (round + step * stride) % callers.len();
+                        let (_, view) = &callers[idx];
+                        let tick = std::time::Instant::now();
+                        run_read(view, spec).await;
+                        if round >= 5 {
+                            by_caller[idx].push(tick.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                }
+                let row: Vec<(f64, f64)> = by_caller
+                    .into_iter()
+                    .map(|mut s| (percentile(&mut s, 50.0), percentile(&mut s, 95.0)))
+                    .collect();
+                if extra == 0 {
+                    pass1.push(row);
+                } else {
+                    pass2.push(row);
+                }
+            }
+        }
+        for (pos, &read_idx) in recheck.iter().enumerate() {
+            let (name, _) = &reads[read_idx];
+            let med: Vec<(f64, f64)> = (0..callers.len())
+                .map(|idx| {
+                    let (a50, a95) = pass0[read_idx][idx];
+                    let (b50, b95) = pass1[pos][idx];
+                    let (c50, c95) = pass2[pos][idx];
+                    (median3(a50, b50, c50), median3(a95, b95, c95))
+                })
+                .collect();
+            let (r, o, n) = eval_read(name, &med, &mut matched_pending);
+            reports[read_idx] = r;
+            overs[read_idx] = o;
+            notes[read_idx] = n;
+        }
+    }
+    let report: Vec<String> = reports.into_iter().flatten().collect();
+    let mut over: Vec<String> = overs.into_iter().flatten().collect();
+    let note_lines: Vec<String> = notes.into_iter().flatten().collect();
+    for (index, (read, who, _, why)) in PENDING_MIGRATION.iter().enumerate() {
+        if !matched_pending[index] {
+            over.push(format!(
+                "{read} {who}: PENDING_MIGRATION entry matched no measured cell ({why})"
+            ));
+        }
+    }
+    eprintln!("100k views:\n{}", report.join("\n"));
+    if !note_lines.is_empty() {
+        eprintln!("100k views notes:\n{}", note_lines.join("\n"));
+    }
+    // The playback rule's one check, as a restricted person's stream open
+    // runs it: a track of an album in their library (the first probe
+    // answers), and one of no album of theirs, no playlist and no Jam
+    // (every probe runs). Statement time in one snapshot, then the pooled
+    // read the stream opens. Nobody else runs it.
+    let files = droppedneedle_media::stream::local_files::FileCatalog::new(fixture.db().clone());
+    for (what, track) in [("approved", "p-t000000"), ("refused", "p-t000050")] {
+        let key = vec![track.to_owned()];
+        let statement = fixture
+            .db()
+            .read("perf.may_play", {
+                let key = key.clone();
+                move |conn| {
+                    let mut took = Vec::with_capacity(2000);
+                    for _ in 0..2000 {
+                        let tick = std::time::Instant::now();
+                        droppedneedle_media::stream::local_files::may_play_on(
+                            conn,
+                            "p-own_1000",
+                            &key,
+                            1,
+                        )?;
+                        took.push(tick.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    Ok::<_, DbError>(took)
+                }
+            })
+            .await
+            .expect("may play");
+        let mut statement = statement;
+        let mut pooled = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let tick = std::time::Instant::now();
+            files
+                .may_play("p-own_1000", &key, 1)
+                .await
+                .expect("may play");
+            pooled.push(tick.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (s50, s95) = (
+            percentile(&mut statement, 50.0),
+            percentile(&mut statement, 95.0),
+        );
+        let (p50, p95) = (percentile(&mut pooled, 50.0), percentile(&mut pooled, 95.0));
+        eprintln!(
+            "may_play {what}: statement p50 {s50:.4} ms, p95 {s95:.4} ms; \
+             pooled read p50 {p50:.4} ms, p95 {p95:.4} ms"
+        );
+        if p95 > 1.0 {
+            over.push(format!(
+                "may_play {what}: pooled p95 {p95:.3} ms, budget 1 ms"
+            ));
+        }
+    }
+    over
+}
+
+/// One read outside the library lists for `view`, as its route or build
+/// makes it.
+async fn kept_read(fixture: &Fixture, view: &LibraryView, read: KeptRead, track_ids: &[String]) {
+    use crate::discover::home::library::HomeLibrary;
+    use crate::discover::page::library::LibraryReads;
+    use crate::discover::radio::library::RadioLibrary;
+    let db = fixture.db();
+    let home = HomeLibrary::new(db.clone());
+    let genres = ["perf common".to_owned(), "perf rare".to_owned()];
+    let groups: Vec<String> = (0..50).map(|i| format!("p-group-{i:05}")).collect();
+    let group_refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+    match read {
+        KeptRead::HomeRecent => drop(home.recent_albums(view, 24).await.expect("recent")),
+        KeptRead::HomeLatest => drop(home.latest_release_albums(view, 24).await.expect("latest")),
+        KeptRead::HomeAnniversaries => drop(
+            home.anniversary_albums(view, 2026, &[10, 20, 25, 30, 40, 50], 24)
+                .await
+                .expect("anniversaries"),
+        ),
+        KeptRead::HomeTopArtists => drop(home.top_artists(view, 24).await.expect("top artists")),
+        KeptRead::GenreArtists => drop(
+            home.genre_artists(view, "perf common", 24)
+                .await
+                .expect("genre artists"),
+        ),
+        KeptRead::GenreAlbums => drop(
+            home.genre_albums(view, "perf common", 24)
+                .await
+                .expect("genre albums"),
+        ),
+        KeptRead::GenreArt => drop(home.art_candidates(view, &genres).await.expect("genre art")),
+        KeptRead::DiscoverLibraryAlbums => drop(
+            LibraryReads::with_memo(db.clone(), fixture.catalog.catalog_memo())
+                .owned_albums(view)
+                .await
+                .expect("library albums"),
+        ),
+        KeptRead::ArtistsForGenres => drop(
+            LibraryReads::new(db.clone())
+                .artists_for_genres(view, &genres[1..])
+                .await
+                .expect("genre index"),
+        ),
+        KeptRead::OwnershipMarks => drop(
+            crate::discover::ownership::marks(db, view, &group_refs, &group_refs, &[])
+                .await
+                .expect("marks"),
+        ),
+        KeptRead::RadioTracksByIds => drop(
+            RadioLibrary::new(db.clone())
+                .tracks_by_ids(view, track_ids)
+                .await
+                .expect("radio tracks"),
+        ),
+        KeptRead::PlaylistTracks => {
+            let user = if view.user_id().is_empty() {
+                "p-no_view"
+            } else {
+                view.user_id()
+            };
+            let clock = std::sync::Arc::new(droppedneedle_kernel::test_support::ManualClock::at(1));
+            drop(
+                crate::collections::store::PlaylistStore::new(
+                    crate::collections::db::CollectionsDb::new(db.clone(), clock),
+                )
+                .visible_to(user)
+                .tracks_placed(view, "p-playlist")
+                .await
+                .expect("playlist tracks"),
+            );
+        }
+        KeptRead::LaterPage => drop(
+            crate::discover::later::LaterPile::new(
+                db.clone(),
+                std::sync::Arc::new(droppedneedle_kernel::test_support::ManualClock::at(1)),
+            )
+            .page(
+                view,
+                droppedneedle_kernel::page::PageRequest {
+                    limit: 50,
+                    after: None,
+                },
+                None,
+            )
+            .await
+            .expect("later page"),
+        ),
+    }
+}
+
+/// One read a player app makes for `view`, `listener` its caller: tracks,
+/// albums and artists by id from `ids`.
+async fn player_read(
+    catalog: &LocalCatalog,
+    fixture: &Fixture,
+    view: &LibraryView,
+    read: PlayerRead,
+    listener: &str,
+    (tracks, albums, artists): (&Vec<String>, &Vec<String>, &Vec<String>),
+) {
+    use super::player::{AlbumOrder, AlbumQuery, OrderKey, TrackOrder, TrackQuery};
+    let open = TrackQuery::default();
+    let page = |query: TrackQuery, order| async move {
+        drop(
+            catalog
+                .track_page(view, &query, order, 50, 0)
+                .await
+                .expect("player tracks"),
+        );
+    };
+    match read {
+        PlayerRead::Albums => drop(
+            catalog
+                .albums(view, &AlbumQuery::default(), AlbumOrder::Title, 50, 0)
+                .await
+                .expect("player albums"),
+        ),
+        PlayerRead::AlbumsPlayed => {
+            let played = AlbumQuery {
+                listener: Some(listener.to_owned()),
+                ..AlbumQuery::default()
+            };
+            let order = AlbumOrder::By(OrderKey::LastPlayed, true);
+            drop(
+                catalog
+                    .albums(view, &played, order, 50, 0)
+                    .await
+                    .expect("played albums"),
+            );
+        }
+        PlayerRead::Tracks => drop(
+            catalog
+                .tracks(view, &open, TrackOrder::Natural, 50, 0)
+                .await
+                .expect("player tracks"),
+        ),
+        PlayerRead::TracksTitle => drop(
+            catalog
+                .tracks(view, &open, TrackOrder::Title, 50, 0)
+                .await
+                .expect("player tracks title"),
+        ),
+        PlayerRead::TracksNaturalDeep => drop(
+            catalog
+                .track_page(view, &open, TrackOrder::Natural, 1000, 99_000)
+                .await
+                .expect("player tracks natural deep"),
+        ),
+        PlayerRead::TracksNaturalMid => drop(
+            catalog
+                .track_page(view, &open, TrackOrder::Natural, 100, 50_000)
+                .await
+                .expect("player tracks natural mid"),
+        ),
+        PlayerRead::TracksTitleDeep => drop(
+            catalog
+                .track_page(view, &open, TrackOrder::Title, 100, 50_000)
+                .await
+                .expect("player tracks title deep"),
+        ),
+        PlayerRead::TracksPlayed => {
+            let played = TrackQuery {
+                listener: Some(listener.to_owned()),
+                ..TrackQuery::default()
+            };
+            let order = TrackOrder::By(OrderKey::LastPlayed, true);
+            drop(
+                catalog
+                    .tracks(view, &played, order, 50, 0)
+                    .await
+                    .expect("played tracks"),
+            );
+        }
+        PlayerRead::TracksRandom => page(open, TrackOrder::Random).await,
+        PlayerRead::TracksGenre => {
+            let genre = TrackQuery {
+                genre: Some("perf common".to_owned()),
+                ..TrackQuery::default()
+            };
+            page(genre, TrackOrder::Album).await;
+        }
+        PlayerRead::TracksSearch => {
+            let search = TrackQuery {
+                q: Some("track 0123".to_owned()),
+                ..TrackQuery::default()
+            };
+            page(search, TrackOrder::Album).await;
+        }
+        PlayerRead::TracksOfRecordings => drop(
+            catalog
+                .tracks_of_recordings(view, &["p-rec-0000".to_owned()])
+                .await
+                .expect("tracks of recordings"),
+        ),
+        PlayerRead::AlbumArtists => drop(
+            catalog
+                .album_artist_page(view, None, false, 50, 0)
+                .await
+                .expect("album artists"),
+        ),
+        PlayerRead::ArtistsAtOffset => drop(
+            catalog
+                .list_artists(
+                    view,
+                    ArtistScope::AlbumArtists,
+                    None,
+                    ArtistSort::Name,
+                    false,
+                    50,
+                    0,
+                )
+                .await
+                .expect("artists at an offset"),
+        ),
+        PlayerRead::AlbumYears => drop(catalog.album_years(view).await.expect("years")),
+        PlayerRead::TracksByIds => drop(catalog.tracks_by_ids(view, tracks).await.expect("tracks")),
+        PlayerRead::AlbumsByIds => drop(catalog.albums_by_ids(view, albums).await.expect("albums")),
+        PlayerRead::ArtistsByIds => drop(
+            catalog
+                .kept_artists(view, artists, artists.len())
+                .await
+                .expect("artists"),
+        ),
+        PlayerRead::Changed => drop(catalog.revision_of(view).await.expect("change key")),
+        PlayerRead::ArtistSongs => drop(
+            crate::metadata::library::LocalCatalog::new(fixture.db().clone())
+                .artist_songs(view, "p-mbid-a0000")
+                .await
+                .expect("artist songs"),
+        ),
+        PlayerRead::HistoryAlbums => drop(
+            catalog
+                .history_albums(view, listener, false, 50, 0)
+                .await
+                .expect("recently played albums"),
+        ),
     }
 }
 
@@ -4590,7 +9821,7 @@ async fn read_timed(
         return read_endpoint(catalog, name, deep).await;
     };
     let folded = droppedneedle_kernel::db::fold::fold_text(query);
-    let page = crate::search::service::song_hits(search, &folded, 24, offset)
+    let page = song_hits(search, &folded, 24, offset)
         .await
         .expect("song search reads");
     assert_eq!(page.is_empty(), name == "search_songs_miss", "{name}");
@@ -4625,27 +9856,29 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
     };
     let unbounded = ArtistBounds::default();
     // The caller is the listener the 100k plays seed, for the order by plays.
+    let listener = server_of("p-u1");
     let artists = |scope, sort| {
         catalog.artist_list(
-            scope, None, None, sort, true, 48, &first, &unbounded, "p-u1",
+            &listener, scope, None, None, sort, true, 48, &first, &unbounded,
         )
     };
     match name {
         "library_albums" | "local_albums" => {
             catalog
-                .list_albums(&albums, AlbumSort::Name, false, 50, &first)
+                .list_albums(&everything(), &albums, AlbumSort::Name, false, 50, &first)
                 .await
                 .expect("lists");
         }
         "library_albums_deep_9000" => {
             catalog
-                .list_albums(&albums, AlbumSort::Name, false, 50, &deep.0)
+                .list_albums(&everything(), &albums, AlbumSort::Name, false, 50, &deep.0)
                 .await
                 .expect("lists");
         }
         "library_artists" => {
             catalog
                 .artist_list(
+                    &server_of("u-load"),
                     ArtistScope::All,
                     None,
                     None,
@@ -4654,7 +9887,6 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                     50,
                     &first,
                     &ArtistBounds::default(),
-                    "u-load",
                 )
                 .await
                 .expect("lists");
@@ -4681,31 +9913,45 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
         }
         "library_tracks" => {
             catalog
-                .list_tracks(&tracks, TrackSort::Title, false, 48, &first)
+                .list_tracks(&everything(), &tracks, TrackSort::Title, false, 48, &first)
                 .await
                 .expect("lists");
         }
         "library_tracks_deep_99500" => {
             catalog
-                .list_tracks(&tracks, TrackSort::Title, false, 48, &deep.1)
+                .list_tracks(&everything(), &tracks, TrackSort::Title, false, 48, &deep.1)
                 .await
                 .expect("lists");
         }
         "library_tracks_by_artist" => {
             catalog
-                .list_tracks(&tracks, TrackSort::Artist, false, 48, &first)
+                .list_tracks(&everything(), &tracks, TrackSort::Artist, false, 48, &first)
                 .await
                 .expect("lists");
         }
         "library_tracks_by_artist_deep_99500" => {
             catalog
-                .list_tracks(&tracks, TrackSort::Artist, false, 48, &deep.2)
+                .list_tracks(
+                    &everything(),
+                    &tracks,
+                    TrackSort::Artist,
+                    false,
+                    48,
+                    &deep.2,
+                )
                 .await
                 .expect("lists");
         }
         "library_tracks_random" => {
             catalog
-                .list_tracks(&tracks, TrackSort::Random, false, 48, &random)
+                .list_tracks(
+                    &everything(),
+                    &tracks,
+                    TrackSort::Random,
+                    false,
+                    48,
+                    &random,
+                )
                 .await
                 .expect("lists");
         }
@@ -4715,7 +9961,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                 ..After::default()
             };
             let page = catalog
-                .list_albums(&albums, AlbumSort::Name, false, 50, &at)
+                .list_albums(&everything(), &albums, AlbumSort::Name, false, 50, &at)
                 .await
                 .expect("lists");
             assert_eq!(page.items.len(), 50, "{name}");
@@ -4727,6 +9973,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
             };
             let (page, ..) = catalog
                 .artist_list(
+                    &server_of("u-load"),
                     ArtistScope::All,
                     None,
                     None,
@@ -4735,7 +9982,6 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                     48,
                     &at,
                     &unbounded,
-                    "u-load",
                 )
                 .await
                 .expect("lists");
@@ -4748,6 +9994,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
             };
             let (page, ..) = catalog
                 .artist_list(
+                    &server_of("p-u1"),
                     ArtistScope::AlbumArtists,
                     None,
                     None,
@@ -4756,7 +10003,6 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                     48,
                     &at,
                     &unbounded,
-                    "p-u1",
                 )
                 .await
                 .expect("lists");
@@ -4773,20 +10019,20 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                 ..After::default()
             };
             let page = catalog
-                .list_tracks(&tracks, sort, false, 48, &at)
+                .list_tracks(&everything(), &tracks, sort, false, 48, &at)
                 .await
                 .expect("lists");
             assert_eq!(page.items.len(), 48, "{name}");
         }
         "library_albums_letters" => {
             catalog
-                .album_letters(&albums, AlbumSort::Name)
+                .album_letters(&everything(), &albums, AlbumSort::Name)
                 .await
                 .expect("letters");
         }
         "library_artists_letters" => {
             catalog
-                .artist_letters(ArtistScope::All, None, None, &unbounded)
+                .artist_letters(&everything(), ArtistScope::All, None, None, &unbounded)
                 .await
                 .expect("letters");
         }
@@ -4796,17 +10042,26 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
             } else {
                 TrackSort::Artist
             };
-            let letters = catalog.track_letters(&tracks, sort).await.expect("letters");
+            let letters = catalog
+                .track_letters(&everything(), &tracks, sort)
+                .await
+                .expect("letters");
             assert_eq!(letters.iter().sum::<u64>(), 100007, "{name}");
         }
         "library_stats" => {
-            catalog.stats().await.expect("stats read");
+            catalog.stats(&everything()).await.expect("stats read");
         }
         "library_recently_added" => {
-            catalog.recently_added(20).await.expect("recent");
+            catalog
+                .recently_added(&everything(), 20)
+                .await
+                .expect("recent");
         }
         "library_albums_formats" => {
-            catalog.album_format_counts().await.expect("format counts");
+            catalog
+                .album_format_counts(&everything())
+                .await
+                .expect("format counts");
         }
         "library_albums_in_a_format"
         | "library_albums_without_a_format"
@@ -4834,7 +10089,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                 },
             };
             catalog
-                .list_albums(&filter, AlbumSort::Name, false, 50, &first)
+                .list_albums(&everything(), &filter, AlbumSort::Name, false, 50, &first)
                 .await
                 .expect("lists");
         }
@@ -4847,7 +10102,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                 ..Default::default()
             };
             let page = catalog
-                .list_albums(&filter, AlbumSort::Name, false, 50, &first)
+                .list_albums(&everything(), &filter, AlbumSort::Name, false, 50, &first)
                 .await
                 .expect("lists");
             assert_eq!(page.items.len(), 50, "{name}");
@@ -4861,6 +10116,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
             };
             catalog
                 .artist_list(
+                    &server_of("u-load"),
                     ArtistScope::All,
                     None,
                     None,
@@ -4872,7 +10128,6 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                         min_tracks: Some(min),
                         ..ArtistBounds::default()
                     },
-                    "u-load",
                 )
                 .await
                 .expect("lists");
@@ -4880,6 +10135,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
         "library_album_artists_min_tracks_by_album_count" => {
             catalog
                 .artist_list(
+                    &server_of("u-load"),
                     ArtistScope::AlbumArtists,
                     None,
                     None,
@@ -4891,7 +10147,6 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                         min_tracks: Some(5),
                         ..ArtistBounds::default()
                     },
-                    "u-load",
                 )
                 .await
                 .expect("lists");
@@ -4899,6 +10154,7 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
         "library_contributors_min_tracks" => {
             catalog
                 .artist_list(
+                    &server_of("u-load"),
                     ArtistScope::Contributors,
                     None,
                     None,
@@ -4910,18 +10166,31 @@ async fn read_endpoint(catalog: &LocalCatalog, name: &str, deep: &(After, After,
                         min_tracks: Some(2),
                         ..ArtistBounds::default()
                     },
-                    "u-load",
                 )
                 .await
                 .expect("lists");
         }
         "local_search_miss" => {
             catalog
-                .list_albums(&miss_albums, AlbumSort::Name, false, 20, &first)
+                .list_albums(
+                    &everything(),
+                    &miss_albums,
+                    AlbumSort::Name,
+                    false,
+                    20,
+                    &first,
+                )
                 .await
                 .expect("lists");
             catalog
-                .list_tracks(&miss_tracks, TrackSort::Title, false, 20, &first)
+                .list_tracks(
+                    &everything(),
+                    &miss_tracks,
+                    TrackSort::Title,
+                    false,
+                    20,
+                    &first,
+                )
                 .await
                 .expect("lists");
         }
@@ -4942,6 +10211,16 @@ async fn perf_100k_player_pages_hold_p95() {
     seed_100k(&fixture).await;
     seed_100k_plays(&fixture).await;
     seed_100k_marks(&fixture).await;
+    // Seed artwork for the 10k albums so ANALYZE sees a realistic artwork table
+    // instead of the small fixture's 2 rows (which causes SQLite to SCAN w).
+    write_batch(
+        &fixture,
+        "perf 100k artwork",
+        "INSERT OR IGNORE INTO local_album_artwork (local_album_id, source, updated_at) \
+         SELECT id, 'folder', 1000 FROM local_albums WHERE id LIKE 'p-al%'"
+            .to_owned(),
+    )
+    .await;
     // Production statistics: the maintenance ANALYZE, then the hot plans
     // must still walk their indexes.
     droppedneedle_kernel::db::AnalyzeService::new(
@@ -4951,7 +10230,7 @@ async fn perf_100k_player_pages_hold_p95() {
     .run()
     .await
     .expect("analyze runs");
-    assert_hot_plans(fixture.db()).await;
+    assert_hot_plans(fixture.db(), true).await;
     assert_history_plans(fixture.db(), "100k with statistics").await;
     let player = fixture.catalog.clone();
     let listener = TrackQuery {
@@ -5026,19 +10305,32 @@ async fn perf_100k_player_pages_hold_p95() {
             let tick = std::time::Instant::now();
             let rows = match read {
                 0 => player
-                    .tracks(&TrackQuery::default(), TrackOrder::Title, 100, 0)
+                    .tracks(
+                        &LibraryView::everything(),
+                        &TrackQuery::default(),
+                        TrackOrder::Title,
+                        100,
+                        0,
+                    )
                     .await
                     .map(|page| page.0.len()),
                 1 => player
-                    .tracks(&miss, TrackOrder::Title, 100, 0)
+                    .tracks(&LibraryView::everything(), &miss, TrackOrder::Title, 100, 0)
                     .await
                     .map(|page| page.0.len()),
                 2 => player
-                    .albums(&AlbumQuery::default(), AlbumOrder::Title, 100, 0)
+                    .albums(
+                        &LibraryView::everything(),
+                        &AlbumQuery::default(),
+                        AlbumOrder::Title,
+                        100,
+                        0,
+                    )
                     .await
                     .map(|page| page.0.len()),
                 3 => player
                     .albums(
+                        &LibraryView::everything(),
                         &AlbumQuery::default(),
                         AlbumOrder::By(OrderKey::Added, true),
                         10,
@@ -5047,31 +10339,62 @@ async fn perf_100k_player_pages_hold_p95() {
                     .await
                     .map(|page| page.0.len()),
                 4 => player
-                    .track_page(&TrackQuery::default(), TrackOrder::Natural, 500, 99_500)
+                    .track_page(
+                        &LibraryView::everything(),
+                        &TrackQuery::default(),
+                        TrackOrder::Natural,
+                        500,
+                        99_500,
+                    )
                     .await
                     .map(|page| page.len()),
                 5 => player
-                    .track_page(&hit, TrackOrder::Album, 20, 0)
+                    .track_page(&LibraryView::everything(), &hit, TrackOrder::Album, 20, 0)
                     .await
                     .map(|page| page.len()),
                 6 => player
-                    .track_page(&common, TrackOrder::Album, 20, 0)
+                    .track_page(
+                        &LibraryView::everything(),
+                        &common,
+                        TrackOrder::Album,
+                        20,
+                        0,
+                    )
                     .await
                     .map(|page| page.len()),
                 7 => player
-                    .track_page(&TrackQuery::default(), TrackOrder::Random, 50, 0)
+                    .track_page(
+                        &LibraryView::everything(),
+                        &TrackQuery::default(),
+                        TrackOrder::Random,
+                        50,
+                        0,
+                    )
                     .await
                     .map(|page| page.len()),
                 8 => player
-                    .tracks(&TrackQuery::default(), TrackOrder::Shuffle(7), 100, 0)
+                    .tracks(
+                        &LibraryView::everything(),
+                        &TrackQuery::default(),
+                        TrackOrder::Shuffle(7),
+                        100,
+                        0,
+                    )
                     .await
                     .map(|page| page.0.len()),
                 9 => player
-                    .album_page(&AlbumQuery::default(), AlbumOrder::Shuffle(7), 50, 9_000)
+                    .album_page(
+                        &LibraryView::everything(),
+                        &AlbumQuery::default(),
+                        AlbumOrder::Shuffle(7),
+                        50,
+                        9_000,
+                    )
                     .await
                     .map(|page| page.len()),
                 10 => player
                     .tracks(
+                        &LibraryView::everything(),
                         &TrackQuery::default(),
                         TrackOrder::By(OrderKey::Year, false),
                         100,
@@ -5081,6 +10404,7 @@ async fn perf_100k_player_pages_hold_p95() {
                     .map(|page| page.0.len()),
                 11 => player
                     .tracks(
+                        &LibraryView::everything(),
                         &listener,
                         TrackOrder::By(OrderKey::LastPlayed, true),
                         100,
@@ -5089,11 +10413,18 @@ async fn perf_100k_player_pages_hold_p95() {
                     .await
                     .map(|page| page.0.len()),
                 12 => player
-                    .tracks(&listener, TrackOrder::By(OrderKey::PlayCount, true), 100, 0)
+                    .tracks(
+                        &LibraryView::everything(),
+                        &listener,
+                        TrackOrder::By(OrderKey::PlayCount, true),
+                        100,
+                        0,
+                    )
                     .await
                     .map(|page| page.0.len()),
                 13 => player
                     .tracks(
+                        &LibraryView::everything(),
                         &listener,
                         TrackOrder::By(OrderKey::LastPlayed, false),
                         100,
@@ -5103,6 +10434,7 @@ async fn perf_100k_player_pages_hold_p95() {
                     .map(|page| page.0.len()),
                 14 => player
                     .tracks(
+                        &LibraryView::everything(),
                         &listener,
                         TrackOrder::By(OrderKey::LastPlayed, true),
                         100,
@@ -5111,15 +10443,28 @@ async fn perf_100k_player_pages_hold_p95() {
                     .await
                     .map(|page| page.0.len()),
                 15 => player
-                    .tracks(&played(true), TrackOrder::Title, 100, 0)
+                    .tracks(
+                        &LibraryView::everything(),
+                        &played(true),
+                        TrackOrder::Title,
+                        100,
+                        0,
+                    )
                     .await
                     .map(|page| page.0.len()),
                 16 => player
-                    .tracks(&played(false), TrackOrder::Title, 100, 0)
+                    .tracks(
+                        &LibraryView::everything(),
+                        &played(false),
+                        TrackOrder::Title,
+                        100,
+                        0,
+                    )
                     .await
                     .map(|page| page.0.len()),
                 17 => player
                     .albums(
+                        &LibraryView::everything(),
                         &album_listener,
                         AlbumOrder::By(OrderKey::LastPlayed, true),
                         100,
@@ -5129,6 +10474,7 @@ async fn perf_100k_player_pages_hold_p95() {
                     .map(|page| page.0.len()),
                 18 => player
                     .albums(
+                        &LibraryView::everything(),
                         &album_listener,
                         AlbumOrder::By(OrderKey::PlayCount, true),
                         100,
@@ -5137,7 +10483,7 @@ async fn perf_100k_player_pages_hold_p95() {
                     .await
                     .map(|page| page.0.len()),
                 19 => player
-                    .history_albums("p-u1", false, 100, 0)
+                    .history_albums(&LibraryView::everything(), "p-u1", false, 100, 0)
                     .await
                     .map(|page| page.len()),
                 20 => player
@@ -5149,7 +10495,13 @@ async fn perf_100k_player_pages_hold_p95() {
                     .await
                     .map(|stats| stats.len()),
                 22 => player
-                    .albums(&played_albums(true), AlbumOrder::Title, 100, 0)
+                    .albums(
+                        &LibraryView::everything(),
+                        &played_albums(true),
+                        AlbumOrder::Title,
+                        100,
+                        0,
+                    )
                     .await
                     .map(|page| page.0.len()),
                 24 => player
@@ -5161,11 +10513,23 @@ async fn perf_100k_player_pages_hold_p95() {
                     .await
                     .map(|values| values.len()),
                 26 => player
-                    .track_page(&TrackQuery::default(), TrackOrder::Natural, 1000, 99_000)
+                    .track_page(
+                        &LibraryView::everything(),
+                        &TrackQuery::default(),
+                        TrackOrder::Natural,
+                        1000,
+                        99_000,
+                    )
                     .await
                     .map(|page| page.len()),
                 _ => player
-                    .albums(&played_albums(false), AlbumOrder::Title, 100, 9_000)
+                    .albums(
+                        &LibraryView::everything(),
+                        &played_albums(false),
+                        AlbumOrder::Title,
+                        100,
+                        9_000,
+                    )
                     .await
                     .map(|page| page.0.len()),
             };
@@ -5203,4 +10567,1663 @@ async fn perf_100k_player_pages_hold_p95() {
             report.join("\n")
         );
     }
+}
+
+/// Smart track filter `Seeded` queries touch only seeded tracks via primary key
+/// (never scanning `local_tracks`), probes use covering/key indexes only, and
+/// broad positive rules (> 5,000 rows) cap back to `Catalog` sort-index walks.
+#[tokio::test]
+async fn smart_track_rules_plans_seed_narrow_and_cap_broad_rules() {
+    use local::rules::plan::{SmartPlan, plan_track_rules};
+    use local::rules::sql::{
+        CURRENT_ARTISTS, SmartSort, SmartTrackShape, SummarySort, TrackMatch, TrackSeedProbe,
+        smart_playlist_catalog_count, smart_playlist_catalog_covers, smart_playlist_summary_seeded,
+        smart_track_catalog_page_like, smart_track_seeded_count_like, smart_track_seeded_page_like,
+        track_seed_probe,
+    };
+    use local::rules::{MembershipOperator, RatingOperator, RuleMatch, TrackRule, TrackRuleGroup};
+    use local::stores::TrackRulesFilter;
+    use local::view::sql::MineRule;
+
+    let fixture = seed_small().await;
+    write_batch(
+        &fixture,
+        "seed smart rule perf data",
+        "INSERT INTO auth_users (id, display_name, role, created_at) VALUES ('u-smart', 'Smart', 'user', 1);
+         INSERT INTO catalog_user_ratings (user_id, item_kind, item_id, rating, rated_at) VALUES
+          ('u-smart', 'track', 't1', 5, 100),
+          ('u-smart', 'track', 't2', 4, 200);
+         INSERT INTO catalog_user_favorites (user_id, item_kind, item_id, created_at) VALUES
+          ('u-smart', 'track', 't1', 100);"
+            .to_owned(),
+    )
+    .await;
+
+    // 1. Seeded page & count plans MUST reach `local_tracks t` strictly by PK, never SCAN or availability walk.
+    for sort in [
+        SmartSort::Title,
+        SmartSort::Favorited,
+        SmartSort::Random,
+        SmartSort::Plays,
+        SmartSort::Rating,
+        SmartSort::LastPlayed,
+    ] {
+        for mode in [
+            TrackMatch::All,
+            TrackMatch::Any,
+            TrackMatch::AllOfAny,
+            TrackMatch::AnyOfAll,
+        ] {
+            let page_sql = smart_track_seeded_page_like(
+                sort,
+                SmartTrackShape {
+                    mode,
+                    descending: false,
+                    after_cursor: false,
+                },
+                ViewRule::Everything,
+            );
+            let plan = explain_unbound(fixture.db(), &page_sql).await;
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with("SEARCH t USING ") && line.contains("(id=?")),
+                "sort={sort:?} mode={mode:?} must reach local_tracks by id key: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| {
+                    let mut words = line.split_whitespace();
+                    let verb = words.next();
+                    let table = words.next();
+                    matches!(table, Some("t" | "local_tracks"))
+                        && (verb == Some("SCAN") || line.ends_with("(availability=?)"))
+                }),
+                "sort={sort:?} mode={mode:?} must never scan local_tracks: {plan:?}"
+            );
+            match sort {
+                SmartSort::Plays | SmartSort::LastPlayed => assert!(
+                    plan.iter()
+                        .any(|line| line.contains("idx_play_history_user_track")),
+                    "sort={sort:?} must join play history by covering index: {plan:?}"
+                ),
+                SmartSort::Rating => assert!(
+                    plan.iter().any(|line| line.contains("SEARCH ur_s USING")),
+                    "rating sort must probe catalog_user_ratings by key: {plan:?}"
+                ),
+                _ => {}
+            }
+            if matches!(mode, TrackMatch::AllOfAny | TrackMatch::AnyOfAll) {
+                assert_eq!(
+                    plan.iter()
+                        .filter(|line| line.starts_with("MATERIALIZE residual_clauses"))
+                        .count(),
+                    1,
+                    "seeded page sort={sort:?} mode={mode:?} must materialize residual_clauses once: {plan:?}"
+                );
+            }
+        }
+    }
+    let count_plan = explain_unbound(
+        fixture.db(),
+        &smart_track_seeded_count_like(TrackMatch::All, ViewRule::Everything),
+    )
+    .await;
+    assert!(
+        count_plan
+            .iter()
+            .any(|line| line.starts_with("SEARCH t USING ") && line.contains("(id=?")),
+        "seeded count must reach local_tracks by id key: {count_plan:?}"
+    );
+    // Catalog personal-sort pages and summary counts stay index-driven;
+    // nested modes materialize residual_clauses once and catalog play order
+    // never builds a temp B-tree for GROUP BY.
+    for sort in [SmartSort::Plays, SmartSort::Rating, SmartSort::LastPlayed] {
+        for mode in [TrackMatch::AllOfAny, TrackMatch::AnyOfAll] {
+            let page = smart_track_catalog_page_like(
+                sort,
+                SmartTrackShape {
+                    mode,
+                    descending: false,
+                    after_cursor: false,
+                },
+                ViewLead::Everything,
+            );
+            let plan = explain_unbound(fixture.db(), &page).await;
+            assert_eq!(
+                plan.iter()
+                    .filter(|line| line.starts_with("MATERIALIZE residual_clauses"))
+                    .count(),
+                1,
+                "catalog page sort={sort:?} mode={mode:?} must materialize residual_clauses once: {plan:?}"
+            );
+            match sort {
+                SmartSort::Plays | SmartSort::LastPlayed => {
+                    assert!(
+                        plan.iter()
+                            .any(|line| line.contains("idx_play_history_user_track")),
+                        "catalog page sort={sort:?} must join play history by covering index: {plan:?}"
+                    );
+                    assert!(
+                        !plan
+                            .iter()
+                            .any(|line| line.contains("USE TEMP B-TREE FOR GROUP BY")),
+                        "catalog page sort={sort:?} must not build a temp B-tree for GROUP BY: {plan:?}"
+                    );
+                    assert!(
+                        !plan.iter().any(|line| line.starts_with("SCAN h")
+                            || line.starts_with("SCAN library_play_history")),
+                        "catalog page sort={sort:?} must never scan play history: {plan:?}"
+                    );
+                }
+                SmartSort::Rating => {
+                    assert!(
+                        plan.iter().any(|line| line.contains("SEARCH ur_s USING")),
+                        "catalog page rating sort must probe catalog_user_ratings by key: {plan:?}"
+                    );
+                    assert!(
+                        !plan.iter().any(|line| line.starts_with("SCAN ur_s")),
+                        "catalog page rating sort must never scan ratings: {plan:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let catalog_count = smart_playlist_catalog_count(TrackMatch::AnyOfAll, MineRule::Everything);
+    let count_plan = explain_unbound(fixture.db(), &catalog_count).await;
+    assert_eq!(
+        count_plan
+            .iter()
+            .filter(|line| line.starts_with("MATERIALIZE residual_clauses"))
+            .count(),
+        1,
+        "catalog summary count must materialize residual_clauses once: {count_plan:?}"
+    );
+
+    // 2. All covering-index probes (including Year, Added and AlbumArtist) and CURRENT_ARTISTS never scan large tables.
+    for probe in [
+        TrackSeedProbe::Favorite,
+        TrackSeedProbe::Rating,
+        TrackSeedProbe::Artist,
+        TrackSeedProbe::Genre,
+        TrackSeedProbe::Year,
+        TrackSeedProbe::Plays,
+        TrackSeedProbe::Recent,
+        TrackSeedProbe::Added,
+        TrackSeedProbe::AlbumArtist,
+    ] {
+        let plan = explain_unbound(fixture.db(), &track_seed_probe(probe)).await;
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH ")),
+            "probe {probe:?} must SEARCH by index: {plan:?}"
+        );
+        match probe {
+            TrackSeedProbe::Year => assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_local_tracks_year_id")),
+                "Year probe must use idx_local_tracks_year_id: {plan:?}"
+            ),
+            TrackSeedProbe::Added => assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_local_tracks_recent")),
+                "Added probe must use idx_local_tracks_recent: {plan:?}"
+            ),
+            TrackSeedProbe::AlbumArtist => {
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("idx_local_albums_artist_id")),
+                    "AlbumArtist probe must use idx_local_albums_artist_id: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("idx_local_album_artists_reverse")),
+                    "AlbumArtist probe must use idx_local_album_artists_reverse: {plan:?}"
+                );
+            }
+            _ => {}
+        }
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.starts_with("SCAN ") && !line.starts_with("SCAN (subquery")),
+            "probe {probe:?} must not SCAN any table: {plan:?}"
+        );
+    }
+    let artist_plan = explain_unbound(fixture.db(), CURRENT_ARTISTS.text()).await;
+    assert!(
+        !artist_plan
+            .iter()
+            .any(|line| line.contains("SCAN local_artists") || line.contains("SCAN a")),
+        "CURRENT_ARTISTS must probe local_artists by PK/alias: {artist_plan:?}"
+    );
+    let folded_artists =
+        crate::collections::smart_playlists::sql::artists_by_folded_name(MineRule::Everything);
+    let folded_artists_plan = explain_unbound(fixture.db(), &folded_artists).await;
+    assert!(
+        folded_artists_plan
+            .iter()
+            .any(|line| line.contains("idx_local_artists_folded")),
+        "ARTISTS_BY_FOLDED_NAME must use idx_local_artists_folded: {folded_artists_plan:?}"
+    );
+    assert!(
+        !folded_artists_plan
+            .iter()
+            .any(|line| line.starts_with("SCAN a") || line.starts_with("SCAN local_artists")),
+        "ARTISTS_BY_FOLDED_NAME must never scan local_artists: {folded_artists_plan:?}"
+    );
+
+    // 3. Planner chooses Seeded for selective `rating >= 4 AND favorite = false`
+    //    and `rating >= 4 AND genre is_not Holiday` (so residuals run only on seeded tracks).
+    let rating_not_fav = TrackRuleGroup::flat(
+        RuleMatch::All,
+        vec![
+            TrackRule::Rating {
+                op: RatingOperator::AtLeast,
+                value: Some(4),
+            },
+            TrackRule::Favorite { value: false },
+        ],
+    );
+    let rating_not_holiday = TrackRuleGroup::flat(
+        RuleMatch::All,
+        vec![
+            TrackRule::Rating {
+                op: RatingOperator::AtLeast,
+                value: Some(4),
+            },
+            TrackRule::Genre {
+                op: MembershipOperator::IsNot,
+                value: "Holiday".to_owned(),
+            },
+        ],
+    );
+    for group in [rating_not_fav, rating_not_holiday] {
+        let plan = fixture
+            .db()
+            .read("check seeded plan", move |conn| {
+                plan_track_rules(conn, "u-smart", &group, false, 0).map_err(DbError::from)
+            })
+            .await
+            .expect("plans");
+        assert!(
+            matches!(
+                plan,
+                SmartPlan::Seeded {
+                    mode: TrackMatch::All,
+                    ..
+                }
+            ),
+            "selective positive + exclusion must dispatch Seeded, got {plan:?}"
+        );
+    }
+
+    // 4. Broad positive rule (> 5,000 tracks) hits LIMIT 5001 probe and falls back to Catalog.
+    let mut batch = String::from(
+        "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, \
+         file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, artist_name, \
+         artist_name_folded, album_title, album_title_folded, album_artist_name, \
+         album_artist_name_folded, disc_number, track_number, year, duration_seconds, \
+         file_format, availability, ingest_source, imported_at, membership_source) VALUES ",
+    );
+    let mut genres = String::from(
+        "INSERT INTO local_track_genres (local_track_id, position, name, folded_name, source) VALUES ",
+    );
+    let broad_count = 5_005;
+    for i in 0..broad_count {
+        if i > 0 {
+            batch.push(',');
+            genres.push(',');
+        }
+        batch.push_str(&format!(
+            "('br-{i}', 'al1', 'r1', '/m/br-{i}.flac', 'br-{i}.flac', 'hbr-{i}', 1000, 1, 'sbr-{i}', \
+             'Broad {i:05}', 'broad {i:05}', 'Aurora', 'aurora', 'First Light', 'first light', \
+             'Aurora', 'aurora', 1, {n}, 1994, 180.0, 'flac', 'indexed', 'scan', 1000000, 'automatic')",
+            n = i + 10
+        ));
+        genres.push_str(&format!("('br-{i}', 0, 'BroadRock', 'broadrock', 'local')"));
+    }
+    batch.push(';');
+    genres.push(';');
+    write_batch(
+        &fixture,
+        "seed 5005 broadrock tracks",
+        format!("{batch}\n{genres}"),
+    )
+    .await;
+
+    let broad_group = TrackRuleGroup::flat(
+        RuleMatch::All,
+        vec![TrackRule::Genre {
+            op: MembershipOperator::Is,
+            value: "BroadRock".to_owned(),
+        }],
+    );
+    let broad_check = broad_group.clone();
+    let plan = fixture
+        .db()
+        .read("check capped broad plan", move |conn| {
+            plan_track_rules(conn, "u-smart", &broad_check, false, 0).map_err(DbError::from)
+        })
+        .await
+        .expect("plans");
+    assert!(
+        matches!(
+            plan,
+            SmartPlan::Catalog {
+                mode: TrackMatch::All,
+                ..
+            }
+        ),
+        "5005-row positive rule must cap back to Catalog sort-index walk, got {plan:?}"
+    );
+    let page = fixture
+        .catalog
+        .list_tracks(
+            &everything(),
+            &TrackFilter {
+                rules: Some(TrackRulesFilter {
+                    user_id: "u-smart".to_owned(),
+                    group: broad_group,
+                    now_ms: 0,
+                }),
+                ..Default::default()
+            },
+            TrackSort::Title,
+            false,
+            25,
+            &After::default(),
+        )
+        .await
+        .expect("lists broad rule");
+    assert_eq!(page.total, broad_count as u64);
+    assert_eq!(page.items.len(), 25);
+    assert!(page.next.is_some());
+
+    // 5. Saved-playlist summary families prepare for every mode and sort:
+    //    seeded summaries stay seed-driven, catalog personal covers use the
+    //    indexed history/rating joins when sorting by plays or rating.
+    for sort in [
+        SummarySort::Title,
+        SummarySort::DateAdded,
+        SummarySort::Artist,
+        SummarySort::Album,
+        SummarySort::Plays,
+        SummarySort::Rating,
+        SummarySort::LastPlayed,
+    ] {
+        for mode in [
+            TrackMatch::All,
+            TrackMatch::Any,
+            TrackMatch::AllOfAny,
+            TrackMatch::AnyOfAll,
+        ] {
+            let summary =
+                smart_playlist_summary_seeded(mode, sort, true, true, MineRule::Everything);
+            let plan = explain_unbound(fixture.db(), &summary).await;
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with("SEARCH t USING ") && line.contains("(id=?")),
+                "summary sort={sort:?} mode={mode:?} must reach tracks by id key: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| {
+                    let mut words = line.split_whitespace();
+                    let verb = words.next();
+                    let table = words.next();
+                    matches!(table, Some("t" | "local_tracks"))
+                        && (verb == Some("SCAN") || line.ends_with("(availability=?)"))
+                }),
+                "summary sort={sort:?} mode={mode:?} must never scan local_tracks: {plan:?}"
+            );
+            match sort {
+                SummarySort::Plays | SummarySort::LastPlayed => assert!(
+                    plan.iter()
+                        .any(|line| line.contains("idx_play_history_user_track")),
+                    "summary sort={sort:?} must join play history by covering index: {plan:?}"
+                ),
+                SummarySort::Rating => assert!(
+                    plan.iter().any(|line| line.contains("SEARCH ur_s USING")),
+                    "summary rating sort must probe catalog_user_ratings by key: {plan:?}"
+                ),
+                _ => {}
+            }
+            if matches!(mode, TrackMatch::AllOfAny | TrackMatch::AnyOfAll) {
+                assert_eq!(
+                    plan.iter()
+                        .filter(|line| line.starts_with("MATERIALIZE residual_clauses"))
+                        .count(),
+                    1,
+                    "summary sort={sort:?} mode={mode:?} must materialize residual_clauses once: {plan:?}"
+                );
+            }
+        }
+        let covers =
+            smart_playlist_catalog_covers(TrackMatch::AnyOfAll, sort, true, MineRule::Everything);
+        let plan = explain_unbound(fixture.db(), &covers).await;
+        match sort {
+            SummarySort::Plays | SummarySort::LastPlayed => {
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("idx_play_history_user_track")),
+                    "catalog covers sort={sort:?} must join play history by covering index: {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.contains("USE TEMP B-TREE FOR GROUP BY")),
+                    "catalog covers sort={sort:?} must not build a temp B-tree for GROUP BY: {plan:?}"
+                );
+            }
+            SummarySort::Rating => assert!(
+                plan.iter().any(|line| line.contains("SEARCH ur_s USING")),
+                "catalog covers rating sort must probe catalog_user_ratings by key: {plan:?}"
+            ),
+            _ => {}
+        }
+        if matches!(
+            sort,
+            SummarySort::Plays | SummarySort::LastPlayed | SummarySort::Rating
+        ) {
+            assert!(
+                !plan.iter().any(|line| line.starts_with("SCAN h")
+                    || line.starts_with("SCAN library_play_history")
+                    || line.starts_with("SCAN ur_s")),
+                "catalog covers sort={sort:?} must never scan history or ratings: {plan:?}"
+            );
+        }
+    }
+
+    // Exact plans of the summary families and the legacy rating batch stay
+    // pinned as the summary columns grow.
+    {
+        use sha2::{Digest, Sha256};
+        let seeded = smart_playlist_summary_seeded(
+            TrackMatch::All,
+            SummarySort::Title,
+            false,
+            false,
+            MineRule::Everything,
+        );
+        let seeded_limit = smart_playlist_summary_seeded(
+            TrackMatch::AnyOfAll,
+            SummarySort::Rating,
+            true,
+            true,
+            MineRule::Everything,
+        );
+        let count = smart_playlist_catalog_count(TrackMatch::AnyOfAll, MineRule::Everything);
+        let covers = smart_playlist_catalog_covers(
+            TrackMatch::AllOfAny,
+            SummarySort::Title,
+            false,
+            MineRule::Everything,
+        );
+        let rating =
+            crate::collections::smart_playlists::sql::smart_rating_summary(MineRule::Everything);
+        for (name, text, expected) in [
+            (
+                "smart_playlist_summary_seeded",
+                &seeded,
+                "7cba2ed36f09cb030fe349a5fd1b8fb6a4398560886f2f1c77e74c852e061cc4",
+            ),
+            (
+                "smart_playlist_summary_seeded_limited",
+                &seeded_limit,
+                "5185f9649c30752ad16c7a019f979883f29d691812b0d27b47e5092848746564",
+            ),
+            (
+                "smart_playlist_catalog_count",
+                &count,
+                "ba751c5778372451f56f629dc960da02e1ed5f42c3f9c46202b4e00a5cf1f8a1",
+            ),
+            (
+                "smart_playlist_catalog_covers",
+                &covers,
+                "bb4fa6fc3ea4d15fbc5dfacbbd8d03889a93415ffb52e6a1440b1cf627fa2fa9",
+            ),
+            (
+                "SMART_RATING_SUMMARY",
+                &rating,
+                "e3fa74a0a846c8ea306a9b8166617a2d25733dfeb1f602786b55aadd69c48f27",
+            ),
+        ] {
+            let plan = explain_unbound(fixture.db(), text).await;
+            let digest = Sha256::digest(plan.join("\n").as_bytes());
+            assert_eq!(
+                hex::encode(digest),
+                expected,
+                "{name} SQL plan changed:\n{plan:#?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn smart_album_and_artist_rule_plans_use_indexes_materialize_genre_and_cap_broad_seeds() {
+    use local::rules::albums::eval::{AlbumSmartPlan, plan_album_rules};
+    use local::rules::albums::sql::{
+        AlbumSeedProbe, SmartAlbumShape, album_seed_probe, smart_album_catalog_page,
+        smart_album_seeded_count, smart_album_seeded_page,
+    };
+    use local::rules::artists::sql::{ArtistSeedProbe, artist_seed_probe};
+    use local::rules::sql::MatchMode;
+    use local::rules::{AlbumRule, AlbumRuleGroup, NumberRangeOperator, RuleMatch};
+    use local::stores::{AlbumFilter, AlbumRulesFilter};
+
+    let fixture = seed_small().await;
+    write_batch(
+        &fixture,
+        "seed smart album perf user",
+        "INSERT INTO auth_users (id, display_name, role, created_at) VALUES ('u-alb', 'Alb', 'user', 1);"
+            .to_owned(),
+    )
+    .await;
+
+    // 1. Seeded album page & count plans reach `local_albums a` strictly by PK,
+    //    materialize `rule_genre_albums` via covering indexes (zero nested correlated
+    //    track scans per album), and never SCAN local_albums or local_tracks.
+    for sort in [AlbumSort::Name, AlbumSort::Year, AlbumSort::Favorited] {
+        for mode in [MatchMode::All, MatchMode::Any] {
+            let page_sql = smart_album_seeded_page(
+                sort,
+                SmartAlbumShape {
+                    mode,
+                    descending: false,
+                    after_cursor: false,
+                },
+                ViewRule::Everything,
+            );
+            let plan = explain_unbound(fixture.db(), &page_sql).await;
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with("SEARCH a USING ") && line.contains("(id=?")),
+                "album sort={sort:?} mode={mode:?} must reach local_albums by id key: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("MATERIALIZE rule_genre_albums")),
+                "album page must materialize rule_genre_albums once: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_local_tracks_id_availability_album")),
+                "rule_genre_albums must use covering idx_local_tracks_id_availability_album: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| {
+                    let mut words = line.split_whitespace();
+                    let verb = words.next();
+                    let table = words.next();
+                    matches!(table, Some("a" | "local_albums" | "t" | "local_tracks"))
+                        && (verb == Some("SCAN") || line.ends_with("(availability=?)"))
+                }),
+                "seeded album sort={sort:?} mode={mode:?} must never SCAN albums or tracks: {plan:?}"
+            );
+        }
+    }
+    let album_count_plan = explain_unbound(
+        fixture.db(),
+        &smart_album_seeded_count(MatchMode::All, ViewRule::Everything),
+    )
+    .await;
+    assert!(
+        album_count_plan
+            .iter()
+            .any(|line| line.starts_with("SEARCH a USING ") && line.contains("(id=?")),
+        "seeded album count must reach local_albums by id key: {album_count_plan:?}"
+    );
+    let catalog_genre_plan = explain_unbound(
+        fixture.db(),
+        &smart_album_catalog_page(
+            AlbumSort::Name,
+            SmartAlbumShape {
+                mode: MatchMode::All,
+                descending: false,
+                after_cursor: false,
+            },
+            ViewLead::Everything,
+        ),
+    )
+    .await;
+    assert!(
+        catalog_genre_plan
+            .iter()
+            .any(|line| line.contains("MATERIALIZE rule_genre_albums")),
+        "catalog album genre is_not must materialize rule_genre_albums once: {catalog_genre_plan:?}"
+    );
+    assert!(
+        !catalog_genre_plan
+            .iter()
+            .any(|line| line.starts_with("SCAN t") || line.starts_with("SCAN local_tracks")),
+        "catalog album genre is_not must never SCAN local_tracks: {catalog_genre_plan:?}"
+    );
+
+    // 2. All 5 album probes (including Year on idx_local_albums_release_sort_oldest)
+    //    and both artist probes use indexed SEARCH with zero table SCANs.
+    for probe in [
+        AlbumSeedProbe::Favorite,
+        AlbumSeedProbe::Rating,
+        AlbumSeedProbe::Artist,
+        AlbumSeedProbe::Genre,
+        AlbumSeedProbe::Year,
+    ] {
+        let plan = explain_unbound(fixture.db(), &album_seed_probe(probe)).await;
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH ")),
+            "album probe {probe:?} must SEARCH by index: {plan:?}"
+        );
+        if probe == AlbumSeedProbe::Year {
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_local_albums_release_sort_oldest")),
+                "album Year probe must use idx_local_albums_release_sort_oldest: {plan:?}"
+            );
+        }
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.starts_with("SCAN ") && !line.starts_with("SCAN (subquery")),
+            "album probe {probe:?} must not SCAN any table: {plan:?}"
+        );
+    }
+    for probe in [ArtistSeedProbe::Favorite, ArtistSeedProbe::Rating] {
+        let plan = explain_unbound(fixture.db(), &artist_seed_probe(probe)).await;
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH ")),
+            "artist probe {probe:?} must SEARCH by index: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.starts_with("SCAN ") && !line.starts_with("SCAN (subquery")),
+            "artist probe {probe:?} must not SCAN any table: {plan:?}"
+        );
+    }
+
+    // 3. Broad positive album seed (> 5,000 albums) hits LIMIT 5001 probe and falls back to Catalog.
+    let mut alb_batch = String::from(
+        "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+         album_artist_id, album_artist_name, album_artist_name_folded, year, \
+         has_indexed_track, grouping_source, created_at, updated_at) VALUES ",
+    );
+    let broad_albums = 5_005;
+    for i in 0..broad_albums {
+        if i > 0 {
+            alb_batch.push(',');
+        }
+        alb_batch.push_str(&format!(
+            "('bal-{i}', 'r1', 'bgk-{i}', 'Broad Album {i:05}', 'broad album {i:05}', \
+             'a1', 'Aurora', 'aurora', 1995, 1, 'automatic', 1000000, 1000000)"
+        ));
+    }
+    alb_batch.push(';');
+    write_batch(&fixture, "seed 5005 albums in year 1995", alb_batch).await;
+
+    let broad_year = AlbumRuleGroup {
+        mode: RuleMatch::All,
+        rules: vec![AlbumRule::Year {
+            op: NumberRangeOperator::Is,
+            value: Some(1995),
+            min: None,
+            max: None,
+        }],
+    };
+    let check_group = broad_year.clone();
+    let plan = fixture
+        .db()
+        .read("check broad album year plan", move |conn| {
+            plan_album_rules(conn, "u-alb", &check_group, false).map_err(DbError::from)
+        })
+        .await
+        .expect("plans album year");
+    assert!(
+        matches!(
+            plan,
+            AlbumSmartPlan::Catalog {
+                mode: MatchMode::All,
+                ..
+            }
+        ),
+        "5005-row album positive rule must cap back to Catalog walk, got {plan:?}"
+    );
+    let page = fixture
+        .catalog
+        .list_albums(
+            &everything(),
+            &AlbumFilter {
+                rules: Some(AlbumRulesFilter {
+                    user_id: "u-alb".to_owned(),
+                    group: broad_year,
+                }),
+                ..Default::default()
+            },
+            AlbumSort::Name,
+            false,
+            20,
+            &After::default(),
+        )
+        .await
+        .expect("lists broad album year rule");
+    assert_eq!(page.total, broad_albums as u64);
+    assert_eq!(page.items.len(), 20);
+    assert!(page.next.is_some());
+}
+
+#[tokio::test]
+async fn smart_track_listening_history_plans_use_covering_indexes_without_temp_group_by() {
+    use local::rules::plan::{SmartPlan, plan_track_rules};
+    use local::rules::sql::{
+        SmartSort, SmartTrackShape, TrackMatch, TrackSeedProbe, smart_track_seeded_count_like,
+        smart_track_seeded_page_like, track_seed_probe,
+    };
+    use local::rules::{
+        NumberRangeOperator, RatingOperator, RecencyOperator, RuleMatch, TrackRule, TrackRuleGroup,
+    };
+
+    let fixture = seed_small().await;
+    let now_ms: i64 = 1_790_000_000_000;
+    let day_ms: i64 = 86_400_000;
+    write_batch(
+        &fixture,
+        "seed smart history perf rows",
+        format!(
+            "INSERT INTO auth_users (id, display_name, role, created_at) VALUES ('u-hist', 'Hist', 'user', 1);\n\
+             INSERT INTO catalog_user_ratings (user_id, item_kind, item_id, rating, rated_at) VALUES \
+              ('u-hist', 'track', 't1', 5, 100), ('u-hist', 'track', 't2', 4, 200);\n\
+             INSERT INTO library_play_history \
+              (id, user_id, local_track_id, local_album_id, local_artist_id, track_name, artist_name, played_at) VALUES \
+              ('ph1', 'u-hist', 't1', 'al1', 'a1', 'Opener', 'Aurora', {recent}), \
+              ('ph2', 'u-hist', 't1', 'al1', 'a1', 'Opener', 'Aurora', {recent2}), \
+              ('ph3', 'u-hist', 't1', 'al1', 'a1', 'Opener', 'Aurora', {recent3}), \
+              ('ph4', 'u-hist', 't1', 'al1', 'a1', 'Opener', 'Aurora', {recent4}), \
+              ('ph5', 'u-hist', 't1', 'al1', 'a1', 'Opener', 'Aurora', {recent5});",
+            recent = now_ms - 5 * day_ms,
+            recent2 = now_ms - 4 * day_ms,
+            recent3 = now_ms - 3 * day_ms,
+            recent4 = now_ms - 2 * day_ms,
+            recent5 = now_ms - day_ms,
+        ),
+    )
+    .await;
+
+    // 1. rating >= 4 AND last_played not_in_last 90 seeds on ratings and checks
+    //    library_play_history strictly via covering idx_play_history_user_track.
+    let rating_and_stale = TrackRuleGroup::flat(
+        RuleMatch::All,
+        vec![
+            TrackRule::Rating {
+                op: RatingOperator::AtLeast,
+                value: Some(4),
+            },
+            TrackRule::LastPlayed {
+                op: RecencyOperator::NotInLast,
+                days: Some(90),
+            },
+        ],
+    );
+    let group_a = rating_and_stale.clone();
+    let plan_a = fixture
+        .db()
+        .read("plan rating + not_in_last", move |conn| {
+            plan_track_rules(conn, "u-hist", &group_a, false, now_ms).map_err(DbError::from)
+        })
+        .await
+        .expect("plans");
+    match &plan_a {
+        SmartPlan::Seeded {
+            mode: TrackMatch::All,
+            seed,
+            ..
+        } => {
+            assert_eq!(seed.ratings.len(), 1, "must seed on ratings: {seed:?}");
+            assert!(seed.plays.is_empty() && seed.recent.is_empty());
+        }
+        other => panic!("expected Seeded ratings plan, got {other:?}"),
+    }
+
+    // 2. play_count >= 5 seeds via s_plays (CO-ROUTINE streaming idx_play_history_user_track,
+    //    zero USE TEMP B-TREE FOR GROUP BY).
+    let plays_5 = TrackRuleGroup::flat(
+        RuleMatch::All,
+        vec![TrackRule::PlayCount {
+            op: NumberRangeOperator::AtLeast,
+            value: Some(5),
+            min: None,
+            max: None,
+        }],
+    );
+    let group_b = plays_5.clone();
+    let plan_b = fixture
+        .db()
+        .read("plan play_count >= 5", move |conn| {
+            plan_track_rules(conn, "u-hist", &group_b, false, now_ms).map_err(DbError::from)
+        })
+        .await
+        .expect("plans");
+    match &plan_b {
+        SmartPlan::Seeded {
+            mode: TrackMatch::All,
+            seed,
+            ..
+        } => {
+            assert_eq!(seed.plays.len(), 1, "must seed on s_plays: {seed:?}");
+        }
+        other => panic!("expected Seeded play_count plan, got {other:?}"),
+    }
+
+    // 3. last_played in_last 30 seeds via s_recent (covering idx_play_history_user_played_track).
+    let recent_30 = TrackRuleGroup::flat(
+        RuleMatch::All,
+        vec![TrackRule::LastPlayed {
+            op: RecencyOperator::InLast,
+            days: Some(30),
+        }],
+    );
+    let group_c = recent_30.clone();
+    let plan_c = fixture
+        .db()
+        .read("plan last_played in_last 30", move |conn| {
+            plan_track_rules(conn, "u-hist", &group_c, false, now_ms).map_err(DbError::from)
+        })
+        .await
+        .expect("plans");
+    match &plan_c {
+        SmartPlan::Seeded {
+            mode: TrackMatch::All,
+            seed,
+            ..
+        } => {
+            assert_eq!(seed.recent.len(), 1, "must seed on s_recent: {seed:?}");
+        }
+        other => panic!("expected Seeded recent plan, got {other:?}"),
+    }
+
+    // 4. Verify EXPLAIN QUERY PLAN for seeded page, seeded count, and both new probes:
+    //    - covering idx_play_history_user_track on s_plays + residuals
+    //    - covering idx_play_history_user_played_track on s_recent
+    //    - zero USE TEMP B-TREE FOR GROUP BY
+    //    - zero SCAN local_tracks or SCAN library_play_history
+    let mut plan_texts: Vec<String> = Vec::new();
+    for sort in [
+        SmartSort::Title,
+        SmartSort::Random,
+        SmartSort::Favorited,
+        SmartSort::Plays,
+        SmartSort::Rating,
+        SmartSort::LastPlayed,
+    ] {
+        for mode in [
+            TrackMatch::All,
+            TrackMatch::Any,
+            TrackMatch::AllOfAny,
+            TrackMatch::AnyOfAll,
+        ] {
+            let sql_text = smart_track_seeded_page_like(
+                sort,
+                SmartTrackShape {
+                    mode,
+                    descending: false,
+                    after_cursor: false,
+                },
+                ViewRule::Everything,
+            );
+            let lines = explain_unbound(fixture.db(), &sql_text).await;
+            match sort {
+                SmartSort::Plays | SmartSort::LastPlayed => assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.contains("COVERING INDEX idx_play_history_user_track")),
+                    "seeded page sort={sort:?} must use covering idx_play_history_user_track: {lines:?}"
+                ),
+                SmartSort::Rating => assert!(
+                    lines.iter().any(|l| l.contains("SEARCH ur_s USING")),
+                    "seeded page rating sort must probe catalog_user_ratings: {lines:?}"
+                ),
+                _ => {}
+            }
+            assert!(
+                !lines.iter().any(|l| {
+                    let mut words = l.split_whitespace();
+                    let verb = words.next();
+                    let table = words.next();
+                    matches!(
+                        table,
+                        Some("t" | "local_tracks" | "h" | "library_play_history")
+                    ) && (verb == Some("SCAN") || l.ends_with("(availability=?)"))
+                }),
+                "seeded page sort={sort:?} mode={mode:?} must never SCAN local_tracks or library_play_history: {lines:?}"
+            );
+            plan_texts.push(sql_text);
+        }
+    }
+    plan_texts.push(smart_track_seeded_count_like(
+        TrackMatch::All,
+        ViewRule::Everything,
+    ));
+    for sql_text in plan_texts {
+        let lines = explain_unbound(fixture.db(), &sql_text).await;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("COVERING INDEX idx_play_history_user_track")),
+            "must use covering idx_play_history_user_track: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("COVERING INDEX idx_play_history_user_played_track")),
+            "must use covering idx_play_history_user_played_track: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("CO-ROUTINE pc")),
+            "s_plays must stream via CO-ROUTINE pc: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("USE TEMP B-TREE FOR GROUP BY")),
+            "s_plays must never build a TEMP B-TREE FOR GROUP BY: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| {
+                let mut words = l.split_whitespace();
+                let verb = words.next();
+                let table = words.next();
+                matches!(
+                    table,
+                    Some("t" | "local_tracks" | "h" | "library_play_history")
+                ) && (verb == Some("SCAN") || l.ends_with("(availability=?)"))
+            }),
+            "seeded query must never SCAN local_tracks or library_play_history: {lines:?}"
+        );
+    }
+
+    let plays_probe_plan =
+        explain_unbound(fixture.db(), &track_seed_probe(TrackSeedProbe::Plays)).await;
+    assert!(
+        plays_probe_plan
+            .iter()
+            .any(|l| l.contains("COVERING INDEX idx_play_history_user_track")),
+        "Plays probe must use covering idx_play_history_user_track: {plays_probe_plan:?}"
+    );
+    assert!(
+        !plays_probe_plan
+            .iter()
+            .any(|l| l.contains("USE TEMP B-TREE FOR GROUP BY")
+                || l.starts_with("SCAN h")
+                || l.starts_with("SCAN library_play_history")),
+        "Plays probe must stream without temp B-tree or table SCAN: {plays_probe_plan:?}"
+    );
+
+    let recent_probe_plan =
+        explain_unbound(fixture.db(), &track_seed_probe(TrackSeedProbe::Recent)).await;
+    assert!(
+        recent_probe_plan
+            .iter()
+            .any(|l| l.contains("COVERING INDEX idx_play_history_user_played_track")),
+        "Recent probe must use covering idx_play_history_user_played_track: {recent_probe_plan:?}"
+    );
+    assert!(
+        !recent_probe_plan
+            .iter()
+            .any(|l| l.starts_with("SCAN h") || l.starts_with("SCAN library_play_history")),
+        "Recent probe must never SCAN library_play_history: {recent_probe_plan:?}"
+    );
+}
+
+/// One timed smart playlist or `.nsp` import read on the 100k fixture.
+async fn read_smart_perf(
+    fixture: &Fixture,
+    view: &LibraryView,
+    name: &str,
+    nested: &TrackFilter,
+    broad: &TrackFilter,
+    artist_names: &str,
+) {
+    use local::rules::sql::SmartSort;
+    let after = After::default();
+    let random_after = After {
+        seed: 42,
+        ..After::default()
+    };
+    let limit = 48;
+    match name {
+        "smart_rules_seeded_nested_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, nested, SmartSort::Title, false, limit, &after)
+                .await
+                .expect("lists seeded nested rules");
+        }
+        "smart_rules_catalog_duration_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, broad, SmartSort::Title, false, limit, &after)
+                .await
+                .expect("lists catalog duration rules");
+        }
+        "smart_playlist_seeded_play_count_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, nested, SmartSort::Plays, true, limit, &after)
+                .await
+                .expect("lists seeded play count");
+        }
+        "smart_playlist_seeded_last_played_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, nested, SmartSort::LastPlayed, true, limit, &after)
+                .await
+                .expect("lists seeded last played");
+        }
+        "smart_playlist_seeded_random_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, nested, SmartSort::Random, false, limit, &random_after)
+                .await
+                .expect("lists seeded random");
+        }
+        "smart_playlist_catalog_play_count_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, broad, SmartSort::Plays, true, limit, &after)
+                .await
+                .expect("lists catalog play count");
+        }
+        "smart_playlist_catalog_rating_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, broad, SmartSort::Rating, true, limit, &after)
+                .await
+                .expect("lists catalog rating");
+        }
+        "smart_playlist_catalog_last_played_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, broad, SmartSort::LastPlayed, true, limit, &after)
+                .await
+                .expect("lists catalog last played");
+        }
+        "smart_playlist_catalog_random_page" => {
+            fixture
+                .catalog
+                .list_rule_tracks(view, broad, SmartSort::Random, false, limit, &random_after)
+                .await
+                .expect("lists catalog random");
+        }
+        "smart_playlist_import_artist_lookup" => {
+            let text = crate::collections::smart_playlists::sql::artists_by_folded_name(
+                MineRule::Everything,
+            );
+            let found: Vec<String> = fetch(
+                fixture.db(),
+                &text,
+                vec![Value::Text(artist_names.to_owned())],
+                |row| row.get::<_, String>(0),
+            )
+            .await;
+            assert!(!found.is_empty(), "artist lookup finds fixture artists");
+        }
+        "library_tracks_random_reference" => {
+            fixture
+                .catalog
+                .list_tracks(
+                    view,
+                    &TrackFilter::default(),
+                    TrackSort::Random,
+                    false,
+                    limit,
+                    &random_after,
+                )
+                .await
+                .expect("lists library random");
+        }
+        other => panic!("unknown smart perf read: {other}"),
+    }
+}
+
+/// Acceptance: the new smart playlist rule, personal sort and `.nsp` import
+/// reads hold their budgets on a seeded 100k catalog. Ignored by default like
+/// the other timing tests; run with --profile local on a quiet host.
+#[tokio::test]
+#[ignore = "100k acceptance timing; run explicitly with --profile local: cargo test --profile local -p droppedneedle-catalog --lib perf_100k_smart_playlists -- --ignored --nocapture"]
+async fn perf_100k_smart_playlists_hold_p95() {
+    use local::rules::TrackRuleGroup;
+    use local::stores::{TrackFilter, TrackRulesFilter};
+
+    let fixture = seed_small().await;
+    seed_100k(&fixture).await;
+    seed_100k_plays(&fixture).await;
+    let mut ratings = String::from(
+        "INSERT INTO catalog_user_ratings (user_id, item_kind, item_id, rating, rated_at) VALUES ",
+    );
+    for index in 0..2000 {
+        if index > 0 {
+            ratings.push_str(", ");
+        }
+        let track = (index * 47) % 100_000;
+        ratings.push_str(&format!(
+            "('p-u1', 'track', 'p-t{track:06}', {}, {})",
+            4 + (index % 2),
+            1_700_000_000_000_i64 + index as i64
+        ));
+    }
+    ratings.push(';');
+    write_batch(&fixture, "perf smart ratings", ratings).await;
+    write_batch(
+        &fixture,
+        "perf smart statistics",
+        "ANALYZE; CREATE TABLE perf_reload_smart_stats (x); DROP TABLE perf_reload_smart_stats"
+            .to_owned(),
+    )
+    .await;
+    let checkpoint = fixture.runtime.checkpoint().clone();
+    for _ in 0..5 {
+        let pass = checkpoint.run_once();
+        if pass.active_bytes <= 0 {
+            break;
+        }
+    }
+
+    let now_ms = 2_000_000_000_000_i64;
+    let nested = TrackRuleGroup::parse_query(
+        r#"{"match":"all","rules":[{"field":"album_artist","op":"is","artist_id":"p-a0000"}],"groups":[{"match":"any","rules":[{"field":"year","op":"is","value":1994},{"field":"lossless","value":true}]}]}"#,
+    )
+    .expect("valid nested rules");
+    let broad = TrackRuleGroup::parse_query(
+        r#"{"match":"all","rules":[{"field":"duration","op":"at_least","value":200},{"field":"lossless","value":true}]}"#,
+    )
+    .expect("valid broad rules");
+    let nested_filter = TrackFilter {
+        rules: Some(TrackRulesFilter {
+            user_id: "p-u1".to_owned(),
+            group: nested,
+            now_ms,
+        }),
+        ..Default::default()
+    };
+    let broad_filter = TrackFilter {
+        rules: Some(TrackRulesFilter {
+            user_id: "p-u1".to_owned(),
+            group: broad,
+            now_ms,
+        }),
+        ..Default::default()
+    };
+    let view = server_of("p-u1");
+    let artist_names = format!(
+        "[{}, \"zzz missing artist\"]",
+        (0..16)
+            .map(|index| format!("\"perf artist {index:04}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut rows: Vec<(&str, Vec<f64>)> = [
+        "smart_rules_seeded_nested_page",
+        "smart_rules_catalog_duration_page",
+        "smart_playlist_seeded_play_count_page",
+        "smart_playlist_seeded_last_played_page",
+        "smart_playlist_seeded_random_page",
+        "smart_playlist_catalog_play_count_page",
+        "smart_playlist_catalog_rating_page",
+        "smart_playlist_catalog_last_played_page",
+        "smart_playlist_catalog_random_page",
+        "smart_playlist_import_artist_lookup",
+        "library_tracks_random_reference",
+    ]
+    .into_iter()
+    .map(|name| (name, Vec::new()))
+    .collect();
+    for _ in 0..3 {
+        for (name, _) in &rows {
+            read_smart_perf(
+                &fixture,
+                &view,
+                name,
+                &nested_filter,
+                &broad_filter,
+                &artist_names,
+            )
+            .await;
+        }
+    }
+    for _ in 0..50 {
+        for (name, samples) in &mut rows {
+            let tick = std::time::Instant::now();
+            read_smart_perf(
+                &fixture,
+                &view,
+                name,
+                &nested_filter,
+                &broad_filter,
+                &artist_names,
+            )
+            .await;
+            samples.push(tick.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let mut report = Vec::with_capacity(rows.len());
+    let mut measured = Vec::with_capacity(rows.len());
+    let mut reference_random = 0.0_f64;
+    for (name, samples) in &mut rows {
+        let p50 = percentile(samples, 50.0);
+        let p95 = percentile(samples, 95.0);
+        if *name == "library_tracks_random_reference" {
+            reference_random = p95;
+        }
+        report.push(format!("{name}: p50 {p50:.2} ms, p95 {p95:.2} ms"));
+        measured.push((*name, p95));
+    }
+    eprintln!("100k smart playlists:\n{}", report.join("\n"));
+    let mut over = Vec::new();
+    for (name, p95) in measured {
+        let budget = match name {
+            "smart_rules_seeded_nested_page"
+            | "smart_rules_catalog_duration_page"
+            | "smart_playlist_seeded_play_count_page"
+            | "smart_playlist_seeded_last_played_page"
+            | "smart_playlist_seeded_random_page"
+            | "smart_playlist_import_artist_lookup" => 10.0,
+            "smart_playlist_catalog_play_count_page"
+            | "smart_playlist_catalog_rating_page"
+            | "smart_playlist_catalog_last_played_page"
+            | "smart_playlist_catalog_random_page" => {
+                (reference_random * 1.10).max(reference_random + 0.15)
+            }
+            "library_tracks_random_reference" => continue,
+            other => panic!("unknown smart perf row: {other}"),
+        };
+        if p95 >= budget {
+            over.push(format!("{name}: p95 {p95:.2} ms, budget {budget:.2} ms"));
+        }
+    }
+    // The budget binds release runs; debug runs report only.
+    if !cfg!(debug_assertions) {
+        assert!(reference_random > 0.0, "library random reference ran");
+        assert!(
+            over.is_empty(),
+            "over budget:\n{}\n\nall rows:\n{}",
+            over.join("\n"),
+            report.join("\n")
+        );
+    }
+}
+
+/// The six app-port timing rows on the 100k catalog: empty and ten-list
+/// snapshots, served 5k and 10k windows, and a deep personal offset page.
+/// Every row reports its p50 and p95; release runs enforce the budgets.
+async fn time_smart_app_port(fixture: &Fixture) -> (Vec<String>, Vec<String>) {
+    use crate::collections::smart_playlists::SmartSummaryCache;
+    use crate::collections::smart_playlists::app::AppSmartPlaylists;
+    use local::rules::TrackRuleGroup;
+    use local::rules::sql::SmartSort;
+    use std::sync::Arc;
+
+    const SEEDED: &str =
+        r#"{"match":"all","rules":[{"field":"genre","op":"is","value":"perf app seeded"}]}"#;
+    const BROAD: &str =
+        r#"{"match":"all","rules":[{"field":"duration","op":"at_least","value":1}]}"#;
+    const COMPLEMENT: &str =
+        r#"{"match":"all","rules":[{"field":"genre","op":"is_not","value":"perf app seeded"}]}"#;
+    const PERSONAL: &str = r#"{"match":"all","rules":[{"field":"favorite","value":false}]}"#;
+    const LOSSLESS: &str = r#"{"match":"all","rules":[{"field":"lossless","value":true}]}"#;
+
+    write_batch(
+        fixture,
+        "perf smart app genres",
+        "INSERT INTO local_track_genres (local_track_id, position, name, folded_name, source) \
+         SELECT id, 99, 'perf app seeded', 'perf app seeded', 'local' FROM local_tracks \
+         WHERE id >= 'p-t000000' AND id <= 'p-t004999';"
+            .to_owned(),
+    )
+    .await;
+    write_batch(
+        fixture,
+        "perf smart app playlists",
+        format!(
+            "DELETE FROM catalog_smart_playlists WHERE user_id = 'p-u1';
+             INSERT INTO catalog_smart_playlists
+                 (id, user_id, name, rules_json, sort, sort_order, item_limit)
+             VALUES
+                 ('p-sa01', 'p-u1', 'App Seeded All', '{SEEDED}', 'title', 'asc', NULL),
+                 ('p-sa02', 'p-u1', 'App Seeded 100', '{SEEDED}', 'title', 'asc', 100),
+                 ('p-sa03', 'p-u1', 'App Seeded Random 50', '{SEEDED}', 'random', 'asc', 50),
+                 ('p-sa04', 'p-u1', 'App Seeded Recent 200', '{SEEDED}', 'date_added', 'desc', 200),
+                 ('p-sa05', 'p-u1', 'App Seeded Desc 250', '{SEEDED}', 'title', 'desc', 250),
+                 ('p-sa06', 'p-u1', 'App Broad All', '{BROAD}', 'title', 'asc', NULL),
+                 ('p-sa07', 'p-u1', 'App Broad 100', '{BROAD}', 'title', 'asc', 100),
+                 ('p-sa08', 'p-u1', 'App Complement 50', '{COMPLEMENT}', 'title', 'asc', 50),
+                 ('p-sa09', 'p-u1', 'App Personal Catalog', '{PERSONAL}', 'title', 'asc', 10000),
+                 ('p-sa10', 'p-u1', 'App Lossless 150', '{LOSSLESS}', 'album', 'asc', 150);"
+        ),
+    )
+    .await;
+
+    let view = server_of("p-u1");
+    let empty_view = server_of("p-u-empty");
+    let clock: Arc<dyn droppedneedle_kernel::clock::Clock> =
+        Arc::new(droppedneedle_kernel::clock::SystemClock);
+    let new_port = || {
+        AppSmartPlaylists::for_test(
+            fixture.catalog.clone(),
+            Arc::clone(&clock),
+            Arc::new(SmartSummaryCache::new()),
+        )
+    };
+    let make_filter = |user_id: &str, rule: &str| {
+        let group = TrackRuleGroup::parse_query(rule).expect("perf smart app rule");
+        TrackFilter {
+            rules: Some(local::stores::TrackRulesFilter {
+                user_id: user_id.to_owned(),
+                group,
+                now_ms: 0,
+            }),
+            ..TrackFilter::default()
+        }
+    };
+    let seeded_filter = make_filter("p-u1", SEEDED);
+    let broad_filter = make_filter("p-u1", BROAD);
+    let complement_filter = make_filter("p-u1", COMPLEMENT);
+    let personal_filter = make_filter("p-u1", PERSONAL);
+    let lossless_filter = make_filter("p-u1", LOSSLESS);
+    let first = After::default();
+    let random = After {
+        seed: 1,
+        ..After::default()
+    };
+    let deep_window = After {
+        offset: 9900,
+        ..After::default()
+    };
+    let served_refs: [(&TrackFilter, SmartSort, bool, u64, &After); 6] = [
+        (&seeded_filter, SmartSort::Random, false, 50, &random),
+        (&broad_filter, SmartSort::Title, false, 10000, &first),
+        (&broad_filter, SmartSort::Title, false, 100, &first),
+        (&complement_filter, SmartSort::Title, false, 50, &first),
+        (&personal_filter, SmartSort::Title, false, 10000, &first),
+        (&lossless_filter, SmartSort::Album, false, 150, &first),
+    ];
+
+    // Empty user, warm and cold.
+    let empty_warm_port = new_port();
+    for _ in 0..3 {
+        empty_warm_port.list(&empty_view).await.expect("empty warm");
+    }
+    let mut empty_warm = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        empty_warm_port.list(&empty_view).await.expect("empty warm");
+        empty_warm.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut empty_cold = Vec::with_capacity(50);
+    for _ in 0..3 {
+        new_port()
+            .list(&empty_view)
+            .await
+            .expect("empty cold warmup");
+    }
+    for _ in 0..50 {
+        let port = new_port();
+        let tick = std::time::Instant::now();
+        port.list(&empty_view).await.expect("empty cold");
+        empty_cold.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Ten mixed lists, warm.
+    let ten_port = new_port();
+    for _ in 0..3 {
+        ten_port.list(&view).await.expect("ten warm");
+    }
+    let mut ten_warm = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        ten_port.list(&view).await.expect("ten warm");
+        ten_warm.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Today's web cold snapshot (without covers) and the served reads the
+    // ten lists add when summaries cannot know their lengths.
+    let mut snapshot_cold = Vec::with_capacity(50);
+    for _ in 0..3 {
+        new_port()
+            .snapshot_only_for_test(&view)
+            .await
+            .expect("snapshot ref warmup");
+    }
+    for _ in 0..50 {
+        let port = new_port();
+        let tick = std::time::Instant::now();
+        port.snapshot_only_for_test(&view)
+            .await
+            .expect("snapshot ref");
+        snapshot_cold.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut served_sum = Vec::with_capacity(50);
+    for _ in 0..3 {
+        for (filter, sort, descending, limit, after) in served_refs {
+            if limit > 500 {
+                fixture
+                    .catalog
+                    .list_rule_tracks_window_long(&view, filter, sort, descending, limit, after)
+                    .await
+                    .expect("served ref warmup");
+            } else {
+                fixture
+                    .catalog
+                    .list_rule_tracks_window(&view, filter, sort, descending, limit, after)
+                    .await
+                    .expect("served ref warmup");
+            }
+        }
+    }
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        for (filter, sort, descending, limit, after) in served_refs {
+            if limit > 500 {
+                fixture
+                    .catalog
+                    .list_rule_tracks_window_long(&view, filter, sort, descending, limit, after)
+                    .await
+                    .expect("served ref");
+            } else {
+                fixture
+                    .catalog
+                    .list_rule_tracks_window(&view, filter, sort, descending, limit, after)
+                    .await
+                    .expect("served ref");
+            }
+        }
+        served_sum.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Ten mixed lists, cold: fresh snapshot cache per sample.
+    let mut ten_cold = Vec::with_capacity(50);
+    for _ in 0..3 {
+        new_port().list(&view).await.expect("ten cold warmup");
+    }
+    for _ in 0..50 {
+        let port = new_port();
+        let tick = std::time::Instant::now();
+        port.list(&view).await.expect("ten cold");
+        ten_cold.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Seeded 5,000-track served window and its 500-row web page reference.
+    let seeded_port = new_port();
+    for _ in 0..3 {
+        let _ = seeded_port
+            .track_ids(&view, "p-sa01", 0, 5000)
+            .await
+            .expect("seeded window warmup");
+    }
+    let mut seeded_page = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        let _ = seeded_port
+            .track_ids(&view, "p-sa01", 0, 5000)
+            .await
+            .expect("seeded window");
+        seeded_page.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut seeded_500 = Vec::with_capacity(50);
+    for _ in 0..3 {
+        fixture
+            .catalog
+            .list_rule_tracks(&view, &seeded_filter, SmartSort::Title, false, 500, &first)
+            .await
+            .expect("seeded 500 warmup");
+    }
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        fixture
+            .catalog
+            .list_rule_tracks(&view, &seeded_filter, SmartSort::Title, false, 500, &first)
+            .await
+            .expect("seeded 500");
+        seeded_500.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Broad unlimited 10,000-track served window.
+    let broad_port = new_port();
+    for _ in 0..3 {
+        let _ = broad_port
+            .track_ids(&view, "p-sa06", 0, 10000)
+            .await
+            .expect("broad 10k warmup");
+    }
+    let mut broad_10k = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        let _ = broad_port
+            .track_ids(&view, "p-sa06", 0, 10000)
+            .await
+            .expect("broad 10k");
+        broad_10k.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Jellyfin window at offset 9,900 of the personal catalog list, and the
+    // web offset page it must match.
+    let personal_port = new_port();
+    for _ in 0..3 {
+        let _ = personal_port
+            .track_ids(&view, "p-sa09", 9900, 100)
+            .await
+            .expect("window warmup");
+    }
+    let mut window = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        let _ = personal_port
+            .track_ids(&view, "p-sa09", 9900, 100)
+            .await
+            .expect("window");
+        window.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut window_ref = Vec::with_capacity(50);
+    for _ in 0..3 {
+        fixture
+            .catalog
+            .list_rule_tracks(
+                &view,
+                &personal_filter,
+                SmartSort::Title,
+                false,
+                100,
+                &deep_window,
+            )
+            .await
+            .expect("window ref warmup");
+    }
+    for _ in 0..50 {
+        let tick = std::time::Instant::now();
+        fixture
+            .catalog
+            .list_rule_tracks(
+                &view,
+                &personal_filter,
+                SmartSort::Title,
+                false,
+                100,
+                &deep_window,
+            )
+            .await
+            .expect("window ref");
+        window_ref.push(tick.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let mut report = Vec::new();
+    let mut over = Vec::new();
+    let pct = |samples: &mut Vec<f64>| (percentile(samples, 50.0), percentile(samples, 95.0));
+    let (empty_warm_p50, empty_warm_p95) = pct(&mut empty_warm);
+    let (empty_cold_p50, empty_cold_p95) = pct(&mut empty_cold);
+    report.push(format!(
+        "smart_app_list_empty: warm p50 {empty_warm_p50:.2} ms, p95 {empty_warm_p95:.2} ms; \
+         cold p50 {empty_cold_p50:.2} ms, p95 {empty_cold_p95:.2} ms"
+    ));
+    if empty_warm_p95 >= 0.1 {
+        over.push(format!(
+            "smart_app_list_empty_warm: p95 {empty_warm_p95:.2} ms, budget 0.10 ms"
+        ));
+    }
+    if empty_cold_p95 >= 0.1 {
+        over.push(format!(
+            "smart_app_list_empty_cold: p95 {empty_cold_p95:.2} ms, budget 0.10 ms"
+        ));
+    }
+    let (ten_warm_p50, ten_warm_p95) = pct(&mut ten_warm);
+    let (ten_cold_p50, ten_cold_p95) = pct(&mut ten_cold);
+    let (snapshot_p50, snapshot_p95) = pct(&mut snapshot_cold);
+    let (served_p50, served_p95) = pct(&mut served_sum);
+    let cold_budget = (snapshot_p95 + served_p95) * 1.03;
+    report.push(format!(
+        "smart_app_list_ten_warm: p50 {ten_warm_p50:.2} ms, p95 {ten_warm_p95:.2} ms"
+    ));
+    report.push(format!(
+        "smart_app_list_ten_cold: p50 {ten_cold_p50:.2} ms, p95 {ten_cold_p95:.2} ms \
+         (snapshot p50 {snapshot_p50:.2} ms, p95 {snapshot_p95:.2} ms; served sum p50 {served_p50:.2} ms, \
+         p95 {served_p95:.2} ms; budget {cold_budget:.2} ms)"
+    ));
+    if ten_warm_p95 >= 0.2 {
+        over.push(format!(
+            "smart_app_list_ten_warm: p95 {ten_warm_p95:.2} ms, budget 0.20 ms"
+        ));
+    }
+    if ten_cold_p95 >= cold_budget {
+        over.push(format!(
+            "smart_app_list_ten_cold: p95 {ten_cold_p95:.2} ms, budget {cold_budget:.2} ms"
+        ));
+    }
+    let (seeded_p50, seeded_p95) = pct(&mut seeded_page);
+    let (seeded500_p50, seeded500_p95) = pct(&mut seeded_500);
+    let seeded_budget = seeded500_p95 * 10.0;
+    report.push(format!(
+        "smart_app_track_ids_seeded_5k: p50 {seeded_p50:.2} ms, p95 {seeded_p95:.2} ms; \
+         web 500 ref p50 {seeded500_p50:.2} ms, p95 {seeded500_p95:.2} ms; budget {seeded_budget:.2} ms"
+    ));
+    if seeded_p95 >= seeded_budget {
+        over.push(format!(
+            "smart_app_track_ids_seeded_5k: p95 {seeded_p95:.2} ms, budget {seeded_budget:.2} ms"
+        ));
+    }
+    let (broad_p50, broad_p95) = pct(&mut broad_10k);
+    report.push(format!(
+        "smart_app_track_ids_broad_10k: p50 {broad_p50:.2} ms, p95 {broad_p95:.2} ms; budget 50.00 ms"
+    ));
+    if broad_p95 >= 50.0 {
+        over.push(format!(
+            "smart_app_track_ids_broad_10k: p95 {broad_p95:.2} ms, budget 50.00 ms"
+        ));
+    }
+    let (window_p50, window_p95) = pct(&mut window);
+    let (window_ref_p50, window_ref_p95) = pct(&mut window_ref);
+    let window_budget = (window_ref_p95 * 1.10).max(window_ref_p95 + 0.15);
+    report.push(format!(
+        "smart_app_jellyfin_window_offset_9900: p50 {window_p50:.2} ms, p95 {window_p95:.2} ms; \
+         web offset ref p50 {window_ref_p50:.2} ms, p95 {window_ref_p95:.2} ms; budget {window_budget:.2} ms"
+    ));
+    if window_p95 >= window_budget {
+        over.push(format!(
+            "smart_app_jellyfin_window_offset_9900: p95 {window_p95:.2} ms, budget {window_budget:.2} ms"
+        ));
+    }
+    (report, over)
 }

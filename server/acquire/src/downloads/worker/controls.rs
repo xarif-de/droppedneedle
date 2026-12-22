@@ -7,16 +7,17 @@ use std::sync::Arc;
 
 use super::retry::successor_row;
 use super::{DownloadWorker, Pass, handled_count, live_attempt};
+use crate::db::ms_from_secs_f64 as ms;
 use crate::dispatch::DispatchOrigin;
-use crate::downloads::queue_rows::{ProgressColumns, RetryStop};
+use crate::downloads::queue_rows::{ProgressColumns, RetryStop, Viewer};
 use crate::downloads::reasons::NEXT_SOURCE_NOTE;
 use crate::downloads::source_tag::SourceTag;
 use crate::downloads::sources::TransferProgress;
 use crate::downloads::state::TaskStatus;
 use crate::downloads::store::TaskOutcome;
 use crate::downloads::store::TaskRow;
-use crate::downloads::watchdog::Watchdog;
 use crate::reason::Reason;
+use crate::requests::waits;
 use droppedneedle_kernel::events::{DownloadProgress, UserNotice};
 
 /// Why the next-source action was refused. The sentences are shown to
@@ -59,12 +60,14 @@ fn percent(progress: &TransferProgress) -> i64 {
 
 impl DownloadWorker {
     /// Store one healthy poll's progress on the task and send it to the
-    /// owner's open tabs as `download_progress`.
+    /// owner's open tabs as `download_progress`, with the task's
+    /// `attempts` so far.
     pub(super) async fn record_progress(
         &self,
         pass: &Pass,
         task: &TaskRow,
         progress: &TransferProgress,
+        attempts: i64,
     ) {
         let now = pass.now;
         let columns = ProgressColumns {
@@ -84,15 +87,15 @@ impl DownloadWorker {
         };
         let task_id = task.id.clone();
         let stored = columns.clone();
-        let attempts = self
+        if self
             .step("downloads.progress", move |store| {
-                store.record_progress(&task_id, &stored, now)?;
-                Ok(store.list_attempts(&task_id)?.len() as i64)
+                store.record_progress(&task_id, &stored, now)
             })
-            .await;
-        let Some(attempts) = attempts else {
+            .await
+            .is_none()
+        {
             return;
-        };
+        }
         let attempt_total = pass.config.max_failover_attempts;
         self.events.notify(
             &task.user_id,
@@ -123,11 +126,19 @@ impl DownloadWorker {
     /// album's blocklist first: an explicit "try again" reconsiders the
     /// releases the failed attempt quarantined (a track retry lifts only
     /// the album's sources refused as another edition, which a song may
-    /// now come from, and auto-retry never clears it). Answers
+    /// now come from, or for a quality outside the range, which may have
+    /// been widened since, and auto-retry never clears it). Answers
     /// the successor's id, or, when another download already fetches the
     /// album, that download's: the task's retries stop and its requests
-    /// follow that one, as a new ask for the album would.
-    pub async fn retry_now(&self, task: &TaskRow) -> Result<String, RetryError> {
+    /// follow that one, as a new ask for the album would. The press is
+    /// also an ask for the task's owner ([`waits::ask_again`]), approved
+    /// when `presser` is an admin.
+    pub async fn retry_now(
+        &self,
+        task: &TaskRow,
+        drop_edition_pin: bool,
+        presser: &Viewer,
+    ) -> Result<String, RetryError> {
         if !matches!(
             task.status,
             TaskStatus::Failed | TaskStatus::Partial | TaskStatus::Cancelled
@@ -136,13 +147,29 @@ impl DownloadWorker {
                 "Only failed, cancelled or partial downloads can be retried.",
             ));
         }
+        if drop_edition_pin
+            && (task.download_type == "track"
+                || matches!(
+                    task.origin,
+                    DispatchOrigin::Edition | DispatchOrigin::Upgrade
+                ))
+        {
+            return Err(RetryError::Conflict(
+                "Edition pin can only be dropped on album download requests.",
+            ));
+        }
         let Some(row) = successor_row(task) else {
             return Err(RetryError::Conflict(
                 "Only failed, cancelled or partial downloads can be retried.",
             ));
         };
-        let source = task.clone();
+        let (source, presser) = (task.clone(), presser.clone());
         let now = self.now_unix_f64();
+        enum ManualRetry {
+            Ready(String),
+            AlreadyRetried,
+            PinNotDroppable,
+        }
         let outcome = self
             .journal
             .run_foreground("downloads.manual_retry", move |store| {
@@ -150,33 +177,53 @@ impl DownloadWorker {
                     // A second click on the same task: answer the retry it
                     // already started, unless that retry settled too.
                     return Ok(if existing.status.is_terminal() {
-                        None
+                        ManualRetry::AlreadyRetried
                     } else {
-                        Some(existing.id)
+                        ManualRetry::Ready(existing.id)
                     });
                 }
+                if drop_edition_pin {
+                    let plan = store.task_plan(&source.id)?;
+                    if plan.planned_album.is_some() || !plan.album_wanted.is_empty() {
+                        return Ok(ManualRetry::PinNotDroppable);
+                    }
+                }
+                waits::ask_again(store, &source, &presser, ms(now))?;
                 if let Some(live) = store.live_twin(&source.id)? {
                     store.stop_retries(&source, &RetryStop::Downloading(live.clone()), now)?;
-                    return Ok(Some(live));
+                    return Ok(ManualRetry::Ready(live));
                 }
                 if !source.release_group_mbid.is_empty() {
                     if source.download_type == "album" {
                         store.delete_quarantine_for_album(&source.release_group_mbid)?;
                     } else if source.origin != DispatchOrigin::Upgrade {
-                        store.delete_edition_refusals_for_album(&source.release_group_mbid)?;
+                        store.delete_refusals_for_album(&source.release_group_mbid)?;
                     }
                 }
-                store.spawn_successor(&source, &row, now)?;
-                Ok(Some(row.id))
+                store.spawn_successor(&source, &row, now, drop_edition_pin)?;
+                Ok(ManualRetry::Ready(row.id))
             })
             .await
             .map_err(|error| RetryError::Journal(error.to_string()))?;
-        let Some(successor) = outcome else {
-            return Err(RetryError::Conflict(
-                "This download was already retried. Retry the newer attempt instead.",
-            ));
+        let successor = match outcome {
+            ManualRetry::Ready(id) => id,
+            ManualRetry::AlreadyRetried => {
+                return Err(RetryError::Conflict(
+                    "This download was already retried. Retry the newer attempt instead.",
+                ));
+            }
+            ManualRetry::PinNotDroppable => {
+                return Err(RetryError::Conflict(
+                    "Edition pin can only be dropped on album download requests.",
+                ));
+            }
         };
-        tracing::info!(task_id = %task.id, %successor, "download retried by hand");
+        tracing::info!(
+            task_id = %task.id,
+            %successor,
+            drop_edition_pin,
+            "download retried by hand"
+        );
         self.wake();
         Ok(successor)
     }
@@ -218,13 +265,7 @@ impl DownloadWorker {
         let config = self.settings.config().ok_or(NextSourceError::Conflict(
             crate::downloads::queue::SETTINGS_UNREADABLE,
         ))?;
-        let pass = Pass {
-            library: self.library_wait(),
-            watchdog: Watchdog::new(config.watchdog.clone()),
-            sources: self.settings.sources(),
-            config,
-            now: self.now_unix_f64(),
-        };
+        let pass = self.pass(config, self.library_wait());
         let attempts = self.attempts(&task.id).await.ok_or_else(|| {
             NextSourceError::Unavailable("download attempts unreadable".to_owned())
         })?;
@@ -259,16 +300,23 @@ impl DownloadWorker {
                 "The download is no longer waiting in a remote queue.",
             ));
         }
-        self.fail_over(
-            pass.now,
-            &task,
-            &attempt.row,
-            source,
-            &handle,
-            TaskOutcome::new(Reason::MovedOn, NEXT_SOURCE_NOTE),
-            None,
-        )
-        .await;
+        if !self
+            .fail_over(
+                pass.now,
+                &task,
+                &attempt.row,
+                source,
+                &handle,
+                TaskOutcome::new(Reason::MovedOn, NEXT_SOURCE_NOTE),
+                None,
+            )
+            .await
+        {
+            // The download moved on since it was read (it finished, say).
+            return Err(NextSourceError::Conflict(
+                "The download is no longer waiting in a remote queue.",
+            ));
+        }
         tracing::info!(task_id = %task.id, "download moved to the next source by hand");
         self.wake();
         self.journal

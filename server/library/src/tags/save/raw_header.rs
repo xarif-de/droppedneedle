@@ -18,8 +18,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::Refusal;
-use super::id3_bytes::{inspect_id3_bytes, mixed_v23_detail};
-use super::vorbis::{flac_regions, ogg_packets, parse_vorbis_payload};
+use super::id3_bytes::{Id3ByteReport, inspect_id3_bytes, mixed_v23_detail};
+#[cfg(test)]
+use super::vorbis::parse_vorbis_payload;
+use super::vorbis::{
+    copy_ogg_audio_pages, encode_vorbis_comment_block, flac_regions, ogg_comment_packet,
+    ogg_packets, parse_vorbis_payload_healed, payload_has_non_utf8, rewrite_ogg_comment_packet,
+};
 use crate::tags::AudioFormat;
 
 /// Maximum non-audio header/framing bytes captured in one raw header blob.
@@ -373,7 +378,18 @@ fn flac_needs_healing(bytes: &[u8]) -> bool {
         return true;
     }
     flac_block_list(bytes, stream)
-        .map(|blocks| blocks.iter().filter(|(kind, _)| *kind == 4).count() > 1)
+        .map(|blocks| {
+            let mut comment_count = 0usize;
+            for (kind, data) in blocks {
+                if kind == 4 {
+                    comment_count += 1;
+                    if comment_count > 1 || payload_has_non_utf8(data) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
         .unwrap_or(false)
 }
 
@@ -404,29 +420,7 @@ fn flac_block_list(bytes: &[u8], stream: usize) -> Result<Vec<(u8, &[u8])>, Refu
     }
 }
 
-fn encode_vorbis_comment_block(
-    vendor: &str,
-    pairs: &[(String, String)],
-) -> Result<Vec<u8>, Refusal> {
-    let vendor_bytes = vendor.as_bytes();
-    let vendor_len = u32::try_from(vendor_bytes.len())
-        .map_err(|_| no_inventory("Vorbis vendor string too long"))?;
-    let count = u32::try_from(pairs.len()).map_err(|_| no_inventory("too many Vorbis comments"))?;
-    let mut out = Vec::new();
-    out.extend_from_slice(&vendor_len.to_le_bytes());
-    out.extend_from_slice(vendor_bytes);
-    out.extend_from_slice(&count.to_le_bytes());
-    for (key, value) in pairs {
-        let entry = format!("{key}={value}");
-        let entry_len =
-            u32::try_from(entry.len()).map_err(|_| no_inventory("Vorbis comment too long"))?;
-        out.extend_from_slice(&entry_len.to_le_bytes());
-        out.extend_from_slice(entry.as_bytes());
-    }
-    Ok(out)
-}
-
-fn heal_flac(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
+pub(super) fn heal_flac(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
     let (stream, audio_start) = flac_regions(bytes).map_err(no_inventory)?;
     let blocks = flac_block_list(bytes, stream)?;
     let comment_blocks: Vec<&[u8]> = blocks
@@ -441,7 +435,7 @@ fn heal_flac(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
         let mut vendor = String::new();
         let mut merged_pairs: Vec<(String, String)> = Vec::new();
         for raw in comment_blocks {
-            let parsed = parse_vorbis_payload(raw).map_err(no_inventory)?;
+            let parsed = parse_vorbis_payload_healed(raw).map_err(no_inventory)?;
             vendor = parsed.vendor;
             for (key, value) in parsed.pairs {
                 if value.is_empty() {
@@ -455,7 +449,8 @@ fn heal_flac(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
                 }
             }
         }
-        let merged_block = encode_vorbis_comment_block(&vendor, &merged_pairs)?;
+        let merged_block =
+            encode_vorbis_comment_block(&vendor, &merged_pairs).map_err(no_inventory)?;
         let mut inserted_comment = false;
         for (kind, data) in blocks {
             if kind == 4 {
@@ -463,6 +458,20 @@ fn heal_flac(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
                     output_blocks.push((4, merged_block.clone()));
                     inserted_comment = true;
                 }
+            } else {
+                output_blocks.push((kind, data.to_vec()));
+            }
+        }
+    } else if comment_blocks.len() == 1 && payload_has_non_utf8(comment_blocks[0]) {
+        // Single block with non-UTF-8 bytes: heal via Windows-1252 and drop
+        // only empty values without cross-block deduplication.
+        let mut parsed = parse_vorbis_payload_healed(comment_blocks[0]).map_err(no_inventory)?;
+        parsed.pairs.retain(|(_, value)| !value.is_empty());
+        let healed_block =
+            encode_vorbis_comment_block(&parsed.vendor, &parsed.pairs).map_err(no_inventory)?;
+        for (kind, data) in blocks {
+            if kind == 4 {
+                output_blocks.push((4, healed_block.clone()));
             } else {
                 output_blocks.push((kind, data.to_vec()));
             }
@@ -597,6 +606,11 @@ fn reconstruct_mp3<W: Write>(
     Ok(())
 }
 
+/// True when `report` describes a leading ID3v2 header that [`heal_mp3`] rewrites.
+pub(super) fn mp3_header_needs_rewrite(report: &Id3ByteReport) -> bool {
+    report.version_major == 2 || report.unsynchronised || report.extended_header || report.truncated
+}
+
 fn mp3_needs_healing(bytes: &[u8]) -> bool {
     let Ok(v2_end) = id3v2_end_any(bytes) else {
         return false;
@@ -607,22 +621,14 @@ fn mp3_needs_healing(bytes: &[u8]) -> bool {
     let Some(report) = inspect_id3_bytes(bytes) else {
         return false;
     };
-    report.version_major == 2
-        || report.unsynchronised
-        || report.extended_header
-        || report.truncated
-        || mixed_v23_detail(&report).is_some()
+    mp3_header_needs_rewrite(&report) || mixed_v23_detail(&report).is_some()
 }
 
-fn heal_mp3(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
+pub(super) fn heal_mp3(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
     let v2_end = id3v2_end_any(bytes)?;
     let trailer_start = mp3_trailer_start(bytes, v2_end);
-    let needs_header_rewrite = inspect_id3_bytes(bytes).is_some_and(|report| {
-        report.version_major == 2
-            || report.unsynchronised
-            || report.extended_header
-            || report.truncated
-    });
+    let needs_header_rewrite =
+        inspect_id3_bytes(bytes).is_some_and(|report| mp3_header_needs_rewrite(&report));
     if !needs_header_rewrite {
         // Strip any trailing ID3v1/APEv2 tags while keeping the byte-truth
         // ID3v2 header intact so the save wrapper handles any v2.3 -> v2.4
@@ -630,11 +636,10 @@ fn heal_mp3(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
         return Ok(bytes[..trailer_start].to_vec());
     }
     let mut cursor = Cursor::new(bytes);
-    let mpeg = MpegFile::read_from(&mut cursor, ParseOptions::new()).map_err(|error| {
-        Refusal::SaveFailed {
+    let mpeg = MpegFile::read_from(&mut cursor, ParseOptions::new().read_properties(false))
+        .map_err(|error| Refusal::SaveFailed {
             reason: format!("MP3 could not be parsed for normalization: {error}"),
-        }
-    })?;
+        })?;
     let has_non_padding_body = v2_end > 10 && bytes[10..v2_end].iter().any(|&b| b != 0);
     let mut new_tag_bytes = Vec::new();
     match mpeg.id3v2() {
@@ -871,65 +876,46 @@ fn reconstruct_ogg<W: Write>(
     }
     write_all(out, orig_header_pages)?;
     let delta = orig_next_seqno.wrapping_sub(cur.next_seqno);
-    let mut offset = cur.audio_pages_start;
-    let mut in_stream0 = true;
-    let mut scratch = Vec::new();
-    while offset < cur.ogg_end {
-        if offset + 27 > cur.ogg_end || &current_bytes[offset..offset + 4] != b"OggS" {
-            return Err(no_inventory("corrupt Ogg page during restore"));
-        }
-        let header_type = current_bytes[offset + 5];
-        let serial = u32::from_le_bytes([
-            current_bytes[offset + 14],
-            current_bytes[offset + 15],
-            current_bytes[offset + 16],
-            current_bytes[offset + 17],
-        ]);
-        let seg_count = current_bytes[offset + 26] as usize;
-        let seg_end = offset + 27 + seg_count;
-        if seg_end > cur.ogg_end {
-            return Err(no_inventory("truncated Ogg segment table"));
-        }
-        let body_len: usize = current_bytes[offset + 27..seg_end]
-            .iter()
-            .map(|&l| usize::from(l))
-            .sum();
-        let page_end = seg_end + body_len;
-        if page_end > cur.ogg_end {
-            return Err(no_inventory("truncated Ogg page during restore"));
-        }
-        if header_type & 0x02 != 0 {
-            // A chained logical stream started.
-            in_stream0 = false;
-        }
-        let page = &current_bytes[offset..page_end];
-        if in_stream0 && serial == stream0_serial && delta != 0 {
-            scratch.clear();
-            scratch.extend_from_slice(page);
-            let cur_seq = u32::from_le_bytes([scratch[18], scratch[19], scratch[20], scratch[21]]);
-            let new_seq = cur_seq.wrapping_add(delta);
-            scratch[18..22].copy_from_slice(&new_seq.to_le_bytes());
-            let crc = ogg_page_crc32(&scratch);
-            scratch[22..26].copy_from_slice(&crc.to_le_bytes());
-            write_all(out, &scratch)?;
-        } else {
-            write_all(out, page)?;
-        }
-        offset = page_end;
-    }
+    copy_ogg_audio_pages(
+        current_bytes,
+        cur.audio_pages_start,
+        cur.ogg_end,
+        stream0_serial,
+        delta,
+        out,
+    )
+    .map_err(no_inventory)?;
     write_all(out, trailing_suffix)?;
     Ok(())
 }
 
 fn ogg_needs_healing(bytes: &[u8]) -> bool {
-    parse_ogg_layout(bytes)
-        .map(|layout| layout.ogg_end < bytes.len())
-        .unwrap_or(false)
+    let Ok(layout) = parse_ogg_layout(bytes) else {
+        return false;
+    };
+    layout.ogg_end < bytes.len()
+        || ogg_comment_packet(&bytes[..layout.ogg_end])
+            .ok()
+            .flatten()
+            .is_some_and(|payload| payload_has_non_utf8(&payload))
 }
 
 fn heal_ogg(bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
     let layout = parse_ogg_layout(bytes)?;
-    Ok(bytes[..layout.ogg_end].to_vec())
+    let trimmed = &bytes[..layout.ogg_end];
+    if ogg_comment_packet(trimmed)
+        .map_err(no_inventory)?
+        .is_some_and(|payload| payload_has_non_utf8(&payload))
+    {
+        return rewrite_ogg_comment_packet(
+            trimmed,
+            layout.audio_pages_start,
+            layout.stream0_serial,
+            layout.next_seqno,
+        )
+        .map_err(no_inventory);
+    }
+    Ok(trimmed.to_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -1720,5 +1706,377 @@ mod tests {
             layout.next_seqno, 2,
             "chained BOS must stop stream 0 first_audio_seqno capture"
         );
+    }
+
+    #[test]
+    fn preview_buffer_heal_matches_full_file_heal_for_every_damaged_shape() {
+        let ss = |n: usize| -> [u8; 4] { [21, 14, 7, 0].map(|s| ((n >> s) & 0x7F) as u8) };
+        let cat = |parts: &[&[u8]]| parts.concat();
+        let f24 = |id: &[u8; 4], fl: [u8; 2], b: &[u8]| cat(&[id, &ss(b.len()), &fl, b]);
+        let f22 = |id: &[u8; 3], b: &[u8]| cat(&[id, &(b.len() as u32).to_be_bytes()[1..4], b]);
+        let wrap = |v: u8, fl: u8, b: &[u8]| cat(&[&[b'I', b'D', b'3', v, 0, fl], &ss(b.len()), b]);
+        let unsync = |data: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(data.len() + 16);
+            for (i, &b) in data.iter().enumerate() {
+                out.push(b);
+                if b == 0xFF && data.get(i + 1).copied().is_none_or(|n| n == 0 || n >= 0xE0) {
+                    out.push(0);
+                }
+            }
+            out
+        };
+
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        let audio = frame.repeat(170); // > 64 KiB so preview buffer stops short of EOF.
+        let pic = b"\x00image/png\x00\x03front\x00\x89PNG\r\n\x1a\n\xFF\xE0fake";
+        let base = cat(&[
+            &f24(b"TIT2", [0, 0], b"\x03Orig Title"),
+            &f24(b"APIC", [0, 0], pic),
+        ]);
+        let first = wrap(4, 0x80, &unsync(&f24(b"TIT2", [0, 0], b"\x03First Tag")));
+        let second = wrap(
+            4,
+            0,
+            &cat(&[
+                &f24(b"TIT2", [0, 0], b"\x03Second"),
+                &f24(b"APIC", [0, 0], pic),
+            ]),
+        );
+        let padded = wrap(4, 0x80, &cat(&[&unsync(&base), &[0u8; 256]]));
+        let ext_pad = cat(&[&[0u8; 512], &audio]);
+        let trunc = cat(&[b"TENC", &ss(50), &[0, 0], b"\x03trun"]);
+        let flag = f24(b"TENC", [0, 2], b"\x03Flag");
+        let v22 = cat(&[
+            &f22(b"TT2", b"\x00Orig Title"),
+            &f22(b"PIC", b"\x00PNG\x03front\x00\x89PNG\r\n\x1a\nfake"),
+        ]);
+        let tiny = b"ID3\x02\x00\x00\x00\x00\x00\x08TT2\x00\x00\x02\x00A".to_vec();
+        let win = super::super::id3_edit::MAX_PADDING_AFTER_TAG;
+
+        let cases = [
+            ("id3v22", wrap(2, 0, &v22), &[][..], audio.as_slice()),
+            ("unsync", wrap(4, 0x80, &unsync(&base)), &[], &audio),
+            (
+                "ext_header",
+                wrap(4, 0x40, &cat(&[&[0, 0, 0, 6, 1, 0], &base])),
+                &[],
+                &audio,
+            ),
+            (
+                "truncated_frame",
+                wrap(4, 0, &cat(&[&base, &trunc])),
+                &[],
+                &audio,
+            ),
+            (
+                "frame_format_flag",
+                wrap(4, 0, &cat(&[&base, &flag])),
+                &[],
+                &audio,
+            ),
+            ("tiny_tag", tiny, &[], &audio),
+            ("internal_padding", padded.clone(), &[], &audio),
+            ("external_padding", padded, &[], &ext_pad),
+            ("two_leading_tags", first, &second, &audio),
+            (
+                "empty_first_before_second",
+                wrap(2, 0, &[]),
+                &second,
+                &audio,
+            ),
+        ];
+        for (label, t1, t2, tail) in cases {
+            let lead = cat(&[&t1, t2]);
+            let full = cat(&[&lead, tail]);
+            let hp = heal_mp3(&cat(&[&lead, &tail[..tail.len().min(win)]])).expect(label);
+            let hf = heal_mp3(&full).expect(label);
+            let (pv2, fv2) = (id3v2_end_any(&hp).unwrap(), id3v2_end_any(&hf).unwrap());
+            assert_eq!(hp[..pv2], hf[..fv2], "{label}: leading tag mismatch");
+            assert_eq!(&hf[fv2..], &full[t1.len()..], "{label}: tail altered");
+        }
+        let corrupt = wrap(4, 0, &[0xFF, 0xFE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert!(heal_mp3(&cat(&[&corrupt, &audio[..win]])).is_err());
+        assert!(heal_mp3(&cat(&[&corrupt, &audio])).is_err());
+
+        let flac_audio = b"FLAC_AUDIO_PAYLOAD_BYTES_1234567890";
+        let si = flac_block(0, false, &[0u8; 34]);
+        let v1 = flac_block(4, false, &vorbis_block("v1", &[("GENRE", "File Genre")]));
+        let v2 = flac_block(4, true, &vorbis_block("v2", &[("TITLE", "Orig Title")]));
+        let id3 = wrap(3, 0, &f24(b"TIT2", [0, 0], b"\x00Legacy"));
+        for (label, prefix) in [
+            ("flac_two_blocks", cat(&[b"fLaC", &si, &v1, &v2])),
+            ("flac_leading_id3", cat(&[&id3, b"fLaC", &si, &v2])),
+        ] {
+            let hp = heal_flac(&prefix).expect(label);
+            let hf = heal_flac(&cat(&[&prefix, flac_audio])).expect(label);
+            let (_, audio_start) = flac_regions(&hf).expect("regions");
+            assert_eq!(hp, hf[..audio_start], "{label}: header mismatch");
+            assert_eq!(&hf[audio_start..], flac_audio, "{label}: audio altered");
+        }
+    }
+
+    fn raw_vorbis_block(vendor: &[u8], pairs: &[&[u8]], framing_bit: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        out.extend_from_slice(vendor);
+        out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+        for pair in pairs {
+            out.extend_from_slice(&(pair.len() as u32).to_le_bytes());
+            out.extend_from_slice(pair);
+        }
+        if framing_bit {
+            out.push(0x01);
+        }
+        out
+    }
+
+    #[test]
+    fn non_utf8_vorbis_heals_flac_ogg_opus_and_round_trips_bit_exact() {
+        use super::super::vorbis::decode_legacy_vorbis_bytes;
+
+        assert_eq!(decode_legacy_vorbis_bytes("café".as_bytes()), "café");
+        assert_eq!(decode_legacy_vorbis_bytes(b"Coca\xEFne"), "Cocaïne");
+        assert_eq!(
+            decode_legacy_vorbis_bytes(b"\x80 \x93Hi\x94\x81"),
+            "€ “Hi”\u{0081}"
+        );
+
+        // 1. Single-block FLAC: non-UTF-8 vendor + comment + intentional duplicate valid pair.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&flac_block(0, false, &[0u8; 34]));
+        flac.extend_from_slice(&flac_block(
+            4,
+            true,
+            &raw_vorbis_block(
+                b"v\xEFndor",
+                &[b"TITLE=Coca\xEFne", b"GENRE=Dub", b"GENRE=Dub", b"EMPTY="],
+                false,
+            ),
+        ));
+        flac.extend_from_slice(b"FLAC_AUDIO_SINGLE");
+        assert!(needs_structural_healing(AudioFormat::Flac, &flac));
+        let (snap, env) = capture_raw_header(AudioFormat::Flac, &flac).expect("capture flac");
+        let healed = heal_container_bytes(AudioFormat::Flac, &flac).expect("heal flac");
+        assert!(!needs_structural_healing(AudioFormat::Flac, &healed));
+        let blocks = flac_block_list(&healed, 0).expect("blocks");
+        let vc = blocks.iter().find(|(k, _)| *k == 4).expect("vc").1;
+        let parsed = parse_vorbis_payload(vc).expect("healed utf8");
+        assert_eq!(parsed.vendor, "vïndor");
+        assert_eq!(
+            parsed.pairs,
+            vec![
+                ("TITLE".to_owned(), "Cocaïne".to_owned()),
+                ("GENRE".to_owned(), "Dub".to_owned()),
+                ("GENRE".to_owned(), "Dub".to_owned()),
+            ],
+            "single-block heal must keep intentional duplicate values and drop empty values"
+        );
+        let mut restored = Vec::new();
+        reconstruct_raw_header(
+            AudioFormat::Flac,
+            &env,
+            &healed,
+            &snap.original_audio_digest,
+            &mut restored,
+        )
+        .expect("reconstruct flac");
+        assert_eq!(restored, flac);
+
+        // 2. Multi-block FLAC with non-UTF-8 in earlier block.
+        let mut multi = b"fLaC".to_vec();
+        multi.extend_from_slice(&flac_block(0, false, &[0u8; 34]));
+        multi.extend_from_slice(&flac_block(
+            4,
+            false,
+            &raw_vorbis_block(b"old", &[b"COMMENT=Coca\xEFne"], false),
+        ));
+        multi.extend_from_slice(&flac_block(
+            4,
+            true,
+            &raw_vorbis_block(b"v\xEFndor2", &[b"TITLE=Track"], false),
+        ));
+        multi.extend_from_slice(b"FLAC_AUDIO_MULTI");
+        assert!(needs_structural_healing(AudioFormat::Flac, &multi));
+        let (msnap, menv) = capture_raw_header(AudioFormat::Flac, &multi).expect("capture multi");
+        let mhealed = heal_container_bytes(AudioFormat::Flac, &multi).expect("heal multi");
+        assert!(!needs_structural_healing(AudioFormat::Flac, &mhealed));
+        let mut mrestored = Vec::new();
+        reconstruct_raw_header(
+            AudioFormat::Flac,
+            &menv,
+            &mhealed,
+            &msnap.original_audio_digest,
+            &mut mrestored,
+        )
+        .expect("reconstruct multi");
+        assert_eq!(mrestored, multi);
+
+        // 3. Corrupt FLAC comment payload with non-UTF-8 bytes (trailing non-zero after framing bit) is NOT healable.
+        let mut corrupt_vc = raw_vorbis_block(b"v", &[b"TITLE=Coca\xEFne"], true);
+        corrupt_vc.push(0x42);
+        let mut corrupt_flac = b"fLaC".to_vec();
+        corrupt_flac.extend_from_slice(&flac_block(0, false, &[0u8; 34]));
+        corrupt_flac.extend_from_slice(&flac_block(4, true, &corrupt_vc));
+        corrupt_flac.extend_from_slice(b"AUDIO");
+        assert!(!needs_structural_healing(AudioFormat::Flac, &corrupt_flac));
+
+        // 4. Ogg Vorbis: non-UTF-8 vendor + comment + large picture spanning >255 segments + chained stream + trailing garbage.
+        let serial0 = 0x1020_3040u32;
+        let serial1 = 0x5060_7080u32;
+        let big_pic = format!("METADATA_BLOCK_PICTURE={}", "A".repeat(70_000));
+        let v_id = b"\x01vorbis_id";
+        let mut v_comment = b"\x03vorbis".to_vec();
+        v_comment.extend_from_slice(&raw_vorbis_block(
+            b"v\xEFndor",
+            &[b"COMMENT=Coca\xEFne", big_pic.as_bytes(), b"CUSTOM=Stay"],
+            true,
+        ));
+        let v_setup = b"\x05vorbis_setup";
+        let mut seg_lacing = Vec::new();
+        let mut rem = v_comment.as_slice();
+        while rem.len() >= 255 {
+            seg_lacing.push(255u8);
+            rem = &rem[255..];
+        }
+        seg_lacing.push(rem.len() as u8);
+        let first_segs = &seg_lacing[..255];
+        let rest_segs = &seg_lacing[255..];
+        let split_at = 255 * 255;
+        let mut ogg = Vec::new();
+        ogg.extend_from_slice(&build_ogg_page(0x02, 0, serial0, 0, &[v_id]));
+        ogg.extend_from_slice(&build_ogg_page_raw_lacing(
+            0x00,
+            u64::MAX,
+            serial0,
+            1,
+            first_segs,
+            &v_comment[..split_at],
+        ));
+        ogg.extend_from_slice(&build_ogg_page_raw_lacing(
+            0x01,
+            0,
+            serial0,
+            2,
+            rest_segs,
+            &v_comment[split_at..],
+        ));
+        ogg.extend_from_slice(&build_ogg_page(0x00, 0, serial0, 3, &[v_setup]));
+        ogg.extend_from_slice(&build_ogg_page(0x00, 512, serial0, 4, &[b"vorbis_audio_1"]));
+        ogg.extend_from_slice(&build_ogg_page(
+            0x04,
+            1024,
+            serial0,
+            5,
+            &[b"vorbis_audio_2"],
+        ));
+        // Chained stream must remain verbatim.
+        ogg.extend_from_slice(&build_ogg_page(0x02, 0, serial1, 0, &[v_id]));
+        ogg.extend_from_slice(&build_ogg_page(0x04, 256, serial1, 1, &[b"chained_audio"]));
+        let ogg_chained_slice = ogg[ogg.len()
+            - build_ogg_page(0x02, 0, serial1, 0, &[v_id]).len()
+            - build_ogg_page(0x04, 256, serial1, 1, &[b"chained_audio"]).len()..]
+            .to_vec();
+        ogg.extend_from_slice(b"TRAILING_JUNK");
+
+        assert!(needs_structural_healing(AudioFormat::Ogg, &ogg));
+        let (osnap, oenv) = capture_raw_header(AudioFormat::Ogg, &ogg).expect("capture ogg");
+        let ohealed = heal_container_bytes(AudioFormat::Ogg, &ogg).expect("heal ogg");
+        assert!(!needs_structural_healing(AudioFormat::Ogg, &ohealed));
+        assert!(
+            ohealed.ends_with(&ogg_chained_slice),
+            "chained stream kept verbatim"
+        );
+        let mut opackets = Vec::new();
+        ogg_packets(&ohealed, |stream, _, data| {
+            if stream == 0 {
+                opackets.push(data);
+            }
+            stream == 0
+        })
+        .expect("read healed ogg");
+        let ocomment = parse_vorbis_payload(&opackets[1][7..]).expect("parse healed ogg comment");
+        assert_eq!(ocomment.vendor, "vïndor");
+        assert!(
+            ocomment
+                .pairs
+                .contains(&("COMMENT".to_owned(), "Cocaïne".to_owned()))
+        );
+        assert!(
+            ocomment
+                .pairs
+                .contains(&("CUSTOM".to_owned(), "Stay".to_owned()))
+        );
+        assert!(
+            ocomment
+                .pairs
+                .iter()
+                .any(|(k, v)| k == "METADATA_BLOCK_PICTURE" && v.len() == 70_000)
+        );
+        let mut orestored = Vec::new();
+        reconstruct_raw_header(
+            AudioFormat::Ogg,
+            &oenv,
+            &ohealed,
+            &osnap.original_audio_digest,
+            &mut orestored,
+        )
+        .expect("reconstruct ogg");
+        assert_eq!(orestored, ogg);
+
+        // 5. Ogg Opus: non-UTF-8 vendor + comment, no framing bit added.
+        let o_head = b"OpusHead\x01\x02\x00\x00\x80\xBB\x00\x00\x00\x00\x00";
+        let mut o_tags = b"OpusTags".to_vec();
+        o_tags.extend_from_slice(&raw_vorbis_block(
+            b"op\xEFs",
+            &[b"COMMENT=Coca\xEFne", b"ARTIST=Keep"],
+            false,
+        ));
+        let mut opus = Vec::new();
+        opus.extend_from_slice(&build_ogg_page(0x02, 0, serial0, 0, &[o_head]));
+        opus.extend_from_slice(&build_ogg_page(0x00, 0, serial0, 1, &[&o_tags]));
+        opus.extend_from_slice(&build_ogg_page(0x04, 960, serial0, 2, &[b"opus_audio"]));
+        assert!(needs_structural_healing(AudioFormat::Opus, &opus));
+        let (psnap, penv) = capture_raw_header(AudioFormat::Opus, &opus).expect("capture opus");
+        let phealed = heal_container_bytes(AudioFormat::Opus, &opus).expect("heal opus");
+        assert!(!needs_structural_healing(AudioFormat::Opus, &phealed));
+        let mut ppackets = Vec::new();
+        ogg_packets(&phealed, |stream, _, data| {
+            if stream == 0 {
+                ppackets.push(data);
+            }
+            stream == 0
+        })
+        .expect("read healed opus");
+        let pcomment = parse_vorbis_payload(&ppackets[1][8..]).expect("parse healed opus");
+        assert_eq!(pcomment.vendor, "opïs");
+        assert_eq!(
+            pcomment.pairs,
+            vec![
+                ("COMMENT".to_owned(), "Cocaïne".to_owned()),
+                ("ARTIST".to_owned(), "Keep".to_owned()),
+            ]
+        );
+        let mut prestored = Vec::new();
+        reconstruct_raw_header(
+            AudioFormat::Opus,
+            &penv,
+            &phealed,
+            &psnap.original_audio_digest,
+            &mut prestored,
+        )
+        .expect("reconstruct opus");
+        assert_eq!(prestored, opus);
+
+        // 6. Ogg with non-UTF-8 comment + audio sharing header page must fail closed (not healable).
+        let mut bad_layout = Vec::new();
+        bad_layout.extend_from_slice(&build_ogg_page(0x02, 0, serial0, 0, &[o_head]));
+        bad_layout.extend_from_slice(&build_ogg_page(0x04, 960, serial0, 1, &[&o_tags, b"audio"]));
+        assert!(!needs_structural_healing(AudioFormat::Opus, &bad_layout));
+
+        // 7. Ogg with non-UTF-8 comment + truncated trailing Ogg page must fail closed.
+        let mut bad_tail = opus.clone();
+        bad_tail.extend_from_slice(b"OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x01\x0a123");
+        assert!(!needs_structural_healing(AudioFormat::Opus, &bad_tail));
     }
 }

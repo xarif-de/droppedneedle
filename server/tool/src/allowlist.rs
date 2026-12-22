@@ -281,6 +281,7 @@ pub(crate) const SECRETS: &[(&str, &str, Sealing)] = &[
     ("spotify_settings", "client_secret", Sealing::FieldOfSection),
     ("events", "ticketmaster_api_key", Sealing::FieldOfSection),
     ("events", "skiddle_api_key", Sealing::FieldOfSection),
+    ("events", "jambase_api_key", Sealing::FieldOfSection),
     ("wrapped_settings", "api_key", Sealing::FieldOfSection),
     ("oidc_settings", "client_secret", Sealing::FieldOfSection),
     (
@@ -314,6 +315,9 @@ mod tests {
             "appearance",
             "deemix",
             "backups",
+            "personalization",
+            "custom_cards",
+            "new_accounts",
             // This install's own id.
             "instance_id",
         ];

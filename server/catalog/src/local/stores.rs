@@ -46,11 +46,13 @@ impl StoreError {
 droppedneedle_kernel::sql_choice! {
     /// Album sort orders the list methods accept.
     pub enum AlbumSort {
+        /// All listeners' plays.
+        ServerPlays,
         /// Title, case folded.
         Name,
         /// Import time.
         DateAdded,
-        /// Release year, unknowns last.
+        /// Original release date with indexed year as a fallback, undated albums last.
         Year,
         /// Album artist, case folded.
         Artist,
@@ -74,6 +76,7 @@ droppedneedle_kernel::sql_choice! {
         AppearanceCount,
         /// The caller's plays filed under the artist.
         MyPlays,
+        ServerPlays,
         /// First import time.
         DateAdded,
         /// When the caller favorited it. Lists the caller's favourites only.
@@ -84,6 +87,8 @@ droppedneedle_kernel::sql_choice! {
 droppedneedle_kernel::sql_choice! {
     /// Track sort orders the list method accepts.
     pub enum TrackSort {
+        /// All listeners' plays.
+        ServerPlays,
         /// Title, case folded.
         Title,
         /// Import time.
@@ -128,6 +133,15 @@ pub struct AlbumFilter {
     pub artist_id: Option<String>,
     /// Restrict to one decade start year.
     pub decade: Option<i64>,
+    /// Restrict to albums containing an indexed track tagged with this genre.
+    pub genre: Option<String>,
+    /// Restrict to albums released in or after this year.
+    pub year_from: Option<i64>,
+    /// Restrict to albums released in or before this year.
+    pub year_to: Option<i64>,
+    /// Restrict to albums whose primary format is lossless (`Some(true)`) or
+    /// lossy (`Some(false)`).
+    pub lossless: Option<bool>,
     /// Primary track formats, already lowercased: the albums in one of them,
     /// or with `without_formats` the albums in none. Empty: every format.
     pub formats: Vec<String>,
@@ -141,6 +155,26 @@ pub struct AlbumFilter {
     pub rating: Option<RatingBound>,
     /// Restrict to this user's favourites.
     pub favorites_of: Option<String>,
+    /// Compound smart rules evaluated for one caller.
+    pub rules: Option<AlbumRulesFilter>,
+}
+
+/// Compound smart rules evaluated for one caller over albums.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumRulesFilter {
+    /// Whose ratings and favourites the rules read.
+    pub user_id: String,
+    /// Validated rule group.
+    pub group: super::rules::AlbumRuleGroup,
+}
+
+/// Compound smart rules evaluated for one caller over artists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistRulesFilter {
+    /// Whose ratings and favourites the rules read.
+    pub user_id: String,
+    /// Validated rule group.
+    pub group: super::rules::ArtistRuleGroup,
 }
 
 /// The stars a list keeps of one user's ratings: the items they rated
@@ -156,7 +190,7 @@ pub struct RatingBound {
     pub high: u8,
 }
 
-/// An artist list's track bound and rating.
+/// An artist list's track bound, rating, and smart rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtistBounds {
     /// The track bound: at least this many tracks, the count the scope's
@@ -166,13 +200,26 @@ pub struct ArtistBounds {
     pub below: bool,
     /// Only artists one user rated within these stars.
     pub rating: Option<RatingBound>,
+    /// Compound smart rules evaluated for one caller.
+    pub rules: Option<ArtistRulesFilter>,
 }
 
 impl ArtistBounds {
     /// Whether nothing narrows the list.
     pub fn is_empty(&self) -> bool {
-        self.min_tracks.is_none() && self.rating.is_none()
+        self.min_tracks.is_none() && self.rating.is_none() && self.rules.is_none()
     }
+}
+
+/// Compound smart rules evaluated for one caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackRulesFilter {
+    /// Whose ratings, favourites, and listening history the rules read.
+    pub user_id: String,
+    /// Validated rule group.
+    pub group: super::rules::TrackRuleGroup,
+    /// Snapshot wall clock in Unix milliseconds used for `last_played` cutoffs.
+    pub now_ms: i64,
 }
 
 /// Track list filter.
@@ -191,10 +238,14 @@ pub struct TrackFilter {
     pub formats: Vec<String>,
     /// Hide the tracks in `formats` instead of keeping only them.
     pub without_formats: bool,
+    /// Restrict to lossless (`Some(true)`) or lossy (`Some(false)`) codecs.
+    pub lossless: Option<bool>,
     /// Only tracks one user rated within these stars.
     pub rating: Option<RatingBound>,
     /// Restrict to this user's favourites.
     pub favorites_of: Option<String>,
+    /// Compound smart rules evaluated for one caller.
+    pub rules: Option<TrackRulesFilter>,
 }
 
 /// One library album with its streamable-only aggregates: what the album
@@ -369,6 +420,19 @@ pub struct TrackRecord {
     pub row_revision: i64,
 }
 
+/// The served window fields a music app port reads: the track id and its
+/// duration, without hydrating the full track projection. On the 100k broad
+/// 10k window it measured 30.17/31.32 ms p50/p95 against 66.92/68.39 ms for
+/// full `TrackRecord` rows and the count walk (66.65/68.25 ms on the long
+/// pool), keeping that 50 ms budget.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowTrack {
+    /// Local track id.
+    pub id: String,
+    /// Duration, seconds.
+    pub duration_seconds: Option<f64>,
+}
+
 /// Library totals. Track and size totals count streamable tracks only.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatsRecord {
@@ -457,6 +521,8 @@ pub struct DecadeRecord {
     pub decade: i64,
     /// Albums dated to this decade.
     pub album_count: u64,
+    /// A local album with an artwork source, when one is known.
+    pub cover_album_id: Option<String>,
 }
 
 /// Artist listing: page items, match total, album-artist total,
@@ -493,6 +559,39 @@ pub struct KeyedPage<T> {
     pub total: u64,
     /// The key to read on from; `None` on the last page.
     pub next: Option<Vec<rusqlite::types::Value>>,
+}
+
+/// Cached discography status and missing release-group candidates for one artist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistGapListing {
+    /// Whether the artist's discography has been cached locally.
+    pub listed: bool,
+    /// Unowned candidate release groups in cached discography order (before
+    /// applying the album gate).
+    pub rows: Vec<ArtistGapRecord>,
+}
+
+/// One cached release group for an artist that the library does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistGapRecord {
+    /// MusicBrainz release-group id.
+    pub release_group_mbid: String,
+    /// Release-group title.
+    pub title: String,
+    /// Credited artist name.
+    pub artist_name: String,
+    /// Primary release-group type (e.g. `Album`, `EP`), when known.
+    pub primary_type: Option<String>,
+    /// JSON-encoded secondary types as stored in `catalog_artist_albums`.
+    pub secondary_types: String,
+    /// JSON-encoded credited artist MusicBrainz ids, when known.
+    pub credited_artist_mbids: Option<String>,
+    /// First release date string, when known.
+    pub first_release_date: Option<String>,
+    /// Cached distinct listener count, when known.
+    pub listeners: Option<i64>,
+    /// Whether an open acquisition request already covers this release group.
+    pub requested: bool,
 }
 
 /// A page of artists with the album-artist and contributor totals.

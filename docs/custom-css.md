@@ -12,7 +12,7 @@ If you used custom CSS or picked a theme before they moved to the account, the f
 
 ## Site CSS
 
-An admin can add CSS for the whole server under Settings > Appearance (up to 50,000 characters). It loads on every signed-in page on top of the app's own styles, and your CSS loads on top of it, so your rules win where the two disagree. The site editor runs the same check and offers the same variables and snippets as yours; it keeps no history. A save the server refuses marks the lines it named.
+An admin can add CSS for the whole server under Settings > Home and look > Site CSS (up to 50,000 characters). It loads on every signed-in page on top of the app's own styles, and your CSS loads on top of it, so your rules win where the two disagree. The site editor runs the same check and offers the same variables and snippets as yours; it keeps no history. A save the server refuses marks the lines it named.
 
 The same section has "Let people add their own CSS", on by default. While it is off, nobody's own CSS is applied or can be saved. Your text is kept, the editor shows it read-only and says custom CSS is turned off on this server, and you can still clear it.
 
@@ -29,11 +29,33 @@ Each part the check would refuse (see below) is underlined on its own line, with
 - **Save** stores the sheet. The message that confirms it has an Undo button, which puts back the sheet you had before.
 - If you leave the page with unsaved changes, the app asks first.
 
-The rail beside the editor (under it on a phone) has three tabs:
+The rail beside the editor (under it on a phone) has four tabs:
 
+- **Themes** switches between **Mine** (your saved named CSS themes with Apply and a menu to update, rename, share, or delete each one) and **Shared** (themes other people on this server have shared, with Apply and a menu to fork a private copy).
 - **Variables** lists the theme's variables with their values in the theme you are using now, and a swatch for each colour. Type in the filter to narrow the list, and click one to insert `var(--name)` at the cursor.
 - **Snippets** inserts a starter rule at the cursor: square corners, compact lists, larger text and no decorations. Each one only uses the style hooks and variables, so it keeps working across releases.
 - **History** lists your last 10 saves, newest first, with when each was saved and its length. Restore loads one into the editor without saving it, so you can look at it with live preview and then save or cancel.
+
+## CSS themes
+
+Use **Save as theme** in Profile > Appearance > Custom CSS to snapshot whatever CSS is currently in the editor under a name (1 to 64 visible characters, up to 50 per person; two of your themes cannot share a name that differs only by case, accents, or spacing). Saved themes appear in the **Themes** tab of the editor rail.
+
+- **Apply** puts a snapshot back as your current CSS, switches **Use my CSS** on, records it in History, updates the editor, and shows an 8-second **Undo** toast to restore your previous CSS and enabled state. If the editor has unsaved edits, Apply asks once before replacing them.
+- Each theme's menu offers **Update with current CSS** (with a confirm), **Rename**, **Share** or **Unshare**, and **Delete**. Later edits to your current CSS never change a snapshot, and deleting a theme leaves your active CSS and save history as they are.
+- Your built-in theme (Dark, Light, Midnight, System), site CSS, and other appearance choices never change when you apply a theme. While an admin has turned people's own CSS off, you can still list, rename, share and unshare, and delete your themes, while **Save as theme**, **Apply**, and **Update with current CSS** are disabled and refused.
+
+### Sharing a theme
+
+A theme is private until you share it: its menu's **Share** item does that, and **Unshare** makes it private again. Nothing else shares a theme for you - saving, importing, or applying one never does. A shared theme shows a "Shared" mark in your list.
+
+Every other signed-in person on the server then sees it under **Shared** in the **Themes** tab, attributed only to your chosen display name (or "No display name" if you have not set one; never your login username, account id, or email). Your own shared themes stay in **Mine**, marked "Shared":
+
+- **Apply** puts it on as their current CSS, exactly like applying one of their own themes, Undo toast and all. If their editor has unsaved edits, it asks first.
+- **Fork as my theme** (in the row's menu) saves a copy as a new private theme of their own. The copy starts with the shared theme's name, which they can change in the dialog; the usual name rules apply, and the original theme never changes.
+
+Only the owner can edit, share, unshare, or delete a theme. A private theme is invisible to everyone else, admins included: its id answers "not found" on every shared path.
+
+An admin can moderate shared themes under Settings > Home and look > Site CSS, in the "Shared CSS themes" card below the site editor. **Review** opens the theme's CSS in a read-only modal. **Disable** (confirmed first) takes it out of every shared list at once - it then answers "not found" to everyone but its owner, who still sees it marked "Disabled" and can rename, update, unshare or delete it, but cannot share it again until an admin presses **Re-enable** (also confirmed first). Because admin moderation only lists shared themes, unsharing a disabled theme hides it from admins too, so it stays disabled unless deleted. **Delete** removes it after a confirm. Disabling, re-enabling, or deleting a shared theme never changes anyone's current CSS or save history, including the owner's: a sheet someone already applied stays applied. While an admin has turned people's own CSS off, shared themes stay readable, but Apply and Fork are refused, as are saving a new theme or updating a theme's CSS.
 
 ## Import and download
 
@@ -122,6 +144,8 @@ The app's own colours are CSS variables set for each theme, so one rule can reco
 | `--dn-vinyl`              | The record behind a sleeve.                             |
 | `--dn-vinyl-groove`       | The grooves on that record.                             |
 | `--dn-arm`                | The turntable's tonearm.                                |
+
+On the Listening Room's deck, the playing cover's colour overrides `--dn-vinyl` and `--dn-vinyl-groove` while "Colour the record" is on.
 
 The daisyUI colours (`--color-base-100` for the page, `--color-base-200` and `--color-base-300` for surfaces, `--color-base-content` for text, `--color-primary`, `--color-error` and so on) and the corner radii (`--radius-box`, `--radius-field`, `--radius-selector`) can be set the same way. They are part of the theme rather than a promise, so a release may rename one.
 

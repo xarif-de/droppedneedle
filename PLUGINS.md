@@ -183,6 +183,8 @@ path = "lookup"                     # served at /api/v3/plugins/ext/acme-music/l
 method = "GET"                      # GET, POST or DELETE
 auth = "user"                       # "admin" (default) or "user"
 rate_limit_per_minute = 60          # 1 to 600
+cards = false                       # optional: set true to opt this route in for custom Home cards
+description = "Look up metadata."   # optional plain text (up to 120 chars), shown in Settings and cards
 
 [plugin_ui]                         # optional settings panel
 entry = "ui/dist/panel.js"          # a script inside the plugin folder
@@ -237,6 +239,8 @@ server carries on as if the plugin had said nothing.
 | `streaming_source` | `resolve_stream(recording_mbid, user_id)` | 5 s | the next plugin is asked |
 | `indexer` | `search_album(...)`, `search_track(...)` | 35 s | no results from it |
 | `download_client` | `enqueue`, `get_status`, `inspect_materialization`, `discard_client_artifacts`, `abort` | 120 s enqueue, 30 s others | the download fails over |
+
+While a transfer runs, `get_status` may be called every few seconds.
 
 Every plugin may also have `is_configured()` and `health_check()`. The server
 asks for them once the plugin is running, after a save that changes its
@@ -294,6 +298,11 @@ request, or a failed request whose download still exists, is not settled
 when its files arrive some other way, and an event is lost if the server
 stops between saving the change and sending it.
 
+Events and calls see the server's one set of albums, never one person's
+library: an album landing fires `import_finished` whoever's library it joins,
+and adding an album the server already holds to someone's library fires
+nothing.
+
 `scrobble` and `playback_started` fire together and reach each plugin one after
 the other, so neither is skipped for the other. They fire where scrobbling
 happens, so very short tracks and Navidrome-handled plays raise neither.
@@ -314,6 +323,15 @@ else becomes 200, so a plugin cannot redirect people through your server.
 Answers over 1 MiB, and any failure, become a plain 502; the plugin's error
 text never reaches the browser. An undeclared path or a disabled plugin is
 404.
+
+Routes are not callable from custom Home Code Cards unless both the plugin and
+an admin opt in: set `cards = true` (and an optional plain-text `description`
+of up to 120 characters) on the `[[route]]`, and the admin enables that route
+under custom card settings (`allowed_plugin_card_routes`). Requests coming from
+a Code Card carry `X-DN-Card-Request: 1` and are refused with 403 unless code
+cards are enabled, `cards = true` is declared, the route is allowlisted, and
+the caller satisfies `auth`. Normal requests without `X-DN-Card-Request` are
+unaffected.
 
 **Publishing.** `await ctx.publish(kind, payload)` sends one of three hints:
 
@@ -356,9 +374,9 @@ Example: `examples/plugins/metadata-joke-toy`.
 
 `on_tick()` runs every `interval_minutes` (at least 5). One tick at a time per
 plugin; a tick still running when the next is due is cancelled; a failed or
-cancelled tick is logged, and the next one comes a little later: one extra
-second, doubling while ticks keep failing, up to five minutes. Missed ticks
-are not made up. With `run_on_load = true` the first tick runs right after the
+cancelled tick is logged and tried again sooner: after about two minutes,
+doubling while ticks keep failing, up to the interval. Missed ticks are not
+made up. With `run_on_load = true` the first tick runs right after the
 plugin starts.
 
 For state that should survive restarts, use `await ctx.state_set(key, value)`
@@ -446,15 +464,17 @@ Example: `examples/plugins/stream-toy`.
 ### indexer and download_client
 
 A plugin with `download_client` is a download source with the key
-`plugin:<name>`. It shows up in the source list and in the source priority
-setting; sources not listed there are tried after the listed ones.
+`plugin:<name>`. It shows up in the source list and in Order under Settings > Download
+Client; sources not listed there are tried after the listed ones.
 
 An `indexer` searches for releases. Its results go to the source named in
 `target_source`: its own client (the default when it also has
 `download_client`), another plugin's client (`plugin:other-name`), or
 `usenet`, where results that carry an `nzb_url` join the SABnzbd pipeline
 next to your Newznab or Prowlarr results. The first 200 results of a search
-are kept.
+are kept. If an indexer search fails or times out and no other indexer returns
+results, DroppedNeedle reports that a source did not answer instead of nothing
+found.
 
 Search methods return a list of `IndexerResult(source, plugin=PluginSearchResult(...))`
 (or bare `PluginSearchResult`s):
@@ -556,7 +576,7 @@ One thing the panel page cannot stop by itself: its script sending its own
 frame to another address, with whatever it writes into that address. The
 web UI's content-security policy holds the frame to DroppedNeedle's own
 address and YouTube's player, so this is closed while that policy is
-enforced or only reporting (Settings > Security), not while it is off.
+enforced or only reporting (Settings > Network), not while it is off.
 
 ## The Python helper
 

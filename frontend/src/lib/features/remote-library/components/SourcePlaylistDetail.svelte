@@ -1,11 +1,12 @@
 <script lang="ts">
+	import { profileHref } from '$lib/features/settings/state/settingsPages';
 	import { ApiError } from '$lib/api/errors';
 	import BackButton from '$lib/ui/BackButton.svelte';
 	import { createSourcePlaylistImportMutation } from '$lib/features/remote-library/queries/source-playlists.svelte';
 	import { getSourcePlaylistDetailQuery } from '$lib/features/remote-library/queries/source-playlists.svelte';
 	import { toastStore } from '$lib/stores/toast';
 	import { withBasePath } from '$lib/utils/basePath';
-	import { formatTotalDurationSec } from '$lib/utils/formatting';
+	import { formatDurationSec, formatTotalDurationSec } from '$lib/utils/formatting';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import { Download } from 'lucide-svelte';
@@ -86,9 +87,7 @@
 						: "Couldn't load this playlist."}
 			</span>
 			{#if relinkRequired}
-				<Button variant="primary" size="sm" href={withBasePath('/profile#media-accounts')}>
-					Reconnect
-				</Button>
+				<Button variant="primary" size="sm" href={profileHref(`my-${source}`)}>Reconnect</Button>
 			{:else if notFound}
 				<Button variant="primary" size="sm" href={withBasePath(backFallback)}>
 					Back to playlists
@@ -141,7 +140,7 @@
 				{#if importRelinkRequired}
 					<p class="text-sm text-error">
 						Reconnect the linked account to continue.
-						<a class="link font-medium" href={withBasePath('/profile#media-accounts')}>Reconnect</a>
+						<a class="link font-medium" href={profileHref(`my-${source}`)}>Reconnect</a>
 					</p>
 				{/if}
 			</div>
@@ -168,9 +167,7 @@
 								<td class="text-muted">{track.album_name}</td>
 								<td class="text-right text-muted">
 									{#if track.duration_secs}
-										{Math.floor(track.duration_secs / 60)}:{String(
-											track.duration_secs % 60
-										).padStart(2, '0')}
+										{formatDurationSec(track.duration_secs, '')}
 									{/if}
 								</td>
 							</tr>

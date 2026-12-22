@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { profileHref, settingsHref } from '$lib/features/settings/state/settingsPages';
 	import { Check } from 'lucide-svelte';
 	import type { ArtistRef } from '$lib/features/discover/queries/types';
 	import HorizontalCarousel from '$lib/ui/HorizontalCarousel.svelte';
@@ -9,7 +10,6 @@
 	import { artistHref } from '$lib/utils/entityRoutes';
 	import type { components } from '$lib/api/v3/openapi';
 	import { authStore } from '$lib/stores/authStore.svelte';
-	import { withBasePath } from '$lib/utils/basePath';
 	import Button from '$lib/ui/Button.svelte';
 
 	interface Props {
@@ -35,17 +35,13 @@
 	<div class="flex flex-wrap items-center gap-3 text-sm text-muted">
 		<p>Recommendations are turned off.</p>
 		{#if authStore.isAdmin}
-			<Button variant="primary" size="sm" href={withBasePath('/settings?tab=listenbrainz')}>
-				Settings
-			</Button>
+			<Button variant="primary" size="sm" href={settingsHref('listenbrainz')}>Settings</Button>
 		{/if}
 	</div>
 {:else if !configured}
 	<div class="flex flex-wrap items-center gap-3 text-sm text-muted">
 		<p>Connect a music service to see similar artists</p>
-		<Button variant="primary" size="sm" href={withBasePath('/profile#scrobbling')}>
-			Configure
-		</Button>
+		<Button variant="primary" size="sm" href={profileHref('my-listenbrainz')}>Configure</Button>
 	</div>
 {:else if artists.length === 0}
 	<p class="text-sm text-muted">No similar artists found</p>

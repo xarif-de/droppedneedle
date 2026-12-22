@@ -2,10 +2,13 @@
 //!
 //! A finished transfer's import can take minutes (a large album is read,
 //! matched, copied, tagged and published), so it never runs inside a
-//! pass: the poll pass starts it on its own task and moves on. A per-task
-//! in-flight set keeps the poll and enqueue passes off a task while its
-//! landing runs, and a reimport goes through the same path, so a reimport
-//! and a pass can never land one task twice.
+//! pass: a poll round starts it on its own task and moves on, and the
+//! worker pass resumes one left `processing`. A per-task in-flight set
+//! keeps polls and the enqueue pass off a task while its landing runs,
+//! and a reimport goes through the same path, so a reimport and a pass can
+//! never land one task twice. At shutdown the landing list closes: no
+//! slot is claimed and no landing starts after that, and a task left
+//! `processing` resumes on the next start.
 //!
 //! The outcome settles the task: a
 //! complete import completes it; held files, or tracks still missing,
@@ -14,13 +17,14 @@
 //! only once the candidates run out. A single found only as its album's
 //! track is held at once.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use super::{Attempt, DownloadWorker, Pass, handled_count};
 use crate::downloads::quarantine::QuarantineReason;
 use crate::downloads::sources::{DownloadSource, SourceError, SourceHandle};
 use crate::downloads::state::{AttemptState, TaskStatus};
-use crate::downloads::store::{AttemptRow, ReimportStart, TaskOutcome, TaskRow};
+use crate::downloads::store::{AttemptRow, ReimportStart, StoreError, TaskOutcome, TaskRow};
 use crate::landing::specs::Disposition;
 use crate::landing::{LandingReport, LandingResult};
 use crate::reason::{Reason, ReasonKind};
@@ -45,8 +49,17 @@ fn not_landed(error: &SourceError) -> TaskOutcome<'_> {
 }
 
 /// Passes a landing may wait on files that are not ready before the task
-/// fails (about five minutes at the 30-second cadence).
+/// fails (about five minutes at the 30-second cadence of the worker pass,
+/// which resumes waiting landings).
 const MAX_LANDING_WAITS: u32 = 10;
+
+/// The landings started so far, and whether new ones may still start.
+#[derive(Default)]
+pub(super) struct Landings {
+    /// Set once at shutdown: nothing claims a slot or starts after it.
+    closed: bool,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
 
 /// Why a reimport could not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +73,7 @@ pub enum ReimportError {
 /// One task's place in the in-flight set, given back when dropped (also
 /// when a landing task panics).
 pub(super) struct InFlight {
-    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    set: Arc<Mutex<HashSet<String>>>,
     task_id: String,
 }
 
@@ -73,9 +86,9 @@ impl Drop for InFlight {
 }
 
 /// Where a landing came from: the poll pass (which can fail over and
-/// wait) or an admin reimport (which settles on the spot).
+/// wait) or a reimport (which settles on the spot).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Origin {
+pub(super) enum Origin {
     Poll,
     Reimport { was_partial: bool },
 }
@@ -89,8 +102,13 @@ impl DownloadWorker {
             .unwrap_or(true)
     }
 
-    /// Take the task's in-flight slot; `None` when a landing holds it.
-    fn claim(&self, task_id: &str) -> Option<InFlight> {
+    /// Take the task's in-flight slot; `None` when a landing holds it or
+    /// the landing list closed, so nothing moves a task to `processing`
+    /// after shutdown began.
+    pub(super) fn claim(&self, task_id: &str) -> Option<InFlight> {
+        if self.lock_landings().closed {
+            return None;
+        }
         let mut set = self.in_flight.lock().ok()?;
         set.insert(task_id.to_owned()).then(|| InFlight {
             set: self.in_flight.clone(),
@@ -98,13 +116,21 @@ impl DownloadWorker {
         })
     }
 
+    fn lock_landings(&self) -> std::sync::MutexGuard<'_, Landings> {
+        self.landings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Start no landing from now on (shutdown).
+    pub(super) fn close_landings(&self) {
+        self.lock_landings().closed = true;
+    }
+
     /// Await every landing started so far (shutdown, tests).
     pub async fn wait_for_landings(&self) {
         loop {
-            let pending: Vec<_> = match self.landing_tasks.lock() {
-                Ok(mut tasks) => tasks.drain(..).collect(),
-                Err(_) => return,
-            };
+            let pending = std::mem::take(&mut self.lock_landings().tasks);
             if pending.is_empty() {
                 return;
             }
@@ -116,7 +142,63 @@ impl DownloadWorker {
         }
     }
 
-    /// A finished transfer: the task shows `processing` and its landing
+    /// Resume every landing left `processing` (deferred, or cut off by a
+    /// restart), and wake the poll job while anything downloads (the
+    /// library may be back, or a pass moved a task back to downloading).
+    /// One read lists the live tasks with their attempts; the landing
+    /// waits of attempts no longer live are dropped.
+    pub(super) async fn resume_pass(self: &Arc<Self>, pass: &Pass) {
+        let Some((tasks, mut attempts)) = self
+            .live_view(&[TaskStatus::Downloading, TaskStatus::Processing])
+            .await
+        else {
+            return;
+        };
+        if let Ok(mut waits) = self.landing_waits.lock() {
+            let live: HashSet<&str> = attempts
+                .values()
+                .flatten()
+                .map(|attempt| attempt.row.id.as_str())
+                .collect();
+            waits.retain(|attempt_id, _| live.contains(attempt_id.as_str()));
+        }
+        let mut downloading = false;
+        for task in &tasks {
+            if task.status == TaskStatus::Downloading {
+                downloading = true;
+                continue;
+            }
+            if self.landing_in_flight(&task.id) {
+                continue;
+            }
+            // The pass listed its tasks before resuming any of them; a
+            // landing that settled since then must not be resumed again.
+            let task = match self.journal.read_task(&task.id).await {
+                Ok(Some(fresh)) if fresh.status == TaskStatus::Processing => fresh,
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(task_id = %task.id, %error, "task re-read failed; resume skipped");
+                    continue;
+                }
+            };
+            let attempts = attempts.remove(&task.id).unwrap_or_default();
+            if !self.resume_landing(pass, &task, &attempts).await {
+                // No handle-bearing attempt exists at all: back to queued
+                // for a fresh enqueue.
+                let (task_id, now) = (task.id.clone(), pass.now);
+                self.step("downloads.requeue", move |store| {
+                    store.transition_task(&task_id, TaskStatus::Queued, now, None)
+                })
+                .await;
+            }
+        }
+        if downloading {
+            self.wake_poll();
+        }
+    }
+
+    /// A finished transfer: the task shows `processing`, an `acquiring`
+    /// attempt advances to `in_use` in the same transaction, and its landing
     /// starts on its own task.
     pub(super) async fn start_landing(
         self: &Arc<Self>,
@@ -129,39 +211,79 @@ impl DownloadWorker {
         let Some(slot) = self.claim(&task.id) else {
             return;
         };
-        if task.status != TaskStatus::Processing {
+        let need_task = task.status != TaskStatus::Processing;
+        let need_attempt = attempt.state == AttemptState::Acquiring;
+        let attempt = if need_task || need_attempt {
             let task_id = task.id.clone();
-            self.step("downloads.processing", move |store| {
-                store.transition_task(&task_id, TaskStatus::Processing, now, None)
-            })
-            .await;
-        }
+            let attempt_id = attempt.id.clone();
+            let revision = attempt.row_revision;
+            let fallback = attempt.clone();
+            let Some(refreshed) = self
+                .step("downloads.processing", move |store| {
+                    if need_task {
+                        store.transition_task(&task_id, TaskStatus::Processing, now, None)?;
+                    }
+                    if need_attempt {
+                        store
+                            .transition_attempt(
+                                &attempt_id,
+                                revision,
+                                AttemptState::InUse,
+                                now,
+                                None,
+                                None,
+                                false,
+                            )?
+                            .ok_or_else(|| {
+                                StoreError::InvalidTransition(format!(
+                                    "attempt {attempt_id} changed before landing started"
+                                ))
+                            })
+                    } else {
+                        Ok(fallback)
+                    }
+                })
+                .await
+            else {
+                return;
+            };
+            refreshed
+        } else {
+            attempt.clone()
+        };
+        let mut task = task.clone();
+        task.status = TaskStatus::Processing;
         self.spawn_landing(
             slot,
-            task.clone(),
-            attempt.clone(),
+            task,
+            attempt,
             source.clone(),
             handle.clone(),
             Origin::Poll,
         );
     }
 
-    /// A task left `processing` with no live attempt (a reimport cut off
-    /// by a restart): land the files its kept attempt names again.
+    /// A task left `processing` (deferred landing or interrupted by a restart):
+    /// resume landing from its handle-bearing attempt without polling the
+    /// download client again. Returns `false` strictly when no handle-bearing
+    /// attempt exists at all.
     pub(super) async fn resume_landing(
         self: &Arc<Self>,
         pass: &Pass,
         task: &TaskRow,
         attempts: &[Attempt],
     ) -> bool {
-        let Some(attempt) = landable_attempt(attempts) else {
+        let Some(attempt) = processing_attempt(attempts) else {
             return false;
         };
-        let (Some(handle), Some(source)) = (
-            attempt.handle.clone(),
-            pass.source_for(&attempt.row.source).cloned(),
-        ) else {
+        let Some(handle) = attempt.handle.clone() else {
             return false;
+        };
+        let Some(source) = pass.source_for(&attempt.row.source).cloned() else {
+            // Adapter absent (e.g. plugin unloaded or client temporarily
+            // unconfigured): leave the task alone in `processing` rather than
+            // requeuing an attempt that still owns files on disk.
+            return true;
         };
         if pass.library.is_some() {
             // The landing waits for the library folder with the files.
@@ -182,19 +304,42 @@ impl DownloadWorker {
                 return true;
             }
         };
+        let attempt_row = if attempt.row.state == AttemptState::Acquiring {
+            let attempt_id = attempt.row.id.clone();
+            let revision = attempt.row.row_revision;
+            let now = pass.now;
+            let Some(refreshed) = self
+                .step("downloads.processing_promote", move |store| {
+                    store
+                        .transition_attempt(
+                            &attempt_id,
+                            revision,
+                            AttemptState::InUse,
+                            now,
+                            None,
+                            None,
+                            false,
+                        )?
+                        .ok_or_else(|| {
+                            StoreError::InvalidTransition(format!(
+                                "attempt {attempt_id} changed before landing resumed"
+                            ))
+                        })
+                })
+                .await
+            else {
+                return true;
+            };
+            refreshed
+        } else {
+            attempt.row.clone()
+        };
         tracing::info!(task_id = %task.id, "resuming an interrupted landing");
-        self.spawn_landing(
-            slot,
-            task,
-            attempt.row.clone(),
-            source,
-            handle,
-            Origin::Poll,
-        );
+        self.spawn_landing(slot, task, attempt_row, source, handle, Origin::Poll);
         true
     }
 
-    fn spawn_landing(
+    pub(super) fn spawn_landing(
         self: &Arc<Self>,
         slot: InFlight,
         task: TaskRow,
@@ -203,6 +348,12 @@ impl DownloadWorker {
         handle: SourceHandle,
         origin: Origin,
     ) {
+        let mut landings = self.lock_landings();
+        if landings.closed {
+            // Shutting down: the task stays `processing` and its landing
+            // resumes on the next start, as after a crash.
+            return;
+        }
         let worker = self.clone();
         let join = tokio::spawn(async move {
             let _slot = slot;
@@ -210,13 +361,8 @@ impl DownloadWorker {
                 .run_landing(&task, &attempt, &source, &handle, origin)
                 .await;
         });
-        match self.landing_tasks.lock() {
-            Ok(mut tasks) => {
-                tasks.retain(|task| !task.is_finished());
-                tasks.push(join);
-            }
-            Err(_) => tracing::warn!("landing task list unavailable; it runs untracked"),
-        }
+        landings.tasks.retain(|task| !task.is_finished());
+        landings.tasks.push(join);
     }
 
     /// One landing, start to settle.
@@ -245,7 +391,8 @@ impl DownloadWorker {
                 return;
             }
         };
-        let patient = origin == Origin::Poll && self.waits(&task.id) + 1 < MAX_LANDING_WAITS;
+        let patient = origin == Origin::Poll
+            && self.waits(&task.id, &attempt.id).await + 1 < MAX_LANDING_WAITS;
         let report = landing.land(task, Some(&attempt.id), landed, patient).await;
         self.conclude(task, attempt, source, handle, report, origin, now)
             .await;
@@ -287,12 +434,13 @@ impl DownloadWorker {
                     .await;
             }
             LandingResult::Held {
-                code: Reason::AlbumVersionOnly,
+                code: Reason::AlbumVersionOnly | Reason::NotChosenEdition,
                 ..
             } => {
-                // Only the album's track was found for a single: other
-                // sources would offer the same, so the task stops here and
-                // the person decides. The source is not blamed.
+                // Only the album's track was found for a single, or a pinned
+                // edition was held for the person (read-only tags or a manual
+                // pick of another edition): stop here without failing over or
+                // quarantining the source.
                 self.settle_short(task, attempt, &report.result, report.files_unheld > 0, now)
                     .await;
             }
@@ -306,7 +454,7 @@ impl DownloadWorker {
                 // The album holds a copy, this one or an earlier one, so
                 // this source goes as a refused one does and the next one is
                 // tried. A copy that could not be held keeps its source.
-                self.forget_landing(&task.id);
+                self.forget_landing(&attempt.id);
                 self.fail_over(
                     now,
                     task,
@@ -331,35 +479,54 @@ impl DownloadWorker {
                     .await;
             }
             LandingResult::Imported { complete: false } | LandingResult::Held { .. } => {
-                if origin == Origin::Poll
-                    && report.files_unheld == 0
-                    && self.can_fail_over(task).await
-                {
-                    // A release that finished but did not deliver what
-                    // was asked is blocklisted before the failover, so the
-                    // next candidate is a different source; held rows stay.
-                    self.forget_landing(&task.id);
+                // A release that finished but did not deliver what was asked
+                // is blocklisted, so the next candidate is a different source
+                // and a retry does not fetch it again; held rows stay.
+                let blocklist = origin == Origin::Poll && report.files_unheld == 0;
+                let failovers_left = if blocklist {
+                    self.failovers_left(task).await
+                } else {
+                    None
+                };
+                let outcome = TaskOutcome::new(
+                    Reason::TracksMissing,
+                    "the download did not deliver every requested track",
+                );
+                if failovers_left == Some(true) {
+                    self.forget_landing(&attempt.id);
                     self.fail_over(
                         now,
                         task,
                         attempt,
                         source,
                         handle,
-                        TaskOutcome::new(
-                            Reason::TracksMissing,
-                            "the download did not deliver every requested track",
-                        ),
+                        outcome,
                         Some(QuarantineReason::VerifyFailed),
                     )
                     .await;
                     return;
                 }
-                self.settle_short(task, attempt, &report.result, report.files_unheld > 0, now)
+                let settled = self
+                    .settle_short(task, attempt, &report.result, report.files_unheld > 0, now)
                     .await;
+                // The last failover is spent: nothing replaces this release,
+                // but the retry of a short task must not pick it again. A
+                // walk that could not be read blocklists nothing.
+                if failovers_left == Some(false) && settled {
+                    self.quarantine_failed(
+                        task,
+                        attempt,
+                        handle,
+                        QuarantineReason::VerifyFailed,
+                        outcome,
+                        now,
+                    )
+                    .await;
+                }
             }
             LandingResult::Rejected(rejection) => match (rejection.disposition, origin) {
                 (Disposition::Permanent, Origin::Poll) => {
-                    self.forget_landing(&task.id);
+                    self.forget_landing(&attempt.id);
                     self.fail_over(
                         now,
                         task,
@@ -418,7 +585,8 @@ impl DownloadWorker {
 
     /// Settle a landing that held files or landed short, with no candidate
     /// left: tracks imported by this or an earlier landing make it partial,
-    /// held files alone make it a failure held for review.
+    /// held files alone make it a failure held for review. Answers whether
+    /// the settle was saved.
     async fn settle_short(
         &self,
         task: &TaskRow,
@@ -426,14 +594,14 @@ impl DownloadWorker {
         result: &LandingResult,
         preserve_attempt: bool,
         now: f64,
-    ) {
+    ) -> bool {
         let held = match result {
             LandingResult::Held { code, .. } => {
                 Some((*code, format!("Held for review: {}", code.message())))
             }
             _ => None,
         };
-        self.forget_landing(&task.id);
+        self.forget_landing(&attempt.id);
         let task_id = task.id.clone();
         let attempt_id = attempt.id.clone();
         // The history and the settle share one transaction: a history that
@@ -463,9 +631,11 @@ impl DownloadWorker {
                 Ok(status)
             })
             .await;
-        if let Some(status) = settled {
-            self.announce_settled(task, status).await;
-        }
+        let Some(status) = settled else {
+            return false;
+        };
+        self.announce_settled(task, status).await;
+        true
     }
 
     /// Fail a landed task; a reimport of a partial task stays partial.
@@ -487,24 +657,43 @@ impl DownloadWorker {
             .await;
     }
 
-    /// Whether another candidate may still be tried for this task.
-    async fn can_fail_over(&self, task: &TaskRow) -> bool {
-        let Some(attempts) = self.attempts(&task.id).await else {
-            return false;
-        };
+    /// Whether another candidate may still be tried for this task, or `None`
+    /// while the attempts or the settings cannot be read.
+    async fn failovers_left(&self, task: &TaskRow) -> Option<bool> {
+        let attempts = self.attempts(&task.id).await?;
         // While the settings do not read no other candidate is tried. Passes
         // are skipped then, so no poll landing reaches this in practice.
-        let Some(config) = self.settings.config() else {
-            return false;
-        };
-        handled_count(&attempts, None) < config.max_failover_attempts
+        let config = self.settings.config()?;
+        Some(handled_count(&attempts, None) < config.max_failover_attempts)
     }
 
-    fn waits(&self, task_id: &str) -> u32 {
-        self.landing_waits
-            .lock()
-            .map(|waits| waits.get(task_id).copied().unwrap_or(0))
-            .unwrap_or(MAX_LANDING_WAITS)
+    async fn waits(&self, task_id: &str, attempt_id: &str) -> u32 {
+        if let Ok(waits) = self.landing_waits.lock()
+            && let Some(&count) = waits.get(attempt_id)
+        {
+            return count;
+        }
+        match self
+            .journal
+            .read_deferred_decision_count(task_id, attempt_id)
+            .await
+        {
+            Ok(count) => {
+                if let Ok(mut waits) = self.landing_waits.lock() {
+                    return *waits.entry(attempt_id.to_owned()).or_insert(count);
+                }
+                count
+            }
+            Err(error) => {
+                tracing::warn!(
+                    task_id,
+                    attempt_id,
+                    %error,
+                    "deferred landing decision count unreadable"
+                );
+                0
+            }
+        }
     }
 
     /// Wait another pass for files that are not ready, up to
@@ -516,15 +705,37 @@ impl DownloadWorker {
         outcome: TaskOutcome<'_>,
         now: f64,
     ) {
-        let waited = self
-            .landing_waits
-            .lock()
-            .map(|mut waits| {
-                let count = waits.entry(task.id.clone()).or_insert(0);
-                *count += 1;
-                *count
-            })
-            .unwrap_or(MAX_LANDING_WAITS);
+        let cached = self.landing_waits.lock().ok().and_then(|mut waits| {
+            let count = waits.get_mut(&attempt.id)?;
+            *count = count.saturating_add(1);
+            Some(*count)
+        });
+        let waited = match cached {
+            Some(count) => count,
+            None => match self
+                .journal
+                .read_deferred_decision_count(&task.id, &attempt.id)
+                .await
+            {
+                Ok(count) => {
+                    let seeded = count.max(1);
+                    if let Ok(mut waits) = self.landing_waits.lock() {
+                        *waits.entry(attempt.id.clone()).or_insert(seeded)
+                    } else {
+                        seeded
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        attempt_id = %attempt.id,
+                        %error,
+                        "deferred landing decision count unreadable during wait"
+                    );
+                    1
+                }
+            },
+        };
         if waited < MAX_LANDING_WAITS {
             tracing::info!(task_id = %task.id, waited, detail = outcome.text, "landing waits for the next pass");
             let task_id = task.id.clone();
@@ -556,7 +767,7 @@ impl DownloadWorker {
         preserve_attempt: bool,
         now: f64,
     ) {
-        self.forget_landing(&task.id);
+        self.forget_landing(attempt_id);
         let task_id = task.id.clone();
         let attempt_id = attempt_id.to_owned();
         let outcome = outcome.map(|outcome| (outcome.reason, outcome.text.to_owned()));
@@ -611,13 +822,13 @@ impl DownloadWorker {
         );
     }
 
-    /// Drop a task's poll memory and landing waits.
-    fn forget_landing(&self, task_id: &str) {
+    /// Drop an attempt's poll memory and landing waits.
+    fn forget_landing(&self, attempt_id: &str) {
         if let Ok(mut cache) = self.poll_cache.lock() {
-            cache.remove(task_id);
+            cache.remove(attempt_id);
         }
         if let Ok(mut waits) = self.landing_waits.lock() {
-            waits.remove(task_id);
+            waits.remove(attempt_id);
         }
     }
 
@@ -750,6 +961,21 @@ fn landable_attempt(attempts: &[Attempt]) -> Option<&Attempt> {
             && matches!(
                 attempt.row.state,
                 AttemptState::Preserved | AttemptState::CleanupPending
+            )
+    })
+}
+
+/// The newest handle-bearing attempt a `processing` task can resume landing
+/// from without re-polling its download client.
+fn processing_attempt(attempts: &[Attempt]) -> Option<&Attempt> {
+    attempts.iter().rev().find(|attempt| {
+        attempt.handle.is_some()
+            && matches!(
+                attempt.row.state,
+                AttemptState::InUse
+                    | AttemptState::Acquiring
+                    | AttemptState::Preserved
+                    | AttemptState::CleanupPending
             )
     })
 }

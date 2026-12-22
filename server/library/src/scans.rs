@@ -1,5 +1,5 @@
 //! Scan controls: requests by kind and scope, the policy guard,
-//! estimates, history pages, failure lists, and pause, resume and stop.
+//! history pages, failure lists, and pause, resume and stop.
 //! The scan and watcher loop turns are in `loops`.
 //!
 //! A request names roots
@@ -12,12 +12,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use super::scan::coordinator::ScanRequestError;
 use super::scan::models::{
-    EffectivePolicy, Event, RunState, ScanFailureRecord, ScanInventoryItem, ScanKind, ScanRequest,
-    ScanRequestResult, ScanRun, ScanScope, ScanTrigger, scope_covers_path,
+    EffectivePolicy, Event, RunState, ScanFailureRecord, ScanKind, ScanRequest, ScanRequestResult,
+    ScanRun, ScanScope, ScanTrigger, scope_covers_path,
 };
 use super::scan::pool::BlockingPool;
 use super::scan::roots::{LibraryRoot, RootRegistry};
@@ -37,8 +36,6 @@ use droppedneedle_kernel::runtime_config::secret_sections::TypedLibrary;
 pub const MAX_PAGE: usize = 50;
 /// Most failure rows one page carries.
 pub const MAX_FAILURE_PAGE: usize = 200;
-/// Inventory rows a run detail view shows: the most recent ones.
-const RUN_DETAIL_FILES: usize = 500;
 
 /// What a caller asks a run to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +53,7 @@ pub struct ControlledRun {
 }
 
 /// What kind of folder a mass-missing hold covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeldScopeKind {
     Root,
@@ -199,15 +196,6 @@ impl Scans {
             .map_err(request_error)
     }
 
-    /// Approximate file count for a scan over the selected scopes, and
-    /// when it was taken. Blocking.
-    pub fn estimate_scan(&self, scope_ids: &[String]) -> Result<(u64, f64), ServiceError> {
-        let (settings, registry) = self.guarded_registry(None)?;
-        let scopes = select_scopes(&registry, scope_ids)
-            .map_err(|unknown| unknown_scopes(&settings, unknown))?;
-        self.coordinator.estimate(&scopes).map_err(store_error)
-    }
-
     /// The run holding the worker and the next queued one. Blocking.
     pub fn current_scan_runs(&self) -> Result<(Option<ScanRun>, Option<ScanRun>), ServiceError> {
         let runs = self.coordinator.current_runs().map_err(store_error)?;
@@ -318,17 +306,10 @@ impl Scans {
         Ok((root, revision))
     }
 
-    /// Run detail plus discovered files (bounded to the latest 500).
-    pub fn run_detail(
-        &self,
-        run_id: &str,
-    ) -> Result<(ScanRun, Vec<ScanScope>, Vec<ScanInventoryItem>), ServiceError> {
+    /// Run detail: the run and its scopes.
+    pub fn run_detail(&self, run_id: &str) -> Result<(ScanRun, Vec<ScanScope>), ServiceError> {
         let (run, scopes, _) = self.coordinator.snapshot(run_id).map_err(store_error)?;
-        let files = self
-            .scan_store
-            .inventory_for_run(run_id, RUN_DETAIL_FILES)
-            .map_err(store_error)?;
-        Ok((run, scopes, files))
+        Ok((run, scopes))
     }
 
     /// Configured library folders currently held back by the mass-missing guard,

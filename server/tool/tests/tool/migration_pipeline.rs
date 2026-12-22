@@ -510,6 +510,7 @@ async fn user_data_carries_resumes_and_repeats_as_noop() {
         ("user_listening_prefs", 1),
         ("personal_mix_approvals", 1),
         ("app_section_prefs", 1),
+        ("app_page_layouts", 0),
         ("media_navidrome_folder_preferences", 1),
         ("catalog_new_release_seen_marks", 1),
         ("compat_play_queues", 1),
@@ -930,9 +931,11 @@ async fn run_pipeline_with(
 /// v2's Discover switches carry over the section changes as v3's own rows
 /// did: the deck is the weekly set, the two renamed shelves keep their
 /// switch, New from your artists is off only for someone who had both of
-/// the shelves it replaces off, Milestone Anniversaries' switch moves to
-/// Home, and the switches of shelves that left stay behind. Other rows land
-/// as they were.
+/// the shelves it replaces off, switches of shelves that left stay behind,
+/// Sidebar switches stay in `app_section_prefs`, and disabled Home switches
+/// (including Milestone Anniversaries moved from Discover) become an
+/// `app_page_layouts` document instead of `app_section_prefs` rows while
+/// users with only enabled Home switches stay rowless.
 #[tokio::test]
 async fn discover_switches_carry_over_the_section_changes() {
     let root = scratch_dir("section-switches");
@@ -942,25 +945,29 @@ async fn discover_switches_carry_over_the_section_changes() {
     delete_orphan_rows(&v2_db).expect("repair runs");
     let (alice, bob) = (fixture.alice_id.clone(), fixture.bob_id.clone());
     let v2 = rusqlite::Connection::open(&v2_db).expect("v2 opens");
-    for (user, key, enabled) in [
-        (&alice, "discover_queue", 0),
-        (&alice, "missing_essentials", 0),
-        (&alice, "rediscover", 0),
-        (&alice, "fresh_releases", 0),
-        (&alice, "new_from_followed", 0),
-        (&alice, "anniversaries", 0),
-        (&alice, "top_picks", 0),
-        (&alice, "globally_trending", 0),
-        (&alice, "lastfm_weekly_album_chart", 0),
-        (&alice, "genre_list", 0),
-        (&bob, "fresh_releases", 1),
-        (&bob, "new_from_followed", 0),
-        (&bob, "discover_queue", 1),
+    for (user, page, key, enabled) in [
+        (&alice, "discover", "discover_queue", 0),
+        (&alice, "discover", "missing_essentials", 0),
+        (&alice, "discover", "rediscover", 0),
+        (&alice, "discover", "fresh_releases", 0),
+        (&alice, "discover", "new_from_followed", 0),
+        (&alice, "discover", "anniversaries", 0),
+        (&alice, "discover", "top_picks", 0),
+        (&alice, "discover", "globally_trending", 0),
+        (&alice, "discover", "lastfm_weekly_album_chart", 0),
+        (&alice, "discover", "genre_list", 0),
+        (&alice, "home", "popular_albums", 0),
+        (&alice, "home", "year_in_review_card", 0),
+        (&bob, "discover", "fresh_releases", 1),
+        (&bob, "discover", "new_from_followed", 0),
+        (&bob, "discover", "discover_queue", 1),
+        (&bob, "home", "popular_albums", 1),
+        (&bob, "sidebar", "youtube", 0),
     ] {
         v2.execute(
             "INSERT INTO user_section_prefs (user_id, page, section_key, enabled, updated_at) \
-             VALUES (?1, 'discover', ?2, ?3, '2024-01-01T00:00:00')",
-            rusqlite::params![user, key, enabled],
+             VALUES (?1, ?2, ?3, ?4, '2024-01-01T00:00:00')",
+            rusqlite::params![user, page, key, enabled],
         )
         .expect("v2 switch stored");
     }
@@ -996,10 +1003,65 @@ async fn discover_switches_carry_over_the_section_changes() {
             "alice discover genre_list 0",
             "alice discover new_from_your_artists 0",
             "alice discover weekly_set 0",
-            "alice home anniversaries 0",
-            "alice home recently_played 1",
+            "alice sidebar youtube 0",
             "bob discover weekly_set 1",
+            "bob sidebar youtube 0",
         ]
+    );
+
+    let mut layout_stmt = target
+        .prepare("SELECT user_id, page, revision, document_json FROM app_page_layouts ORDER BY 1")
+        .expect("prepares layouts");
+    let layouts: Vec<(String, String, i64, String)> = layout_stmt
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("reads layouts")
+        .collect::<Result<_, _>>()
+        .expect("layout rows");
+    assert_eq!(
+        layouts.len(),
+        1,
+        "only alice had disabled Home switches; bob stays rowless: {layouts:?}"
+    );
+    assert_eq!(layouts[0].0, alice);
+    assert_eq!(layouts[0].1, "home");
+    assert_eq!(layouts[0].2, 1);
+    let doc: serde_json::Value =
+        serde_json::from_str(&layouts[0].3).expect("valid layout document_json");
+    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["show_year_in_review"], false);
+    assert_eq!(
+        doc["hidden"],
+        serde_json::json!(["popular_albums", "anniversaries"])
+    );
+    let items = doc["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 15);
+    assert_eq!(
+        items[0],
+        serde_json::json!({
+            "id": "bi_your_music_card",
+            "kind": "builtin",
+            "widget": "your_music_card",
+            "width": "three_quarter",
+        })
+    );
+    assert!(items.contains(&serde_json::json!({
+        "id": "bi_genre_list",
+        "kind": "builtin",
+        "widget": "genre_list",
+        "width": "full",
+        "rows": 2,
+    })));
+    assert!(
+        items.iter().any(|item| item["widget"] == "recently_played"),
+        "enabled Home switch stays on the board"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|item| item["widget"] == "popular_albums" || item["widget"] == "anniversaries"),
+        "disabled Home widgets are omitted from items"
     );
 }
 
@@ -1279,6 +1341,9 @@ async fn unfinished_v2_requests_carry_waiting_or_starting_again() {
     const OWNED: &str = "aaaaaaaa-0000-4000-8000-000000000005";
     const OWNER_DELETED: &str = "aaaaaaaa-0000-4000-8000-000000000006";
     const NO_OWNER: &str = "aaaaaaaa-0000-4000-8000-000000000007";
+    const FAILED: &str = "aaaaaaaa-0000-4000-8000-000000000008";
+    const WATCHED: &str = "aaaaaaaa-0000-4000-8000-000000000009";
+    const UNWATCHED: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
     let root = scratch_dir("unfinished");
     let fixture = build_v2_fixture(&root.join("v2")).expect("fixture builds");
     let v2_db = root.join("v2").join("cache").join("library.db");
@@ -1298,11 +1363,22 @@ async fn unfinished_v2_requests_carry_waiting_or_starting_again() {
                 ('{OWNER_DELETED}', '{OWNER_DELETED}', 'Artist', 'Orphaned', '1700005000',
                  'downloading', '{UNKNOWN_USER_ID}', NULL, 1, 1),
                 ('{NO_OWNER}', '{NO_OWNER}', 'Artist', 'Nobody', '1700006000',
-                 'queued', NULL, NULL, 1, 1);
+                 'queued', NULL, NULL, 1, 1),
+                ('{FAILED}', '{FAILED}', 'Artist', 'Missed', '1700007000',
+                 'failed', '{bob}', NULL, 1, 1);
+         INSERT INTO wanted_watches (release_group_mbid_lower, release_group_mbid, user_id,
+             artist_name, album_title, kind, state, created_at, next_check_at)
+         VALUES ('{WATCHED}', '{WATCHED}', '{bob}', 'Artist', 'Rare', 'missing', 'watching',
+                 1700008000.0, 1900000000.0),
+                ('{UNWATCHED}', '{UNWATCHED}', '{bob}', 'Artist', 'Left', 'missing', 'stopped',
+                 1700008000.0, 1900000000.0);
          INSERT INTO request_history_requesters (user_id, musicbrainz_id_lower, requested_at)
          VALUES ('{alice}', '{DOWNLOADING}', '1700002000'),
+                ('{alice}', '{CANCELLING}', '1700003000'),
+                ('{alice}', '{OWNED}', '1700004000'),
                 ('{UNKNOWN_USER_ID}', '{OWNER_DELETED}', '1700005000'),
-                ('{alice}', '{OWNER_DELETED}', '1700005100');
+                ('{alice}', '{OWNER_DELETED}', '1700005100'),
+                ('{bob}', '{FAILED}', '1700007000');
          INSERT INTO download_tasks (id, user_id, release_group_mbid, artist_name,
              album_title, status, created_at, completed_at, updated_at)
          VALUES ('download-tried', '{alice}', '{DOWNLOADING}', 'Artist', 'Getting', 'failed',
@@ -1376,6 +1452,32 @@ async fn unfinished_v2_requests_carry_waiting_or_starting_again() {
                 1_700_001_000_000
             ),
             (DOWNLOADING.to_owned(), alice.clone(), 1_700_002_000_000),
+        ]
+    );
+    // Whoever asked for one still to come waits for it as of their own ask,
+    // and so does whoever still watches for an album.
+    let waiting: Vec<(String, i64, i64)> = target_db.rows(
+        "SELECT user_id, approved, asked_at FROM acquire_album_waits \
+         WHERE request_key IN (?, ?, ?, ?, ?, ?, ?, ?) ORDER BY asked_at",
+        rusqlite::params![
+            PENDING_REQUEST_MBID,
+            DOWNLOADING,
+            CANCELLING,
+            OWNED,
+            OWNER_DELETED,
+            FAILED,
+            WATCHED,
+            UNWATCHED
+        ],
+    );
+    assert_eq!(
+        waiting,
+        [
+            (bob.clone(), 0, 1_700_001_000_000),
+            (alice.clone(), 0, 1_700_002_000_000),
+            (alice.clone(), 0, 1_700_005_100_000),
+            (bob.clone(), 0, 1_700_007_000_000),
+            (bob.clone(), 0, 1_700_008_000_000),
         ]
     );
     // The failed try is kept, but recovery follows a download only when its

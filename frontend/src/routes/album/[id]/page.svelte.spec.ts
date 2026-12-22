@@ -24,8 +24,6 @@ vi.mock('$lib/features/player/state/player.svelte', () => ({
 		isPlaying: false,
 		nowPlaying: null,
 		currentQueueItem: null,
-		addToQueue: vi.fn(),
-		playNext: vi.fn(),
 		playMultipleNext: vi.fn(),
 		addMultipleToQueue: vi.fn(),
 		dropTracks: vi.fn()
@@ -73,6 +71,7 @@ function basic(id: string): Basic {
 		artist_name: 'Lumen',
 		artist_id: 'artist-1',
 		in_library: true,
+		place: 'yours',
 		requested: false,
 		cover_url: null,
 		service_status: null,
@@ -97,7 +96,8 @@ function localTrack(i: number, albumIdOfFile: string): LocalTrack {
 		format: 'flac',
 		cover_available: false,
 		art_missing: false,
-		favorite: false
+		favorite: false,
+		place: 'yours' as const
 	};
 }
 
@@ -107,6 +107,7 @@ function notHeld(id: string): Status {
 	return {
 		album_id: id === localAlbumId ? id : null,
 		in_library: false,
+		place: 'not_held',
 		track_count: 0,
 		tracks: []
 	};
@@ -122,6 +123,7 @@ function localAlbum(): RouteData<'GET /api/v3/library/albums/{id}'> {
 		cover_available: false,
 		art_missing: false,
 		favorite: false,
+		place: 'yours',
 		identity_state: 'matched',
 		guess_contradicted: guessContradicted,
 		is_compilation: false,
@@ -151,7 +153,7 @@ const defaultAppearance: RouteData<'GET /api/v3/me/appearance'> = {
 	theme: null,
 	sidebar_expanded: false,
 	custom_css: { text: '', enabled: true, saved_at: null },
-	site: { css: '', allow_user_css: true },
+	site: { css: '', allow_user_css: true, direct_remote_images: true },
 	stored: false,
 	track_popularity_flames: 'all'
 };
@@ -196,7 +198,8 @@ function routes(): FakeApi {
 			items: params.mbid === albumId ? songs.map((_, i) => localTrack(i, localAlbumId)) : [],
 			total: params.mbid === albumId ? 4 : 0,
 			offset: 0,
-			limit: 500
+			limit: 500,
+			verified_track_ids: []
 		}),
 		'GET /api/v3/remotes/{source}/match': ({ params }) => ({
 			found: params.source === 'navidrome',
@@ -424,7 +427,7 @@ describe('popular track flames', () => {
 		];
 		status = (id) =>
 			id === albumId
-				? { album_id: localAlbumId, in_library: true, track_count: 2, tracks: [] }
+				? { album_id: localAlbumId, in_library: true, place: 'yours', track_count: 2, tracks: [] }
 				: notHeld(id);
 		const deluxePlan: Plan = {
 			album_id: localAlbumId,
@@ -500,11 +503,17 @@ describe('popular track flames', () => {
 describe('album download', () => {
 	it('offers a restricted user no Download', async () => {
 		downloadAllowed = false;
-		status = (id) => ({ album_id: id, in_library: true, track_count: 4, tracks: [] });
+		status = (id) => ({
+			album_id: id,
+			in_library: true,
+			place: 'yours',
+			track_count: 4,
+			tracks: []
+		});
 		signIn('user');
 		await renderPage();
 
-		await expect.element(page.getByText('In Library').first()).toBeVisible();
+		await expect.element(page.getByText('In your library').first()).toBeVisible();
 		await expect
 			.element(page.getByRole('button', { name: /Download album/ }))
 			.not.toBeInTheDocument();
@@ -609,7 +618,7 @@ describe('share links on a matched album', () => {
 	function mayShare(): void {
 		status = (id) =>
 			id === albumId
-				? { album_id: localAlbumId, in_library: true, track_count: 4, tracks: [] }
+				? { album_id: localAlbumId, in_library: true, place: 'yours', track_count: 4, tracks: [] }
 				: notHeld(id);
 		api.use({
 			'GET /api/v3/me/shares': { can_share: true, max_days: 365, shares: [] },
@@ -685,7 +694,7 @@ describe('matched album edition controls', () => {
 	function holdLocalCopy(): void {
 		status = (id) =>
 			id === albumId
-				? { album_id: localAlbumId, in_library: true, track_count: 0, tracks: [] }
+				? { album_id: localAlbumId, in_library: true, place: 'yours', track_count: 0, tracks: [] }
 				: notHeld(id);
 	}
 
@@ -743,7 +752,8 @@ describe('choosing the edition to request', () => {
 			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
 			'GET /api/v3/albums/{album_id}/basic': ({ params }) => ({
 				...basic(params.album_id),
-				in_library: false
+				in_library: false,
+				place: 'not_held'
 			}),
 			[requestRoute]: {
 				success: true,
@@ -758,11 +768,13 @@ describe('choosing the edition to request', () => {
 		editions();
 		await renderPage();
 
-		await page.getByRole('button', { name: /^To get: Remaster\./ }).click();
+		await page
+			.getByRole('button', { name: 'Any edition. Best available copy. Change edition' })
+			.click();
 		const sheet = page.getByRole('dialog');
 		await sheet.getByRole('button', { name: /Deluxe/ }).click();
 		await expect.element(sheet.getByText('Circumambient')).toBeVisible();
-		await sheet.getByRole('button', { name: 'Choose this edition' }).first().click();
+		await sheet.getByRole('button', { name: 'Pin this edition' }).first().click();
 		await expect.element(sheet).not.toBeInTheDocument();
 		await page.getByRole('button', { name: 'Add to Library' }).click();
 
@@ -778,7 +790,12 @@ describe('choosing the edition to request', () => {
 		editions();
 		await renderPage();
 
-		await expect.element(page.getByRole('button', { name: /^To get: Remaster\./ })).toBeVisible();
+		await expect
+			.element(
+				page.getByRole('button', { name: 'Any edition. Best available copy. Change edition' })
+			)
+			.toBeVisible();
+		expect(api.calls('GET /api/v3/albums/{album_id}/editions')).toHaveLength(0);
 		await page.getByRole('button', { name: 'Add to Library' }).click();
 
 		await vi.waitFor(() => expect(api.calls(requestRoute)).toHaveLength(1));
@@ -790,11 +807,13 @@ describe('choosing the edition to request', () => {
 		editions();
 		await renderPage();
 
-		await page.getByRole('button', { name: /^To get: Remaster\./ }).click();
+		await page
+			.getByRole('button', { name: 'Any edition. Best available copy. Change edition' })
+			.click();
 		const sheet = page.getByRole('dialog');
 		await sheet.getByRole('button', { name: /Remaster/ }).click();
 		await expect.element(sheet.getByText('Circumambient')).toBeVisible();
-		await sheet.getByRole('button', { name: 'Choose this edition' }).first().click();
+		await sheet.getByRole('button', { name: 'Pin this edition' }).first().click();
 		await expect.element(sheet).not.toBeInTheDocument();
 		await page.getByRole('button', { name: 'Add to Library' }).click();
 
@@ -845,7 +864,10 @@ describe('choosing the edition to request', () => {
 		await renderPage();
 
 		await expect.element(page.getByRole('button', { name: 'Add to Library' })).toBeVisible();
-		await expect.element(page.getByRole('button', { name: /^To get:/ })).not.toBeInTheDocument();
+		await expect.element(page.getByRole('button', { name: /Any edition/ })).not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('button', { name: /^Pinned edition:/ }))
+			.not.toBeInTheDocument();
 		await page.getByRole('button', { name: 'Add to Library' }).click();
 
 		await vi.waitFor(() => expect(api.calls(requestRoute)).toHaveLength(1));
@@ -860,7 +882,13 @@ describe('choosing the edition to request', () => {
 		// The copy was removed: the status names it but holds no files.
 		status = (id) =>
 			id === albumId
-				? { album_id: localAlbumId, in_library: false, track_count: 0, tracks: [] }
+				? {
+						album_id: localAlbumId,
+						in_library: false,
+						place: 'not_held',
+						track_count: 0,
+						tracks: []
+					}
 				: notHeld(id);
 		api.use({
 			'GET /api/v3/library/albums/{id}': ({ params }) =>
@@ -869,7 +897,8 @@ describe('choosing the edition to request', () => {
 					: apiError(404, 'NOT_FOUND', 'Unknown album'),
 			'GET /api/v3/albums/{album_id}/basic': ({ params }) => ({
 				...basic(params.album_id),
-				in_library: false
+				in_library: false,
+				place: 'not_held'
 			})
 		});
 		plan = {
@@ -905,12 +934,15 @@ describe('choosing the edition to request', () => {
 		);
 		await vi.waitFor(() => expect(view.client.isFetching()).toBe(0));
 
-		await expect.element(page.getByRole('button', { name: /^To get: Remaster\./ })).toBeVisible();
+		const anyPlate = page.getByRole('button', {
+			name: 'Any edition. Best available copy. Change edition'
+		});
+		await expect.element(anyPlate).toBeVisible();
 		await expect.element(page.getByRole('button', { name: /^Edition:/ })).not.toBeInTheDocument();
 		expect(api.calls(planRoute)).toHaveLength(0);
 		expect(api.calls(editionRoute)).toHaveLength(0);
 
-		await page.getByRole('button', { name: /^To get: Remaster\./ }).click();
+		await anyPlate.click();
 		const sheet = page.getByRole('dialog');
 		await expect.element(sheet.getByRole('button', { name: /Deluxe/ })).toBeVisible();
 		await expect.element(sheet.getByText('Yours now')).not.toBeInTheDocument();
@@ -966,10 +998,16 @@ describe('a copy the library holds under the same name', () => {
 	});
 
 	it('shows no note on an album the library holds', async () => {
-		status = (id) => ({ album_id: id, in_library: true, track_count: 4, tracks: [] });
+		status = (id) => ({
+			album_id: id,
+			in_library: true,
+			place: 'yours',
+			track_count: 4,
+			tracks: []
+		});
 		await renderPage();
 
-		await expect.element(page.getByText('In Library').first()).toBeVisible();
+		await expect.element(page.getByText('In your library').first()).toBeVisible();
 		await expect.element(note()).not.toBeInTheDocument();
 		expect(api.calls(unlinkedRoute)).toHaveLength(0);
 	});
@@ -984,6 +1022,7 @@ describe('the page agrees with the edition', () => {
 				? {
 						album_id: localAlbumId,
 						in_library: true,
+						place: 'yours',
 						track_count: 4,
 						tracks: songs.map((_, i) => ({
 							...localTrack(i, localAlbumId),
@@ -1159,7 +1198,8 @@ describe('a local album opened by its own id', () => {
 				items: songs.map((_, i) => localTrack(i, localAlbumId)),
 				total: songs.length,
 				offset: 0,
-				limit: 500
+				limit: 500,
+				verified_track_ids: []
 			},
 			'GET /api/v3/library/albums/{album_id}/reidentification/releases': {
 				items: [],
@@ -1288,6 +1328,7 @@ describe('empty copies and forgetting an empty album', () => {
 		status = (id) => ({
 			album_id: id === albumId ? liveCopyId : id,
 			in_library: true,
+			place: 'yours',
 			track_count: 4,
 			tracks: []
 		});
@@ -1306,7 +1347,7 @@ describe('empty copies and forgetting an empty album', () => {
 		});
 
 		const firstView = await renderPage(albumId);
-		await expect.element(page.getByText('In Library').first()).toBeVisible();
+		await expect.element(page.getByText('In your library').first()).toBeVisible();
 		await vi.waitFor(() => {
 			expect(api.calls('GET /api/v3/library/albums/{id}').length).toBeGreaterThanOrEqual(1);
 			expect(api.calls('GET /api/v3/library/albums/{id}/copies').length).toBeGreaterThanOrEqual(1);
@@ -1341,6 +1382,7 @@ describe('empty copies and forgetting an empty album', () => {
 		status = (id) => ({
 			album_id: id === localAlbumId ? localAlbumId : liveCopyId,
 			in_library: id !== localAlbumId,
+			place: id !== localAlbumId ? 'yours' : 'not_held',
 			track_count: id === localAlbumId ? 0 : 4,
 			tracks: []
 		});
@@ -1351,7 +1393,13 @@ describe('empty copies and forgetting an empty album', () => {
 					: params.id === liveCopyId
 						? liveCopy()
 						: apiError(404, 'NOT_FOUND', 'Unknown album'),
-			'GET /api/v3/library/albums/{id}/tracks': { items: [], total: 0, offset: 0, limit: 100 },
+			'GET /api/v3/library/albums/{id}/tracks': {
+				items: [],
+				total: 0,
+				offset: 0,
+				limit: 100,
+				verified_track_ids: []
+			},
 			'GET /api/v3/library/albums': { items: [], total: 0, next: null },
 			'GET /api/v3/library/albums/{id}/copies': {
 				items: [liveCopy()],
@@ -1397,6 +1445,7 @@ describe('empty copies and forgetting an empty album', () => {
 		status = () => ({
 			album_id: localAlbumId,
 			in_library: false,
+			place: 'not_held',
 			track_count: 0,
 			tracks: []
 		});
@@ -1445,6 +1494,7 @@ describe('empty copies and forgetting an empty album', () => {
 		status = () => ({
 			album_id: localAlbumId,
 			in_library: false,
+			place: 'not_held',
 			track_count: 0,
 			tracks: []
 		});
@@ -1632,6 +1682,7 @@ describe('per-copy album switcher and admin merge', () => {
 				return {
 					album_id: copy2Id,
 					in_library: true,
+					place: 'yours',
 					track_count: 1,
 					tracks: [{ ...copy2Track, below_cutoff: false, current_tier: 'lossless' }]
 				};
@@ -1639,6 +1690,7 @@ describe('per-copy album switcher and admin merge', () => {
 			return {
 				album_id: copy1Id,
 				in_library: true,
+				place: 'yours',
 				track_count: 1,
 				tracks: [{ ...copy1Track, below_cutoff: false, current_tier: 'lossless' }]
 			};
@@ -1659,7 +1711,8 @@ describe('per-copy album switcher and admin merge', () => {
 				items: params.mbid === copy2Id ? [copy2Track] : [copy1Track],
 				total: 1,
 				offset: 0,
-				limit: 500
+				limit: 500,
+				verified_track_ids: []
 			}),
 			'GET /api/v3/library/albums/{album_id}/edition': ({ params }) => ({
 				album_id: params.album_id,

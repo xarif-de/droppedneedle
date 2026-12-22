@@ -13,7 +13,7 @@ use crate::requests::batches::store::BatchStore;
 use crate::requests::error::RequestsError;
 use crate::requests::ledger::{RequestRecord, RequestStatus, validate_mbid};
 use crate::requests::models::{
-    ActiveCountResponse, ActiveRequestsResponse, HistoryQuery, HistoryResponse,
+    ActiveCountResponse, ActiveRequestsResponse, HistoryQuery, HistoryResponse, HistoryScope,
     REIMPORTABLE_FILTER, RequestItem, RequestKind, RequestTaskState, WaitingReason,
     WantedActionResponse, WantedItem, WantedRemovalResponse, WantedResponse, WantedRetryingItem,
 };
@@ -80,14 +80,16 @@ impl From<&RequestRecord> for RequestItem {
 }
 
 impl RequestsService {
-    /// Live rows. Admins see every row; anyone else sees their own.
+    /// Live rows. Admins see every row unless `mine_only` is `true`; anyone
+    /// else always sees only their own (including co-requested) rows.
     /// A read never writes: rows follow
     /// their tasks when the tasks settle.
     pub async fn active(
         &self,
         principal: &Principal,
+        mine_only: bool,
     ) -> Result<ActiveRequestsResponse, RequestsError> {
-        let owner = (!principal.is_admin()).then_some(principal.user_id());
+        let owner = (mine_only || !principal.is_admin()).then_some(principal.user_id());
         let rows = self.store.active(owner, None).await?;
         let items = self.to_items(&rows).await;
         Ok(ActiveRequestsResponse {
@@ -143,12 +145,21 @@ impl RequestsService {
                 message: "Only admins can filter on reimportable requests".to_owned(),
             });
         }
-        let owner = (!principal.is_admin()).then_some(principal.user_id());
+        let scope = match (principal.is_admin(), query.requester) {
+            (true, Some(requester)) => HistoryScope::Owner(principal.user_id(), requester),
+            (true, None) => HistoryScope::All,
+            (false, None) => HistoryScope::Member(principal.user_id()),
+            (false, Some(_)) => {
+                return Err(RequestsError::Forbidden {
+                    message: "Only admins can filter request history by requester".to_owned(),
+                });
+            }
+        };
         let offset = page.saturating_sub(1).saturating_mul(page_size);
         let (rows, total) = self
             .store
             .history(
-                owner,
+                scope,
                 kind,
                 query.status.as_deref(),
                 sort,
@@ -210,9 +221,11 @@ impl RequestsService {
         let syncs = crate::spotify_sync::store::pending_grant_count(self.library.db())
             .await
             .map_err(|error| crate::requests::sqlite::lane_error("spotify_sync.pending", error))?;
+        let adds = self.library_adds_people().await?;
         Ok(ActiveCountResponse {
             count: asks
                 .saturating_add(cards)
+                .saturating_add(adds)
                 .saturating_add(follows)
                 .saturating_add(mixes)
                 .saturating_add(syncs),
@@ -258,7 +271,10 @@ impl RequestsService {
                 items,
             });
         }
-        Ok(ApprovalCardListResponse { cards })
+        Ok(ApprovalCardListResponse {
+            cards,
+            library_adds: self.library_adds_cards().await?,
+        })
     }
 
     /// Wanted watches plus the still-retrying set. Admins see every row.
@@ -449,13 +465,11 @@ impl RequestsService {
         if let Some(reason) = reasons.get(owner) {
             return *reason;
         }
-        let reason = match self.store.role_of(owner).await {
-            Ok(Some(role)) => {
-                let principal = Principal::acting_for(owner, role, None);
-                self.waiting_reason_for(&principal, self.now_epoch())
-                    .await
-                    .map(|reason| reason.or(Some(WaitingReason::WaitingToStart)))
-            }
+        let reason = match self.store.account_of(owner).await {
+            Ok(Some(principal)) => self
+                .waiting_reason_for(&principal, self.now_epoch())
+                .await
+                .map(|reason| reason.or(Some(WaitingReason::WaitingToStart))),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
@@ -491,15 +505,40 @@ impl RequestsService {
         match self.dispatch.task(task_id).await {
             Ok(Some(snapshot)) => {
                 item.task_state = RequestTaskState::of(&snapshot);
-                item.progress = Some(snapshot.progress_percent as f64);
-                item.size = snapshot.total_size_bytes.map(|total| total as f64);
-                item.size_remaining = snapshot
-                    .total_size_bytes
-                    .map(|total| (total - snapshot.downloaded_bytes).max(0) as f64);
+                match record.status {
+                    RequestStatus::Imported => {
+                        item.progress = Some(100.0);
+                        item.size = snapshot.total_size_bytes.map(|total| total as f64);
+                        item.size_remaining = snapshot.total_size_bytes.map(|_| 0.0);
+                        item.error_message = None;
+                    }
+                    RequestStatus::Pending
+                    | RequestStatus::Queued
+                    | RequestStatus::Downloading
+                    | RequestStatus::AwaitingApproval
+                    | RequestStatus::Cancelling => {
+                        item.progress = Some(snapshot.progress_percent as f64);
+                        item.size = snapshot.total_size_bytes.map(|total| total as f64);
+                        item.size_remaining = snapshot
+                            .total_size_bytes
+                            .map(|total| (total - snapshot.downloaded_bytes).max(0) as f64);
+                        item.error_message = None;
+                    }
+                    RequestStatus::Failed
+                    | RequestStatus::Incomplete
+                    | RequestStatus::Rejected
+                    | RequestStatus::Cancelled => {
+                        item.progress = Some(snapshot.progress_percent as f64);
+                        item.size = snapshot.total_size_bytes.map(|total| total as f64);
+                        item.size_remaining = snapshot
+                            .total_size_bytes
+                            .map(|total| (total - snapshot.downloaded_bytes).max(0) as f64);
+                        item.error_message = snapshot.error_message;
+                    }
+                }
                 if snapshot.status == TaskStatus::Queued && !self.readiness.sources.can_acquire() {
                     item.waiting_reason = Some(WaitingReason::NoDownloadSource);
                 }
-                item.error_message = snapshot.error_message;
                 item.quality = snapshot.quality;
                 item.protocol = Some(snapshot.protocol);
             }

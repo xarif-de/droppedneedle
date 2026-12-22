@@ -15,12 +15,12 @@
 	import { defaultSortOrder } from '$lib/features/remote-library/queries/remoteSources';
 	import type { RemoteAlbum } from '$lib/features/remote-library/queries/types';
 	import type { PlaybackMeta, QueueItem } from '$lib/features/player/playback/types';
-	import { playerStore } from '$lib/features/player/state/player.svelte';
+	import { queueMenuItems } from '$lib/features/player/state/queueMenu';
 	import { toastStore } from '$lib/stores/toast';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import ContextMenu from '$lib/ui/ContextMenu.svelte';
 	import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
-	import AddToPlaylistModal from '$lib/features/playlists/components/AddToPlaylistModal.svelte';
+	import { openGlobalPlaylistModal } from '$lib/features/playlists/state/playlistModal.svelte';
 	import SourceAlbumModal from '$lib/features/remote-library/components/SourceAlbumModal.svelte';
 	import LibraryFilterBar from '$lib/features/remote-library/components/LibraryFilterBar.svelte';
 	import Button from '$lib/ui/Button.svelte';
@@ -28,12 +28,15 @@
 	import CardTitle from '$lib/ui/CardTitle.svelte';
 	import IconButton from '$lib/ui/IconButton.svelte';
 	import QueryBoundary from '$lib/ui/QueryBoundary.svelte';
+	import VirtualRows from '$lib/ui/VirtualRows.svelte';
 	import { getCoverUrl } from '$lib/utils/errorHandling';
 	import { withBasePath } from '$lib/utils/basePath';
-	import { ChevronLeft, ListMusic, ListPlus, ListStart, Play, Shuffle } from 'lucide-svelte';
+	import { ChevronLeft, ListMusic, Play, Shuffle } from 'lucide-svelte';
+	import { count } from '$lib/utils/formatting';
 	import type { PageData } from './$types';
 
 	const DECADES = ['2020s', '2010s', '2000s', '1990s', '1980s', '1970s', '1960s'];
+	const LINE_PITCH = 290;
 
 	let { data }: { data: PageData } = $props();
 	const remote = $derived(data.remote);
@@ -64,7 +67,6 @@
 	let detailOpen = $state(false);
 	let playingId = $state<string | null>(null);
 	let menuLoadingId = $state<string | null>(null);
-	let playlistModal = $state<{ open: (tracks: QueueItem[]) => void } | null>(null);
 
 	// Plex filters by mood and decade; Jellyfin by studio, year and tag from its facets.
 	const albumParams = $derived({
@@ -101,6 +103,7 @@
 	getRemoteFoldersQuery(() => caps.folders);
 
 	const total = $derived(albumsQuery.data?.pages.at(-1)?.total ?? 0);
+	const albums = $derived(albumsQuery.data?.pages.flatMap((p) => p.items) ?? []);
 	const recentAlbums = $derived(recentQuery.data ?? []);
 	const favoriteAlbums = $derived(caps.favorites ? (favoritesQuery.data?.albums ?? []) : []);
 	const moodChips = $derived(
@@ -155,18 +158,19 @@
 		}
 	}
 
-	async function withAlbumQueue(album: RemoteAlbum, use: (items: QueueItem[]) => void) {
+	/** An album's songs for the queue, or none once it has said why there are none. */
+	async function albumQueueItems(album: RemoteAlbum): Promise<QueueItem[]> {
 		menuLoadingId = album.id;
 		try {
 			const tracks = await fetchRemoteAlbumTracks(remote.source, album.id);
 			const items = remote.albumQueue(tracks.items, meta(album));
 			if (items.length === 0) {
 				toastStore.show({ message: 'No tracks found for this album', type: 'info' });
-				return;
 			}
-			use(items);
+			return items;
 		} catch {
 			toastStore.show({ message: 'Failed to load album tracks', type: 'error' });
+			return [];
 		} finally {
 			menuLoadingId = null;
 		}
@@ -175,22 +179,14 @@
 	function albumMenu(album: RemoteAlbum): MenuItem[] {
 		const disabled = menuLoadingId === album.id;
 		return [
-			{
-				label: 'Add to Queue',
-				icon: ListPlus,
-				onclick: () => void withAlbumQueue(album, (items) => playerStore.addMultipleToQueue(items)),
-				disabled
-			},
-			{
-				label: 'Play Next',
-				icon: ListStart,
-				onclick: () => void withAlbumQueue(album, (items) => playerStore.playMultipleNext(items)),
-				disabled
-			},
+			...queueMenuItems(() => albumQueueItems(album), { disabled }),
 			{
 				label: 'Add to Playlist',
 				icon: ListMusic,
-				onclick: () => void withAlbumQueue(album, (items) => playlistModal?.open(items)),
+				onclick: async () => {
+					const items = await albumQueueItems(album);
+					if (items.length > 0) openGlobalPlaylistModal(items);
+				},
 				disabled
 			}
 		];
@@ -240,7 +236,9 @@
 		</span>
 		<h1 class="text-2xl font-bold">{remote.label} Library</h1>
 		{#if statsQuery.data}
-			<span class="badge badge-neutral">{statsQuery.data.total_albums ?? 0} albums</span>
+			<span class="badge badge-neutral">
+				{count(statsQuery.data.total_albums ?? 0, 'album', 'albums')}
+			</span>
 		{/if}
 	</div>
 
@@ -310,11 +308,16 @@
 				</p>
 			</Card>
 		{/snippet}
-		{#snippet children(result)}
-			<div
-				class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4"
-			>
-				{#each result.pages.flatMap((p) => p.items) as album (album.id)}
+		<VirtualRows
+			count={albums.length}
+			pitch={LINE_PITCH}
+			layout="grid"
+			label="{remote.label} albums"
+			class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4"
+		>
+			{#snippet item(index)}
+				{@const album = albums[index]}
+				{#if album}
 					<Card
 						variant="raised"
 						padding="none"
@@ -390,25 +393,23 @@
 							<p class="text-xs opacity-70 line-clamp-1">{album.artist_name}</p>
 						</div>
 					</Card>
-				{/each}
-			</div>
+				{/if}
+			{/snippet}
+		</VirtualRows>
 
-			{#if albumsQuery.hasNextPage}
-				<div class="flex justify-center mt-6">
-					<Button
-						variant="ghost"
-						loading={albumsQuery.isFetchingNextPage}
-						onclick={() => void albumsQuery.fetchNextPage()}
-					>
-						Show more
-					</Button>
-				</div>
-			{/if}
-		{/snippet}
+		{#if albumsQuery.hasNextPage}
+			<div class="flex justify-center mt-6">
+				<Button
+					variant="ghost"
+					loading={albumsQuery.isFetchingNextPage}
+					onclick={() => void albumsQuery.fetchNextPage()}
+				>
+					Show more
+				</Button>
+			</div>
+		{/if}
 	</QueryBoundary>
 </div>
-
-<AddToPlaylistModal bind:this={playlistModal} />
 
 <SourceAlbumModal
 	bind:open={detailOpen}

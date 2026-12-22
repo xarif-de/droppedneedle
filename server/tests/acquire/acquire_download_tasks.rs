@@ -115,6 +115,15 @@ fn post(uri: &str, who: Who) -> (Request<Body>, Who) {
     (request, who)
 }
 
+fn delete(uri: &str, who: Who) -> (Request<Body>, Who) {
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    (request, who)
+}
+
 /// The production worker over `journal`, its settings beside the scratch
 /// database, with no download client set up.
 async fn idle_worker(journal: &Arc<Journal>) -> Arc<DownloadWorker> {
@@ -640,7 +649,10 @@ async fn queue_journey_scopes_explains_retries_and_clears() {
     let (status, _) = send(&journal, get("/api/v3/downloads/quarantine", USER)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (_, body) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
+    assert_eq!(body["total"], 1, "{body}");
     assert_eq!(body["items"][0]["username"], "peer");
+    assert_eq!(body["items"][0]["album_title"], "album");
+    assert_eq!(body["items"][0]["artist_name"], "artist");
 
     let (status, body) = send(
         &journal,
@@ -651,6 +663,7 @@ async fn queue_journey_scopes_explains_retries_and_clears() {
     let successor = body["task_id"].as_str().unwrap().to_owned();
     let (_, body) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
     assert_eq!(body["items"].as_array().map(Vec::len), Some(0));
+    assert_eq!(body["total"], 0);
 
     journal
         .run("test.seed", |store| {
@@ -678,6 +691,7 @@ async fn queue_journey_scopes_explains_retries_and_clears() {
     assert_eq!(body["cleared"], 2, "every entry, whatever its album");
     let (_, body) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
     assert_eq!(body["items"].as_array().map(Vec::len), Some(0));
+    assert_eq!(body["total"], 0);
 
     let uri = format!("/api/v3/downloads/tasks/{successor}/cancel");
     let (status, _) = send(&journal, post(&uri, USER)).await;
@@ -689,9 +703,409 @@ async fn queue_journey_scopes_explains_retries_and_clears() {
         "the done task, the cancelled retry and the failure it retried"
     );
 
+    let now_ms = (now_f64() * 1000.0) as i64;
+    journal
+        .db()
+        .write("test.seed_held", move |tx| {
+            tx.execute_batch(&format!(
+                "INSERT INTO acquire_held_entries (id, user_id, origin, group_key, \
+                   release_group_mbid, state, created_at, expires_at) \
+                 VALUES (1, 'u-bob', 'download', 'album:rg-bob-held', 'rg-bob-held', 'held', \
+                   {now_ms}, {now_ms} + 86400000);"
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
     let (_, body) = send(&journal, get("/api/v3/downloads/activity-summary", USER)).await;
     assert_eq!(body["failed_count"], 0);
     assert_eq!(body["active_count"], 0);
+    assert_eq!(
+        body["held_count"], 0,
+        "a non-admin's held count excludes another user's held entry: {body}"
+    );
+    let (_, body) = send(&journal, get("/api/v3/downloads/activity-summary", ADMIN)).await;
+    assert_eq!(
+        body["held_count"], 1,
+        "an admin's held count includes another user's held entry: {body}"
+    );
+}
+
+// Quarantine grouping, opaque plugin identities, keyset paging and group
+// delete: Soulseek groups by (release_group, user) across timestamps and discs
+// or by (user, folder) with no release group; other sources never group; plugin
+// identities (even `<text>\x1f<digits>`) never leak; keyset paging neither
+// repeats nor skips when rows arrive between pages.
+#[tokio::test]
+async fn quarantine_list_groups_pages_and_hides_identities() {
+    use droppedneedle_acquire::downloads::QUARANTINE_TTL_SECONDS;
+
+    let db = AcquireDb::scratch().unwrap();
+    db.add_user("u-ada", "Ada", "user").await.unwrap();
+    let journal = Arc::new(Journal::new(db.clone(), quiet_ticks()));
+    let now = now_f64();
+    let expired_ms = ((now - QUARANTINE_TTL_SECONDS - 3600.0) * 1000.0) as i64;
+    let json_payload = r#"{"url":"https://secret.example/tracks/86330326","track_count":13}"#;
+    let delim_payload = "opaque-plugin-token\u{1f}340";
+
+    journal
+        .run("test.seed", move |store| {
+            store.insert_task(
+                &NewTask {
+                    artist_name: "Old Artist".to_owned(),
+                    album_title: "Old Title".to_owned(),
+                    release_group_mbid: "rg-plugin".to_owned(),
+                    ..task("qp-old")
+                },
+                now - 600.0,
+            )?;
+            store.insert_task(
+                &NewTask {
+                    artist_name: "Halcyon Press".to_owned(),
+                    album_title: "Copper & Static".to_owned(),
+                    release_group_mbid: "rg-plugin".to_owned(),
+                    ..task("qp-new")
+                },
+                now - 5.0,
+            )?;
+            store.insert_task(&task("qs-album"), now - 10.0)?;
+            // 1. Plugin JSON payload with known release group.
+            store.record_quarantine(
+                "plugin:qobuz-dl",
+                json_payload,
+                "download_failed",
+                Some(TaskOutcome::new(
+                    Reason::DownloadFailed,
+                    "upstream stream link expired (HTTP 410)",
+                )),
+                Some("rg-plugin"),
+                now - 10.0,
+                QUARANTINE_TTL_SECONDS,
+            )?;
+            // 2. Plugin `<text>0x1F<digits>` identity with no release group.
+            store.record_quarantine(
+                "plugin:qobuz-dl",
+                delim_payload,
+                "download_failed",
+                Some(TaskOutcome::new(Reason::DownloadFailed, "plugin failed")),
+                None,
+                now - 15.0,
+                QUARANTINE_TTL_SECONDS,
+            )?;
+            // 3. Soulseek: 01.flac blocked earlier, then the whole multi-disc
+            // folder fails later (INSERT OR IGNORE keeps 01.flac's older row).
+            store.record_quarantine(
+                "soulseek",
+                "vinylhoarder/Music/CD1/01.flac",
+                "download_failed",
+                Some(TaskOutcome::new(Reason::Stalled, "stalled earlier")),
+                Some("rg-1"),
+                now - 3600.0,
+                QUARANTINE_TTL_SECONDS,
+            )?;
+            for path in [
+                "vinylhoarder/Music/CD1/01.flac",
+                "vinylhoarder/Music/CD1/02.flac",
+                "vinylhoarder/Music/CD2/03.flac",
+            ] {
+                store.record_quarantine(
+                    "soulseek",
+                    path,
+                    "download_failed",
+                    Some(TaskOutcome::new(Reason::Stalled, "stalled after 180s")),
+                    Some("rg-1"),
+                    now - 20.0,
+                    QUARANTINE_TTL_SECONDS,
+                )?;
+            }
+            // 4. Legacy 0x1F Soulseek row of another peer for rg-1.
+            store.record_quarantine(
+                "soulseek",
+                "oldpeer\u{1f}Music\\Saltwater Live\\01.flac",
+                "verify_failed",
+                Some(TaskOutcome::new(
+                    Reason::WrongAlbum,
+                    "the files' tags name a different album",
+                )),
+                Some("rg-1"),
+                now - 30.0,
+                QUARANTINE_TTL_SECONDS,
+            )?;
+            // 5 & 6. Two Usenet releases, same source, no release group, same timestamp.
+            store.record_quarantine(
+                "usenet",
+                "album.one.flac\u{1f}320",
+                "verify_failed",
+                Some(TaskOutcome::new(Reason::NoAudio, "no audio tracks")),
+                None,
+                now - 40.0,
+                QUARANTINE_TTL_SECONDS,
+            )?;
+            store.record_quarantine(
+                "usenet",
+                "album.two.flac\u{1f}410",
+                "verify_failed",
+                Some(TaskOutcome::new(Reason::NoAudio, "no audio tracks")),
+                None,
+                now - 40.0,
+                QUARANTINE_TTL_SECONDS,
+            )?;
+            // 7 & 8. Two Soulseek folders, same peer, no release group, same timestamp.
+            // Album A mixes NULL and '' (v2 carry-over) release_group_mbid and
+            // whitespace around the username: both belong to one group and must be
+            // deleted together.
+            for (path, rg) in [
+                ("folderpeer/Music/Album A/01.flac", None),
+                ("  folderpeer /Music/Album A/02.flac", Some("")),
+                ("folderpeer/Music/Album B/01.flac", None),
+            ] {
+                store.record_quarantine(
+                    "soulseek",
+                    path,
+                    "download_failed",
+                    None,
+                    rg,
+                    now - 50.0,
+                    QUARANTINE_TTL_SECONDS,
+                )?;
+            }
+            // 9. Deezer with no release group.
+            store.record_quarantine(
+                "deezer",
+                "deezer:album:999",
+                "download_failed",
+                Some(TaskOutcome::new(Reason::AccountRefused, "")),
+                None,
+                now - 60.0,
+                QUARANTINE_TTL_SECONDS,
+            )?;
+            // 10 & 11. Blank-user Soulseek rows stay ungrouped and delete by id.
+            for path in ["   /Music/Blank/01.flac", "   /Music/Blank/02.flac"] {
+                store.record_quarantine(
+                    "soulseek",
+                    path,
+                    "download_failed",
+                    None,
+                    None,
+                    now - 70.0,
+                    QUARANTINE_TTL_SECONDS,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Expired rows inserted directly: one standalone, one belonging to vinylhoarder/rg-1.
+    db.write("test.seed_expired", move |tx| {
+        tx.execute(
+            "INSERT INTO download_quarantine (source, identity, release_group_mbid, reason, quarantined_at) \
+             VALUES ('usenet', 'expired.release\u{1f}100', NULL, 'download_failed', ?1), \
+                    ('soulseek', 'vinylhoarder/Music/CD1/00.flac', 'rg-1', 'download_failed', ?1)",
+            rusqlite::params![expired_ms],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let (status, body) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body_text = body.to_string();
+    for secret in [
+        "secret.example",
+        "86330326",
+        "opaque-plugin-token",
+        "expired.release",
+    ] {
+        assert!(!body_text.contains(secret), "leaked {secret}: {body_text}");
+    }
+    assert_eq!(body["total"], 11, "eleven live groups: {body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 11, "{body}");
+
+    // Plugin with JSON payload + known album; no removed wire fields.
+    assert_eq!(items[0]["album_title"], "Copper & Static");
+    assert_eq!(items[0]["artist_name"], "Halcyon Press");
+    assert_eq!(
+        items[0]["detail"],
+        "upstream stream link expired (HTTP 410)"
+    );
+    for removed in ["identity", "client_id", "filename", "reason", "reason_code"] {
+        assert!(
+            items[0].get(removed).is_none(),
+            "removed field {removed} present"
+        );
+    }
+    // Plugin with `<text>0x1F<digits>` identity never exposes its text.
+    assert_eq!(items[1]["album_title"], "Unknown album");
+    assert!(items[1]["release_name"].is_null());
+
+    // Multi-timestamp, multi-disc Soulseek group: 3 live files (expired 00.flac not counted).
+    assert_eq!(items[2]["username"], "vinylhoarder");
+    assert_eq!(items[2]["folder"], "CD2");
+    assert_eq!(items[2]["file_count"], 3);
+    assert!(items[2]["detail"].is_null(), "stalled detail dropped");
+    let slsk_group_id = items[2]["id"].as_i64().unwrap();
+
+    // Legacy 0x1F Soulseek row.
+    assert_eq!(items[3]["username"], "oldpeer");
+    assert_eq!(items[3]["folder"], "Saltwater Live");
+    assert_eq!(items[3]["detail"], "the files' tags name a different album");
+
+    // Two Usenet releases at identical timestamp stay separate.
+    let usenet_titles: Vec<&str> = items[4..6]
+        .iter()
+        .map(|row| row["album_title"].as_str().unwrap())
+        .collect();
+    assert!(usenet_titles.contains(&"album.one.flac") && usenet_titles.contains(&"album.two.flac"));
+    let usenet_one_id = items[4]["id"].as_i64().unwrap();
+    let usenet_two_title = items[5]["album_title"].as_str().unwrap().to_owned();
+
+    // Two Soulseek folders at identical timestamp with no release group stay separate.
+    let folder_a = items[6..8]
+        .iter()
+        .find(|r| r["folder"] == "Album A")
+        .expect("Album A");
+    let folder_b = items[6..8]
+        .iter()
+        .find(|r| r["folder"] == "Album B")
+        .expect("Album B");
+    assert_eq!(folder_a["file_count"], 2);
+    assert_eq!(folder_b["file_count"], 1);
+    let folder_a_id = folder_a["id"].as_i64().unwrap();
+    assert_eq!(items[8]["album_title"], "Unknown album");
+    // Blank-user Soulseek rows stay ungrouped (two separate 1-file rows).
+    assert_eq!(items[9]["file_count"], 1);
+    assert_eq!(items[10]["file_count"], 1);
+    let blank_one_id = items[9]["id"].as_i64().unwrap();
+
+    // Keyset paging: inserting a brand-new row between page 1 and page 2
+    // neither repeats nor skips any existing group.
+    let (_, p1) = send(&journal, get("/api/v3/downloads/quarantine?limit=3", ADMIN)).await;
+    assert_eq!(p1["total"], 11);
+    let mut seen_ids: Vec<i64> = p1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    let mut cursor = p1["next_cursor"].as_str().map(str::to_owned);
+    assert!(cursor.is_some());
+    journal
+        .run("test.insert_between_pages", move |store| {
+            store.record_quarantine(
+                "usenet",
+                "arrived.mid.page\u{1f}200",
+                "download_failed",
+                None,
+                None,
+                now - 1.0,
+                QUARANTINE_TTL_SECONDS,
+            )
+        })
+        .await
+        .unwrap();
+    while let Some(next) = cursor {
+        let uri = format!("/api/v3/downloads/quarantine?limit=3&cursor={next}");
+        let (status, page) = send(&journal, get(&uri, ADMIN)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], 12, "total reflects newly added row");
+        for row in page["items"].as_array().unwrap() {
+            seen_ids.push(row["id"].as_i64().unwrap());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+    }
+    let original_ids: Vec<i64> = items.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert_eq!(
+        seen_ids, original_ids,
+        "keyset paging repeats and skips nothing"
+    );
+    let (status, _) = send(
+        &journal,
+        get("/api/v3/downloads/quarantine?cursor=bad", ADMIN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Deleting vinylhoarder's group removes ALL 4 rows (earlier, later, and expired).
+    let (status, _) = send(
+        &journal,
+        delete(
+            &format!("/api/v3/downloads/quarantine/{slsk_group_id}"),
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(
+        &journal,
+        delete(
+            &format!("/api/v3/downloads/quarantine/{slsk_group_id}"),
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let vinyl_left: i64 = db.db().one(
+        "SELECT COUNT(*) FROM download_quarantine WHERE identity LIKE 'vinylhoarder%'",
+        [],
+    );
+    assert_eq!(
+        vinyl_left, 0,
+        "deleting a group removes older and expired rows too"
+    );
+
+    // Deleting one same-timestamp Usenet release leaves the other blocked.
+    let (status, _) = send(
+        &journal,
+        delete(
+            &format!("/api/v3/downloads/quarantine/{usenet_one_id}"),
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, after_usenet) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
+    assert!(after_usenet.to_string().contains(&usenet_two_title));
+
+    // Deleting Album A frees both its NULL and '' rows and leaves Album B blocked.
+    let (status, _) = send(
+        &journal,
+        delete(
+            &format!("/api/v3/downloads/quarantine/{folder_a_id}"),
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let album_a_left: i64 = db.db().one(
+        "SELECT COUNT(*) FROM download_quarantine WHERE identity LIKE '%/Music/Album A/%'",
+        [],
+    );
+    assert_eq!(
+        album_a_left, 0,
+        "deleting a no-RG group removes both NULL and empty-string rows"
+    );
+    let (_, after_folder) = send(&journal, get("/api/v3/downloads/quarantine", ADMIN)).await;
+    let text = after_folder.to_string();
+    assert!(!text.contains("Album A") && text.contains("Album B"));
+
+    // Deleting one blank-user Soulseek row removes only that row.
+    let (status, _) = send(
+        &journal,
+        delete(
+            &format!("/api/v3/downloads/quarantine/{blank_one_id}"),
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let blank_left: i64 = db.db().one(
+        "SELECT COUNT(*) FROM download_quarantine WHERE identity LIKE '   /Music/Blank/%'",
+        [],
+    );
+    assert_eq!(blank_left, 1, "blank-user row deletes only by id");
 }
 
 // Clear hides what History lists that won't run again: a failure out of
@@ -715,6 +1129,42 @@ async fn clear_hides_what_will_not_run_again() {
     journal
         .run("test.seed", move |store| {
             for (id, user, group, origin, retries, age, status) in [
+                (
+                    "c-dismiss-0",
+                    "u-ada",
+                    "rg-dismiss",
+                    "user",
+                    0,
+                    70.0,
+                    Failed,
+                ),
+                (
+                    "c-dismiss-1",
+                    "u-ada",
+                    "rg-dismiss",
+                    "user",
+                    1,
+                    65.0,
+                    Failed,
+                ),
+                (
+                    "c-dismiss-2",
+                    "u-ada",
+                    "rg-dismiss",
+                    "user",
+                    99,
+                    60.0,
+                    Failed,
+                ),
+                (
+                    "c-dismiss-bob",
+                    "u-bob",
+                    "rg-dismiss",
+                    "user",
+                    99,
+                    58.0,
+                    Failed,
+                ),
                 ("c-spent", "u-ada", "rg-spent", "user", 99, 50.0, Failed),
                 ("c-short", "u-ada", "rg-short", "user", 99, 45.0, Partial),
                 ("c-stopped", "u-ada", "rg-stop", "user", 0, 40.0, Cancelled),
@@ -781,7 +1231,11 @@ async fn clear_hides_what_will_not_run_again() {
              INSERT INTO acquire_held_files (entry_id, root, path, original_name, source, \
                reason, state, created_at, source_task_id) \
              VALUES (1, 'held', 'h.flac', '01.flac', 'soulseek', 'weak_match', 'held', \
-               {now_ms}, 'c-held');"
+               {now_ms}, 'c-held'); \
+             INSERT INTO wanted_watches (release_group_mbid_lower, release_group_mbid, user_id, \
+               artist_name, album_title, kind, state, created_at, next_check_at) \
+             VALUES ('rg-dismiss', 'rg-dismiss', 'u-ada', 'Band', 'Album', 'missing', \
+               'watching', {now_ms}, {now_ms} + 86400000);"
         ))?;
         Ok(())
     })
@@ -798,6 +1252,100 @@ async fn clear_hides_what_will_not_run_again() {
         ids
     };
 
+    // Single-album clear (dismiss): a blank filter answers 400 and hides nothing.
+    for blank in ["", "%20%20"] {
+        let uri = format!("/api/v3/downloads/clear?release_group_mbid={blank}");
+        let (status, body) = send(&journal, post(&uri, USER)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "blank filter: {body}");
+    }
+    let (_, body) = send(
+        &journal,
+        get(
+            "/api/v3/downloads/tasks?release_group_mbid=rg-dismiss",
+            USER,
+        ),
+    )
+    .await;
+    assert_eq!(
+        listed(&body),
+        ["c-dismiss-0", "c-dismiss-1", "c-dismiss-2"],
+        "blank filter must never clear rows"
+    );
+
+    // A retrying or held album stays when dismissed by release group.
+    let (status, body) = send(
+        &journal,
+        post("/api/v3/downloads/clear?release_group_mbid=rg-chain", USER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], 0, "retrying album stays: {body}");
+    let (status, body) = send(
+        &journal,
+        post("/api/v3/downloads/clear?release_group_mbid=rg-held", USER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], 0, "held album stays: {body}");
+
+    // Dismissing one album hides its whole retry chain for the caller, leaves
+    // other albums, other users' rows and the Wanted watch alone.
+    let (status, body) = send(
+        &journal,
+        post(
+            "/api/v3/downloads/clear?release_group_mbid=rg-dismiss",
+            USER,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], 3, "every retry row of the album: {body}");
+    let (_, body) = send(
+        &journal,
+        get(
+            "/api/v3/downloads/tasks?release_group_mbid=rg-dismiss",
+            USER,
+        ),
+    )
+    .await;
+    assert!(
+        listed(&body).is_empty(),
+        "earlier retries do not peek through: {body}"
+    );
+    let (_, body) = send(
+        &journal,
+        get("/api/v3/downloads/tasks?release_group_mbid=rg-spent", USER),
+    )
+    .await;
+    assert_eq!(listed(&body), ["c-spent"], "other albums stay");
+    let (_, body) = send(
+        &journal,
+        get(
+            "/api/v3/downloads/tasks?release_group_mbid=rg-dismiss",
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(listed(&body), ["c-dismiss-bob"], "another user's row stays");
+    let watch_state: String = db.db().one(
+        "SELECT state FROM wanted_watches WHERE release_group_mbid_lower = 'rg-dismiss'",
+        [],
+    );
+    assert_eq!(watch_state, "watching", "wanted watch carries on");
+
+    // An admin dismissing the album hides the other user's row on it too,
+    // without touching that user's other albums.
+    let (status, body) = send(
+        &journal,
+        post(
+            "/api/v3/downloads/clear?release_group_mbid=rg-dismiss",
+            ADMIN,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], 1, "Bob's row on rg-dismiss: {body}");
+
     let (status, body) = send(&journal, post("/api/v3/downloads/clear", USER)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["cleared"], 5, "{body}");
@@ -808,7 +1356,7 @@ async fn clear_hides_what_will_not_run_again() {
     assert!(listed(&body).is_empty(), "the album filter hides it too");
     let (_, body) = send(&journal, get("/api/v3/downloads/activity-summary", USER)).await;
     assert_eq!(body["failed_count"], 2, "{body}");
-    assert_eq!(task_count(&db), 9, "nothing deleted");
+    assert_eq!(task_count(&db), 13, "nothing deleted");
     let remembered = journal
         .run("test.rejected", |store| {
             Ok(store
@@ -1190,7 +1738,9 @@ async fn queued_past_the_wait(
     let payload = || JobPayload {
         release_mbid: None,
         release_preferred: false,
+        edition_mode: None,
         tracks_total: None,
+        policy_revision: None,
         candidates: vec![serde_json::from_value(listed.clone()).expect("candidate decodes")],
     };
     let jobs = JobStore::new(db);
@@ -1200,7 +1750,7 @@ async fn queued_past_the_wait(
         Chosen::Reviewed => {
             let take = ReviewOutcome::Take(0, "soulseek".to_owned(), peer);
             assert!(
-                jobs.record_review(job(), payload(), "t-slow", take)
+                jobs.record_review(job(), payload(), "t-slow", take, None)
                     .await
                     .unwrap()
             );
@@ -1208,7 +1758,7 @@ async fn queued_past_the_wait(
         Chosen::Picked => {
             let park = ReviewOutcome::Park;
             assert!(
-                jobs.record_review(job(), payload(), "t-slow", park)
+                jobs.record_review(job(), payload(), "t-slow", park, None)
                     .await
                     .unwrap()
             );
@@ -1220,6 +1770,11 @@ async fn queued_past_the_wait(
                 username: peer,
                 candidate_index: 0,
                 quality_waived: false,
+                picker: droppedneedle_acquire::downloads::queue_rows::Viewer {
+                    user_id: "u1".to_owned(),
+                    admin: false,
+                },
+                searched_at: 1_000.0,
             };
             let linked = jobs.pick("job-1", picked).await.unwrap().unwrap();
             assert_eq!(linked, "t-slow", "the parked download takes the pick");
@@ -1253,15 +1808,17 @@ async fn queued_past_the_wait(
     worker.run_once(3).await;
     clock.advance(60 * 1000);
     worker.run_once(4).await;
-    let (attempts, quarantined) = journal
-        .read("test.read", |store| {
-            Ok((
-                store.list_attempts("t-slow")?,
-                store.list_quarantine()?.len(),
-            ))
-        })
+    let attempts = journal
+        .read("test.read", move |store| store.list_attempts("t-slow"))
         .await
         .unwrap();
+    let quarantined: usize = usize::try_from(
+        journal
+            .db()
+            .db()
+            .one::<i64>("SELECT COUNT(*) FROM download_quarantine", []),
+    )
+    .unwrap();
     let task = journal.read_task("t-slow").await.unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Downloading);
     let attempts = attempts
@@ -1362,10 +1919,13 @@ async fn a_restart_measures_a_copy_from_its_own_enqueue() {
     worker.run_once(1).await;
     let task = journal.read_task("t-old").await.unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Downloading);
-    let quarantined = journal
-        .read("test.read", |store| Ok(store.list_quarantine()?.len()))
-        .await
-        .unwrap();
+    let quarantined: usize = usize::try_from(
+        journal
+            .db()
+            .db()
+            .one::<i64>("SELECT COUNT(*) FROM download_quarantine", []),
+    )
+    .unwrap();
     assert_eq!(quarantined, 0, "a copy that is moving is not blocklisted");
 }
 
@@ -1606,57 +2166,18 @@ async fn a_redirected_edition_keeps_its_plan_for_later_targets() {
 const PAGE_GROUP: &str = "7a1f0c3e-2b4d-4e6f-8a9b-0c1d2e3f4a5b";
 const PAGE_RELEASE: &str = "8b2a1d4f-3c5e-4f70-9bac-1d2e3f4a5b6c";
 
-/// Catalog settings with MusicBrainz as a mirror on the scripted wire and
-/// the edition preferences reading only when `prefs`.
-struct PageSettings {
-    prefs: bool,
-}
-
-impl droppedneedle_catalog::metadata::upstream::CatalogSettings for PageSettings {
-    fn musicbrainz(
-        &self,
-    ) -> Option<droppedneedle_kernel::runtime_config::sections::MusicBrainzSettings> {
-        use droppedneedle_kernel::runtime_config::sections::{MbSourceMode, MusicBrainzSettings};
-        Some(MusicBrainzSettings {
-            source_mode: MbSourceMode::Mirror,
-            api_url: "http://127.0.0.1:9/mb/ws/2".to_owned(),
-            rate_limit: 0.0,
-            source_id: "test-source".to_owned(),
-            generation: 1,
-            ..MusicBrainzSettings::default()
-        })
-    }
-
-    fn preferences(&self) -> droppedneedle_kernel::runtime_config::sections::UserPreferences {
-        Default::default()
-    }
-
-    fn advanced(&self) -> droppedneedle_kernel::runtime_config::secret_sections::AdvancedSettings {
-        droppedneedle_catalog::metadata::upstream::audiodb_off()
-    }
-
-    fn listenbrainz_enabled(&self) -> bool {
-        false
-    }
-
-    fn store_region(&self) -> Option<String> {
-        None
-    }
-
-    fn edition_preferences(&self) -> Option<droppedneedle_library::edition_prefs::Preferences> {
-        self.prefs
-            .then(droppedneedle_library::edition_prefs::Preferences::default)
-    }
-}
-
 /// A catalog over `db` whose MusicBrainz answers one release group with one
 /// release, read through `settings`.
 fn page_catalog(
     db: &droppedneedle_kernel::db::Db,
     users: droppedneedle_auth::users::UsersDeps,
-    settings: PageSettings,
+    edition_prefs: bool,
 ) -> droppedneedle_catalog::metadata::Catalog {
     use droppedneedle_catalog::metadata::{Catalog, library::LocalCatalog, upstream::Upstream};
+    let settings =
+        crate::common::bundles::TestCatalogSettings::mirror("http://127.0.0.1:9/mb/ws/2")
+            .with_advanced(droppedneedle_catalog::metadata::upstream::audiodb_off())
+            .with_edition_preferences(edition_prefs);
     let wire = Arc::new(droppedneedle_providers::test_support::ScriptedWire::new());
     wire.answer(
         &format!("http://127.0.0.1:9/mb/ws/2/release-group/{PAGE_GROUP}"),
@@ -1830,7 +2351,7 @@ async fn an_album_asked_without_an_edition_prefers_the_page_edition() {
             Arc::new(PageTracks {
                 meanwhile: meanwhile.map(|id| (journal.clone(), id.to_owned())),
             }),
-            page_catalog(db.db(), auth.deps.clone(), PageSettings { prefs }),
+            page_catalog(db.db(), auth.deps.clone(), prefs),
         )
     };
 
@@ -1972,4 +2493,628 @@ async fn retention_cleans_orphaned_attempts_feed_and_drop_jobs() {
     assert_eq!(feed, vec!["rg-new"]);
     assert_eq!(jobs, vec!["dj-old-held", "dj-old-live", "dj-recent"]);
     assert_eq!(items, 3);
+}
+
+#[tokio::test]
+async fn download_task_reason_action_reflects_retry_exhaustion_and_reimport() {
+    use droppedneedle_acquire::downloads::landing_rows::{ImportDecisionRow, ImportOutcome};
+
+    let db = AcquireDb::scratch().unwrap();
+    db.add_user("u-ada", "Ada", "user").await.unwrap();
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    let now = now_f64();
+    let handle =
+        r#"{"source":"soulseek","username":"peer","filenames":["a.flac"],"job_name":"j1"}"#;
+
+    journal
+        .run("test.seed_reason_actions", move |store| {
+            let specs = [
+                ("t-ex-pres", "rg-1", 6, Reason::LibraryChanged, true),
+                ("t-ex-bare", "rg-2", 6, Reason::LibraryChanged, false),
+                ("t-st-pres", "rg-3", 6, Reason::Stalled, true),
+                ("t-st-bare", "rg-4", 6, Reason::Stalled, false),
+                ("t-will-retry", "rg-5", 0, Reason::LibraryChanged, true),
+            ];
+            for (id, rg, retry_count, reason, preserved) in specs {
+                store.insert_task(
+                    &NewTask {
+                        release_group_mbid: rg.to_owned(),
+                        retry_count,
+                        ..task(id)
+                    },
+                    now,
+                )?;
+                if preserved {
+                    store.insert_attempt(
+                        &format!("{id}-a0"),
+                        id,
+                        "soulseek",
+                        0,
+                        "j1",
+                        handle,
+                        AttemptState::Preserved,
+                        now,
+                    )?;
+                }
+                store.transition_task(
+                    id,
+                    TaskStatus::Failed,
+                    now,
+                    Some(TaskOutcome::new(reason, "failed")),
+                )?;
+            }
+            store.record_import_decision(&ImportDecisionRow {
+                task_id: "t-ex-pres".to_owned(),
+                attempt_id: Some("t-ex-pres-a0".to_owned()),
+                outcome: ImportOutcome::Deferred,
+                reason_code: Some(Reason::LibraryChanged),
+                detail: Some("changed".to_owned()),
+                files_total: 1,
+                decided_at: now,
+                ..ImportDecisionRow::default()
+            })?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (status, body) = send(&journal, get("/api/v3/downloads/tasks", USER)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items array");
+    let item_of = |id: &str| {
+        items
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {body}"))
+    };
+
+    // Exhausted + preserved LibraryChanged -> reimport wording, never auto-retry wording.
+    let ex_pres = item_of("t-ex-pres");
+    assert!(ex_pres["next_retry_at"].is_null(), "{ex_pres}");
+    assert_eq!(
+        ex_pres["reason"]["action"],
+        "Retry import, or start a new download."
+    );
+    assert_eq!(
+        ex_pres["decision"]["reason_action"],
+        "Retry import, or start a new download."
+    );
+    assert!(
+        !ex_pres["reason"]["action"]
+            .as_str()
+            .unwrap()
+            .contains("DroppedNeedle tries again by itself")
+    );
+
+    // Exhausted + NOT preserved LibraryChanged -> retry download wording.
+    let ex_bare = item_of("t-ex-bare");
+    assert!(ex_bare["next_retry_at"].is_null(), "{ex_bare}");
+    assert_eq!(ex_bare["reason"]["action"], "Retry this download now.");
+
+    // Exhausted Stalled: preserved vs bare.
+    let st_pres = item_of("t-st-pres");
+    assert!(st_pres["next_retry_at"].is_null(), "{st_pres}");
+    assert_eq!(
+        st_pres["reason"]["action"],
+        "Retry import, or retry this download to try another source."
+    );
+    let st_bare = item_of("t-st-bare");
+    assert!(st_bare["next_retry_at"].is_null(), "{st_bare}");
+    assert_eq!(
+        st_bare["reason"]["action"],
+        "Retry this download, or pick a source by hand."
+    );
+
+    // Not exhausted (next_retry_at is Some) -> keeps auto-retry wording.
+    let will_retry = item_of("t-will-retry");
+    assert!(!will_retry["next_retry_at"].is_null(), "{will_retry}");
+    assert_eq!(
+        will_retry["reason"]["action"],
+        "Nothing to do: DroppedNeedle tries again by itself."
+    );
+}
+
+#[tokio::test]
+async fn best_fit_intake_never_stamps_pin_while_edition_refill_and_settled_upgrade_stay_pinned() {
+    use droppedneedle_acquire::edition::EditionMode;
+    use droppedneedle_acquire::requests::models::{
+        AlbumIntake, BatchIntake, BatchItem, RequestKind,
+    };
+    use droppedneedle_acquire::requests::service::RequestsService;
+
+    const RG_BEST_FIT: &str = "11111111-1111-4111-8111-111111111111";
+    const RG_MANUAL: &str = "22222222-2222-4222-8222-222222222222";
+    const RG_GROUP_ONLY: &str = "33333333-3333-4333-8333-333333333333";
+    const RG_BATCH: &str = "44444444-4444-4444-8444-444444444444";
+    const REL_BEST_FIT: &str = "aaaa0000-0000-4000-8000-000000000001";
+    const REL_MANUAL: &str = "aaaa0000-0000-4000-8000-000000000002";
+    const REL_BATCH_BF: &str = "aaaa0000-0000-4000-8000-000000000004";
+
+    let (state, db, dispatch) = crate::acquire_requests::requests_state().await;
+    db.add_user("u-tris", "Tris", "trusted").await.unwrap();
+    db.add_user("u-ada", "Ada", "user").await.unwrap();
+    let trusted = test_principal("u-tris", Role::Trusted, "s-tris", SessionKind::Standard);
+    let plain = test_principal("u-ada", Role::User, "s-ada", SessionKind::Standard);
+    let service = RequestsService::new(&state);
+
+    // Seed three library albums:
+    // - al-bf: BestFit (automatic) settled release on RG_BEST_FIT
+    // - al-man: Manual settled release on RG_MANUAL
+    // - al-grp: group-only (release_mbid IS NULL) on RG_GROUP_ONLY
+    // - al-batch: BestFit on RG_BATCH
+    db.write("test.seed_library_editions", move |tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+               VALUES ('ar1', 'Artist', 'artist', 'person', 0, 0);
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+               album_artist_id, grouping_source, album_artist_name, created_at, updated_at)
+               VALUES ('al-bf', 'r1', 'g-bf', 'BestFit Album', 'bestfit album', 'ar1', 'automatic', 'Artist', 0, 0),
+                      ('al-man', 'r1', 'g-man', 'Manual Album', 'manual album', 'ar1', 'automatic', 'Artist', 0, 0),
+                      ('al-grp', 'r1', 'g-grp', 'GroupOnly Album', 'grouponly album', 'ar1', 'automatic', 'Artist', 0, 0),
+                      ('al-batch', 'r1', 'g-batch', 'Batch Album', 'batch album', 'ar1', 'automatic', 'Artist', 0, 0);
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+               path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+               album_title, album_title_folded, file_format, bit_rate, ingest_source, imported_at,
+               membership_source)
+               VALUES ('t-bf', 'al-bf', 'r1', '/music/bf.mp3', 'bf.mp3', 'h-bf', 1, 0, 's', 'T', 't', 'BestFit Album', 'bestfit album', 'mp3', 192, 'scan', 0, 'automatic'),
+                      ('t-man', 'al-man', 'r1', '/music/man.mp3', 'man.mp3', 'h-man', 1, 0, 's', 'T', 't', 'Manual Album', 'manual album', 'mp3', 192, 'scan', 0, 'automatic'),
+                      ('t-grp', 'al-grp', 'r1', '/music/grp.mp3', 'grp.mp3', 'h-grp', 1, 0, 's', 'T', 't', 'GroupOnly Album', 'grouponly album', 'mp3', 192, 'scan', 0, 'automatic'),
+                      ('t-batch', 'al-batch', 'r1', '/music/batch.mp3', 'batch.mp3', 'h-batch', 1, 0, 's', 'T', 't', 'Batch Album', 'batch album', 'mp3', 192, 'scan', 0, 'automatic');
+             INSERT INTO local_album_external_identities (local_album_id, provider,
+               release_group_mbid, release_mbid, decision_source, selected_at, row_revision)
+               VALUES ('al-bf', 'musicbrainz', '{RG_BEST_FIT}', '{REL_BEST_FIT}', 'automatic', 0, 1),
+                      ('al-man', 'musicbrainz', '{RG_MANUAL}', '{REL_MANUAL}', 'manual', 0, 1),
+                      ('al-grp', 'musicbrainz', '{RG_GROUP_ONLY}', NULL, 'automatic', 0, 1),
+                      ('al-batch', 'musicbrainz', '{RG_BATCH}', '{REL_BATCH_BF}', 'automatic', 0, 1);"
+        ))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 1) Album intake over BestFit leaves request_history.release_mbid == None, and
+    //    dispatches AnyOfGroup (with REL_BEST_FIT as preferred reference in plan).
+    let res_bf = service
+        .request_album(
+            &trusted,
+            &AlbumIntake {
+                musicbrainz_id: RG_BEST_FIT.to_owned(),
+                artist: Some("Artist".to_owned()),
+                album: Some("BestFit Album".to_owned()),
+                year: None,
+                artist_mbid: None,
+                release_mbid: None,
+                monitor_artist: false,
+                auto_download_artist: false,
+                made_from: None,
+            },
+        )
+        .await
+        .expect("best_fit intake");
+    let row_bf = state
+        .store
+        .get(RequestKind::Album, RG_BEST_FIT)
+        .await
+        .unwrap()
+        .expect("row_bf");
+    assert_eq!(
+        row_bf.release_mbid, None,
+        "BestFit album intake must NOT stamp request_history.release_mbid"
+    );
+    let task_bf_id = res_bf.task_id.expect("task_bf");
+    let (details_bf, plan_bf) = dispatch
+        .journal()
+        .read("test.bf_plan", {
+            let id = task_bf_id.clone();
+            move |store| Ok((store.task_details(&id)?, store.task_plan(&id)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(details_bf.release_mbid, None);
+    assert_eq!(plan_bf.edition_mode, Some(EditionMode::AnyOfGroup));
+    assert!(plan_bf.release_preferred);
+    assert_eq!(plan_bf.release_mbid.as_deref(), Some(REL_BEST_FIT));
+
+    // 2) Album intake over Manual stamps request_history.release_mbid and dispatches Pinned.
+    let res_man = service
+        .request_album(
+            &trusted,
+            &AlbumIntake {
+                musicbrainz_id: RG_MANUAL.to_owned(),
+                artist: Some("Artist".to_owned()),
+                album: Some("Manual Album".to_owned()),
+                year: None,
+                artist_mbid: None,
+                release_mbid: None,
+                monitor_artist: false,
+                auto_download_artist: false,
+                made_from: None,
+            },
+        )
+        .await
+        .expect("manual intake");
+    let row_man = state
+        .store
+        .get(RequestKind::Album, RG_MANUAL)
+        .await
+        .unwrap()
+        .expect("row_man");
+    assert_eq!(row_man.release_mbid.as_deref(), Some(REL_MANUAL));
+    let task_man_id = res_man.task_id.expect("task_man");
+    let (details_man, plan_man) = dispatch
+        .journal()
+        .read("test.man_plan", {
+            let id = task_man_id.clone();
+            move |store| Ok((store.task_details(&id)?, store.task_plan(&id)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(details_man.release_mbid.as_deref(), Some(REL_MANUAL));
+    assert_eq!(plan_man.edition_mode, Some(EditionMode::Pinned));
+
+    // 3) Batch intake over BestFit (plain user awaiting approval) leaves release_mbid == None,
+    //    AND curator edition_switch on BestFit row IS allowed (not blocked by BestFit).
+    service
+        .request_batch(
+            &plain,
+            &BatchIntake {
+                items: vec![BatchItem {
+                    musicbrainz_id: RG_BATCH.to_owned(),
+                    artist_name: Some("Artist".to_owned()),
+                    album_title: Some("Batch Album".to_owned()),
+                    artist_mbid: None,
+                    year: None,
+                }],
+                monitor_artist: false,
+                auto_download_artist: false,
+            },
+        )
+        .await
+        .expect("batch intake");
+    let row_batch = state
+        .store
+        .get(RequestKind::Album, RG_BATCH)
+        .await
+        .unwrap()
+        .expect("row_batch");
+    assert_eq!(
+        row_batch.release_mbid, None,
+        "batch intake over BestFit must NOT stamp request_history.release_mbid"
+    );
+    let explicit_pick = "bbbb0000-0000-4000-8000-000000000099";
+    service
+        .request_album(
+            &trusted,
+            &AlbumIntake {
+                musicbrainz_id: RG_BATCH.to_owned(),
+                artist: Some("Artist".to_owned()),
+                album: Some("Batch Album".to_owned()),
+                year: None,
+                artist_mbid: None,
+                release_mbid: Some(explicit_pick.to_owned()),
+                monitor_artist: false,
+                auto_download_artist: false,
+                made_from: None,
+            },
+        )
+        .await
+        .expect("curator switch over BestFit");
+    let row_batch_after = state
+        .store
+        .get(RequestKind::Album, RG_BATCH)
+        .await
+        .unwrap()
+        .expect("row_batch_after");
+    assert_eq!(
+        row_batch_after.release_mbid.as_deref(),
+        Some(explicit_pick),
+        "curator edition_switch must work when library only has BestFit"
+    );
+
+    // 4) Clear active tasks so we can test Edition refill & Upgrade dispatch directly.
+    dispatch
+        .journal()
+        .run("test.clear_live", move |store| {
+            store.transition_task(&task_bf_id, TaskStatus::Cancelled, 2.0, None)?;
+            store.transition_task(&task_man_id, TaskStatus::Cancelled, 2.0, None)
+        })
+        .await
+        .unwrap();
+
+    // 5) DispatchOrigin::Edition ("Get missing tracks") over BestFit stays Pinned!
+    let ed_out = dispatch
+        .dispatch(&DispatchRequest {
+            user_id: "u-tris".to_owned(),
+            artist_name: "Artist".to_owned(),
+            title: "BestFit Album".to_owned(),
+            target: DispatchTarget::Album {
+                release_group_mbid: RG_BEST_FIT.to_owned(),
+            },
+            origin: DispatchOrigin::Edition,
+            idempotency_key: None,
+            release_mbid: None,
+            wanted: Vec::new(),
+            planned_album: None,
+        })
+        .await
+        .expect("edition dispatch");
+    let ed_id = ed_out.task_id().to_owned();
+    let (ed_details, ed_plan) = dispatch
+        .journal()
+        .read("test.ed_plan", {
+            let id = ed_id.clone();
+            move |store| Ok((store.task_details(&id)?, store.task_plan(&id)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(ed_details.release_mbid.as_deref(), Some(REL_BEST_FIT));
+    assert_eq!(ed_plan.edition_mode, Some(EditionMode::Pinned));
+    dispatch
+        .journal()
+        .run("test.cancel_ed", move |store| {
+            store.transition_task(&ed_id, TaskStatus::Cancelled, 3.0, None)
+        })
+        .await
+        .unwrap();
+
+    // 6) DispatchOrigin::Upgrade over settled BestFit stays Pinned!
+    let up_bf = dispatch
+        .dispatch(&DispatchRequest {
+            user_id: "u-tris".to_owned(),
+            artist_name: "Artist".to_owned(),
+            title: "BestFit Album".to_owned(),
+            target: DispatchTarget::Album {
+                release_group_mbid: RG_BEST_FIT.to_owned(),
+            },
+            origin: DispatchOrigin::Upgrade,
+            idempotency_key: None,
+            release_mbid: None,
+            wanted: Vec::new(),
+            planned_album: None,
+        })
+        .await
+        .expect("upgrade best_fit");
+    let (up_bf_details, up_bf_plan) = dispatch
+        .journal()
+        .read("test.up_bf_plan", {
+            let id = up_bf.task_id().to_owned();
+            move |store| Ok((store.task_details(&id)?, store.task_plan(&id)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(up_bf_details.release_mbid.as_deref(), Some(REL_BEST_FIT));
+    assert_eq!(up_bf_plan.edition_mode, Some(EditionMode::Pinned));
+
+    // 7) DispatchOrigin::Upgrade over group-only copy (no settled release) uses AnyOfGroup!
+    let up_grp = dispatch
+        .dispatch(&DispatchRequest {
+            user_id: "u-tris".to_owned(),
+            artist_name: "Artist".to_owned(),
+            title: "GroupOnly Album".to_owned(),
+            target: DispatchTarget::Album {
+                release_group_mbid: RG_GROUP_ONLY.to_owned(),
+            },
+            origin: DispatchOrigin::Upgrade,
+            idempotency_key: None,
+            release_mbid: None,
+            wanted: Vec::new(),
+            planned_album: None,
+        })
+        .await
+        .expect("upgrade group_only");
+    let (up_grp_details, up_grp_plan) = dispatch
+        .journal()
+        .read("test.up_grp_plan", {
+            let id = up_grp.task_id().to_owned();
+            move |store| Ok((store.task_details(&id)?, store.task_plan(&id)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(up_grp_details.release_mbid, None);
+    assert_eq!(up_grp_plan.edition_mode, Some(EditionMode::AnyOfGroup));
+    assert!(up_grp_plan.release_preferred);
+}
+
+#[tokio::test]
+async fn retry_task_drop_edition_pin_clears_pin_and_request_history_and_passes_gates() {
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+    use droppedneedle_acquire::downloads::{PlannedAlbum, TaskPlan, TrackPosition};
+    use droppedneedle_acquire::edition::EditionMode;
+
+    let db = AcquireDb::scratch().unwrap();
+    db.add_user("u-ada", "Ada", "user").await.unwrap();
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    let now = now_f64();
+
+    // Seed:
+    // - t-pinned-drop: failed pinned user album task linked to request_history with release_mbid
+    // - t-pinned-keep: failed pinned user album task for plain zero-query retry
+    // - t-track: failed track task
+    // - t-edition: failed DispatchOrigin::Edition task
+    // - t-upgrade: failed DispatchOrigin::Upgrade task
+    // - t-retried-refill: failed DispatchOrigin::Retry task carrying planned_album / album_wanted
+    journal
+        .run("test.seed_drop_pin", move |store| {
+            let pin_details = TaskDetails {
+                release_mbid: Some("rel-pin-1".to_owned()),
+                ..Default::default()
+            };
+            let pin_plan = TaskPlan {
+                release_mbid: Some("rel-pin-1".to_owned()),
+                edition_mode: Some(EditionMode::Pinned),
+                ..Default::default()
+            };
+
+            for (id, rg, origin) in [
+                ("t-pinned-drop", "rg-drop", "user"),
+                ("t-pinned-keep", "rg-keep", "user"),
+                ("t-edition", "rg-ed", "edition"),
+                ("t-upgrade", "rg-up", "upgrade"),
+                ("t-retried-refill", "rg-refill", "retry"),
+            ] {
+                store.insert_task(
+                    &NewTask {
+                        release_group_mbid: rg.to_owned(),
+                        origin: origin.to_owned(),
+                        ..task(id)
+                    },
+                    now,
+                )?;
+                store.set_task_details(id, &pin_details, now)?;
+                let plan = if id == "t-retried-refill" {
+                    TaskPlan {
+                        planned_album: Some(PlannedAlbum {
+                            album_id: "al-1".to_owned(),
+                            release_mbid: "rel-pin-1".to_owned(),
+                            replace: Vec::new(),
+                        }),
+                        album_wanted: vec![TrackPosition { disc: 1, track: 2 }],
+                        ..pin_plan.clone()
+                    }
+                } else {
+                    pin_plan.clone()
+                };
+                store.set_task_plan(id, &plan, now)?;
+                store.transition_task(
+                    id,
+                    TaskStatus::Failed,
+                    now,
+                    Some(TaskOutcome::new(Reason::NotPinnedEdition, "mismatch")),
+                )?;
+            }
+
+            store.insert_track_task(
+                &NewTask {
+                    release_group_mbid: "rg-track".to_owned(),
+                    origin: "user".to_owned(),
+                    ..task("t-track")
+                },
+                "rec-1",
+                now,
+            )?;
+            store.transition_task(
+                "t-track",
+                TaskStatus::Failed,
+                now,
+                Some(TaskOutcome::new(Reason::DownloadFailed, "failed")),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Seed request_history rows linked to t-pinned-drop and t-pinned-keep.
+    journal
+        .db()
+        .write("test.seed_requests", |tx| {
+            tx.execute_batch(
+                "INSERT INTO request_history (musicbrainz_id, musicbrainz_id_lower, request_kind,
+                   artist_name, album_title, user_id, requested_by_name, status, release_mbid,
+                   download_task_id, origin, requested_at, generation)
+                 VALUES
+                   ('rg-drop', 'rg-drop', 'album', 'artist', 'album', 'u-ada', 'Ada', 'failed',
+                    'rel-pin-1', 't-pinned-drop', 'user', 1, 1),
+                   ('rg-keep', 'rg-keep', 'album', 'artist', 'album', 'u-ada', 'Ada', 'failed',
+                    'rel-pin-1', 't-pinned-keep', 'user', 1, 1);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1) POST .../retry?drop_edition_pin=true succeeds, clears pin & request_history.release_mbid!
+    let (status, body) = send(
+        &journal,
+        post(
+            "/api/v3/downloads/tasks/t-pinned-drop/retry?drop_edition_pin=true",
+            USER,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let successor_id = body["task_id"]
+        .as_str()
+        .expect("successor task_id")
+        .to_owned();
+    let (succ_details, succ_plan) = journal
+        .read("test.read_succ", {
+            let id = successor_id.clone();
+            move |store| Ok((store.task_details(&id)?, store.task_plan(&id)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(succ_details.release_mbid, None);
+    assert_eq!(succ_plan.release_mbid, None);
+    assert_eq!(succ_plan.redirected_from, None);
+    assert_eq!(succ_plan.planned_album, None);
+    assert!(succ_plan.album_wanted.is_empty());
+    assert_eq!(succ_plan.edition_mode, Some(EditionMode::AnyOfGroup));
+    assert!(succ_plan.release_preferred);
+
+    let (req_task_id, req_release): (Option<String>, Option<String>) = journal
+        .db()
+        .db()
+        .read("test.req_drop", |conn| {
+            conn.query_row(
+                "SELECT download_task_id, release_mbid FROM request_history \
+                 WHERE musicbrainz_id_lower = 'rg-drop'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(DbError::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(req_task_id.as_deref(), Some(successor_id.as_str()));
+    assert_eq!(
+        req_release, None,
+        "drop_edition_pin=true must clear request_history.release_mbid on the relinked row"
+    );
+
+    // Verify API task list exposes edition_pinned == false on the unpinned successor.
+    let (list_status, list_body) = send(&journal, get("/api/v3/downloads/tasks", USER)).await;
+    assert_eq!(list_status, StatusCode::OK, "{list_body}");
+    let succ_item = list_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == successor_id)
+        .expect("successor in list");
+    assert_eq!(succ_item["edition_pinned"], false);
+
+    // 2) Zero-query POST .../retry remains 100% compatible and preserves pin + request release!
+    let (status_keep, body_keep) = send(
+        &journal,
+        post("/api/v3/downloads/tasks/t-pinned-keep/retry", USER),
+    )
+    .await;
+    assert_eq!(status_keep, StatusCode::OK, "{body_keep}");
+    let keep_succ = body_keep["task_id"].as_str().unwrap().to_owned();
+    let (keep_task_id, keep_release): (Option<String>, Option<String>) = journal
+        .db()
+        .db()
+        .read("test.req_keep", |conn| {
+            conn.query_row(
+                "SELECT download_task_id, release_mbid FROM request_history \
+                 WHERE musicbrainz_id_lower = 'rg-keep'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(DbError::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(keep_task_id.as_deref(), Some(keep_succ.as_str()));
+    assert_eq!(keep_release.as_deref(), Some("rel-pin-1"));
+
+    // 3) 409 Conflict guard for track, Edition, Upgrade, and retried refill tasks!
+    for blocked in ["t-track", "t-edition", "t-upgrade", "t-retried-refill"] {
+        let uri = format!("/api/v3/downloads/tasks/{blocked}/retry?drop_edition_pin=true");
+        let (st, err_body) = send(&journal, post(&uri, USER)).await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "drop_edition_pin=true must return 409 Conflict for {blocked}: {err_body}"
+        );
+    }
 }

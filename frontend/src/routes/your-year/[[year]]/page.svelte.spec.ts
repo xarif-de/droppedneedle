@@ -9,6 +9,7 @@ vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 import YearPage from './+page.svelte';
 import { authStore } from '$lib/stores/authStore.svelte';
 import { toAuthUser } from '$lib/features/auth/queries/types';
+import { playerStore } from '$lib/features/player/state/player.svelte';
 
 type Review = RouteData<'GET /api/v3/me/year-in-review/{year}'>;
 type Years = RouteData<'GET /api/v3/me/year-in-review'>;
@@ -30,10 +31,12 @@ const artists = Array.from({ length: 10 }, (_, i) => ({
 	listened_ms: 0,
 	art_missing: true
 }));
+// The sixth song's file is missing and the last two are not in the library.
 const songs = Array.from({ length: 10 }, (_, i) => ({
-	id: `track-${i + 1}`,
-	album_id: `album-${i + 1}`,
-	album_name: `Album ${i + 1}`,
+	id: i < 8 && i !== 5 ? `track-${i + 1}` : null,
+	copy: i === 5 ? ('missing' as const) : i < 8 ? ('plays' as const) : ('not_in_library' as const),
+	album_id: i < 8 ? `album-${i + 1}` : null,
+	album_name: i < 8 ? `Album ${i + 1}` : null,
 	release_group_mbid: null,
 	cover_available: false,
 	name: `Song ${i + 1}`,
@@ -140,6 +143,7 @@ beforeEach(() => {
 
 describe('a year in review', () => {
 	it('shows a full year section by section, with the No. 1 album and each rank and play count', async () => {
+		const play = vi.spyOn(playerStore, 'playQueue').mockImplementation(() => {});
 		serve(fullYear());
 		await open('2025');
 
@@ -177,6 +181,16 @@ describe('a year in review', () => {
 		expect(hidden?.height).toBeLessThanOrEqual(1);
 		await expect.element(page.getByRole('cell', { name: '1 JAN 00:14' })).toBeInTheDocument();
 		await expect.element(page.getByRole('link', { name: '2026', exact: true })).toBeVisible();
+
+		// Songs that can't play say why, and Play all queues the rest in rank order.
+		const topSongs = page.getByRole('region', { name: 'Top songs' });
+		await expect.poll(() => topSongs.getByText('Not in library').elements().length).toBe(2);
+		await expect.element(topSongs.getByText('Missing', { exact: true })).toBeVisible();
+		await topSongs.getByRole('button', { name: 'Play all' }).click();
+		expect(play.mock.calls[0]?.[0].map((item) => item.trackSourceId)).toEqual(
+			[1, 2, 3, 4, 5, 7, 8].map((n) => `track-${n}`)
+		);
+		vi.restoreAllMocks();
 	});
 
 	it('shows only the count and one card while the year has too few plays', async () => {

@@ -10,6 +10,7 @@ import { ApiError } from '$lib/api/errors';
 import { v3 } from '$lib/api/v3/endpoint';
 import type { LocalAlbumMatch, LocalTrackInfo } from '$lib/features/album/queries/types';
 import type { components } from '$lib/api/v3/openapi';
+import { libraryCoverPath } from '$lib/features/library/queries/LocalV3Adapters';
 
 type UserId = string | null | undefined;
 
@@ -24,6 +25,7 @@ const localMatchUrl = (mbid: string) =>
 function toLocalTrack(track: components['schemas']['TrackView']): LocalTrackInfo {
 	return {
 		track_file_id: track.id,
+		cover_url: libraryCoverPath(track.album_id, track.art_missing),
 		row_revision: track.row_revision,
 		title: track.title,
 		track_number: track.track_number,
@@ -59,7 +61,8 @@ export async function fetchLocalAlbumMatch(
 			musicbrainz_id: mbid,
 			tracks,
 			total_size_bytes: tracks.reduce((sum, track) => sum + track.size_bytes, 0),
-			primary_format: mostCommonFormat(tracks)
+			primary_format: mostCommonFormat(tracks),
+			verified_track_ids: page.verified_track_ids
 		};
 	} catch (error) {
 		if (error instanceof ApiError && error.status === 404) {

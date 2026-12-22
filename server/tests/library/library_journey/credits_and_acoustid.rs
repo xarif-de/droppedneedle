@@ -2199,7 +2199,7 @@ async fn acoustid_ids_come_from_a_lookup_naming_the_files_recording() {
     let (_, item) = plan().await;
     assert_eq!(planned_acoustid(&item, "acoustid_id"), None);
     assert!(
-        warned(&item, "AcoustID refused the key in Settings > Library"),
+        warned(&item, "AcoustID refused the key in Settings > Metadata"),
         "{:?}",
         item.facts
     );
@@ -2397,15 +2397,13 @@ impl droppedneedle_library::management::enrich::EnrichmentPort for LiveAcoustId 
 
     fn front_cover<'a>(
         &'a self,
-        release_mbid: &'a str,
-        release_group_mbid: &'a str,
+        release: &'a Release,
         background: bool,
     ) -> futures_util::future::BoxFuture<
         'a,
         Result<Option<droppedneedle_library::management::enrich::Cover>, String>,
     > {
-        self.scripted
-            .front_cover(release_mbid, release_group_mbid, background)
+        self.scripted.front_cover(release, background)
     }
 
     fn edition_cover<'a>(

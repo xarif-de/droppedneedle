@@ -10,6 +10,22 @@ droppedneedle_kernel::sql! {
     pub(super) fragment TASK_ROW = "SELECT * FROM download_tasks";
     /// One task by id (`?1`).
     pub(super) TASK_BY_ID = TASK_ROW + " WHERE id = ?1";
+    /// The three columns needed to settle a finished task's album waits (`?1`).
+    pub(super) TASK_SETTLE_KEY = "SELECT download_type, release_group_mbid, recording_mbid \
+             FROM download_tasks WHERE id = ?1";
+    /// The settle-key columns of one task.
+    pub(crate) row TaskSettleKey for [TASK_SETTLE_KEY] {
+        download_type: String,
+        release_group_mbid: String,
+        recording_mbid: Option<String>,
+    }
+    /// Queued tasks in the worker's order: songs a person asked for first,
+    /// by when they asked, then everything else oldest first. Only the
+    /// request a task serves counts.
+    pub(super) QUEUED_FOR_WORKER = "SELECT t.* FROM download_tasks t \
+         LEFT JOIN request_history r ON r.musicbrainz_id_lower = t.request_history_mbid \
+              AND r.download_task_id = t.id \
+         WHERE t.status = 'queued' ORDER BY r.direct_at NULLS LAST, t.created_at, t.rowid";
     /// A new queued album task.
     pub(super) INSERT_TASK = "INSERT INTO download_tasks \
              (id, user_id, artist_name, album_title, release_group_mbid, origin, \
@@ -54,6 +70,22 @@ droppedneedle_kernel::sql! {
                AND d.outcome = 'rejected' AND a.handle_json != '' \
                AND (d.reason_code = 'wrong_track' \
                     OR (?2 AND d.reason_code = 'not_an_upgrade'))";
+    /// Soulseek copies a landing turned down as the wrong album for album
+    /// `?1` (any case), each as the handle of the attempt that fetched it.
+    pub(super) ALBUM_WRONG_ALBUM_COPIES = "SELECT DISTINCT a.handle_json \
+             FROM download_tasks t \
+             JOIN download_import_decisions d ON d.task_id = t.id \
+             JOIN download_attempts a ON a.id = d.attempt_id \
+             WHERE t.release_group_mbid != '' AND lower(t.release_group_mbid) = lower(?1) \
+               AND d.outcome = 'rejected' AND d.reason_code = 'wrong_album' \
+               AND a.source = 'soulseek' AND a.handle_json != ''";
+    /// Soulseek copies the landings of task `?1` held as a weak match, each
+    /// as the handle of the attempt that fetched it.
+    pub(super) TASK_WEAK_MATCH_COPIES = "SELECT DISTINCT a.handle_json \
+             FROM download_import_decisions d \
+             JOIN download_attempts a ON a.id = d.attempt_id \
+             WHERE d.task_id = ?1 AND d.outcome = 'held' AND d.reason_code = 'weak_match' \
+               AND a.source = 'soulseek' AND a.handle_json != ''";
     /// One copy `ALBUM_REJECTED_COPIES` reads.
     pub(super) row RejectedCopyRow for [ALBUM_REJECTED_COPIES] {
         handle_json: String,
@@ -89,15 +121,56 @@ droppedneedle_kernel::sql! {
              WHERE id = ?3";
     /// Tasks in any of the given statuses.
     family TASKS_IN = tasks_in;
+    /// Every attempt of the tasks in any of the given statuses.
+    family ATTEMPTS_OF_TASKS_IN = attempts_of_tasks_in;
     /// Move a live task to a status. Terminal rows never move: the guard is
     /// in the WHERE clause so a concurrent settle cannot slip in between.
+    /// Moving to `downloading` or `completed` with no explicit outcome clears
+    /// stale prior-attempt errors; `completed` finalizes 100% progress and
+    /// byte/file counts; terminal and processing transitions clear remote
+    /// queue flags.
     pub(super) TRANSITION_TASK = "UPDATE download_tasks \
-             SET status = ?1, error_message = COALESCE(?2, error_message), \
-                 outcome_code = CASE WHEN ?2 IS NULL THEN outcome_code ELSE ?6 END, \
+             SET status = ?1, \
+                 error_message = CASE \
+                   WHEN ?2 IS NOT NULL THEN ?2 \
+                   WHEN ?1 IN ('downloading', 'completed') THEN NULL \
+                   ELSE error_message \
+                 END, \
+                 outcome_code = CASE \
+                   WHEN ?2 IS NOT NULL THEN ?6 \
+                   WHEN ?1 IN ('downloading', 'completed') THEN NULL \
+                   ELSE outcome_code \
+                 END, \
+                 progress_percent = CASE WHEN ?1 = 'completed' THEN 100 ELSE progress_percent END, \
+                 downloaded_bytes = CASE \
+                   WHEN ?1 = 'completed' THEN COALESCE(total_size_bytes, downloaded_bytes) \
+                   ELSE downloaded_bytes \
+                 END, \
+                 files_failed = CASE WHEN ?1 = 'completed' THEN 0 ELSE files_failed END, \
+                 remote_queued = CASE \
+                   WHEN ?1 IN ('completed', 'partial', 'failed', 'cancelled', 'processing') THEN 0 \
+                   ELSE remote_queued \
+                 END, \
+                 queue_position_start = CASE \
+                   WHEN ?1 IN ('completed', 'partial', 'failed', 'cancelled', 'processing') THEN NULL \
+                   ELSE queue_position_start \
+                 END, \
+                 queue_position_end = CASE \
+                   WHEN ?1 IN ('completed', 'partial', 'failed', 'cancelled', 'processing') THEN NULL \
+                   ELSE queue_position_end \
+                 END, \
                  last_polled_at = ?3, \
                  completed_at = CASE WHEN ?4 THEN ?3 ELSE completed_at END, \
                  updated_at = ?3 \
              WHERE id = ?5 AND status NOT IN ('completed', 'partial', 'failed', 'cancelled')";
+    /// Zero a live task's progress and remote-queue counters on failover or
+    /// fresh enqueue so stale numbers never bleed across attempts.
+    pub(super) RESET_TASK_PROGRESS = "UPDATE download_tasks \
+             SET downloaded_bytes = 0, total_size_bytes = NULL, progress_percent = 0, \
+                 files_total = 0, files_completed = 0, files_failed = 0, \
+                 queue_position_start = NULL, queue_position_end = NULL, remote_queued = 0, \
+                 updated_at = ?1 \
+             WHERE id = ?2 AND status NOT IN ('completed', 'partial', 'failed', 'cancelled')";
     /// A settled task's (`?1`) counts from its landings, not its last poll:
     /// the files imported, out of those plus what the newest import found
     /// still missing. Left alone when nothing was imported.
@@ -167,6 +240,14 @@ droppedneedle_kernel::sql! {
     pub(super) BEGIN_REIMPORT = "UPDATE download_tasks SET status = 'processing', \
              error_message = NULL, outcome_code = NULL, completed_at = NULL, last_polled_at = ?1, \
              cleared_at = NULL, updated_at = ?1 WHERE id = ?2 AND status IN ('failed', 'partial')";
+    /// A failed or partial task back to processing for an automatic retry
+    /// reimport, advancing `retry_count` so auto-reimports stay bounded by
+    /// the retry ceiling.
+    pub(super) BEGIN_AUTO_REIMPORT = "UPDATE download_tasks SET status = 'processing', \
+             retry_count = retry_count + 1, \
+             error_message = NULL, outcome_code = NULL, completed_at = NULL, \
+             last_polled_at = ?1, cleared_at = NULL, updated_at = ?1 \
+             WHERE id = ?2 AND status IN ('failed', 'partial')";
     /// Claim an idempotency key; nothing when it is taken.
     pub(super) CLAIM_KEY = "INSERT OR IGNORE INTO download_idempotency_keys \
              (key, task_id, operation, created_at) VALUES (?1, ?2, ?3, ?4)";
@@ -191,6 +272,14 @@ droppedneedle_kernel::sql! {
     /// Stored handles of a task's (`?1`) attempts on one source (`?2`).
     pub(super) SOURCE_HANDLES = "SELECT handle_json FROM download_attempts \
              WHERE task_id = ?1 AND source = ?2 AND handle_json != ''";
+    /// Stored handles of active or preserved Soulseek attempts other than
+    /// job name `?1` (an empty `?1` matches none to exclude, protecting
+    /// legacy empty-job handles from deleting each other's files).
+    pub(super) ACTIVE_SLSKD_HANDLES = "SELECT handle_json FROM download_attempts \
+             WHERE source = 'soulseek' \
+               AND state IN ('acquiring', 'in_use', 'preserved') \
+               AND handle_json != '' \
+               AND (?1 = '' OR job_name != ?1)";
     /// Every attempt on one source (`?1`) whose job name is at least `?2`
     /// and below `?3`, read as a range on `idx_download_attempts_job`: the
     /// attempts on one client item, whatever bitrate each asked for, each
@@ -234,7 +323,8 @@ droppedneedle_kernel::sql! {
                                      THEN ?5 ELSE completed_at END, \
                  updated_at = ?5, row_revision = row_revision + 1 \
              WHERE id = ?6 AND row_revision = ?7";
-    /// Lease due cleanup attempts to one worker (`?1`) until `?2`.
+    /// Lease due cleanup attempts to one worker (`?1`) until `?2` and return
+    /// the claimed rows.
     pub(super) CLAIM_CLEANUP = "UPDATE download_attempts \
              SET lease_owner = ?1, lease_expires_at = ?2, updated_at = ?3, \
                  row_revision = row_revision + 1 \
@@ -244,13 +334,14 @@ droppedneedle_kernel::sql! {
                  AND next_retry_at <= ?3 \
                  AND (lease_owner IS NULL OR lease_expires_at IS NULL \
                       OR lease_expires_at <= ?3) \
-               ORDER BY next_retry_at, created_at, id LIMIT ?4)";
-    /// The attempts one claim leased.
-    pub(super) CLAIMED_ATTEMPTS = ATTEMPT_ROW + " WHERE lease_owner = ?1 AND lease_expires_at = ?2 \
-             ORDER BY next_retry_at, created_at, id";
-    /// Defer a cleanup behind its revision.
+               ORDER BY next_retry_at, created_at, id LIMIT ?4) \
+             RETURNING *";
+    /// Defer a cleanup behind its revision, preserving `'never_started'` so
+    /// a transient cleanup deferral never turns a non-destructive abort into
+    /// a destructive file discard.
     pub(super) RECORD_CLEANUP_FAILURE = "UPDATE download_attempts \
-             SET cleanup_failures = cleanup_failures + 1, error_code = ?1, \
+             SET cleanup_failures = cleanup_failures + 1, \
+                 error_code = CASE WHEN error_code = 'never_started' THEN error_code ELSE ?1 END, \
                  next_retry_at = ?2, lease_owner = NULL, lease_expires_at = NULL, \
                  updated_at = ?3, row_revision = row_revision + 1 \
              WHERE id = ?4 AND row_revision = ?5";
@@ -287,21 +378,117 @@ droppedneedle_kernel::sql! {
     /// Live quarantine pairs at or after a cutoff.
     pub(super) QUARANTINE_SET = "SELECT source, identity FROM download_quarantine \
              WHERE quarantined_at >= ?1";
-    /// Every quarantine column, for `QuarantineRow::from_row`.
-    pub(super) fragment QUARANTINE_ROW = "SELECT id, source, identity, release_group_mbid, \
-             reason, reason_code, detail, quarantined_at FROM download_quarantine";
-    /// Every quarantine row, newest first.
-    pub(super) QUARANTINE_ALL = QUARANTINE_ROW + " ORDER BY quarantined_at DESC";
-    /// One page of quarantine rows (`?1` rows from `?2`), newest first.
-    pub(super) QUARANTINE_PAGE = QUARANTINE_ROW + " ORDER BY quarantined_at DESC, id DESC \
-             LIMIT ?1 OFFSET ?2";
+    /// Stable group key for a quarantine row:
+    /// - Non-Soulseek sources write one row per release and never group.
+    /// - Soulseek rows without a non-blank user before `/` or 0x1F stay ungrouped.
+    /// - Soulseek with a release group groups by `(release_group_mbid, trimmed user)`.
+    /// - Soulseek without a release group (`NULL` or `''`) groups by `(trimmed user, folder)`.
+    pub(super) fragment QUARANTINE_GROUP_KEY_EXPR = "CASE \
+             WHEN source != 'soulseek' THEN 'row:' || id \
+             WHEN instr(replace(replace(identity, '\\', '/'), char(31), '/'), '/') <= 1 \
+               OR trim(substr( \
+                    replace(replace(identity, '\\', '/'), char(31), '/'), 1, \
+                    instr(replace(replace(identity, '\\', '/'), char(31), '/'), '/') - 1)) = '' \
+             THEN 'row:' || id \
+             WHEN COALESCE(release_group_mbid, '') != '' THEN \
+               'slsk:rg:' || release_group_mbid || char(31) || \
+               lower(trim(substr( \
+                 replace(replace(identity, '\\', '/'), char(31), '/'), 1, \
+                 instr(replace(replace(identity, '\\', '/'), char(31), '/'), '/') - 1))) \
+             ELSE \
+               'slsk:dir:' || \
+               lower(trim(substr( \
+                 replace(replace(identity, '\\', '/'), char(31), '/'), 1, \
+                 instr(replace(replace(identity, '\\', '/'), char(31), '/'), '/') - 1))) || \
+               char(31) || \
+               lower(rtrim( \
+                 substr( \
+                   replace(replace(identity, '\\', '/'), char(31), '/'), \
+                   instr(replace(replace(identity, '\\', '/'), char(31), '/'), '/') + 1), \
+                 replace( \
+                   substr( \
+                     replace(replace(identity, '\\', '/'), char(31), '/'), \
+                     instr(replace(replace(identity, '\\', '/'), char(31), '/'), '/') + 1), \
+                   '/', ''))) \
+           END";
+    /// One page of live quarantine groups at or after `?1`, newest first,
+    /// before keyset cursor (`?2` quarantined_at ms, `?3` id), at most `?4`
+    /// groups. Computes the group key once per live row, carries only
+    /// `(id, quarantined_at, group_key)` through the grouping and total count,
+    /// then joins `download_quarantine` back by primary key and the newest
+    /// `download_tasks` row of the release group for album and artist names.
+    pub(super) QUARANTINE_PAGE = "WITH live AS ( \
+               SELECT id, quarantined_at, (" + QUARANTINE_GROUP_KEY_EXPR + ") AS group_key \
+               FROM download_quarantine \
+               WHERE quarantined_at >= ?1 \
+             ), \
+             ranked AS ( \
+               SELECT id, quarantined_at, \
+                      COUNT(*) OVER (PARTITION BY group_key) AS file_count, \
+                      ROW_NUMBER() OVER ( \
+                        PARTITION BY group_key ORDER BY quarantined_at DESC, id DESC \
+                      ) AS rn \
+               FROM live \
+             ), \
+             heads AS ( \
+               SELECT id, quarantined_at, file_count, \
+                      COUNT(*) OVER () AS total_groups \
+               FROM ranked \
+               WHERE rn = 1 \
+             ), \
+             page AS ( \
+               SELECT id, quarantined_at, file_count, total_groups \
+               FROM heads \
+               WHERE quarantined_at < ?2 OR (quarantined_at = ?2 AND id < ?3) \
+               ORDER BY quarantined_at DESC, id DESC \
+               LIMIT ?4 \
+             ) \
+             SELECT q.id AS id, q.source AS source, q.identity AS identity, \
+                    q.release_group_mbid AS release_group_mbid, \
+                    q.reason AS reason, q.reason_code AS reason_code, \
+                    q.detail AS detail, q.quarantined_at AS quarantined_at, \
+                    p.file_count AS file_count, p.total_groups AS total_groups, \
+                    t.album_title AS album_title, t.artist_name AS artist_name \
+             FROM page p \
+             JOIN download_quarantine q ON q.id = p.id \
+             LEFT JOIN download_tasks t ON t.id = ( \
+               SELECT dt.id FROM download_tasks dt \
+               WHERE q.release_group_mbid IS NOT NULL \
+                 AND q.release_group_mbid != '' \
+                 AND dt.release_group_mbid = q.release_group_mbid \
+               ORDER BY dt.created_at DESC, dt.rowid DESC \
+               LIMIT 1 \
+             ) \
+             ORDER BY p.quarantined_at DESC, p.id DESC";
+    /// One grouped quarantine row `QUARANTINE_PAGE` reads.
+    pub(super) row QuarantinePageRow for [QUARANTINE_PAGE] {
+        id: i64,
+        source: String,
+        identity: String,
+        release_group_mbid: Option<String>,
+        reason: String,
+        reason_code: Option<String>,
+        detail: Option<String>,
+        quarantined_at: i64,
+        file_count: i64,
+        total_groups: i64,
+        album_title: Option<String>,
+        artist_name: Option<String>,
+    }
+    /// Total live quarantine groups at or after `?1`, used only when a
+    /// cursor-filtered page returns no rows.
+    pub(super) QUARANTINE_GROUP_COUNT = "SELECT COUNT(DISTINCT (" + QUARANTINE_GROUP_KEY_EXPR + ")) \
+             FROM download_quarantine \
+             WHERE quarantined_at >= ?1";
     /// Clear an album's (`?1`) blocklist.
     pub(super) DELETE_QUARANTINE_FOR_ALBUM = "DELETE FROM download_quarantine \
              WHERE release_group_mbid = ?1";
     /// The album's (`?1`) sources blocklisted as another edition, which a
-    /// song may now be taken from.
-    pub(super) DELETE_EDITION_REFUSALS_FOR_ALBUM = "DELETE FROM download_quarantine \
-             WHERE lower(release_group_mbid) = lower(?1) AND reason_code = 'not_pinned_edition'";
+    /// song may now be taken from, or for a quality outside the range,
+    /// which a person may have widened since.
+    pub(super) DELETE_REFUSALS_FOR_ALBUM = "DELETE FROM download_quarantine \
+             WHERE lower(release_group_mbid) = lower(?1) \
+               AND reason_code IN ('not_pinned_edition', 'quality_rejected')";
     /// Retryable tasks: failed or partial, under the retry ceiling (`?1`),
     /// not hidden by Clear, with no newer task, hidden or not, for the same
     /// ask. `RETRY_ANCHOR` picks one task by the same rule.
@@ -358,9 +545,6 @@ droppedneedle_kernel::sql! {
                   OR (?2 != 'track' AND download_type = 'album' \
                       AND release_group_mbid = ?3)) \
              AND created_at >= ?4 ORDER BY created_at DESC, rowid DESC LIMIT 1";
-    /// Live tasks no poller touched since `?1`.
-    pub(super) UNPOLLED_ACTIVE = TASK_ROW + " WHERE status IN ('downloading', 'processing') \
-             AND COALESCE(last_polled_at, started_at, created_at, 0) < ?1";
     /// A viewer's (`?1`, NULL for all) tasks, filtered by status (`?2`) and
     /// album (`?3`), one page (`?4` rows from `?5`), newest first, leaving
     /// out tasks Clear hid.
@@ -381,11 +565,15 @@ droppedneedle_kernel::sql! {
     pub(super) USER_REVISION = "SELECT revision FROM download_activity_user_revisions \
              WHERE user_id = ?1";
     /// Live and failed task counts for a viewer (`?1`, NULL for all); a
-    /// failure Clear hid is not counted.
+    /// failure Clear hid is not counted. Reads only the covering partial
+    /// activity index.
     pub(super) ACTIVITY_COUNTS = "SELECT \
              COALESCE(SUM(status IN ('queued', 'downloading', 'processing')), 0), \
              COALESCE(SUM(status = 'failed' AND cleared_at IS NULL), 0) \
-             FROM download_tasks WHERE (?1 IS NULL OR user_id = ?1)";
+             FROM download_tasks INDEXED BY idx_download_tasks_activity \
+             WHERE (?1 IS NULL OR user_id = ?1) \
+               AND (status IN ('queued', 'downloading', 'processing') \
+                    OR (status = 'failed' AND cleared_at IS NULL))";
     /// The 20 albums that landed most recently for a viewer (`?1`).
     pub(super) LANDED_ALBUMS = "SELECT release_group_mbid FROM download_tasks \
              WHERE status IN ('completed', 'partial') AND release_group_mbid != '' \
@@ -428,6 +616,20 @@ droppedneedle_kernel::sql! {
     pub(super) LAST_LANDING_OF_ATTEMPT = DECISION_ROW + " WHERE task_id = ?1 \
              AND attempt_id IS ?2 AND outcome != 'deferred' \
              ORDER BY decided_at DESC, id DESC LIMIT 1";
+    /// Wait-spending deferred landing decisions for one task (`?1`) and
+    /// attempt (`?2`), excluding DB-busy, library-unavailable and outage
+    /// deferrals (`?3` is the detail string for `AcoustIdUnavailable::Refused`,
+    /// which spends waits while other AcoustID outages do not).
+    pub(super) DEFERRED_DECISIONS_FOR_ATTEMPT = "SELECT COUNT(*) FROM download_import_decisions \
+             WHERE task_id = ?1 AND attempt_id = ?2 AND outcome = 'deferred' \
+               AND (reason_code IS NULL OR reason_code NOT IN ( \
+                 'journal_unreadable', \
+                 'library_folder_missing', \
+                 'library_off', \
+                 'album_lookup_unavailable' \
+               )) \
+               AND NOT (reason_code = 'acoustid_unavailable' \
+                        AND COALESCE(detail, '') != ?3)";
     /// Every distinct reason spelling stored on decisions, task outcomes,
     /// drop items and blocklist rows.
     pub(super) STORED_REASONS = "SELECT reason_code FROM download_import_decisions \
@@ -450,7 +652,10 @@ droppedneedle_kernel::sql! {
     /// A failed or short task (`?2`) a person made whole by hand completes.
     pub(super) COMPLETE_AFTER_MANUAL_IMPORT = "UPDATE download_tasks \
              SET status = 'completed', error_message = NULL, outcome_code = NULL, \
-                 files_completed = files_total, \
+                 progress_percent = 100, \
+                 downloaded_bytes = COALESCE(total_size_bytes, downloaded_bytes), \
+                 files_completed = files_total, files_failed = 0, \
+                 remote_queued = 0, queue_position_start = NULL, queue_position_end = NULL, \
                  completed_at = ?1, updated_at = ?1 \
              WHERE id = ?2 AND status IN ('failed', 'partial')";
     /// Stop retrying an album's (`?1`) failed and short tasks made at or
@@ -488,6 +693,13 @@ droppedneedle_kernel::sql! {
     pub(super) SHOWN_SETTLED_TASK_IDS = "SELECT id FROM download_tasks \
              WHERE status IN ('completed', 'cancelled', 'partial', 'failed') \
                AND cleared_at IS NULL AND (?1 IS NULL OR user_id = ?1)";
+    /// The settled tasks of one album (`?1`) and one owner (`?2`, NULL for
+    /// everyone) that the Downloads page still shows. Kept separate from
+    /// `SHOWN_SETTLED_TASK_IDS` so SQLite starts from `idx_download_tasks_rgmbid`.
+    pub(super) SHOWN_SETTLED_TASK_IDS_FOR_ALBUM = "SELECT id FROM download_tasks \
+             WHERE release_group_mbid = ?1 \
+               AND status IN ('completed', 'cancelled', 'partial', 'failed') \
+               AND cleared_at IS NULL AND (?2 IS NULL OR user_id = ?2)";
     /// Hide one settled task (`?1`) from the Downloads page at `?2`.
     pub(super) HIDE_TASK = "UPDATE download_tasks SET cleared_at = ?2 \
              WHERE id = ?1 AND cleared_at IS NULL \
@@ -498,8 +710,28 @@ droppedneedle_kernel::sql! {
              WHERE state = 'complete' \
                AND NOT EXISTS (SELECT 1 FROM download_tasks t WHERE t.id = download_attempts.task_id) \
              LIMIT 500)";
-    /// Remove one quarantine entry (`?1`).
-    pub(super) DELETE_QUARANTINE = "DELETE FROM download_quarantine WHERE id = ?1";
+    /// Look up the release group and group key of one quarantine row (`?1`).
+    pub(super) QUARANTINE_GROUP_KEY = "SELECT release_group_mbid, (" + QUARANTINE_GROUP_KEY_EXPR + ") AS group_key \
+             FROM download_quarantine WHERE id = ?1";
+    /// The group key `QUARANTINE_GROUP_KEY` reads.
+    pub(super) row QuarantineGroupKey for [QUARANTINE_GROUP_KEY] {
+        release_group_mbid: Option<String>,
+        group_key: String,
+    }
+    /// Remove one never-grouped quarantine row by primary key (`?1`).
+    pub(super) DELETE_QUARANTINE_BY_ID = "DELETE FROM download_quarantine WHERE id = ?1";
+    /// Remove every quarantine row in a release-group-backed group (`?1`
+    /// non-empty release_group_mbid via `idx_download_quarantine_release_group`,
+    /// `?2` group key), older rows included.
+    pub(super) DELETE_QUARANTINE_GROUP_BY_RG = "DELETE FROM download_quarantine \
+             WHERE release_group_mbid = ?1 AND (" + QUARANTINE_GROUP_KEY_EXPR + ") = ?2";
+    /// Remove every quarantine row in a no-release-group folder group (`NULL`
+    /// and legacy `''` together via `MULTI-INDEX OR` on
+    /// `idx_download_quarantine_release_group`, `?1` group key), older rows
+    /// included.
+    pub(super) DELETE_QUARANTINE_GROUP_NO_RG = "DELETE FROM download_quarantine \
+             WHERE (release_group_mbid IS NULL OR release_group_mbid = '') \
+               AND (" + QUARANTINE_GROUP_KEY_EXPR + ") = ?1";
     /// Remove every quarantine entry.
     pub(super) CLEAR_QUARANTINE = "DELETE FROM download_quarantine";
 }
@@ -512,6 +744,17 @@ fn marks(len: ListLen) -> String {
 /// Tasks in any of `statuses` statuses.
 pub(super) fn tasks_in(statuses: ListLen) -> String {
     format!("{TASK_ROW} WHERE status IN ({})", marks(statuses))
+}
+
+/// Every attempt of the tasks in any of `statuses` statuses, oldest first
+/// within each task (`idx_download_tasks_status`, then
+/// `idx_download_attempts_task`).
+pub(super) fn attempts_of_tasks_in(statuses: ListLen) -> String {
+    format!(
+        "SELECT a.* FROM download_tasks t JOIN download_attempts a ON a.task_id = t.id \
+         WHERE t.status IN ({}) ORDER BY a.task_id, a.candidate_index, a.created_at",
+        marks(statuses)
+    )
 }
 
 /// Per task: attempts that reached a client, and the cleanup summary.

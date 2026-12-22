@@ -23,14 +23,14 @@ use stream::engine::{
     AudioSource, ChunkStream, Conversion, MediaBody, StreamEngine, StreamFault, StreamMedia,
     StreamOpen, StreamParams,
 };
-use stream::framing::{file_range, open_file_range};
+use stream::framing::open_file_range;
 use stream::gateway::{Gateway, OUTSIDE_MESSAGE, RemoteMedia, RemoteReader};
 use stream::leases::{
     CapacityExhausted, DIRECT_PRINCIPAL_LIMIT, DirectGate, GateLimits, OwnedDirectLease,
     TranscodeGate, WAIT_TIMEOUT,
 };
 use stream::routes::StreamState;
-use stream::transcode::{StreamPlan, TranscodeError, Transcoder};
+use stream::transcode::{FfmpegTranscoder, ProcessSpawner, StreamPlan, TranscodeError, Transcoder};
 use tower::ServiceExt as _;
 
 use crate::common::ScratchDir;
@@ -129,7 +129,6 @@ fn engine(
 async fn file_bytes(media: StreamMedia) -> Vec<u8> {
     let chunks = match media.body {
         MediaBody::OpenFile(file) => open_file_range(file, 0, media.total_len),
-        MediaBody::File(path) => file_range(path, 0, media.total_len),
         other => panic!("a local direct read streams from the file, got {other:?}"),
     };
     chunks.map(|chunk| chunk.unwrap()).concat().await
@@ -141,7 +140,9 @@ fn open(source: AudioSource, key: &str) -> StreamOpen {
         source,
         key: key.to_owned(),
         user_id: "user-1".to_owned(),
+        restricted: false,
         params: StreamParams::default(),
+        head_checks_slots: false,
     }
 }
 
@@ -151,12 +152,14 @@ fn open_transcode(key: &str, format: &str) -> StreamOpen {
         source: AudioSource::Local,
         key: key.to_owned(),
         user_id: "user-1".to_owned(),
+        restricted: false,
         params: StreamParams {
             format: Some(format.to_owned()),
             max_bitrate_kbps: None,
             estimate_content_length: false,
             start_seconds: 0.0,
         },
+        head_checks_slots: false,
     }
 }
 
@@ -178,13 +181,24 @@ async fn keys_are_tracks_and_links_out_are_forbidden() {
         true,
     );
 
+    // An id that is no local track is not found for everyone, so the apps
+    // still try a plugin; only a local track the caller may not play is
+    // refused.
+    let restricted = |key: &str| StreamOpen {
+        restricted: true,
+        ..open(AudioSource::Local, key)
+    };
     for key in ["../song.mp3", "/etc/hostname", "", "sub/../../song.mp3"] {
-        let fault = app
-            .open_stream(open(AudioSource::Local, key), false)
-            .await
-            .unwrap_err();
-        assert_eq!(fault, StreamFault::NotFound, "key: {key}");
+        for request in [open(AudioSource::Local, key), restricted(key)] {
+            let fault = app.open_stream(request, false).await.unwrap_err();
+            assert_eq!(fault, StreamFault::NotFound, "key: {key}");
+        }
     }
+    let fault = app
+        .open_stream(restricted("song.mp3"), false)
+        .await
+        .unwrap_err();
+    assert_eq!(fault, StreamFault::Refused);
 
     let fault = app
         .open_stream(open(AudioSource::Local, "link.mp3"), false)
@@ -264,6 +278,41 @@ async fn transcode_capacity_maps_to_fault() {
         .await
         .unwrap_err();
     assert_eq!(fault, StreamFault::Capacity);
+
+    // The web player asks with a HEAD why its GET failed, so while every
+    // slot is taken that HEAD refuses as the GET does. A music app's does
+    // not: the GET it sends next waits for the slot.
+    let gate = Arc::new(TranscodeGate::with_limits(GateLimits {
+        global: 1,
+        per_key: 1,
+        max_waiters: 4,
+        wait: std::time::Duration::from_millis(20),
+    }));
+    let held = gate.acquire_owned("someone-else").await.unwrap();
+    let transcoder = FfmpegTranscoder::new(
+        ProcessSpawner::with_path("/no/ffmpeg/runs/here".into()),
+        Arc::clone(&gate),
+    );
+    let engine = root.gateway(FakeRemote::default(), transcoder, true);
+    let from_an_app = engine
+        .open_stream(open_transcode("song.flac", "mp3"), true)
+        .await
+        .expect("an app's HEAD answers while the slots are taken");
+    assert!(from_an_app.transcoded);
+    let app = stream_app(engine);
+    let uri = "/stream/local/song.flac?format=mp3";
+    for method in ["GET", "HEAD"] {
+        let (status, headers, _) = call_raw(app.clone(), method, uri, &[]).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{method}");
+        assert_eq!(
+            stream_header(&headers, "retry-after"),
+            Some("1".to_owned()),
+            "{method}"
+        );
+    }
+    drop(held);
+    let (status, _, _) = call_raw(app, "HEAD", uri, &[]).await;
+    assert_eq!(status, StatusCode::OK, "a slot is free again");
 }
 
 #[tokio::test]

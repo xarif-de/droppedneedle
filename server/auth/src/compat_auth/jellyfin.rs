@@ -42,6 +42,8 @@ pub struct JellyfinUser {
     pub display_name: String,
     /// `user`, `trusted`, or `admin`.
     pub role: String,
+    /// The account's library setting, read with the role.
+    pub library: crate::LibrarySetting,
     /// When the app password that proved this user was last used, unix
     /// seconds, as stored before this request. `None` before its first
     /// recorded use.
@@ -240,6 +242,25 @@ pub async fn resolve_token(
         .match_secret(token)
         .await
         .map_err(|_| JellyfinDenied::unavailable())?;
+    let user = live_or_denied(found)?;
+    store.note_use(token, None).await;
+    Ok(user)
+}
+
+/// Finish resolving a token whose [`SecretMatch`] was already read by an outer
+/// layer (the compat rate limiter). Runs the same length checks, denial
+/// mapping, and throttled `last_used_at` stamp as [`resolve_token`].
+pub async fn finish_token(
+    store: &CompatPasswords,
+    token: Option<&str>,
+    found: SecretMatch,
+) -> Result<JellyfinUser, JellyfinDenied> {
+    let Some(token) = token else {
+        return Err(JellyfinDenied::unauthorized());
+    };
+    if token.is_empty() || token.len() > MAX_AUTH_VALUE_LENGTH {
+        return Err(JellyfinDenied::unauthorized());
+    }
     let user = live_or_denied(found)?;
     store.note_use(token, None).await;
     Ok(user)

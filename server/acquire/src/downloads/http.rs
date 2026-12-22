@@ -1,9 +1,9 @@
 //! Download queue HTTP: the queue list and task views, the per-task
 //! actions (cancel, retry, next source, reimport), the bulk actions
 //! (clear, stop all retries, retry all failed), the activity summary, the
-//! admin quarantine list, and manual album searches (start, view, pick,
-//! dismiss, cancel), and the quality-upgrade worklist and asks. Held files
-//! are in [`crate::held`].
+//! admin quarantine list, and the quality-upgrade worklist and asks.
+//! Manual album searches are in [`super::search_http`]; held files are in
+//! [`crate::held`].
 //!
 //! Every route sits inside the session gate. Admins see and act on every
 //! task, everyone else on their own (another user's task answers 403).
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use super::journal::Journal;
+use super::quarantine::{release_display_name, soulseek_display};
 use super::queue::{DownloadQueue, QueueError, TaskView};
 use super::queue_rows::{ListFilter, Viewer};
 use super::source_tag::SourceTag;
@@ -31,14 +32,14 @@ use super::store::QuarantineRow;
 use super::upgrades::{UpgradeAsk, UpgradeError, UpgradeOutcome, Upgrades};
 use crate::dispatch::{DispatchOrigin, DispatchTarget};
 use crate::downloads::worker::{DownloadWorker, ReimportError};
+use crate::probes::{DownloadClientIssue, ProbeCache};
 use crate::reason::{Reason, ReasonKind};
 use crate::requests::error::RequestsError;
-use crate::search_jobs::candidates::SearchCandidateView;
-use crate::search_jobs::{AlbumSearch, JobView, SearchJobError, SearchJobs, StartOutcome};
 use droppedneedle_auth::{Admin, Curator, Principal, User};
 use droppedneedle_kernel::error::ApiError;
 use droppedneedle_kernel::extract::{ValidJson, ValidQuery};
 use droppedneedle_kernel::mount::{Routes, routes};
+use droppedneedle_kernel::page::{Page, PageRequest};
 
 /// Reimport outcome: the task as the import left it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -50,18 +51,6 @@ pub struct ReimportResponse {
     /// Why the import did not complete, when it did not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<DownloadTaskReason>,
-}
-
-/// Why a manual search failed or found nothing: one stable code, one
-/// plain sentence and what to do about it.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct DownloadReason {
-    /// Stable machine code.
-    pub code: String,
-    /// What happened, in one sentence.
-    pub text: String,
-    /// What the person can do about it.
-    pub action: String,
 }
 
 /// Why a download task sits where it does: the reason, its kind, one
@@ -120,6 +109,8 @@ pub struct DownloadTaskResponse {
     pub origin: DispatchOrigin,
     pub release_group_mbid: String,
     pub release_mbid: Option<String>,
+    /// Whether this album download is explicitly pinned to `release_mbid`.
+    pub edition_pinned: bool,
     pub release_track_mbid: Option<String>,
     pub recording_mbid: Option<String>,
     pub artist_mbid: Option<String>,
@@ -202,6 +193,14 @@ impl From<TaskView> for DownloadTaskResponse {
             reason_text,
         } = view;
         let (task, extras) = (row.task, row.extras);
+        let will_retry = next_retry_at.is_some();
+        let can_reimport = matches!(task.status, TaskStatus::Failed | TaskStatus::Partial)
+            && facts.attempts > 0
+            && matches!(
+                facts.cleanup_state.as_deref(),
+                Some("preserved" | "pending")
+            );
+        let task_status = task.status;
         Self {
             id: task.id,
             user_id: task.user_id,
@@ -210,6 +209,7 @@ impl From<TaskView> for DownloadTaskResponse {
             origin: task.origin,
             release_group_mbid: task.release_group_mbid,
             release_mbid: extras.release_mbid,
+            edition_pinned: extras.edition_pinned,
             release_track_mbid: extras.release_track_mbid,
             recording_mbid: task.recording_mbid,
             artist_mbid: extras.artist_mbid,
@@ -258,6 +258,9 @@ impl From<TaskView> for DownloadTaskResponse {
                 if let Some(text) = reason_text {
                     view.text = text;
                 }
+                view.action =
+                    super::reasons::task_action(reason, task_status, will_retry, can_reimport)
+                        .to_owned();
                 view
             }),
             decision: facts.decision.map(|decision| ImportDecisionView {
@@ -266,9 +269,10 @@ impl From<TaskView> for DownloadTaskResponse {
                 reason_text: decision
                     .reason_code
                     .map(|reason| reason.message().to_owned()),
-                reason_action: decision
-                    .reason_code
-                    .map(|reason| reason.action().to_owned()),
+                reason_action: decision.reason_code.map(|reason| {
+                    super::reasons::task_action(reason, task_status, will_retry, can_reimport)
+                        .to_owned()
+                }),
                 detail: decision.detail,
                 files_total: decision.files_total,
                 files_imported: decision.files_imported,
@@ -288,6 +292,12 @@ pub struct DownloadListResponse {
     pub items: Vec<DownloadTaskResponse>,
     pub page: i64,
     pub page_size: i64,
+    /// Enabled download clients with a blocking issue, admin only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_issues: Vec<DownloadClientIssue>,
+    /// True when every enabled download source is blocked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sources_paused: bool,
 }
 
 /// Queue list filters.
@@ -373,64 +383,103 @@ pub struct RetryAllResponse {
     pub retried: i64,
 }
 
-/// One blocklisted release.
+/// One blocklisted download attempt.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct QuarantineEntry {
+    /// Representative row id; deleting it frees the whole attempt group.
     pub id: i64,
     /// `soulseek`, `usenet`, `deezer` or `plugin:<key>`.
     pub source: String,
-    /// The client label: `slskd`, `sabnzbd`, `deemix`, or the source for plugins.
-    pub client_id: String,
-    /// Soulseek peer, empty for other sources.
-    pub username: String,
-    /// The blocked file (soulseek) or job (usenet).
-    pub filename: String,
-    /// The stored identity, as matched.
-    pub identity: String,
-    /// Stable reason code.
-    pub reason: String,
-    /// The check that blocklisted it; null on entries from before it was
-    /// recorded.
-    pub reason_code: Option<Reason>,
+    /// Album title from the release group's newest task, else the release
+    /// name, else `"Unknown album"`.
+    pub album_title: String,
+    /// Artist name from the release group's newest task, when known.
+    pub artist_name: Option<String>,
+    /// Album release-group MBID, when known.
+    pub release_group_mbid: Option<String>,
+    /// Release name for a Usenet release, absent for other sources.
+    pub release_name: Option<String>,
+    /// Soulseek peer, absent for other sources.
+    pub username: Option<String>,
+    /// Last folder of the blocked Soulseek path, absent for other sources.
+    pub folder: Option<String>,
+    /// Blocked rows grouped under this attempt (file count for Soulseek).
+    pub file_count: i64,
     /// The reason as a plain sentence: the check's when it is recorded.
     pub reason_text: String,
-    /// What the check found, when it was recorded.
+    /// Landing finding or client/plugin failure message, when it adds to the
+    /// reason.
     pub detail: Option<String>,
+    /// Block time (unix seconds).
     pub quarantined_at: f64,
-    pub release_group_mbid: Option<String>,
 }
 
 impl From<QuarantineRow> for QuarantineEntry {
     fn from(row: QuarantineRow) -> Self {
         let tag = row.source.parse::<SourceTag>().ok();
-        let (username, filename) = match (&tag, row.identity.split_once('/')) {
-            (Some(SourceTag::Soulseek), Some((user, file))) => (user.to_owned(), file.to_owned()),
-            _ => (String::new(), row.identity.clone()),
+        let (username, folder) = match &tag {
+            Some(SourceTag::Soulseek) => soulseek_display(&row.identity),
+            _ => (None, None),
         };
-        let client_id = match &tag {
-            Some(tag @ (SourceTag::Soulseek | SourceTag::Usenet | SourceTag::Deezer)) => {
-                tag.client().to_owned()
-            }
-            _ => row.source.clone(),
-        };
+        let release_name = release_display_name(tag.as_ref(), &row.identity);
+        let album_title = row
+            .album_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .or_else(|| release_name.clone())
+            .unwrap_or_else(|| "Unknown album".to_owned());
+        let artist_name = row
+            .artist_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_owned);
+        let release_group_mbid = row
+            .release_group_mbid
+            .as_deref()
+            .map(str::trim)
+            .filter(|mbid| !mbid.is_empty())
+            .map(str::to_owned);
+        let reason_text = row
+            .reason_code
+            .map_or_else(|| quarantine_reason_text(&row.reason), Reason::message)
+            .to_owned();
+        let detail = quarantine_detail(row.reason_code, row.detail);
         Self {
             id: row.id,
-            reason_text: row
-                .reason_code
-                .map_or_else(|| quarantine_reason_text(&row.reason), Reason::message)
-                .to_owned(),
-            reason_code: row.reason_code,
-            detail: row.detail,
             source: row.source,
-            client_id,
+            album_title,
+            artist_name,
+            release_group_mbid,
+            release_name,
             username,
-            filename,
-            identity: row.identity,
-            reason: row.reason,
+            folder,
+            file_count: row.file_count,
+            reason_text,
+            detail,
             quarantined_at: row.quarantined_at,
-            release_group_mbid: row.release_group_mbid,
         }
     }
+}
+
+/// Keep detail where it adds to `reason_text` (landing findings and client or
+/// plugin failure messages); drop it where it only repeats the reason.
+fn quarantine_detail(reason_code: Option<Reason>, detail: Option<String>) -> Option<String> {
+    if matches!(
+        reason_code,
+        Some(
+            Reason::Stalled
+                | Reason::SourceFailed
+                | Reason::QueueTimeout
+                | Reason::Deadline
+                | Reason::TracksMissing
+        )
+    ) {
+        return None;
+    }
+    detail.filter(|text| !text.trim().is_empty())
 }
 
 /// The blocklist reason as a sentence.
@@ -446,21 +495,14 @@ fn quarantine_reason_text(code: &str) -> &'static str {
     }
 }
 
-/// One page of the blocklist.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct QuarantineListResponse {
-    pub items: Vec<QuarantineEntry>,
-    pub page: i64,
-}
-
 /// Quarantine paging.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct QuarantineQuery {
-    /// 1-based page (default 1).
-    pub page: Option<i64>,
-    /// Entries per page, 1 to 200 (default 50).
-    pub page_size: Option<i64>,
+    /// The previous page's `next_cursor`.
+    pub cursor: Option<String>,
+    /// Entries per page, 1 to 200 (default 50); more is read as 200.
+    pub limit: Option<u32>,
 }
 
 /// Router state: the queue service and the worker it runs on.
@@ -528,11 +570,15 @@ pub async fn list_tasks_handler(
         page: page_of(query.page, 1, i64::MAX, "page")?,
         page_size: page_of(query.page_size, 20, 100, "page_size")?,
     };
-    let items = state.queue.list(&viewer(&principal), &filter).await?;
+    let viewer = viewer(&principal);
+    let items = state.queue.list(&viewer, &filter).await?;
+    let (client_issues, sources_paused) = state.queue.source_health(&viewer);
     Ok(Json(DownloadListResponse {
         items: items.into_iter().map(Into::into).collect(),
         page: filter.page,
         page_size: filter.page_size,
+        client_issues,
+        sources_paused,
     }))
 }
 
@@ -583,6 +629,16 @@ pub async fn next_source_handler(
     }))
 }
 
+/// Query parameters for retrying a settled download task.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RetryTaskQuery {
+    /// Drop any pinned edition on the retried task so any official edition
+    /// of the release group is accepted.
+    #[serde(default)]
+    pub drop_edition_pin: Option<bool>,
+}
+
 /// Retry a failed, cancelled or partial download now. Answers the new
 /// task, or the download already fetching the album. An album retry clears
 /// the album's blocklist first.
@@ -591,38 +647,74 @@ pub async fn next_source_handler(
     post,
     tag = "downloads",
     path = "/api/v3/downloads/tasks/{task_id}/retry",
-    params(("task_id" = String, Path, description = "Download task id")),
+    params(
+        ("task_id" = String, Path, description = "Download task id"),
+        RetryTaskQuery,
+    ),
     responses((status = 200, body = RetryDownloadResponse))
 )]
 pub async fn retry_task_handler(
     State(state): State<DownloadsState>,
     User(principal): User,
     Path(task_id): Path<String>,
+    ValidQuery(query): ValidQuery<RetryTaskQuery>,
 ) -> Result<Json<RetryDownloadResponse>, ApiError> {
-    let task_id = state.queue.retry(&viewer(&principal), &task_id).await?;
+    let drop_pin = query.drop_edition_pin.unwrap_or(false);
+    let task_id = state
+        .queue
+        .retry(&viewer(&principal), &task_id, drop_pin)
+        .await?;
     Ok(Json(RetryDownloadResponse {
         success: true,
         task_id,
     }))
 }
 
+/// Query parameters for hiding settled downloads.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ClearDownloadsQuery {
+    /// Hide only settled downloads for this release group. Omit to clear all.
+    pub release_group_mbid: Option<String>,
+}
+
 /// Hide finished, stopped, partly imported and failed downloads that will
-/// not run again from the queue. Downloads that will still retry and
-/// downloads with files in Held files stay. Nothing is deleted, and Retry
-/// import shows a hidden download again. Answers 409, hiding nothing, while
-/// the download settings cannot be read. Admins clear every user's.
-/// `POST /api/v3/downloads/clear`.
+/// not run again from the queue, for one album when `release_group_mbid`
+/// is given or for the whole queue otherwise. Downloads that will still
+/// retry and downloads with files in Held files stay. Nothing is deleted,
+/// and Retry import shows a hidden download again. Answers 409, hiding
+/// nothing, while the download settings cannot be read. Admins clear every
+/// user's. `POST /api/v3/downloads/clear`.
 #[utoipa::path(
     post,
     tag = "downloads",
     path = "/api/v3/downloads/clear",
-    responses((status = 200, body = ClearDownloadsResponse))
+    params(ClearDownloadsQuery),
+    responses(
+        (status = 200, body = ClearDownloadsResponse),
+        (status = 400, description = "Blank release_group_mbid"),
+    )
 )]
 pub async fn clear_handler(
     State(state): State<DownloadsState>,
     User(principal): User,
+    ValidQuery(query): ValidQuery<ClearDownloadsQuery>,
 ) -> Result<Json<ClearDownloadsResponse>, ApiError> {
-    let cleared = state.queue.clear(&viewer(&principal)).await?;
+    let release_group_mbid = match query.release_group_mbid {
+        None => None,
+        Some(value) => {
+            if value.trim().is_empty() {
+                return Err(ApiError::from(RequestsError::InvalidInput {
+                    message: "release_group_mbid must not be empty".to_owned(),
+                }));
+            }
+            Some(value)
+        }
+    };
+    let cleared = state
+        .queue
+        .clear(&viewer(&principal), release_group_mbid.as_deref())
+        .await?;
     Ok(Json(ClearDownloadsResponse { cleared }))
 }
 
@@ -680,27 +772,29 @@ pub async fn activity_summary_handler(
     }))
 }
 
-/// The release blocklist, newest first. Admin only.
-/// `GET /api/v3/downloads/quarantine`.
+/// The live release blocklist, grouped by blocked copy, newest first.
+/// Admin only. `GET /api/v3/downloads/quarantine`.
 #[utoipa::path(
     get,
     tag = "downloads",
     path = "/api/v3/downloads/quarantine",
     params(QuarantineQuery),
-    responses((status = 200, body = QuarantineListResponse))
+    responses(
+        (status = 200, body = Page<QuarantineEntry>),
+        (status = 400, description = "Bad cursor"),
+    )
 )]
 pub async fn list_quarantine_handler(
     State(state): State<DownloadsState>,
     _admin: Admin,
     ValidQuery(query): ValidQuery<QuarantineQuery>,
-) -> Result<Json<QuarantineListResponse>, ApiError> {
-    let page = page_of(query.page, 1, i64::MAX, "page")?;
-    let page_size = page_of(query.page_size, 50, 200, "page_size")?;
-    let rows = state.queue.quarantine(page, page_size).await?;
-    Ok(Json(QuarantineListResponse {
-        items: rows.into_iter().map(Into::into).collect(),
-        page,
-    }))
+) -> Result<Json<Page<QuarantineEntry>>, ApiError> {
+    let paging = PageRequest::<(i64, i64)>::read(query.limit, query.cursor.as_deref(), 50, 200)?;
+    let (rows, total) = state.queue.quarantine(paging.after, paging.limit).await?;
+    let page = Page::cut(rows, paging.limit, |last| (last.quarantined_at_ms, last.id))
+        .map(QuarantineEntry::from)
+        .with_total(total);
+    Ok(Json(page))
 }
 
 /// Remove one blocklist entry so its release may be tried again. Admin
@@ -978,12 +1072,18 @@ pub struct DownloadsRoutes {
 }
 
 impl DownloadsRoutes {
-    /// The queue over `journal` and `worker`, upgrades through `upgrades`.
-    pub fn new(journal: Arc<Journal>, worker: Arc<DownloadWorker>, upgrades: Upgrades) -> Self {
+    /// The queue over `journal` and `worker`, upgrades through `upgrades`,
+    /// and client health from `probes`.
+    pub fn new(
+        journal: Arc<Journal>,
+        worker: Arc<DownloadWorker>,
+        upgrades: Upgrades,
+        probes: Arc<ProbeCache>,
+    ) -> Self {
         Self {
             upgrades,
             queue: DownloadsState {
-                queue: DownloadQueue::new(journal, worker.clone()),
+                queue: DownloadQueue::new(journal, worker.clone(), probes),
                 worker,
             },
         }
@@ -1021,261 +1121,4 @@ pub fn routes() -> Routes<DownloadsRoutes> {
         .admin(routes!(list_quarantine_handler))
         .admin(routes!(delete_quarantine_handler))
         .admin(routes!(clear_quarantine_handler))
-}
-
-// Manual album searches.
-
-/// Start a manual search for one album.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct SearchAlbumRequest {
-    /// Album artist.
-    pub artist_name: String,
-    /// Album title.
-    pub album_title: String,
-    /// Release year, when known.
-    #[serde(default)]
-    pub year: Option<i32>,
-    /// Release group. An album the library already holds is not searched.
-    #[serde(default)]
-    pub release_group_mbid: Option<String>,
-    /// The edition to rank folders against (its tracklist).
-    #[serde(default)]
-    pub release_mbid: Option<String>,
-}
-
-/// What starting a search did.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct SearchAlbumResponse {
-    /// `searching`, or `already_in_library` when nothing was searched.
-    pub status: String,
-    /// The job to follow, while searching.
-    pub job_id: Option<String>,
-}
-
-/// One manual search and what it found.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct SearchJobResponse {
-    pub job_id: String,
-    /// `searching`, `completed`, `failed`, `matched` (a download started)
-    /// or `cancelled`.
-    pub status: String,
-    pub artist_name: String,
-    pub album_title: String,
-    pub year: Option<i32>,
-    pub release_group_mbid: Option<String>,
-    /// The edition the candidates were ranked against.
-    pub release_mbid: Option<String>,
-    /// Tracks on that edition, when its tracklist could be read.
-    pub tracks_total: Option<usize>,
-    pub candidate_count: usize,
-    /// Best first within each source; sources in the configured order.
-    pub candidates: Vec<SearchCandidateView>,
-    /// Why the search failed or found nothing, and what to do.
-    pub reason: Option<DownloadReason>,
-    /// The download a pick started.
-    pub task_id: Option<String>,
-}
-
-/// Pick one candidate.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct PickRequest {
-    /// `candidate_index` of the candidate to download.
-    pub candidate_index: usize,
-    /// Download it even though it is outside the download settings (its
-    /// `refusal` is not empty). Without it such a pick answers 409.
-    #[serde(default)]
-    pub confirm_policy_break: bool,
-}
-
-/// The download a pick started.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct PickResponse {
-    pub task_id: String,
-}
-
-/// "None of these": the album is on the watchlist.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct DismissSearchResponse {
-    pub success: bool,
-    /// The album's watch state (`watching` normally).
-    pub state: String,
-}
-
-impl From<SearchJobError> for ApiError {
-    fn from(error: SearchJobError) -> Self {
-        ApiError::from(match error {
-            SearchJobError::NotFound => RequestsError::NotFound,
-            SearchJobError::Forbidden => RequestsError::Forbidden {
-                message: "You can only use your own searches.".to_owned(),
-            },
-            SearchJobError::Invalid(message) => RequestsError::InvalidInput { message },
-            SearchJobError::Conflict(message) => RequestsError::Conflict { message },
-            SearchJobError::PolicyBreak(refusal) => {
-                return ApiError::conflict(format!(
-                    "This candidate is outside your download settings: {}. Confirm to download it anyway.",
-                    refusal.text()
-                ))
-                .with_details(serde_json::json!({ "refusal": refusal }));
-            }
-            SearchJobError::Refused(error) => error,
-            SearchJobError::Internal(cause) => RequestsError::internal(&cause),
-        })
-    }
-}
-
-impl From<JobView> for SearchJobResponse {
-    fn from(view: JobView) -> Self {
-        let reason = view.reason().map(|reason| DownloadReason {
-            code: reason.code().to_owned(),
-            text: reason.text().to_owned(),
-            action: reason.action().to_owned(),
-        });
-        let payload = view.payload.unwrap_or_default();
-        let candidates: Vec<SearchCandidateView> = payload
-            .candidates
-            .into_iter()
-            .map(|candidate| candidate.view)
-            .collect();
-        Self {
-            job_id: view.row.id,
-            status: view.row.status.as_str().to_owned(),
-            artist_name: view.row.artist_name,
-            album_title: view.row.album_title,
-            year: view.row.year,
-            release_group_mbid: view.row.release_group_mbid,
-            release_mbid: payload.release_mbid,
-            tracks_total: payload.tracks_total,
-            candidate_count: candidates.len(),
-            candidates,
-            reason,
-            task_id: view.task_id,
-        }
-    }
-}
-
-/// Search every download source for one album. The search runs in the
-/// background; follow it with `search_job_updated` events or by reading
-/// the job. `POST /api/v3/downloads/search/album`.
-#[utoipa::path(
-    post,
-    tag = "downloads",
-    path = "/api/v3/downloads/search/album",
-    request_body = SearchAlbumRequest,
-    responses((status = 200, body = SearchAlbumResponse))
-)]
-pub async fn search_album_handler(
-    State(search): State<Arc<SearchJobs>>,
-    User(principal): User,
-    ValidJson(body): ValidJson<SearchAlbumRequest>,
-) -> Result<Json<SearchAlbumResponse>, ApiError> {
-    let ask = AlbumSearch {
-        artist_name: body.artist_name,
-        album_title: body.album_title,
-        year: body.year,
-        release_group_mbid: body.release_group_mbid,
-        release_mbid: body.release_mbid,
-    };
-    Ok(Json(match search.start(&principal, ask).await? {
-        StartOutcome::Searching(job_id) => SearchAlbumResponse {
-            status: "searching".to_owned(),
-            job_id: Some(job_id),
-        },
-        StartOutcome::AlreadyInLibrary => SearchAlbumResponse {
-            status: "already_in_library".to_owned(),
-            job_id: None,
-        },
-    }))
-}
-
-/// One of your manual searches and its candidates.
-/// `GET /api/v3/downloads/search/{job_id}`.
-#[utoipa::path(
-    get,
-    tag = "downloads",
-    path = "/api/v3/downloads/search/{job_id}",
-    params(("job_id" = String, Path, description = "Search job id")),
-    responses((status = 200, body = SearchJobResponse))
-)]
-pub async fn search_job_handler(
-    State(search): State<Arc<SearchJobs>>,
-    User(principal): User,
-    Path(job_id): Path<String>,
-) -> Result<Json<SearchJobResponse>, ApiError> {
-    Ok(Json(search.get(&principal, &job_id).await?.into()))
-}
-
-/// Download one candidate. The download fetches exactly that candidate
-/// first. `POST /api/v3/downloads/search/{job_id}/pick`.
-#[utoipa::path(
-    post,
-    tag = "downloads",
-    path = "/api/v3/downloads/search/{job_id}/pick",
-    params(("job_id" = String, Path, description = "Search job id")),
-    request_body = PickRequest,
-    responses((status = 200, body = PickResponse))
-)]
-pub async fn pick_candidate_handler(
-    State(search): State<Arc<SearchJobs>>,
-    User(principal): User,
-    Path(job_id): Path<String>,
-    ValidJson(body): ValidJson<PickRequest>,
-) -> Result<Json<PickResponse>, ApiError> {
-    let task_id = search
-        .pick(
-            &principal,
-            &job_id,
-            body.candidate_index,
-            body.confirm_policy_break,
-        )
-        .await?;
-    Ok(Json(PickResponse { task_id }))
-}
-
-/// "None of these, keep watching": close the search and put the album on
-/// the wanted watchlist. `POST /api/v3/downloads/search/{job_id}/dismiss`.
-#[utoipa::path(
-    post,
-    tag = "downloads",
-    path = "/api/v3/downloads/search/{job_id}/dismiss",
-    params(("job_id" = String, Path, description = "Search job id")),
-    responses((status = 200, body = DismissSearchResponse))
-)]
-pub async fn dismiss_search_handler(
-    State(search): State<Arc<SearchJobs>>,
-    User(principal): User,
-    Path(job_id): Path<String>,
-) -> Result<Json<DismissSearchResponse>, ApiError> {
-    let state = search.dismiss(&principal, &job_id).await?;
-    Ok(Json(DismissSearchResponse {
-        success: true,
-        state,
-    }))
-}
-
-/// Close a search without downloading anything.
-/// `POST /api/v3/downloads/search/{job_id}/cancel`.
-#[utoipa::path(
-    post,
-    tag = "downloads",
-    path = "/api/v3/downloads/search/{job_id}/cancel",
-    params(("job_id" = String, Path, description = "Search job id")),
-    responses((status = 200, body = DownloadActionResponse))
-)]
-pub async fn cancel_search_handler(
-    State(search): State<Arc<SearchJobs>>,
-    User(principal): User,
-    Path(job_id): Path<String>,
-) -> Result<Json<DownloadActionResponse>, ApiError> {
-    search.cancel(&principal, &job_id).await?;
-    Ok(Json(DownloadActionResponse { success: true }))
-}
-
-/// Manual search routes, for any signed-in user.
-pub fn search_routes() -> Routes<Arc<SearchJobs>> {
-    Routes::new()
-        .user(routes!(search_album_handler))
-        .user(routes!(search_job_handler))
-        .user(routes!(pick_candidate_handler))
-        .user(routes!(dismiss_search_handler))
-        .user(routes!(cancel_search_handler))
 }

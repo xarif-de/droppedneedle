@@ -329,15 +329,8 @@ const IDENTITY_RULES: &[Rule] = &[
 #[test]
 fn only_the_identity_module_writes_identity_rows() {
     let tables = IDENTITY_TABLES.join("|");
-    // An identifier may be quoted as SQLite allows: "x", `x` or [x], with
-    // the double quote escaped inside a Rust string.
-    let quote = r#"(?:\\?["`\[])?"#;
-    let unquote = r#"(?:\\?["`\]])?"#;
     let patterns = [
-        Regex::new(&format!(
-            r#"(?is)\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO)[\s\\]+(?:{quote}main{unquote}\s*\.\s*)?{quote}(?:{tables})\b"#
-        ))
-        .unwrap(),
+        writes_to(&tables),
         Regex::new(&format!(r#""(?:{tables})""#)).unwrap(),
     ];
     let sources = workspace_sources();
@@ -385,6 +378,666 @@ fn only_the_identity_module_writes_identity_rows() {
     );
 }
 
+/// A statement that writes one of `tables` (a regex alternation). An
+/// identifier may be quoted as SQLite allows: "x", `x` or [x], with the
+/// double quote escaped inside a Rust string.
+fn writes_to(tables: &str) -> Regex {
+    let quote = r#"(?:\\?["`\[])?"#;
+    let unquote = r#"(?:\\?["`\]])?"#;
+    Regex::new(&format!(
+        r#"(?is)\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO)[\s\\]+(?:{quote}main{unquote}\s*\.\s*)?{quote}(?:{tables})\b"#
+    ))
+    .unwrap()
+}
+
+/// `library_track_recordings` is kept by its migration's triggers alone:
+/// no code writes it, not even the identity module or the offline tool,
+/// so it can never disagree with the rule the triggers apply.
+#[test]
+fn no_code_writes_verified_recordings() {
+    let pattern = writes_to("library_track_recordings");
+    let wrong: Vec<String> = workspace_sources()
+        .iter()
+        .flat_map(|source| {
+            let code = source.shipping_code();
+            pattern
+                .find_iter(&code)
+                .map(|found| {
+                    let line = code[..found.start()].matches('\n').count() + 1;
+                    format!("{}:{line}: {}", source.path, found.as_str())
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "library_track_recordings is kept by triggers only:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Every file allowed to write the rating tables, each with why it keeps
+/// `catalog_user_ratings.shared = 1` only on a verified copy
+/// (`library_track_recordings`) of a person with a `catalog_rating_sharing`
+/// row. The 0223 triggers keep the rest.
+const RATING_WRITERS: &[Place] = &[
+    place(
+        "catalog/src/collections/sql.rs",
+        "direct track, album and artist ratings and apply-to-copies, run only while sharing is off or the track is unverified, so they never meet a shared row",
+    ),
+    place(
+        "catalog/src/collections/rating_sharing/sql.rs",
+        "turning sharing on and off and rating while sharing: RATE_RECORDING feeds the share triggers, MARK_DIRECT and UNSHARE_USER turn shared rows direct, CLEAR_COPIES and CLEAR_RECORDING delete rows, and the sharing row goes with every shared row in one write",
+    ),
+    place(
+        "library/src/identify/sql.rs",
+        "COPY_RATINGS_TO_ITEM lands carried stars as direct ratings (shared defaults to 0); DROP_ITEM_RATINGS deletes rows",
+    ),
+    place(
+        "library/src/removal/sql.rs",
+        "DELETE_RATINGS deletes the rows of removed items",
+    ),
+    place(
+        "library/src/corrections/sql.rs",
+        "RESTORE_RATING and DROP_RATING work on artist ratings, never a shared track row",
+    ),
+    place(
+        "catalog/src/local/perf_tests.rs",
+        "the read benchmarks seed their own database",
+    ),
+];
+
+/// Rating sharing is the one derived model code also writes, so every
+/// writer of `catalog_user_ratings`, `catalog_recording_ratings`,
+/// `catalog_rating_sharing` and their trigger views
+/// (`catalog_user_ratings_share`, `catalog_user_ratings_unshare`,
+/// `catalog_recording_ratings_converge`) is listed in [`RATING_WRITERS`].
+/// A new writer fails until it is reviewed against the invariant, and an
+/// entry nothing matches any more fails until it is removed.
+#[test]
+fn only_reviewed_code_writes_ratings() {
+    let pattern = writes_to(
+        "catalog_user_ratings(?:_share|_unshare)?\
+         |catalog_recording_ratings(?:_converge)?\
+         |catalog_rating_sharing",
+    );
+    let mut used = vec![false; RATING_WRITERS.len()];
+    let mut wrong = Vec::new();
+    for source in workspace_sources() {
+        let code = source.shipping_code();
+        for found in pattern.find_iter(&code) {
+            match RATING_WRITERS
+                .iter()
+                .position(|place| source.path == place.path)
+            {
+                Some(at) => used[at] = true,
+                None => {
+                    let line = code[..found.start()].matches('\n').count() + 1;
+                    wrong.push(format!(
+                        "{}:{line}: {}",
+                        source.path,
+                        found
+                            .as_str()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ));
+                }
+            }
+        }
+    }
+    for (place, used) in RATING_WRITERS.iter().zip(used) {
+        if !used {
+            wrong.push(format!(
+                "{}: allowed to write ratings, but nothing there does; remove the entry ({})",
+                place.path, place.why
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a rating writer must keep shared = 1 only on a sharing person's verified copies; \
+         review it and list it in RATING_WRITERS:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Every file allowed to call the writers of each person's library
+/// (`library/src/holdings/`), each with the write it makes. The holdings
+/// module decides whether an album lands as a person's own or waits
+/// (`state_for`) and never brings back a removal on its own, so a new
+/// caller is reviewed against those rules first.
+const HOLDINGS_CALLERS: &[Place] = &[
+    place(
+        "library/src/identify/sqlite.rs",
+        "retarget_marks: an album gives way to another, and its holders follow (follow_album)",
+    ),
+    place(
+        "library/src/corrections/continuation.rs",
+        "a missing track continues into a new one, and its album's holders follow (follow_moved_albums)",
+    ),
+    place(
+        "library/src/corrections/membership.rs",
+        "manual split or move leaves the source album live, and its holders follow onto the destination (follow_moved_albums)",
+    ),
+    place(
+        "library/src/corrections/reset.rs",
+        "resetting track grouping moves tracks onto other albums, and their holders follow (follow_moved_albums)",
+    ),
+    place(
+        "library/src/identity/fold.rs",
+        "undoing a legacy fold moves tracks back to their original album, and the survivor's holders follow (follow_moved_albums)",
+    ),
+    place(
+        "library/src/identity/copies.rs",
+        "undoing a same-edition copy join moves tracks back to the copy, and the survivor's holders follow (follow_moved_albums)",
+    ),
+    place(
+        "library/src/scan/sqlite_store/commit/window.rs",
+        "scan regrouping moves tracks between albums, and their old albums' holders follow once per pair (follow_moved_albums)",
+    ),
+    place(
+        "library/src/scan/sqlite_store/commit/track.rs",
+        "adopting a file onto an existing track row that changes album carries its old album's holders (follow_moved_albums)",
+    ),
+    place(
+        "library/src/publish/publisher.rs",
+        "the adopt step lands an upload's or a held import's holders on the albums the bundle's files joined (land)",
+    ),
+    place(
+        "acquire/src/requests/settle.rs",
+        "a download settles, or an asked-for album reaches the library, for the people it was for (land)",
+    ),
+    place(
+        "catalog/src/collections/store/listed.rs",
+        "songs go into a person's own playlist, and their albums join the owner's library (from_playlist)",
+    ),
+    place(
+        "acquire/src/requests/service/held_add.rs",
+        "a person adds or removes albums the server holds, an ask the server holds whole joins their library, and an admin decides their asks (add, remove, decide)",
+    ),
+    place(
+        "catalog/src/local/admin_library/mod.rs",
+        "an admin adds albums to people's libraries, or switches one to an own library, which starts it (admin_add, seed_on_switch)",
+    ),
+];
+
+/// Only the holdings module writes `library_user_albums`, and only the
+/// files in [`HOLDINGS_CALLERS`] call its writers, by path or by import.
+/// Unit test files seed rows as they need, as `raw_sql.rs` lets them. A
+/// new caller fails until it is listed, and an entry nothing matches any
+/// more fails until it is removed. A glob import, a module alias or a
+/// re-export of the writers would slip past it.
+#[test]
+fn only_listed_code_writes_libraries() {
+    let table = writes_to("library_user_albums");
+    let call = Regex::new(
+        r"holdings::(?:\{[^}]*\b)?(?:land|from_playlist|follow_album|follow_moved_albums|add|remove|decide|admin_add|seed_on_switch)\b",
+    )
+    .unwrap();
+    let mut used = vec![false; HOLDINGS_CALLERS.len()];
+    let mut wrong = Vec::new();
+    for source in workspace_sources() {
+        if source.is_unit_test_file() {
+            continue;
+        }
+        let code = source.shipping_code();
+        let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+        if source.path != "library/src/holdings/sql.rs" {
+            for found in table.find_iter(&code) {
+                wrong.push(format!(
+                    "{}:{}: writes library_user_albums outside holdings/sql.rs",
+                    source.path,
+                    line_of(found.start())
+                ));
+            }
+        }
+        if source.path.starts_with("library/src/holdings/") {
+            continue;
+        }
+        for found in call.find_iter(&code) {
+            match HOLDINGS_CALLERS
+                .iter()
+                .position(|place| source.path == place.path)
+            {
+                Some(at) => used[at] = true,
+                None => wrong.push(format!(
+                    "{}:{}: {}",
+                    source.path,
+                    line_of(found.start()),
+                    found.as_str()
+                )),
+            }
+        }
+    }
+    for (place, used) in HOLDINGS_CALLERS.iter().zip(used) {
+        if !used {
+            wrong.push(format!(
+                "{}: allowed to call the holdings writers, but nothing there does; remove the entry ({})",
+                place.path, place.why
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "each person's library is written only through library/src/holdings/; \
+         review the caller and list it in HOLDINGS_CALLERS:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Every file allowed to hold SQL that updates `local_tracks.local_album_id`
+/// on existing rows, each with how it carries each person's `added` albums
+/// along. Paired with `every_track_album_move_is_listed` in
+/// `persist_schema.rs`, which checks every registered statement by name.
+const TRACK_ALBUM_MOVE_FILES: &[Place] = &[
+    place(
+        "library/src/scan/sql.rs",
+        "WRITE_TRACK_ROW (follow_moved_albums in window.rs and track.rs) and MOVE_ALBUM_TRACKS (follow_album via retarget_references in follow.rs)",
+    ),
+    place(
+        "library/src/corrections/sql.rs",
+        "LOCK_TRACKS_TO_ALBUM (membership.rs), SET_TRACK_ALBUM (reset.rs), and MOVE_ALBUM_TRACKS (follow_album via retire in retag_merge.rs)",
+    ),
+    place(
+        "library/src/identity/sql.rs",
+        "MOVE_TRACK_TO (fold.rs) and RESTORE_MEMBERSHIP (copies.rs), both calling follow_moved_albums",
+    ),
+    place(
+        "library/src/repairs/sql.rs",
+        "MOVE_TRACKS_TO_ALBUM (follow_album via retire in hygiene.rs)",
+    ),
+];
+
+/// Every registered statement (and family builder) that updates
+/// `local_tracks.local_album_id`, paired with the one `sql.rs` file that
+/// defines it and the one caller file allowed to invoke it (at most once).
+/// `scope` limits the search where an unrelated crate defines a symbol with
+/// the same name on another table (for example `acquire`'s `SET_TRACK_ALBUM`
+/// on `download_tasks`).
+struct TrackAlbumMover {
+    scope: &'static str,
+    symbol: &'static str,
+    defined_in: &'static str,
+    caller: Option<&'static str>,
+}
+
+const TRACK_ALBUM_MOVERS: &[TrackAlbumMover] = &[
+    TrackAlbumMover {
+        scope: "",
+        symbol: "WRITE_TRACK_ROW",
+        defined_in: "library/src/scan/sql.rs",
+        caller: Some("library/src/scan/sqlite_store/commit/track.rs"),
+    },
+    TrackAlbumMover {
+        scope: "library/src/scan/",
+        symbol: "MOVE_ALBUM_TRACKS",
+        defined_in: "library/src/scan/sql.rs",
+        caller: Some("library/src/scan/sqlite_store/commit/follow.rs"),
+    },
+    TrackAlbumMover {
+        scope: "library/src/corrections/",
+        symbol: "MOVE_ALBUM_TRACKS",
+        defined_in: "library/src/corrections/sql.rs",
+        caller: Some("library/src/corrections/retag_merge.rs"),
+    },
+    TrackAlbumMover {
+        scope: "",
+        symbol: "LOCK_TRACKS_TO_ALBUM",
+        defined_in: "library/src/corrections/sql.rs",
+        caller: None,
+    },
+    TrackAlbumMover {
+        scope: "",
+        symbol: "lock_tracks_to_album",
+        defined_in: "library/src/corrections/sql.rs",
+        caller: Some("library/src/corrections/membership.rs"),
+    },
+    TrackAlbumMover {
+        scope: "library/",
+        symbol: "SET_TRACK_ALBUM",
+        defined_in: "library/src/corrections/sql.rs",
+        caller: Some("library/src/corrections/reset.rs"),
+    },
+    TrackAlbumMover {
+        scope: "",
+        symbol: "MOVE_TRACK_TO",
+        defined_in: "library/src/identity/sql.rs",
+        caller: Some("library/src/identity/fold.rs"),
+    },
+    TrackAlbumMover {
+        scope: "",
+        symbol: "RESTORE_MEMBERSHIP",
+        defined_in: "library/src/identity/sql.rs",
+        caller: Some("library/src/identity/copies.rs"),
+    },
+    TrackAlbumMover {
+        scope: "",
+        symbol: "MOVE_TRACKS_TO_ALBUM",
+        defined_in: "library/src/repairs/sql.rs",
+        caller: None,
+    },
+    TrackAlbumMover {
+        scope: "",
+        symbol: "move_tracks_to_album",
+        defined_in: "library/src/repairs/sql.rs",
+        caller: Some("library/src/repairs/hygiene.rs"),
+    },
+];
+
+/// Strip `--` line comments and `/* ... */` block comments from SQL text.
+fn strip_sql_comments(sql: &str) -> String {
+    let block = Regex::new(r"(?s)/\*.*?\*/").unwrap();
+    let line = Regex::new(r"(?m)--[^\n]*").unwrap();
+    let without_block = block.replace_all(sql, " ");
+    line.replace_all(&without_block, " ").into_owned()
+}
+
+/// Only the files in [`TRACK_ALBUM_MOVE_FILES`] update
+/// `local_tracks.local_album_id` on existing rows, each listed mover symbol
+/// (and family builder) is invoked only in its one listed caller file, and
+/// no migration other than `0229_per_user_libraries.sql` moves tracks or
+/// recreates a `library_user_albums` trigger on `local_tracks`.
+#[test]
+fn only_listed_code_moves_track_albums() {
+    let update_tracks = Regex::new(
+        r#"(?is)\bUPDATE(?:\s+OR\s+\w+)?\s+(?:main\s*\.\s*)?(?:\\?"local_tracks\\?"|`local_tracks`|\[local_tracks\]|\blocal_tracks\b)[^;]*\bSET\b[^;]*"#,
+    )
+    .unwrap();
+    let upsert_tracks = Regex::new(
+        r#"(?is)\bINSERT(?:\s+OR\s+\w+)?\s+INTO\s+(?:main\s*\.\s*)?(?:\\?"local_tracks\\?"|`local_tracks`|\[local_tracks\]|\blocal_tracks\b)[^;]*\bDO\s+UPDATE\s+SET\b[^;]*"#,
+    )
+    .unwrap();
+    let assigned = Regex::new(
+        r#"(?is)(?:\bSET|,)(?:\s|\\|\n)*(?:(?:\\?"local_album_id\\?"|`local_album_id`|\[local_album_id\]|\blocal_album_id\b)(?:\s|\\|\n)*=|\([^)=]*(?:\\?"local_album_id\\?"|`local_album_id`|\[local_album_id\]|\blocal_album_id\b)[^)=]*\)(?:\s|\\|\n)*=)"#,
+    )
+    .unwrap();
+    let sources = workspace_sources();
+    let mut used = vec![false; TRACK_ALBUM_MOVE_FILES.len()];
+    let mut wrong = Vec::new();
+    for source in &sources {
+        if source.is_unit_test_file() {
+            continue;
+        }
+        let code = source.shipping_code();
+        let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+        for found in update_tracks
+            .find_iter(&code)
+            .chain(upsert_tracks.find_iter(&code))
+        {
+            if !assigned.is_match(found.as_str()) {
+                continue;
+            }
+            match TRACK_ALBUM_MOVE_FILES
+                .iter()
+                .position(|place| source.path == place.path)
+            {
+                Some(at) => used[at] = true,
+                None => wrong.push(format!(
+                    "{}:{}: updates local_tracks.local_album_id outside TRACK_ALBUM_MOVE_FILES",
+                    source.path,
+                    line_of(found.start()),
+                )),
+            }
+        }
+    }
+    for (place, used) in TRACK_ALBUM_MOVE_FILES.iter().zip(used) {
+        if !used {
+            wrong.push(format!(
+                "{}: listed in TRACK_ALBUM_MOVE_FILES, but nothing there updates local_tracks.local_album_id; remove the entry ({})",
+                place.path, place.why
+            ));
+        }
+    }
+
+    // Check that each mover statement and family builder is only called from
+    // its one listed caller file (and at most once there).
+    for mover in TRACK_ALBUM_MOVERS {
+        let pattern = Regex::new(&format!(r"\b{}\b", regex::escape(mover.symbol))).unwrap();
+        let mut caller_hits = 0usize;
+        for source in &sources {
+            if source.is_unit_test_file() || !source.path.starts_with(mover.scope) {
+                continue;
+            }
+            if source.path == mover.defined_in {
+                continue;
+            }
+            let code = source.shipping_code();
+            let count = pattern.find_iter(&code).count();
+            if count == 0 {
+                continue;
+            }
+            if mover.caller == Some(source.path.as_str()) {
+                caller_hits += count;
+                if count > 1 {
+                    wrong.push(format!(
+                        "{}: invokes {} {count} times; review each call site and keep one per listed caller",
+                        source.path, mover.symbol
+                    ));
+                }
+            } else {
+                wrong.push(format!(
+                    "{}: references track-album mover {} outside its listed caller ({:?})",
+                    source.path, mover.symbol, mover.caller
+                ));
+            }
+        }
+        if let Some(caller) = mover.caller
+            && caller_hits == 0
+        {
+            wrong.push(format!(
+                "{caller}: listed as caller of {}, but never invokes it; remove stale entry",
+                mover.symbol
+            ));
+        }
+    }
+    // `MOVE_ALBUM_TRACKS` is scoped to scan/ and corrections/ above; make sure
+    // no shipping file outside those two folders mentions it either.
+    let move_album_tracks = Regex::new(r"\bMOVE_ALBUM_TRACKS\b").unwrap();
+    for source in &sources {
+        if source.is_unit_test_file()
+            || source.path.starts_with("library/src/scan/")
+            || source.path.starts_with("library/src/corrections/")
+        {
+            continue;
+        }
+        let code = source.shipping_code();
+        if move_album_tracks.is_match(&code) {
+            wrong.push(format!(
+                "{}: references MOVE_ALBUM_TRACKS outside scan/ and corrections/",
+                source.path
+            ));
+        }
+    }
+
+    // Also guard `server/migrations/`: no migration other than the immutable
+    // `0229_per_user_libraries.sql` may move `local_tracks.local_album_id` or
+    // recreate a trigger on `local_tracks` that writes `library_user_albums`.
+    let trigger_on_tracks = Regex::new(
+        r#"(?is)\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b.*?\bON\s+(?:main\s*\.\s*)?(?:"local_tracks"|`local_tracks`|\[local_tracks\]|\blocal_tracks\b).*?\bBEGIN\b.*?\bEND\s*;"#,
+    )
+    .unwrap();
+    let writes_holdings = Regex::new(
+        r#"(?is)\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(?:main\s*\.\s*)?(?:"library_user_albums"|`library_user_albums`|\[library_user_albums\]|\blibrary_user_albums\b)|\btrg_library_user_albums_follow_tracks\b"#,
+    )
+    .unwrap();
+    let migrations_dir = server_dir().join("migrations");
+    let mut migration_files: Vec<_> = std::fs::read_dir(&migrations_dir)
+        .expect("server/migrations readable")
+        .filter_map(|entry| {
+            let path = entry.expect("migration dir entry").path();
+            (path.extension().and_then(|e| e.to_str()) == Some("sql")).then_some(path)
+        })
+        .collect();
+    migration_files.sort();
+    for path in migration_files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf-8 migration filename");
+        if name == "0229_per_user_libraries.sql" {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).expect("migration readable");
+        let sql = strip_sql_comments(&raw);
+        for found in update_tracks
+            .find_iter(&sql)
+            .chain(upsert_tracks.find_iter(&sql))
+        {
+            if assigned.is_match(found.as_str()) {
+                wrong.push(format!(
+                    "migrations/{name}: updates local_tracks.local_album_id; review holdings carry before landing"
+                ));
+            }
+        }
+        for found in trigger_on_tracks.find_iter(&sql) {
+            if writes_holdings.is_match(found.as_str()) {
+                wrong.push(format!(
+                    "migrations/{name}: creates a local_tracks trigger writing library_user_albums; migration 0230 replaced that trigger with statement-level calls"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        wrong.is_empty(),
+        "every update of local_tracks.local_album_id must carry per-user holdings \
+         and be listed in TRACK_ALBUM_MOVE_FILES / TRACK_ALBUM_MOVERS:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The library reads in `catalog/src/local/sql.rs` that answer for everyone
+/// and take no view. Only `catalog::local` can name them (`pub(super)`);
+/// inside it, only the files in [`EVERYONES_READERS`] may.
+const EVERYONES_READS: &[&str] = &[
+    "ALBUM_COUNT",
+    "FAVORITE_ALBUM_COUNT",
+    "ARTIST_TOTALS",
+    "FAVORITE_ARTIST_TOTALS",
+    "TRACK_COUNT_LIKE",
+    "FAVORITE_TRACK_COUNT_LIKE",
+    "TRACK_TOTAL",
+    "STATS",
+    "STATS_FORMATS",
+    "RECENT_ALBUM_IDS",
+    "DECADES",
+    "DECADE_COVER_LOCAL",
+    "DECADE_COVER_GROUP",
+    "GENRES",
+    "ALBUM_FORMAT_COUNTS",
+    "LED_ALBUM_COUNT",
+    "APPEARANCE_COUNT",
+    "album_page",
+    "album_key_at",
+    "album_letters",
+    "favorite_album_page",
+    "artist_page_shapes",
+    "artist_key_at",
+    "artist_letters",
+    "artist_scope_count",
+    "favorite_artist_page_shapes",
+    "favorite_artist_scope_count",
+    "track_page_like",
+    "track_page_words",
+    "track_key_at_like",
+    "track_key_at_words",
+    "track_letters_like",
+    "track_letters_words",
+    "track_count_words",
+    "favorite_track_page_like",
+    "favorite_track_page_words",
+    "favorite_track_count_words",
+    "PLAYER_NATURAL_KEYS",
+    "TRACK_KEY_SPAN",
+    "PLAYER_LISTED_TRACK_COUNT",
+];
+
+/// The files that may name [`EVERYONES_READS`], each running them only
+/// where the reader's view narrows nothing.
+const EVERYONES_READERS: &[Place] = &[
+    place(
+        "catalog/src/local/sqlite.rs",
+        "the library lists, on their `ViewScope::Everything` branch",
+    ),
+    place(
+        "catalog/src/local/view/",
+        "the server's size, each aggregate's `Everything` lead, and the player apps' \
+         whole-library shortcuts (drawn keys, deep-page checkpoints), taken only where the \
+         caller's view narrows nothing",
+    ),
+    place(
+        "catalog/src/local/rules/eval.rs",
+        "a rule's track total over everything, the `ViewLead::Everything` arm",
+    ),
+    place(
+        "catalog/src/local/rules/summary.rs",
+        "a saved smart playlist's catalog complement count over everything, where the view \
+         narrows nothing",
+    ),
+    place(
+        "catalog/src/local/rules/albums/eval.rs",
+        "an album rule's count and letters over everything, the `ViewLead::Everything` arm",
+    ),
+    place(
+        "catalog/src/local/player.rs",
+        "the player apps' maintained totals, taken only where the caller's view narrows \
+         nothing",
+    ),
+];
+
+/// Inside `catalog/src/`, only [`EVERYONES_READERS`] name a read in
+/// [`EVERYONES_READS`], by path or by import, so a new caller cannot skip
+/// the reader's view. The leak check in `persist_schema` exempts those
+/// reads on that ground.
+#[test]
+fn only_listed_code_reads_everyones_library() {
+    let call = Regex::new(&format!(
+        r"sql::(?:\{{[^}}]*\b)?(?:{})\b",
+        EVERYONES_READS.join("|")
+    ))
+    .unwrap();
+    let mut used = vec![false; EVERYONES_READERS.len()];
+    let mut wrong = Vec::new();
+    for source in workspace_sources() {
+        if !source.path.starts_with("catalog/src/")
+            || source.path == "catalog/src/local/sql.rs"
+            || source.is_unit_test_file()
+        {
+            continue;
+        }
+        let code = source.shipping_code();
+        for found in call.find_iter(&code) {
+            match EVERYONES_READERS
+                .iter()
+                .position(|place| source.path.starts_with(place.path))
+            {
+                Some(at) => used[at] = true,
+                None => wrong.push(format!(
+                    "{}:{}: {}",
+                    source.path,
+                    code[..found.start()].matches('\n').count() + 1,
+                    found.as_str()
+                )),
+            }
+        }
+    }
+    for (place, used) in EVERYONES_READERS.iter().zip(used) {
+        if !used {
+            wrong.push(format!(
+                "{}: allowed to read everyone's library, but nothing there does; remove the entry ({})",
+                place.path, place.why
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a read of everyone's library skips the reader's view; read through \
+         catalog::local::view, or review the caller and list it in EVERYONES_READERS:\n{}",
+        wrong.join("\n")
+    );
+}
+
 /// What the identity module may use from the rest of the library crate,
 /// each with its reason. Anything else it needs moves into the module, so
 /// the commands never reach back into the areas that call them.
@@ -405,6 +1058,10 @@ const IDENTITY_USES: &[(&str, &str)] = &[
     (
         "corrections::release_join",
         "joins a replaced file to the one that took its place; reads identity rows, writes none",
+    ),
+    (
+        "holdings::follow_moved_albums",
+        "carries an album's holders back when an undo moves its tracks",
     ),
     (
         "management::automatic::queue",
@@ -685,6 +1342,16 @@ const MATCH_STATE_READS: IdentityRead = IdentityRead {
             1,
             "the retag join waits on every flag but that of a chosen edition that fitted no file",
         ),
+        (
+            "library/src/identify/sqlite/tests.rs",
+            2,
+            "a unit test seeds and asserts the person's decline flag directly",
+        ),
+        (
+            "catalog/src/local/perf_tests.rs",
+            2,
+            "the verified-recordings benchmark flags an album and clears it to count the map's refresh",
+        ),
     ],
 };
 
@@ -731,10 +1398,15 @@ const TAG_GROUP_READS: IdentityRead = IdentityRead {
     within: &["acquire/src/", "catalog/src/", "media/src/", "compat/src/"],
     sites: &[
         (
+            "catalog/src/discover/radio/sql.rs",
+            3,
+            "radio sends an unidentified album's tag group, as the players do, and \
+             radio_tracks_of_albums prefilters via the embedded_release_group_mbid index",
+        ),
+        (
             "catalog/src/discover/sql.rs",
-            4,
-            "radio and the Daily Mixes send an unidentified album's tag group, as the players do, \
-             and radio_tracks_of_albums prefilters via the embedded_release_group_mbid index",
+            1,
+            "the Daily Mixes send an unidentified album's tag group, as the players do",
         ),
         (
             "catalog/src/local/sql.rs",
@@ -831,6 +1503,7 @@ const UPLOAD_CLEANUP: &str = "removes unused uploads when the request's guard dr
 const DROP_IMPORT_STEP: &str = "blocking file work, awaited by the drop import that runs it";
 const DROP_IMPORT: &str = "a drop import a request starts; it logs its own end";
 const HELD_ACTION: &str = "a held action a request starts and waits for, run detached so a dropped request cannot leave its entry claimed";
+const PREFS_SAVE: &str = "a listening settings save a request starts and waits for, run detached so a dropped request cannot leave a saved privacy choice unapplied";
 const MIX_REFRESH: &str = "a personal-mix refresh a request starts; it logs its own end";
 const SEARCH: &str = "an acquire search a request starts; it logs its own end";
 const LIBRARY_CHECK: &str = "the library folder check, bounded by a timeout; one that hangs is left to end and none starts beside it";
@@ -895,7 +1568,6 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("acquire/src/setup_folders/mod.rs", 1, AWAITED),
     ("acquire/src/slskd/repository.rs", 3, AWAITED),
     ("acquire/src/sources.rs", 2, AWAITED),
-    ("acquire/src/usenet/nzbget.rs", 2, AWAITED),
     ("acquire/src/usenet/sabnzbd.rs", 4, AWAITED),
     ("acquire/src/downloads/worker/mod.rs", 1, LIBRARY_CHECK),
     ("acquire/src/downloads/worker/landings.rs", 3, WORKER_CHILD),
@@ -950,7 +1622,8 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("library/src/scan/roots.rs", 1, FOLDER_LISTING),
     ("library/src/scan/walk.rs", 3, SCAN_WALK),
     ("library/src/service.rs", 1, LOOP_STEP),
-    ("media/src/stream/download.rs", 3, REQUEST),
+    ("media/src/playback/listening_routes.rs", 1, PREFS_SAVE),
+    ("media/src/stream/download.rs", 2, REQUEST),
     ("media/src/stream/framing.rs", 1, REQUEST),
     ("media/src/stream/gateway.rs", 1, REQUEST),
     ("media/src/stream/local_files.rs", 1, REQUEST),
@@ -1523,6 +2196,7 @@ const LAYERS: &[(&str, &str)] = &[
     ("acquire", "droppedneedle-acquire"),
     ("compat", "droppedneedle-compat"),
     ("tool", "droppedneedle-tool"),
+    ("sound", "droppedneedle-sound"),
     (".", "droppedneedle"),
 ];
 
@@ -1642,7 +2316,7 @@ const NARRATION_SKIPPED: &[(&str, &str)] = &[
         "recorded third-party answers, kept as they were sent",
     ),
     (
-        "server/library/models",
+        "server/sound/models",
         "the sound analysis model files, binary, and their licence as written",
     ),
 ];
@@ -1809,6 +2483,54 @@ fn test_support_stays_in_named_places() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Admin-listed scrobble servers stay out of the providers crate: their
+/// client has its own wrapper over the kernel factory's `card_feed()`
+/// client, so no rate-table row, executor or MetaBrainz budget is reached.
+#[test]
+fn scrobble_servers_never_reach_the_providers_crate() {
+    let pattern = Regex::new(r"\bdroppedneedle_providers\b").unwrap();
+    let mut wrong = Vec::new();
+    for source in workspace_sources() {
+        if !source.path.starts_with("media/src/scrobblers/") {
+            continue;
+        }
+        let code = source.shipping_code();
+        for found in pattern.find_iter(&code) {
+            let line = code[..found.start()].matches('\n').count() + 1;
+            wrong.push(format!("{}:{line}: {}", source.path, found.as_str()));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "admin-listed scrobble servers must not reach droppedneedle_providers:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Only the scrobble servers module names its three tables; every other
+/// area reaches them through its public functions so the isolation and the
+/// I1 invariant stay in one place.
+#[test]
+fn only_scrobble_servers_names_its_tables() {
+    let pattern = Regex::new(r"\bmedia_scrobbler(?:s|_links|_sends)?\b").unwrap();
+    let mut wrong = Vec::new();
+    for source in workspace_sources() {
+        if source.path.starts_with("media/src/scrobblers/") {
+            continue;
+        }
+        let code = source.shipping_code();
+        for found in pattern.find_iter(&code) {
+            let line = code[..found.start()].matches('\n').count() + 1;
+            wrong.push(format!("{}:{line}: {}", source.path, found.as_str()));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "scrobble server tables are named only under media/src/scrobblers/:\n{}",
+        wrong.join("\n")
+    );
+}
+
 /// A sound vector is never a track's identity. Only the sound module reads
 /// `library_sound_analyses`, and none of its statements compares or joins on
 /// the vector column: tracks are joined by id, and anything built on the
@@ -1849,5 +2571,86 @@ fn nothing_joins_tracks_on_a_sound_vector() {
         wrong.is_empty(),
         "read track sounds through `droppedneedle_library::sound`, which joins tracks by id only:\n{}",
         wrong.join("\n")
+    );
+}
+
+/// Root `AGENTS.md` stays lean under a hard ceiling, `CLAUDE.md` stays a thin
+/// `@AGENTS.md` shim (100% parity, zero drift), every area file in
+/// `contracts/*.md` is routed in `AGENTS.md` and vice versa, and no private
+/// local paths leak into the tracked contract files.
+#[test]
+fn root_contract_stays_lean_and_in_parity() {
+    const MAX_ROOT_LINES: usize = 300;
+    const MAX_ROOT_BYTES: usize = 18_500;
+    const MAX_SHIM_LINES: usize = 10;
+
+    let server = server_dir();
+    let root = server
+        .parent()
+        .expect("server/ sits directly under repo root");
+    let agents_path = root.join("AGENTS.md");
+    let claude_path = root.join("CLAUDE.md");
+    let contracts_dir = root.join("contracts");
+
+    let agents = std::fs::read_to_string(&agents_path).expect("AGENTS.md at repo root");
+    let claude = std::fs::read_to_string(&claude_path).expect("CLAUDE.md at repo root");
+
+    let agents_lines = agents.lines().count();
+    assert!(
+        agents_lines <= MAX_ROOT_LINES && agents.len() <= MAX_ROOT_BYTES,
+        "AGENTS.md grew past its root budget ({agents_lines} lines / {} bytes; ceiling {MAX_ROOT_LINES} lines / {MAX_ROOT_BYTES} bytes). Move area details into contracts/*.md, module docs, or a gate.",
+        agents.len()
+    );
+
+    let first_line = claude.lines().next().unwrap_or("");
+    let claude_lines = claude.lines().count();
+    assert!(
+        first_line == "@AGENTS.md" && claude_lines <= MAX_SHIM_LINES,
+        "CLAUDE.md must stay a thin @AGENTS.md import shim (<= {MAX_SHIM_LINES} lines), found {claude_lines} lines starting with {first_line:?}"
+    );
+
+    let on_disk: BTreeSet<String> = std::fs::read_dir(&contracts_dir)
+        .expect("contracts/ directory at repo root")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.ends_with(".md").then(|| format!("contracts/{name}"))
+        })
+        .collect();
+    assert!(
+        !on_disk.is_empty(),
+        "contracts/ must hold tracked area contracts"
+    );
+
+    let link_re = Regex::new(r"contracts/[a-z0-9_-]+\.md").unwrap();
+    let referenced: BTreeSet<String> = link_re
+        .find_iter(&agents)
+        .map(|m| m.as_str().to_string())
+        .collect();
+    assert_eq!(
+        referenced, on_disk,
+        "AGENTS.md routing table and contracts/*.md files on disk drifted"
+    );
+
+    let private_re = Regex::new(
+        r"(?i)(\.claude/|\.agents/|\.dev-notes/|controlled-chaos|/srv/hosting/|music-dev\.|AdminTest)",
+    )
+    .unwrap();
+    let mut leaks = Vec::new();
+    for rel in std::iter::once("AGENTS.md".to_string())
+        .chain(std::iter::once("CLAUDE.md".to_string()))
+        .chain(on_disk)
+    {
+        let text = std::fs::read_to_string(root.join(&rel)).expect("readable contract file");
+        for (idx, line) in text.lines().enumerate() {
+            if let Some(m) = private_re.find(line) {
+                leaks.push(format!("{rel}:{}: private leak {:?}", idx + 1, m.as_str()));
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "tracked contract files must stay public:\n{}",
+        leaks.join("\n")
     );
 }

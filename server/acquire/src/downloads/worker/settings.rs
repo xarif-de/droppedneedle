@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 /// The sections the download worker reads, once per pass.
 pub struct WorkerSettings {
-    clients: Arc<LiveClients>,
+    pub(crate) clients: Arc<LiveClients>,
     policy: Live<DownloadPolicy>,
     source_priority: Live<SourcePriority>,
     usenet: Live<DownloadClients>,
@@ -51,11 +51,9 @@ impl WorkerSettings {
             .unwrap_or_default()
     }
 
-    /// The sources on now, for work outside the worker's passes (the
-    /// wanted watcher's search), or `None` while the download settings do
-    /// not read.
-    pub fn current(&self) -> Option<SourceSet> {
-        self.readable().then(|| self.sources())
+    /// The stored revision of the download policy section.
+    pub(crate) fn policy_revision(&self) -> i64 {
+        self.policy.revision()
     }
 
     /// One change notice per section the sources and tuning are read
@@ -163,7 +161,6 @@ fn worker_config(
         max_failover_attempts: policy.max_failover_attempts.max(0),
         retry: RetryPolicy::from_policy(policy),
         watchdog: WatchdogConfig {
-            poll_interval_seconds: 2.0,
             stall_timeout_seconds: (clamp_u64(policy.download_stall_timeout_minutes).max(1) * 60)
                 as f64,
             queued_timeout_seconds: (clamp_u64(policy.download_queued_timeout_minutes).max(1) * 60)
@@ -173,7 +170,6 @@ fn worker_config(
                 * 60) as f64,
             deadline_seconds: 6.0 * 3600.0,
             materialize_seconds: 90.0,
-            reap_threshold_seconds: 1800.0,
         },
         source_order,
         orphan_roots,

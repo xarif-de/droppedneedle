@@ -1125,24 +1125,34 @@ async fn search3_counts_go_up_to_the_cap() {
     rig.stop().await;
 }
 
-/// Deezer and MusicBrainz as a song link sees them: Deezer's recorded
-/// track 13791930 (ISRC USGF19942501), and a recording search that names
-/// `rec-link-one` for that ISRC and nothing for any other query.
+/// iTunes and MusicBrainz as an Apple Music song link sees them: iTunes'
+/// recorded lookup answer for `1440783625` (rewritten to "One" by U2 for the
+/// seeded library track), and a recording search that names `rec-link-one`
+/// for that title and artist and nothing for any other query.
 async fn song_link_server() -> (String, droppedneedle_testkit::usenet::ServerGuard) {
     use axum::extract::Query;
     use axum::http::header::CONTENT_TYPE;
     use axum::response::IntoResponse;
     use std::collections::HashMap;
 
-    let deezer = || async {
-        (
-            [(CONTENT_TYPE, "application/json")],
-            include_str!("../fixtures/deezer/track.json"),
-        )
-            .into_response()
+    let itunes_lookup = |Query(query): Query<HashMap<String, String>>| async move {
+        let answer = if query.get("id").map(String::as_str) == Some("1440783625") {
+            let mut body: serde_json::Value =
+                serde_json::from_str(include_str!("../fixtures/itunes/lookup_song.json"))
+                    .expect("itunes fixture");
+            body["results"][0]["trackName"] = json!("One");
+            body["results"][0]["artistName"] = json!("U2");
+            body["results"][0]["trackTimeMillis"] = json!(276_000);
+            body
+        } else {
+            json!({"resultCount": 0, "results": []})
+        };
+        ([(CONTENT_TYPE, "application/json")], answer.to_string()).into_response()
     };
     let recordings = |Query(query): Query<HashMap<String, String>>| async move {
-        let found = query.get("query").map(String::as_str) == Some("isrc:USGF19942501");
+        let found = query
+            .get("query")
+            .is_some_and(|q| q.contains(r#"recording:"One" AND artist:"U2""#));
         let hits = if found {
             json!([{
                 "id": "rec-link-one",
@@ -1168,7 +1178,7 @@ async fn song_link_server() -> (String, droppedneedle_testkit::usenet::ServerGua
             .into_response()
     };
     let router = axum::Router::new()
-        .route("/deezer/track/13791930", axum::routing::get(deezer))
+        .route("/itunes/lookup", axum::routing::get(itunes_lookup))
         // The app reads MusicBrainz through BrainzMash, its default source.
         .route("/brainzmash/recording", axum::routing::get(recordings));
     droppedneedle_testkit::usenet::serve_loopback(router)
@@ -1198,10 +1208,7 @@ async fn search3_finds_a_song_links_library_copy() {
     let found = client
         .ok(
             "search3",
-            &[(
-                "query",
-                "https://www.deezer.com/track/13791930?utm_source=x",
-            )],
+            &[("query", "https://music.apple.com/us/song/one/1440783625")],
         )
         .await;
     let result = &found["searchResult3"];
@@ -1227,7 +1234,7 @@ async fn search3_finds_a_song_links_library_copy() {
     let other = client
         .ok(
             "search3",
-            &[("query", "https://www.deezer.com/track/99999999999")],
+            &[("query", "https://music.apple.com/us/song/99999999999")],
         )
         .await;
     assert!(
@@ -1294,6 +1301,21 @@ async fn response_shapes() {
     .expect("lyrics file copies");
     rig.app.scan_library().await;
     rig.wait_for_lyrics_mark("Teardrop").await;
+    // Give One a second genre the way a scan writes a two-genre tag: two rows
+    // in local_track_genres plus the joined scalar text on track and album.
+    rig.app
+        .seed(
+            "INSERT INTO local_track_genres (local_track_id, position, name, folded_name, source) \
+             SELECT id, 1, 'Shoegaze', 'shoegaze', 'local' FROM local_tracks \
+             WHERE relative_path = 'U2/Achtung Baby/03 One.mp3'; \
+             UPDATE local_tracks SET genre = 'Rock; Shoegaze', genre_folded = 'rock; shoegaze' \
+             WHERE relative_path = 'U2/Achtung Baby/03 One.mp3'; \
+             UPDATE local_albums SET primary_genre = 'Rock; Shoegaze' \
+             WHERE id = (SELECT local_album_id FROM local_tracks \
+             WHERE relative_path = 'U2/Achtung Baby/03 One.mp3'); \
+             UPDATE library_catalog_revision SET value = value + 1;",
+        )
+        .await;
     let client = Client::player(&rig);
     let ids = Ids::read(&client).await;
     let (one, airbag) = (ids.song("One"), ids.song("Airbag"));
@@ -1449,8 +1471,24 @@ async fn response_shapes() {
         (
             "getAlbumList2",
             vec![("type", "byGenre"), ("genre", "Rock")],
-            vec!["Achtung Baby"],
-            vec!["OK Computer"],
+            vec![
+                "Achtung Baby",
+                "genre=\"Rock\"",
+                "<genres name=\"Rock\"/>",
+                "<genres name=\"Shoegaze\"/>",
+            ],
+            vec!["OK Computer", "Rock; Shoegaze"],
+        ),
+        (
+            "getAlbumList2",
+            vec![("type", "byGenre"), ("genre", "Shoegaze")],
+            vec![
+                "Achtung Baby",
+                "genre=\"Rock\"",
+                "<genres name=\"Rock\"/>",
+                "<genres name=\"Shoegaze\"/>",
+            ],
+            vec!["OK Computer", "Rock; Shoegaze"],
         ),
         (
             "getAlbumList",
@@ -1691,14 +1729,33 @@ async fn response_shapes() {
         (
             "getGenres",
             vec![],
-            vec!["<genre songCount=\"1\" albumCount=\"1\">Rock</genre>"],
-            vec![],
+            vec![
+                "<genre songCount=\"1\" albumCount=\"1\">Rock</genre>",
+                "<genre songCount=\"1\" albumCount=\"1\">Shoegaze</genre>",
+            ],
+            vec!["Rock; Shoegaze"],
         ),
         (
             "getSongsByGenre",
             vec![("genre", "Rock"), ("count", "2")],
-            vec!["title=\"One\""],
-            vec!["title=\"Airbag\""],
+            vec![
+                "title=\"One\"",
+                "genre=\"Rock\"",
+                "<genres name=\"Rock\"/>",
+                "<genres name=\"Shoegaze\"/>",
+            ],
+            vec!["title=\"Airbag\"", "genre=\"Rock;Shoegaze\""],
+        ),
+        (
+            "getSongsByGenre",
+            vec![("genre", "Shoegaze"), ("count", "2")],
+            vec![
+                "title=\"One\"",
+                "genre=\"Rock\"",
+                "<genres name=\"Rock\"/>",
+                "<genres name=\"Shoegaze\"/>",
+            ],
+            vec!["title=\"Airbag\"", "genre=\"Rock;Shoegaze\""],
         ),
         // getUser always describes the caller.
         (
@@ -2524,6 +2581,147 @@ async fn mutations_persist() {
         )
         .await;
     assert_ok(&saved, "savePlayQueueByIndex");
+    // A song the library no longer holds never refuses the save: reads leave
+    // it out, and when it was current the next song plays from its start.
+    let saved = client
+        .get(
+            "savePlayQueue",
+            &[
+                ("id", &one),
+                ("id", "tr-nope"),
+                ("id", &airbag),
+                ("current", "tr-nope"),
+                ("position", "5"),
+            ],
+        )
+        .await;
+    assert_ok(&saved, "savePlayQueue with a gone song");
+    let text = client.get("getPlayQueue", &[]).await.text();
+    assert!(
+        text.contains(&format!("current=\"{airbag}\""))
+            && text.contains("position=\"0\"")
+            && text.matches("<entry").count() == 2,
+        "{text}"
+    );
+    let text = client.get("getPlayQueueByIndex", &[]).await.text();
+    assert!(
+        text.contains("currentIndex=\"1\"") && text.contains("position=\"0\""),
+        "{text}"
+    );
+    // The web player shares that queue: it resumes it by the same rule, an
+    // app resumes what it saves, and each save reaches only the saver's tabs.
+    const QUEUE: &str = "/api/v3/me/play-queue";
+    let (status, login) = rig
+        .app
+        .call_through_busy(
+            "POST",
+            "/api/v3/auth/login",
+            &[],
+            Some(json!({
+                "username": PLAYER,
+                "password": format!("{PLAYER}-password-1234"),
+                "transport": "bearer",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    let bearer = format!("Bearer {}", login["token"].as_str().expect("token"));
+    let alice = [("authorization", bearer.as_str())];
+    // An ALAC file: the scan calls it m4a, and only ALAC has a bit depth.
+    rig.app
+        .seed("UPDATE local_tracks SET file_format = 'm4a', bit_depth = 16 WHERE title = 'Airbag'")
+        .await;
+    let (status, queue) = rig.app.call_through_busy("GET", QUEUE, &alice, None).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    assert_eq!(
+        queue["tracks"][1]["format"],
+        json!("alac"),
+        "the web player needs the codec: {queue}"
+    );
+    let text = client.get("getPlayQueue", &[]).await.text();
+    assert!(
+        text.contains("suffix=\"m4a\""),
+        "an app needs the file's suffix: {text}"
+    );
+    assert_eq!(
+        (
+            &queue["tracks"][0]["title"],
+            &queue["tracks"][1]["title"],
+            &queue["current_index"],
+            &queue["position_ms"],
+            &queue["changed_by"],
+        ),
+        (
+            &json!("One"),
+            &json!("Airbag"),
+            &json!(1),
+            &json!(0),
+            &json!("golden")
+        ),
+        "{queue}"
+    );
+    let mut events = rig
+        .app
+        .state()
+        .events
+        .subscribe(login["user"]["id"].as_str().expect("user id"));
+    let track = |sid: &str| sid.trim_start_matches("tr-").to_owned();
+    let (status, saved) = rig
+        .app
+        .call_through_busy(
+            "PUT",
+            QUEUE,
+            &alice,
+            Some(json!({
+                "track_ids": [track(&airbag), "gone", track(&one)],
+                "current_index": 2,
+                "position_ms": 1500,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let text = client.get("getPlayQueue", &[]).await.text();
+    assert!(
+        text.contains(&format!("current=\"{one}\""))
+            && text.contains("position=\"1500\"")
+            && text.contains("changedBy=\"DroppedNeedle web player\"")
+            && text.matches("<entry").count() == 2,
+        "{text}"
+    );
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
+            .await
+            .expect("a frame in time")
+            .expect("the stream is open");
+        let heard: Value = match frame.name() {
+            "play_queue_changed" => serde_json::from_str(frame.data()).expect("json"),
+            _ => continue,
+        };
+        if heard["changed_by"] == "DroppedNeedle web player" {
+            assert_eq!(heard["changed_at"], saved["changed_at"], "{heard}");
+            break;
+        }
+    }
+    let bob = rig.app.login_user("bob").await;
+    let bob = [("authorization", bob.authorization.as_str())];
+    let (status, theirs) = rig.app.call_through_busy("GET", QUEUE, &bob, None).await;
+    assert_eq!(status, StatusCode::OK, "{theirs}");
+    assert_eq!(
+        (&theirs["tracks"], &theirs["current_index"]),
+        (&json!([]), &Value::Null),
+        "{theirs}"
+    );
+    // Stale ids alone never replace the queue an app saved.
+    let (status, refused) = rig
+        .app
+        .call_through_busy(
+            "PUT",
+            QUEUE,
+            &alice,
+            Some(json!({"track_ids": ["gone"], "current_index": 0, "position_ms": 0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 
     // Bookmarks.
     assert_ok(
@@ -2764,6 +2962,12 @@ async fn transcoding_streams() {
         .captures(&text)
         .unwrap_or_else(|| panic!("no transcodeParams: {text}"))[1]
         .to_owned();
+    assert!(
+        mp3_params
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "{mp3_params}"
+    );
     let mp3_stream = client
         .get(
             "getTranscodeStream",
@@ -3593,5 +3797,340 @@ async fn multi_album_artist_ownership_and_credits_in_subsonic() {
         "getMusicDirectory.albumArtists",
     );
 
+    rig.stop().await;
+}
+
+/// The playback rule, on every route that plays or downloads a library
+/// file. A person whose library is restricted (an own library whose adds
+/// wait) plays a track only when its album is approved into their library,
+/// or someone who may play it put it in a playlist they can read; the
+/// native, Subsonic and Jellyfin streams and the download all answer
+/// anything else as an unknown id. A song of a live Jam they are in plays
+/// too, and an album downloads as the songs of it they may play. Their
+/// apps' lists hold only their own library, with a `lastModified` of their
+/// own that moves with it, and they cannot widen what they play by adding
+/// a song to someone else's playlist. Anyone else plays every track.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restricted_library_plays_only_what_it_may() {
+    let rig = CompatApp::start("compat-playback-rule").await;
+    let client = Client::player(&rig);
+    let ids = Ids::read(&client).await;
+    let (one, airbag) = (ids.song("One"), ids.song("Airbag"));
+    let local = |id: &str| id.trim_start_matches("tr-").to_owned();
+    let (one_file, airbag_file) = (local(&one), local(&airbag));
+    let token = rig.jellyfin_auth();
+    let jellyfin_track = |title: &'static str| {
+        let token = token.clone();
+        let rig = &rig;
+        async move {
+            let (status, body) = rig
+                .app
+                .call(
+                    "GET",
+                    &format!(
+                        "/jellyfin/Items?Recursive=true&IncludeItemTypes=Audio&SearchTerm={title}"
+                    ),
+                    &[("X-Emby-Authorization", token.as_str())],
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["Items"][0]["Id"]
+                .as_str()
+                .expect("jellyfin id")
+                .to_owned()
+        }
+    };
+    let (one_jf, airbag_jf) = (jellyfin_track("One").await, jellyfin_track("Airbag").await);
+    let alice = player_session(&rig).await;
+    let alice_id: String = rig
+        .app
+        .db()
+        .query_row(
+            "SELECT id FROM auth_users WHERE username = ?1",
+            [PLAYER],
+            |row| row.get(0),
+        )
+        .expect("the player's id");
+    let album_of = |file: &str| -> String {
+        rig.app
+            .db()
+            .query_row(
+                "SELECT local_album_id FROM local_tracks WHERE id = ?1",
+                [file],
+                |row| row.get(0),
+            )
+            .expect("the track's album")
+    };
+    // What each route answers `who` for `file`: plays, or is unknown.
+    let plays = |who: String, file: String, jf: String| {
+        let (client, rig, token) = (&client, &rig, token.clone());
+        async move {
+            let native = rig
+                .app
+                .raw(
+                    "GET",
+                    &format!("/api/v3/stream/local/{file}"),
+                    &[("authorization", who.as_str())],
+                    None,
+                )
+                .await
+                .0;
+            let download = rig
+                .app
+                .raw(
+                    "GET",
+                    &format!("/api/v3/download/local/track/{file}"),
+                    &[("authorization", who.as_str())],
+                    None,
+                )
+                .await
+                .0;
+            let subsonic = client
+                .get(
+                    "stream",
+                    &[("id", &format!("tr-{file}")), ("format", "raw")],
+                )
+                .await;
+            let subsonic = if subsonic.content_type().starts_with("audio/") {
+                200
+            } else {
+                assert_code(&subsonic, 70, &file);
+                404
+            };
+            let jellyfin = rig
+                .app
+                .raw(
+                    "GET",
+                    &format!("/jellyfin/Audio/{jf}/stream?static=true"),
+                    &[("X-Emby-Authorization", token.as_str())],
+                    None,
+                )
+                .await
+                .0;
+            [
+                native.as_u16(),
+                download.as_u16(),
+                subsonic,
+                jellyfin.as_u16(),
+            ]
+        }
+    };
+    const PLAYS: [u16; 4] = [200, 200, 200, 200];
+    const UNKNOWN: [u16; 4] = [404, 404, 404, 404];
+    assert_eq!(
+        plays(alice.clone(), one_file.clone(), one_jf.clone()).await,
+        PLAYS,
+        "a whole library plays anything"
+    );
+    let changed = || async {
+        client.ok("getIndexes", &[]).await["indexes"]["lastModified"]
+            .as_i64()
+            .expect("lastModified")
+    };
+    let everyone = changed().await;
+
+    // Restricted, with Airbag's album approved: that plays, One does not,
+    // and the lists hold the one album.
+    rig.app
+        .seed(format!(
+            "UPDATE auth_users SET library_mode = 'own', adds_need_approval = 1 WHERE id = '{alice_id}'; \
+             INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+             VALUES ('{alice_id}', '{}', 'added', 1), ('{alice_id}', '{}', 'asked', 2);",
+            album_of(&airbag_file),
+            album_of(&one_file),
+        ))
+        .await;
+    assert_eq!(
+        plays(alice.clone(), airbag_file.clone(), airbag_jf.clone()).await,
+        PLAYS
+    );
+    assert_eq!(
+        plays(alice.clone(), one_file.clone(), one_jf.clone()).await,
+        UNKNOWN,
+        "an ask waits"
+    );
+    let albums = client
+        .ok("getAlbumList2", &[("type", "alphabeticalByName")])
+        .await;
+    let names: Vec<&str> = albums["albumList2"]["album"]
+        .as_array()
+        .expect("albums")
+        .iter()
+        .map(|album| album["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, ["OK Computer"], "the lists keep the library");
+    rig.app
+        .seed(format!(
+            "INSERT INTO library_play_history (id, user_id, local_track_id, track_name, \
+             artist_name, played_at) VALUES ('h-airbag', '{alice_id}', '{airbag_file}', \
+             'Airbag', 'Radiohead', 1), ('h-one', '{alice_id}', '{one_file}', 'One', 'U2', 2);"
+        ))
+        .await;
+    let recent = client.ok("getAlbumList2", &[("type", "recent")]).await;
+    assert_eq!(
+        recent["albumList2"]["album"][0]["name"],
+        json!("OK Computer")
+    );
+    assert_eq!(
+        recent["albumList2"]["album"].as_array().map(Vec::len),
+        Some(1),
+        "her plays keep the library too: {recent}"
+    );
+    let (status, items) = rig
+        .app
+        .call(
+            "GET",
+            "/jellyfin/Items?Recursive=true&IncludeItemTypes=MusicAlbum",
+            &[("X-Emby-Authorization", token.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, items["TotalRecordCount"].as_u64()),
+        (StatusCode::OK, Some(1))
+    );
+    let mine = changed().await;
+    assert_ne!(
+        mine, everyone,
+        "a library of one's own has a time of its own"
+    );
+    rig.app
+        .seed(format!(
+            "INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+             SELECT '{alice_id}', local_album_id, 'added', 3 FROM local_tracks \
+             WHERE id = (SELECT id FROM local_tracks WHERE title = 'Teardrop')",
+        ))
+        .await;
+    assert!(changed().await > mine, "it moves with the library");
+
+    // Bob, who sees the whole library, shares a playlist holding One with
+    // her: it plays for her while he may play it, and not once his own
+    // library is restricted without it.
+    let bob = rig.app.login_user("bob").await;
+    rig.app
+        .seed(format!(
+            "INSERT INTO catalog_playlists (id, name, created_at, updated_at, user_id, is_public) \
+             VALUES ('bobs', 'Bob', 1, 1, '{bob}', 0); \
+             INSERT INTO catalog_playlist_members (playlist_id, user_id, can_edit, added_at) \
+             VALUES ('bobs', '{alice_id}', 1, 1); \
+             INSERT INTO catalog_playlist_tracks (id, playlist_id, position, track_name, \
+             artist_name, album_name, source_type, created_at, library_file_id) \
+             VALUES ('e-one', 'bobs', 0, 'One', 'U2', 'Achtung Baby', 'local', 1, '{one_file}');",
+            bob = bob.user_id,
+        ))
+        .await;
+    assert_eq!(
+        plays(alice.clone(), one_file.clone(), one_jf.clone()).await,
+        PLAYS,
+        "a playlist of someone who may play it"
+    );
+    assert_eq!(
+        plays(bob.authorization.clone(), one_file.clone(), one_jf.clone()).await[0],
+        200
+    );
+    // She may add to his playlist only what she may play.
+    let added = client
+        .get(
+            "updatePlaylist",
+            &[
+                ("playlistId", "pl-bobs"),
+                (
+                    "songIdToAdd",
+                    &format!("tr-{}", local(&ids.song("Paranoid Android"))),
+                ),
+            ],
+        )
+        .await;
+    assert_ok(&added, "a song of hers");
+    let refused = client
+        .get(
+            "updatePlaylist",
+            &[
+                ("playlistId", "pl-bobs"),
+                ("songIdToAdd", &format!("tr-{}", local(&ids.song("Song A")))),
+            ],
+        )
+        .await;
+    assert_code(&refused, 50, "a song she may not play");
+    let (status, _) = rig
+        .app
+        .call(
+            "POST",
+            "/api/v3/playlists/bobs/tracks",
+            &[("authorization", alice.as_str())],
+            Some(json!({"tracks": [
+                {"track_name": "Unheard", "artist_name": "U2", "album_name": "Achtung Baby"}
+            ]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "nor a song with no file");
+    // An album downloads as the songs of it she may play.
+    let zipped = |album: String| {
+        let (rig, alice) = (&rig, alice.clone());
+        async move {
+            let (status, _, body) = rig
+                .app
+                .raw(
+                    "GET",
+                    &format!("/api/v3/download/local/album/{album}"),
+                    &[("authorization", alice.as_str())],
+                    None,
+                )
+                .await;
+            let songs = (status == StatusCode::OK).then(|| {
+                zip::ZipArchive::new(std::io::Cursor::new(body))
+                    .expect("an album archive")
+                    .len()
+            });
+            (status.as_u16(), songs)
+        }
+    };
+    assert_eq!(zipped(album_of(&one_file)).await, (200, Some(1)));
+    rig.app
+        .seed(format!(
+            "UPDATE auth_users SET library_mode = 'own', adds_need_approval = 1 WHERE id = '{}';",
+            bob.user_id
+        ))
+        .await;
+    assert_eq!(
+        plays(alice.clone(), one_file.clone(), one_jf).await,
+        UNKNOWN,
+        "nor his, once his adds wait"
+    );
+    assert_eq!(zipped(album_of(&one_file)).await, (404, None));
+    // Moving the songs she was shown adds nothing, so needs no check.
+    let paranoid = ids.song("Paranoid Android");
+    let one_song = format!("tr-{one_file}");
+    let moved = client
+        .get(
+            "createPlaylist",
+            &[
+                ("playlistId", "pl-bobs"),
+                ("songId", paranoid.as_str()),
+                ("songId", one_song.as_str()),
+            ],
+        )
+        .await;
+    assert_ok(&moved, "a reorder of his playlist");
+
+    // With OK Computer back to an ask for both, a song of it in a live Jam
+    // she is in plays, and the album downloads as that one song.
+    let ok_computer = album_of(&airbag_file);
+    rig.app
+        .seed(format!(
+            "UPDATE library_user_albums SET state = 'asked' \
+             WHERE local_album_id = '{ok_computer}'; \
+             INSERT INTO catalog_jams (id, host_user_id, name, playing_json, created_at, \
+             expires_at) VALUES ('jam', '{bob}', 'Jam', '{{}}', 1, 9000000000000); \
+             INSERT INTO catalog_jam_people (jam_id, user_id, state) \
+             VALUES ('jam', '{bob}', 'joined'), ('jam', '{alice_id}', 'joined'); \
+             INSERT INTO catalog_jam_songs (jam_id, track_id, place) \
+             VALUES ('jam', '{airbag_file}', 0);",
+            bob = bob.user_id,
+        ))
+        .await;
+    assert_eq!(plays(alice.clone(), airbag_file, airbag_jf).await, PLAYS);
+    assert_eq!(zipped(ok_computer).await, (200, Some(1)));
     rig.stop().await;
 }

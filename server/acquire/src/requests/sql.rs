@@ -14,9 +14,97 @@ use droppedneedle_kernel::db::statement::ListLen;
 
 use super::sqlite::HistoryOrder;
 use droppedneedle_library::identity::asked_groups;
-use droppedneedle_library::{owned_album, owns_group, recording_mbid};
+use droppedneedle_library::{owned_album, owns_group, recording_mbid, restricted_account};
+
+droppedneedle_kernel::sql_choice! {
+    /// Keep owner-only history indexable without broadening member access.
+    pub(crate) enum HistoryFilter {
+        Member,
+        Mine,
+        Others,
+    }
+}
+
+impl HistoryFilter {
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::Member => MEMBER_FILTER,
+            Self::Mine => "rh.user_id = ?1",
+            Self::Others => "rh.user_id IS NOT ?1",
+        }
+    }
+}
 
 droppedneedle_kernel::sql! {
+    /// The albums of `?1` (a JSON list of album ids) the server holds music
+    /// of.
+    pub(crate) HELD_ALBUMS = "SELECT a.id FROM json_each(?1) j \
+         JOIN local_albums a ON a.id = j.value WHERE " + (owned_album!("a"));
+    /// The live album each of album ids `?1` (a JSON list) names, itself
+    /// or the album it was merged into, while the server holds music of
+    /// it: the id asked, then the album's title, album artist and release
+    /// group. An id the server holds nothing of has no row.
+    pub(crate) ALBUMS_TO_ADD = "SELECT j.value AS asked, a.id AS album_id, a.title, \
+         COALESCE(a.album_artist_name, '') AS artist_name, \
+         (SELECT lower(e.release_group_mbid) FROM local_album_external_identities e \
+          WHERE e.local_album_id = a.id AND e.provider = 'musicbrainz') AS release_group_mbid \
+         FROM json_each(?1) j " + LIVE_ALBUM;
+    pub(crate) row AlbumToAdd for [ALBUMS_TO_ADD] {
+        asked: String,
+        album_id: String,
+        title: String,
+        artist_name: String,
+        release_group_mbid: Option<String>,
+    }
+    /// The live album each of album ids `?1` (a JSON list) names, as
+    /// [`ALBUMS_TO_ADD`] finds it.
+    pub(crate) LIVE_ALBUMS = "SELECT DISTINCT a.id FROM json_each(?1) j " + LIVE_ALBUM;
+    fragment LIVE_ALBUM = "JOIN local_albums x ON x.id = j.value \
+         JOIN local_albums a ON a.id = COALESCE(x.retired_into_album_id, x.id) \
+         WHERE " + (owned_album!("a"));
+    /// The files of `?2` (a JSON list of track ids) whose album is `added`
+    /// in user `?1`'s library.
+    pub(crate) FILES_ADDED_FOR = "SELECT t.id FROM json_each(?2) j \
+         CROSS JOIN local_tracks t ON t.id = j.value \
+         JOIN library_user_albums m ON m.user_id = ?1 AND m.local_album_id = t.local_album_id \
+         WHERE m.state = 'added'";
+    /// User `?1` no longer waits for the release groups of albums `?2` (a
+    /// JSON list).
+    pub(crate) END_ALBUM_WAITS = "DELETE FROM acquire_album_waits WHERE user_id = ?1 \
+         AND request_key IN (SELECT lower(e.release_group_mbid) \
+         FROM json_each(?2) j JOIN local_album_external_identities e \
+         ON e.local_album_id = j.value AND e.provider = 'musicbrainz' \
+         WHERE e.release_group_mbid IS NOT NULL)";
+    /// Album `?1`'s title.
+    pub(crate) ALBUM_TITLE = "SELECT title FROM local_albums WHERE id = ?1";
+    /// Every waiting ask to add an album the server holds, of the people
+    /// whose adds wait now, by person and then oldest first: the "Add from
+    /// the server" cards. Reads the small partial asked index.
+    pub(crate) LIBRARY_ADDS = "SELECT m.user_id, u.display_name AS requester_name, \
+         a.id AS album_id, a.title, COALESCE(a.album_artist_name, '') AS artist_name, \
+         m.changed_at AS asked_at \
+         FROM library_user_albums m INDEXED BY idx_library_user_albums_asked \
+         JOIN auth_users u ON u.id = m.user_id \
+         JOIN local_albums a ON a.id = m.local_album_id \
+         WHERE m.state = 'asked' AND " + (restricted_account!("u")) + " \
+         AND " + (owned_album!("a")) + " ORDER BY m.user_id, m.changed_at, a.id";
+    pub(crate) row LibraryAdd for [LIBRARY_ADDS] {
+        user_id: String,
+        requester_name: String,
+        album_id: String,
+        title: String,
+        artist_name: String,
+        asked_at: i64,
+    }
+    /// How many people have an "Add from the server" card, for the badge:
+    /// each restricted account stops at its first ask for an album the
+    /// server holds.
+    pub(crate) LIBRARY_ADDS_PEOPLE = "SELECT COUNT(*) FROM auth_users u WHERE "
+        + (restricted_account!("u"))
+        + " AND EXISTS (SELECT 1 FROM library_user_albums m \
+         INDEXED BY idx_library_user_albums_asked \
+         JOIN local_albums a ON a.id = m.local_album_id \
+         WHERE m.user_id = u.id AND m.state = 'asked' AND " + (owned_album!("a")) + ")";
     /// Settle the rows linked to one task (`?1`) as `?2`, stamping
     /// `completed_at` with `?3` unless it is NULL. Live rows always match;
     /// with `?4` set, failed, incomplete and mid-cancel rows match too (a
@@ -36,16 +124,94 @@ droppedneedle_kernel::sql! {
            AND status IN ('pending', 'queued', 'downloading', 'awaiting_approval', \
                           'failed', 'incomplete') \
          RETURNING musicbrainz_id_lower, request_kind, user_id, track_release_group_mbid";
-    /// What a settled task says about its album: `(download_type,
-    /// release_group_mbid)`.
-    pub(crate) TASK_ALBUM = "SELECT download_type, release_group_mbid FROM download_tasks \
-         WHERE id = ?1";
-    /// Stop the wanted watches of the album rows linked to task `?1` that
-    /// read cancelled: a cancelled request is not downloaded again.
-    pub(crate) STOP_CANCELLED_WATCHES = "UPDATE wanted_watches SET state = 'stopped' \
-         WHERE state = 'watching' AND release_group_mbid_lower IN ( \
-           SELECT musicbrainz_id_lower FROM request_history \
-           WHERE download_task_id = ?1 AND request_kind = 'album' AND status = 'cancelled')";
+    /// The albums the files of download task `?1` were placed on.
+    pub(crate) TASK_PLACED_ALBUMS = "SELECT DISTINCT local_album_id FROM local_tracks \
+         WHERE download_task_id = ?1";
+    /// User `?2` asks for `?1` at `?4` (ms), approved as `?3` says. Asking
+    /// again keeps an approval, and the latest ask counts.
+    pub(crate) ASK = ASK_VALUES + KEEP_ASK + ", asked_at = MAX(asked_at, excluded.asked_at)";
+    /// Someone else acts for user `?2`, who waits for `?1` (`?3` as in
+    /// [`ASK`]) as of their own ask: the wait they have, else their ask on
+    /// the request for `?1`, else `?4` (ms). The owner of a cancelled
+    /// request for `?1` comes back only by their own press.
+    pub(crate) ASK_FOR = "INSERT INTO acquire_album_waits (request_key, user_id, approved, \
+         asked_at) SELECT ?1, ?2, ?3, COALESCE((SELECT r.requested_at \
+           FROM request_history_requesters r \
+           WHERE r.user_id = ?2 AND r.musicbrainz_id_lower = ?1), ?4) \
+         WHERE NOT EXISTS (SELECT 1 FROM request_history h \
+           WHERE h.musicbrainz_id_lower = ?1 AND h.status = 'cancelled' AND h.user_id = ?2)"
+        + KEEP_ASK;
+    fragment ASK_VALUES = "INSERT INTO acquire_album_waits (request_key, user_id, approved, \
+         asked_at) VALUES (?1, ?2, ?3, ?4)";
+    /// A wait for people on request `?1`, each as of their own ask, the
+    /// request's owner approved when `?2`.
+    fragment LISTENERS_ASK = "INSERT INTO acquire_album_waits (request_key, user_id, approved, \
+         asked_at) SELECT h.musicbrainz_id_lower, r.user_id, ?2 AND r.user_id IS h.user_id, \
+         r.requested_at FROM request_history h JOIN request_history_requesters r \
+           ON r.musicbrainz_id_lower = h.musicbrainz_id_lower \
+         WHERE h.musicbrainz_id_lower = ?1";
+    /// Someone who already waits keeps the time they asked at.
+    fragment KEEP_ASK = " ON CONFLICT (request_key, user_id) DO UPDATE SET \
+         approved = MAX(approved, excluded.approved)";
+    /// Everyone on request `?1`, while it follows download `?3` when one is
+    /// given.
+    pub(crate) ASK_FOR_LISTENERS = LISTENERS_ASK
+        + " AND (?3 IS NULL OR h.download_task_id = ?3)" + KEEP_ASK;
+    /// Everyone on request `?1` while it reads cancelled, but its owner,
+    /// whose cancel it was (`?2` is 0).
+    pub(crate) ASK_FOR_CANCELLED = LISTENERS_ASK
+        + " AND h.status = 'cancelled' AND r.user_id IS NOT h.user_id" + KEEP_ASK;
+    /// The owner of request `?1`.
+    pub(crate) APPROVE_OWNER = LISTENERS_ASK + " AND r.user_id = h.user_id" + KEEP_ASK;
+    /// Everyone whose own library held album `?2` waits for its
+    /// replacement under `?1`, as of their own change: an `added` one
+    /// approved, an `asked` one still asking.
+    pub(crate) CARRY_HOLDERS = "INSERT INTO acquire_album_waits (request_key, user_id, \
+         approved, asked_at) SELECT ?1, m.user_id, m.state = 'added', m.changed_at \
+         FROM library_user_albums m JOIN auth_users u ON u.id = m.user_id \
+         WHERE m.local_album_id = ?2 AND m.state IN ('added', 'asked') \
+           AND u.library_mode = 'own'" + KEEP_ASK;
+    /// Who waits for `?1`.
+    pub(crate) WAITS = "SELECT user_id, approved, asked_at FROM acquire_album_waits \
+         WHERE request_key = ?1";
+    pub(crate) row WaitRow for [WAITS] {
+        user_id: String,
+        approved: bool,
+        asked_at: i64,
+    }
+    /// Nobody waits for `?1` any more.
+    pub(crate) END_WAITS = "DELETE FROM acquire_album_waits WHERE request_key = ?1";
+    /// User `?2` no longer waits for `?1`.
+    pub(crate) END_WAIT = (ONE_WAIT);
+    fragment ONE_WAIT = "DELETE FROM acquire_album_waits \
+         WHERE request_key = ?1 AND user_id = ?2";
+    /// The person waiting is on a request for the key that is under way or
+    /// waits for an admin.
+    fragment WAITER_HAS_REQUEST = "EXISTS (SELECT 1 FROM request_history h \
+         JOIN request_history_requesters r ON r.musicbrainz_id_lower = h.musicbrainz_id_lower \
+         WHERE h.musicbrainz_id_lower = acquire_album_waits.request_key \
+           AND r.user_id = acquire_album_waits.user_id \
+           AND h.status IN ('pending', 'queued', 'downloading', 'awaiting_approval'))";
+    /// As [`END_WAIT`], unless a request of theirs is still under way.
+    pub(crate) END_UNREQUESTED_WAIT = ONE_WAIT + " AND NOT " + WAITER_HAS_REQUEST;
+    /// The same for the owners of the stopped watches of user `?2`, or of
+    /// everyone's when `?1`.
+    pub(crate) END_STOPPED_WATCH_WAITS = "DELETE FROM acquire_album_waits \
+         WHERE request_key IN (SELECT release_group_mbid_lower \
+           FROM wanted_watches WHERE state = 'stopped' AND (?1 OR user_id = ?2)) \
+         AND EXISTS (SELECT 1 FROM wanted_watches w \
+           WHERE w.release_group_mbid_lower = acquire_album_waits.request_key \
+             AND w.user_id = acquire_album_waits.user_id \
+             AND w.state = 'stopped' AND (?1 OR w.user_id = ?2)) \
+         AND NOT " + WAITER_HAS_REQUEST;
+    /// Nobody on request `?1` waits for it any more.
+    pub(crate) END_ROW_WAITS = "DELETE FROM acquire_album_waits \
+         WHERE request_key = ?1 AND EXISTS (SELECT 1 FROM request_history_requesters r \
+           WHERE r.user_id = acquire_album_waits.user_id AND r.musicbrainz_id_lower = ?1)";
+    /// Retry `?2` of a pick that names no album takes over the wait kept
+    /// under download `?1`.
+    pub(crate) WAIT_FOLLOWS_RETRY = "UPDATE acquire_album_waits \
+         SET request_key = 'task:' || ?2 WHERE request_key = 'task:' || ?1";
     /// The release date the stopped wanted watch of album `?1` holds; no
     /// row when the album has no stopped watch.
     pub(crate) STOPPED_WATCH_DATE = "SELECT first_release_date FROM wanted_watches \
@@ -76,7 +242,7 @@ droppedneedle_kernel::sql! {
              status = 'downloading', completed_at = NULL, generation = generation + 1 \
          WHERE musicbrainz_id_lower = ?1 AND (?3 IS NULL OR generation = ?3) \
            AND status IN ('pending', 'queued', 'downloading', 'failed', 'incomplete', \
-                          'cancelled')";
+                          'cancelled') RETURNING direct_at IS NOT NULL";
     /// Move the rows that followed task `?1` onto its retry `?2`. A
     /// cancelled row moves only with a retry of a stopped download, which
     /// only a person starts: the automatic retry takes failed and partial
@@ -99,6 +265,10 @@ droppedneedle_kernel::sql! {
                OR (n.created_at = t.created_at AND n.rowid > t.rowid)) \
          WHERE t.id = ?1 AND t.status IN ('failed', 'partial') \
          ORDER BY n.retry_count DESC, n.created_at DESC, n.rowid DESC LIMIT 1";
+    /// Clear the pinned release on every request row now linked to retry task `?1`
+    /// when retrying with `drop_edition_pin=true`.
+    pub(crate) CLEAR_REQUEST_RELEASE_FOR_TASK = "UPDATE request_history SET release_mbid = NULL \
+         WHERE download_task_id = ?1";
     /// The request a task (`?1`) serves (`?2`), the link's other end.
     pub(crate) MARK_TASK_REQUEST = "UPDATE download_tasks SET request_history_mbid = ?2 \
          WHERE id = ?1";
@@ -125,7 +295,7 @@ droppedneedle_kernel::sql! {
          rh.track_title, rh.duration_seconds, rh.track_release_group_mbid, rh.user_id, \
          rh.requested_by_name, rh.requested_at, rh.completed_at, rh.download_task_id, \
          rh.generation, rh.dispatch_authorized, rh.monitor_artist, rh.auto_download_artist, \
-         rh.reviewed_by_name, rh.reviewed_at, rh.origin \
+         rh.reviewed_by_name, rh.reviewed_at, rh.origin, rh.direct_at \
          FROM request_history rh";
     /// Per-user filter: with `?1` NULL every row passes; otherwise the
     /// row's owner or a listener is `?1` and that user has not hidden it.
@@ -133,7 +303,7 @@ droppedneedle_kernel::sql! {
          request_history_requesters rr WHERE rr.musicbrainz_id_lower = rh.musicbrainz_id_lower \
          AND rr.user_id = ?1)) AND NOT EXISTS (SELECT 1 FROM request_history_dismissals d \
          WHERE d.musicbrainz_id_lower = rh.musicbrainz_id_lower AND d.user_id = ?1)))";
-    /// History filter: kind `?2` and status `?3` when set, for member `?1`.
+    /// History filter: kind `?2` and status `?3`, followed by the caller's scope (`?1`).
     /// Status `reimportable` keeps the failed rows whose task passes the
     /// downloads reimport guard (`REIMPORTABLE` in the downloads SQL).
     fragment HISTORY_FILTER = " WHERE (?2 IS NULL OR rh.request_kind = ?2) \
@@ -142,7 +312,8 @@ droppedneedle_kernel::sql! {
              WHERE t.id = rh.download_task_id AND t.status IN ('failed', 'partial') \
              AND EXISTS (SELECT 1 FROM download_attempts a WHERE a.task_id = t.id \
                AND a.handle_json != '' \
-               AND a.state IN ('preserved', 'cleanup_pending'))))) AND " + MEMBER_FILTER;
+               AND a.state IN ('preserved', 'cleanup_pending'))))) \
+         AND ";
     /// One row by its key (`?1`).
     pub(crate) RECORD_BY_KEY = RECORD_SELECT + " WHERE rh.musicbrainz_id_lower = ?1";
     /// One row's listeners, the owner included.
@@ -185,6 +356,10 @@ droppedneedle_kernel::sql! {
          WHERE musicbrainz_id_lower = ?1)";
     /// Drop one row; its listeners and hides go with it.
     pub(crate) DELETE_ROW = "DELETE FROM request_history WHERE musicbrainz_id_lower = ?1";
+    /// Mark song row `?1` asked for by a person at `?2` (ms). A later ask
+    /// keeps the first mark, and so its place in the download queue.
+    pub(crate) MARK_DIRECT_TRACK = "UPDATE request_history SET direct_at = ?2 \
+         WHERE musicbrainz_id_lower = ?1 AND request_kind = 'track' AND direct_at IS NULL";
     /// Store one new row.
     pub(crate) INSERT_ROW = "INSERT INTO request_history (musicbrainz_id_lower, musicbrainz_id, \
          artist_name, album_title, artist_mbid, year, cover_url, requested_at, completed_at, \
@@ -239,8 +414,6 @@ droppedneedle_kernel::sql! {
            AND rh.dispatch_authorized = 1 \
            AND MAX(COALESCE(rh.reviewed_at, 0), rh.requested_at) < ?1 \
          ORDER BY rh.requested_at ASC, rh.musicbrainz_id_lower";
-    /// One account's role.
-    pub(crate) ROLE_OF = "SELECT role FROM auth_users WHERE id = ?1";
     /// Widen row `?1`'s monitoring flags, never narrowing them.
     pub(crate) WIDEN_MONITORING = "UPDATE request_history SET monitor_artist = 1, \
          auto_download_artist = ?2 WHERE musicbrainz_id_lower = ?1 AND monitor_artist = 0";
@@ -292,7 +465,7 @@ droppedneedle_kernel::sql! {
         + MEMBER_FILTER
         + " ORDER BY rh.requested_at DESC, rh.musicbrainz_id_lower";
     /// How many history rows the filter passes.
-    pub(crate) HISTORY_COUNT = "SELECT COUNT(*) FROM request_history rh" + HISTORY_FILTER;
+    family HISTORY_COUNT = history_count;
     /// One history page, one statement per sort.
     family HISTORY_PAGE = history_page;
     /// Rows in status `?1`, oldest first.
@@ -309,11 +482,19 @@ droppedneedle_kernel::sql! {
            AND rh.watch_removed_generation IS NOT rh.generation \
          ORDER BY rh.requested_at ASC, rh.musicbrainz_id_lower";
     /// Terminal rows settled before `?1` that no live watch points at.
-    pub(crate) PRUNE_TERMINAL = "DELETE FROM request_history \
-         WHERE status IN ('imported', 'incomplete', 'failed', 'cancelled', 'rejected') \
-           AND COALESCE(completed_at, requested_at) < ?1 \
-           AND musicbrainz_id_lower NOT IN (SELECT release_group_mbid_lower \
-               FROM wanted_watches WHERE state = 'watching')";
+    pub(crate) PRUNE_TERMINAL = "DELETE FROM request_history WHERE " + PRUNED_ROWS;
+    /// The waits of the people on the rows [`PRUNE_TERMINAL`] takes.
+    pub(crate) END_PRUNED_WAITS = "DELETE FROM acquire_album_waits \
+         WHERE request_key IN (SELECT musicbrainz_id_lower FROM request_history \
+           WHERE " + PRUNED_ROWS + ") \
+         AND EXISTS (SELECT 1 FROM request_history_requesters r \
+           WHERE r.user_id = acquire_album_waits.user_id \
+             AND r.musicbrainz_id_lower = acquire_album_waits.request_key)";
+    fragment PRUNED_ROWS = "status IN ('imported', 'incomplete', 'failed', 'cancelled', \
+           'rejected') \
+         AND COALESCE(completed_at, requested_at) < ?1 \
+         AND musicbrainz_id_lower NOT IN (SELECT release_group_mbid_lower \
+           FROM wanted_watches WHERE state = 'watching')";
 
     // Wanted watches.
 
@@ -490,9 +671,6 @@ droppedneedle_kernel::sql! {
          WHERE t.download_task_id = d.id AND d.user_id = ?1 AND t.availability = 'indexed'";
     /// Owned tracks of several release groups, by recording.
     family MIX_LIBRARY_FILES = mix_library_files;
-    /// A mix owner's role and the name their requests show.
-    pub(crate) MIX_OWNER = "SELECT role, COALESCE(username_display, username) FROM auth_users \
-         WHERE id = ?1";
     /// Users with a live ListenBrainz link.
     pub(crate) LISTENBRAINZ_USERS = "SELECT user_id FROM user_connections \
          WHERE service = 'listenbrainz' AND enabled = 1 ORDER BY user_id";
@@ -600,8 +778,9 @@ droppedneedle_kernel::sql! {
     /// Drop batch `?1` once it holds no albums.
     pub(crate) DELETE_EMPTY_BATCH = "DELETE FROM acquire_discovery_batches WHERE id = ?1 \
          AND NOT EXISTS (SELECT 1 FROM acquire_discovery_batch_items WHERE batch_id = ?1)";
-    /// Whether anyone but `?2` requested, favourited, rated, played or
-    /// marked played or unplayed album `?1` (lowercased).
+    /// Whether anyone but `?2` requested, favourited, rated, played,
+    /// marked played or unplayed, or has in their own library album `?1`
+    /// (lowercased).
     pub(crate) HELD_BY_OTHERS = "SELECT EXISTS (SELECT 1 FROM request_history \
              WHERE request_kind = 'album' AND musicbrainz_id_lower = ?1 \
              AND user_id IS NOT NULL AND user_id != ?2) \
@@ -625,10 +804,18 @@ droppedneedle_kernel::sql! {
              AND k.local_track_id IN (SELECT t.id FROM local_tracks t \
                  JOIN local_album_external_identities e ON e.local_album_id = t.local_album_id \
                  WHERE lower(e.release_group_mbid) = ?1)) \
-         OR EXISTS (SELECT 1 FROM library_play_history p WHERE p.user_id != ?2 AND ( \
-             lower(p.release_group_mbid) = ?1 OR p.local_album_id IN (SELECT e.local_album_id \
+         OR EXISTS (SELECT 1 FROM library_play_history p \
+             WHERE p.release_group_mbid IS NOT NULL \
+               AND lower(p.release_group_mbid) = ?1 AND p.user_id != ?2) \
+         OR EXISTS (SELECT 1 FROM library_play_history p \
+             WHERE p.local_album_id IN (SELECT e.local_album_id \
                  FROM local_album_external_identities e \
-                 WHERE lower(e.release_group_mbid) = ?1)))";
+                 WHERE lower(e.release_group_mbid) = ?1) \
+               AND p.user_id != ?2) \
+         OR EXISTS (SELECT 1 FROM library_user_albums m \
+             JOIN local_album_external_identities e ON e.local_album_id = m.local_album_id \
+             WHERE lower(e.release_group_mbid) = ?1 AND m.user_id != ?2 \
+               AND m.state IN ('added', 'asked'))";
 }
 
 /// `?, ?, ...` for a list of `len` values.
@@ -655,16 +842,24 @@ pub(crate) fn request_states(keys: ListLen) -> String {
     )
 }
 
-/// One history page in `order`: member `?1`, kind `?2`, status `?3`,
+pub(crate) fn history_count(filter: HistoryFilter) -> String {
+    format!(
+        "SELECT COUNT(*) FROM request_history rh{HISTORY_FILTER}{}",
+        filter.predicate()
+    )
+}
+
+/// One history page in `order`: caller `?1`, kind `?2`, status `?3`,
 /// limit `?4`, offset `?5`.
-pub(crate) fn history_page(order: HistoryOrder) -> String {
+pub(crate) fn history_page(order: HistoryOrder, filter: HistoryFilter) -> String {
+    let predicate = filter.predicate();
     let order = match order {
         HistoryOrder::Oldest => "rh.requested_at ASC",
         HistoryOrder::Status => "rh.status ASC, rh.requested_at DESC",
         HistoryOrder::Newest => "rh.requested_at DESC",
     };
     format!(
-        "{RECORD_SELECT}{HISTORY_FILTER} ORDER BY {order}, rh.musicbrainz_id_lower \
+        "{RECORD_SELECT}{HISTORY_FILTER}{predicate} ORDER BY {order}, rh.musicbrainz_id_lower \
          LIMIT ?4 OFFSET ?5"
     )
 }

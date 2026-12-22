@@ -197,7 +197,8 @@ fn answer(
 /// Every area mounted through [`Routes`], listed once. Serving and the API
 /// document both read this list.
 fn mount(m: Mount<'_>) -> Mount<'_> {
-    m.area(server_routes(), handlers::HealthState::serving)
+    m.area(health_routes(), handlers::HealthState::serving)
+        .area(openapi_routes(), |_| handlers::OpenApiCache::default())
         .area(crate::admin::routes(), |state| state.admin.clone())
         .area(
             crate::admin::problems::routes(),
@@ -210,6 +211,10 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         .area(crate::appearance::wiring::routes(), |state| {
             state.settings.appearance().clone()
         })
+        .area(crate::layouts::wiring::routes(), |state| {
+            state.layouts.clone()
+        })
+        .area(crate::cards::wiring::routes(), |state| state.cards.clone())
         .area(droppedneedle_plugins::wiring::routes(), |state| {
             state.plugins.clone()
         })
@@ -231,6 +236,9 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         })
         .area(droppedneedle_compat::my_shares::routes(), |state| {
             state.compat.share_links()
+        })
+        .area(droppedneedle_compat::play_queue::routes(), |state| {
+            state.compat.play_queue()
         })
         .area(
             droppedneedle_media::remotes::playlist_sync::routes(),
@@ -255,6 +263,12 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         .area(youtube::routes(), |state| state.catalog.youtube.clone())
         .area(droppedneedle_catalog::year::routes(), |state| {
             state.catalog.year.clone()
+        })
+        .area(droppedneedle_catalog::jam::routes(), |state| {
+            state.catalog.jams.clone()
+        })
+        .area(droppedneedle_compat::jam_guests::routes(), |state| {
+            state.compat.jam_guests()
         })
         .area(search::routes(), |state| state.catalog.search.clone())
         .area(metadata::routes(), |state| state.catalog.metadata.clone())
@@ -302,11 +316,14 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         )
 }
 
-/// The server crate's own routes.
-fn server_routes() -> Routes<handlers::HealthState> {
-    Routes::new()
-        .public(routes!(handlers::health))
-        .public(routes!(handlers::openapi_json))
+/// The server crate's health route.
+fn health_routes() -> Routes<handlers::HealthState> {
+    Routes::new().public(routes!(handlers::health))
+}
+
+/// The server crate's OpenAPI document route, backed by its lazy byte cache.
+fn openapi_routes() -> Routes<handlers::OpenApiCache> {
+    Routes::new().public(routes!(handlers::openapi_json))
 }
 
 /// The document entries of every mounted area, built without state.

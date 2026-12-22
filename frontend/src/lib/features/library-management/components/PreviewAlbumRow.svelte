@@ -13,9 +13,12 @@
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import {
 		albumWarnings,
+		isRecord,
+		isTagLayoutOnlyChange,
 		managementAudioFormat,
 		managementPlanTitle,
-		managementReasonLabel
+		managementReasonLabel,
+		managementSidecars
 	} from './LibraryManagementDisplay';
 
 	interface Props {
@@ -114,6 +117,9 @@
 	const summaryStats = $derived.by(() => {
 		let renames = 0;
 		let tagMutations = 0;
+		let tagLayouts = 0;
+		let lyricsFiles = 0;
+		let sidecarFiles = 0;
 		let embeddedArtCount = 0;
 		let hasExternalArt = false;
 		let replacesCover = false;
@@ -121,6 +127,15 @@
 			if (item.diff?.path_changed) renames += 1;
 			const muts = Array.isArray(item.diff?.field_mutations) ? item.diff.field_mutations.length : 0;
 			tagMutations += muts;
+			if (isTagLayoutOnlyChange(item)) tagLayouts += 1;
+			if (
+				[item.diff?.generated, item.diff?.removed_generated]
+					.flat()
+					.some((file) => isRecord(file) && file.kind === 'lyrics')
+			) {
+				lyricsFiles += 1;
+			}
+			sidecarFiles += managementSidecars(item).length;
 			const art = itemArtworkSummary(item);
 			if (art.hasEmbed) embeddedArtCount += 1;
 			if (art.hasExternal) hasExternalArt = true;
@@ -133,10 +148,17 @@
 		if (folderChanged) ops.push('MOVE');
 		if (renames > 0) ops.push(`RENAME ${renames}`);
 		if (tagMutations > 0) ops.push(`TAGS ${tagMutations}`);
+		if (tagLayouts > 0) ops.push(`TAG LAYOUT ${tagLayouts}`);
 		if (embeddedArtCount > 0) ops.push(`ART ${embeddedArtCount}`);
 		else if (hasExternalArt && !replacesCover) ops.push('COVER');
+		if (lyricsFiles > 0) ops.push(`LYRICS ${lyricsFiles}`);
+		if (sidecarFiles > 0) ops.push(`SIDECARS ${sidecarFiles}`);
+		// Only an album the server filed under Organized has nothing to write. Under
+		// Ready the row may be missing a change it cannot name, so it stays silent.
 		return {
-			ops: ops.join(' · ') || (replacesCover ? '' : 'NO FILE CHANGES'),
+			ops:
+				ops.join(' · ') ||
+				(album.bucket === 'organized' && !replacesCover ? 'NO FILE CHANGES' : ''),
 			warnings,
 			replacesCover
 		};
@@ -162,8 +184,9 @@
 	);
 
 	const blockerKind = $derived.by(
-		(): 'edition' | 'external_edit' | 'collision' | 'tags' | 'other' => {
+		(): 'edition' | 'external_edit' | 'collision' | 'tags' | 'folder_case' | 'other' => {
 			if (!blockedCode) return 'other';
+			if (blockedCode === 'FOLDER_CASE_COLLISION') return 'folder_case';
 			if (
 				blockedCode === 'TAKEN_OVER' ||
 				blockedCode === 'CHANGED_OUTSIDE' ||
@@ -268,7 +291,9 @@
 
 		<div class="min-w-0 flex-1 space-y-1">
 			{#if bucket === 'needs_call' && blockedMessage}
-				<p class="text-xs font-medium text-warning">{blockedMessage}</p>
+				<p class="text-xs font-medium break-words text-warning [overflow-wrap:anywhere]">
+					{blockedMessage}
+				</p>
 			{:else if sourceFolder || destFolder}
 				<p class="truncate font-mono text-xs">
 					<span class="text-muted">{sourceFolder || '/'}</span>
@@ -364,7 +389,7 @@
 						>
 							Replace existing
 						</AsyncButton>
-					{:else if onresolveedition}
+					{:else if blockerKind !== 'folder_case' && onresolveedition}
 						<Button
 							variant="outline"
 							size="xs"
@@ -460,7 +485,7 @@
 											{/each}
 										</div>
 									{:else}
-										<span class="text-muted">-</span>
+										<span class="text-muted">{isTagLayoutOnlyChange(item) ? 'Layout' : '-'}</span>
 									{/if}
 								</td>
 								<td class="whitespace-nowrap px-3 py-2 text-muted">

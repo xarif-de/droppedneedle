@@ -25,6 +25,7 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::model::{Audience, Event, Frame, Replay, StreamHello, UserNotice, new_event_id};
+use crate::db::Db;
 
 /// Frames buffered per stream before it starts skipping (v2 queue size
 /// was 200).
@@ -118,6 +119,15 @@ impl EventHub {
         });
     }
 
+    /// [`Self::notify`], sent once the write closure this is called in has
+    /// committed. Notices leave in the order the writes landed, also when
+    /// whoever asked has hung up; a write that fails sends none. Outside a
+    /// write closure on `db` it sends nothing.
+    pub fn notify_on_commit(&self, db: &Db, user_id: &str, notice: UserNotice) {
+        let (hub, user_id) = (self.clone(), user_id.to_owned());
+        crate::db::scope::on_commit(db.lane_id(), move || hub.notify(&user_id, notice));
+    }
+
     /// Open a subscription for one user's stream. It carries the boot epoch
     /// and current sequence at subscription time, replays the retained frames
     /// oldest first, then follows live frames.
@@ -140,6 +150,17 @@ impl EventHub {
             receiver,
             closed: self.inner.closed.clone(),
             hub: self.clone(),
+        }
+    }
+
+    /// This boot and the newest event meant for one user. The latest frame
+    /// of every event is retained per audience, so the newest is among them.
+    pub fn newest_for(&self, user_id: &str) -> StreamHello {
+        let state = self.lock_state();
+        let visible = state.retained.values().filter(|f| f.visible_to(user_id));
+        StreamHello {
+            epoch: self.inner.epoch.clone(),
+            seq: visible.map(|frame| frame.seq).max().unwrap_or(0),
         }
     }
 

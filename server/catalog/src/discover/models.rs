@@ -48,6 +48,12 @@ pub struct TrackRef {
     /// Cover URL, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_url: Option<String>,
+    /// Local library album id, when the track belongs to a live library album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_album_id: Option<String>,
+    /// Local library artist id, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_artist_id: Option<String>,
 }
 
 /// One genre inside a section.
@@ -1898,8 +1904,7 @@ pub enum AlbumPreviewMode {
 pub enum PreviewRole {
     /// The first track that has a preview.
     Opener,
-    /// The track Deezer ranks highest, past the opener; the second track
-    /// with a preview where the source has no ranking.
+    /// The second track with a preview (iTunes publishes no ranking).
     BestKnown,
     /// The track nearest two thirds of the way through the album.
     DeepCut,
@@ -1909,8 +1914,6 @@ pub enum PreviewRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewSource {
-    /// Deezer.
-    Deezer,
     /// iTunes.
     Itunes,
 }

@@ -38,7 +38,12 @@
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
 	import { createUuid } from '$lib/utils/uuid';
-	import { sharedWarnings } from './LibraryManagementDisplay';
+	import {
+		formatTagFieldLabel,
+		isOpaqueTagField,
+		opaqueTagAction,
+		sharedWarnings
+	} from './LibraryManagementDisplay';
 
 	interface Props {
 		open: boolean;
@@ -350,47 +355,6 @@
 		return 'Turn on automatic management';
 	});
 
-	const TAG_FIELD_LABELS: Record<string, string> = {
-		acoustid_fingerprint: 'AcoustID fingerprint',
-		acoustid_id: 'AcoustID',
-		album_artist: 'Album artist',
-		track_number: 'Track number',
-		disc_number: 'Disc number',
-		total_tracks: 'Total tracks',
-		total_discs: 'Total discs',
-		original_date: 'Original date',
-		catalog_number: 'Catalog number'
-	};
-
-	function formatTagFieldLabel(field: string): string {
-		const mapped = TAG_FIELD_LABELS[field];
-		if (mapped) return mapped;
-		const cleaned = field.replaceAll('_', ' ').trim();
-		if (!cleaned) return 'Tag';
-		return (cleaned.charAt(0).toUpperCase() + cleaned.slice(1))
-			.replace(/\bMusicbrainz\b/gi, 'MusicBrainz')
-			.replace(/\bAcoustid\b/gi, 'AcoustID')
-			.replace(/\bIsrc\b/gi, 'ISRC')
-			.replace(/\bId\b/g, 'ID');
-	}
-
-	function isOpaqueTagChange(field: string, before: string[], after: string[]): boolean {
-		if (
-			field === 'acoustid_fingerprint' ||
-			field === 'acoustid_id' ||
-			field.startsWith('musicbrainz_')
-		) {
-			return true;
-		}
-		return [...before, ...after].some((value) => value.length > 48 && !value.includes(' '));
-	}
-
-	function opaqueTagAction(before: string[], after: string[]): string {
-		if (before.length === 0) return 'added';
-		if (after.length === 0) return 'removed';
-		return 'updated';
-	}
-
 	function summarizeAlbum(album: ActivationPreflightAlbumView): string {
 		const parts: string[] = [];
 		if (album.path_change_count > 0) parts.push(`${album.path_change_count} moved/renamed`);
@@ -627,7 +591,7 @@
 								<p class="mt-0.5 text-muted">
 									{detail.summary.ready_bundle_count.toLocaleString()} ready ·
 									{detail.summary.needs_call_bundle_count.toLocaleString()} need attention ·
-									{detail.summary.organized_bundle_count.toLocaleString()} already organized
+									{detail.summary.organized_bundle_count.toLocaleString()} need no changes
 								</p>
 							{:else if isReady}
 								<p class="mt-0.5 text-muted">Full folder preview is ready to confirm.</p>
@@ -714,7 +678,7 @@
 
 								{#if firstTag}
 									{@const fieldLabel = formatTagFieldLabel(firstTag.field)}
-									{#if isOpaqueTagChange(firstTag.field, firstTag.before, firstTag.after)}
+									{#if isOpaqueTagField(firstTag.field, [...firstTag.before, ...firstTag.after])}
 										<p class="text-xs text-muted">
 											<span class="text-base-content">{fieldLabel}</span> · {opaqueTagAction(
 												firstTag.before,

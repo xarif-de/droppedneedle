@@ -34,7 +34,7 @@ pub mod search;
 pub mod song_links;
 pub mod upstream;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -47,9 +47,13 @@ use droppedneedle_providers::{CacheKey, Fetched, Policy, RequestPriority, Source
 
 use self::error::CatalogError;
 use self::library::LocalCatalog;
+use self::models::ReleaseItem;
 use self::upstream::Upstream;
 use crate::artwork::warm::{CoverWarm, WarmTargets};
 use crate::discover::facts::KeptFacts;
+use crate::discover::ownership::Held;
+use crate::local::models::LibraryPlace;
+use crate::local::view::LibraryView;
 
 /// The catalog service. Clone shares everything.
 #[derive(Clone)]
@@ -81,9 +85,11 @@ pub struct PageSources {
 struct Inner {
     upstream: Upstream,
     local: LocalCatalog,
-    /// Discographies, tracklists and search listen counts being fetched
-    /// in the background.
+    /// Tracklists and search listen counts being fetched in the background.
     warming: Mutex<HashSet<String>>,
+    /// Large discographies being walked in the background (or cooling down
+    /// after a failed walk), holding page 0 so warming polls reuse it.
+    warming_discographies: Mutex<HashMap<String, artist::WarmingDiscography>>,
     /// While background fetches of search listen counts fail: when the
     /// last one started, so the next waits, and its failure is not logged
     /// again.
@@ -105,6 +111,7 @@ impl Catalog {
                 upstream,
                 local,
                 warming: Mutex::new(HashSet::new()),
+                warming_discographies: Mutex::new(HashMap::new()),
                 listens_failing: Mutex::new(None),
             }),
             follows,
@@ -236,26 +243,54 @@ impl Catalog {
         self.upstream().cache().forget(keys).await;
     }
 
-    /// Owned and requested flags for a set of album MBIDs. A failed read
-    /// logs and reads as "not owned, not requested": flags decorate a page,
-    /// they never fail it.
-    pub(crate) async fn album_flags(&self, mbids: &[String]) -> (HashSet<String>, HashSet<String>) {
+    /// Where the album MBIDs the server holds among `mbids` stand for
+    /// `view`, each with the copy to link to and Add (every key is held),
+    /// and which have an open request. A failed
+    /// read logs and reads as "not held, not requested": flags decorate a
+    /// page, they never fail it.
+    pub(crate) async fn album_flags(
+        &self,
+        view: &LibraryView,
+        mbids: &[String],
+    ) -> (HashMap<String, Held>, HashSet<String>) {
         if mbids.is_empty() {
-            return (HashSet::new(), HashSet::new());
+            return (HashMap::new(), HashSet::new());
         }
         let (owned, requested) = tokio::join!(
-            self.local().owned_albums(mbids),
+            self.local().album_places_by_mbid(view, mbids),
             self.local().requested_albums(mbids)
         );
         let owned = owned.unwrap_or_else(|error| {
             tracing::warn!(%error, "library album flags failed; showing none");
-            HashSet::new()
+            HashMap::new()
         });
         let requested = requested.unwrap_or_else(|error| {
             tracing::warn!(%error, "request flags failed; showing none");
             HashSet::new()
         });
         (owned, requested)
+    }
+
+    /// Mark the releases of a discography's `sections` held by the server,
+    /// where each stands for `view`, and which have an open request.
+    pub(crate) async fn flag_releases(
+        &self,
+        view: &LibraryView,
+        sections: [&mut Vec<ReleaseItem>; 3],
+    ) {
+        let ids: Vec<String> = sections
+            .iter()
+            .flat_map(|items| items.iter().map(|item| item.id.clone()))
+            .collect();
+        let (owned, requested) = self.album_flags(view, &ids).await;
+        for item in sections.into_iter().flatten() {
+            let id = item.id.to_ascii_lowercase();
+            let held = owned.get(&id);
+            item.in_library = held.is_some();
+            item.place = held.map_or(LibraryPlace::NotHeld, |held| held.place);
+            item.local_album_id = held.map(|held| held.local_id.clone());
+            item.requested = !item.in_library && requested.contains(&id);
+        }
     }
 
     /// The recording MBIDs among `mbids` with an open request, failing soft
@@ -273,18 +308,22 @@ impl Catalog {
             })
     }
 
-    /// Owned flags for a set of artist MBIDs, failing soft like
-    /// [`Self::album_flags`].
-    pub(crate) async fn artist_flags(&self, mbids: &[String]) -> HashSet<String> {
+    /// Where the artist MBIDs the server holds among `mbids` stand for
+    /// `view`, failing soft like [`Self::album_flags`].
+    pub(crate) async fn artist_flags(
+        &self,
+        view: &LibraryView,
+        mbids: &[String],
+    ) -> HashMap<String, LibraryPlace> {
         if mbids.is_empty() {
-            return HashSet::new();
+            return HashMap::new();
         }
         self.local()
-            .owned_artists(mbids)
+            .artist_places(view, mbids)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "library artist flags failed; showing none");
-                HashSet::new()
+                HashMap::new()
             })
     }
 }

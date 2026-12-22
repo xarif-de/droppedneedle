@@ -1,5 +1,5 @@
 import { page, userEvent } from 'vitest/browser';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { fakeApi, type RouteData } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
 
@@ -15,7 +15,21 @@ import { toAuthUser } from '$lib/features/auth/queries/types';
 
 type AlbumPage = RouteData<'GET /api/v3/library/albums'>;
 
-function album(id: string, title: string, year: number | null): AlbumPage['items'][number] {
+const date = (seconds: number) =>
+	new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(seconds * 1000);
+
+async function screen(width: number, height: number): Promise<void> {
+	const [before, beforeHeight] = [window.innerWidth, window.innerHeight];
+	await page.viewport(width, height);
+	onTestFinished(() => page.viewport(before, beforeHeight));
+}
+
+function album(
+	id: string,
+	title: string,
+	year: number | null,
+	overrides: Partial<AlbumPage['items'][number]> = {}
+): AlbumPage['items'][number] {
 	return {
 		id,
 		title,
@@ -35,13 +49,16 @@ function album(id: string, title: string, year: number | null): AlbumPage['items
 		cover_available: false,
 		art_missing: true,
 		favorite: false,
+		place: 'yours',
 		date_added: 1,
 		contribution_id: null,
-		contribution_state: null
+		contribution_state: null,
+		...overrides
 	};
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+	await screen(1280, 800);
 	localStorage.clear();
 	testPage.url = new URL('http://localhost/library/albums');
 	authStore.setUser(
@@ -58,6 +75,157 @@ beforeEach(() => {
 });
 
 describe('library albums page', () => {
+	it('shows and sorts server-wide plays for admins, labels phone rows, and strips admin params for non-admins', async () => {
+		// Non-admin opening a shared admin link (and with an admin sort stored) strips column and sort.
+		localStorage.setItem(
+			'library.filters.user-1.album-sort',
+			JSON.stringify({ sort: 'server_plays' })
+		);
+		testPage.url = new URL(
+			'http://localhost/library/albums?layout=list&columns=artist,serverPlays&sort=server_plays'
+		);
+		const userApi = fakeApi({
+			'GET /api/v3/library/albums': {
+				items: [album('a1', 'First Light', 2024)],
+				total: 1,
+				next: null
+			},
+			'GET /api/v3/library/albums/formats': { items: [] }
+		});
+		const userView = await renderWithQuery(AlbumsPage, {});
+		const userList = page.getByRole('table', { name: 'All albums' });
+		await expect.element(userList.getByText('First Light')).toBeVisible();
+		await expect
+			.element(userList.getByRole('columnheader', { name: 'Server plays' }))
+			.not.toBeInTheDocument();
+		expect(
+			userApi.calls('GET /api/v3/library/albums').every((c) => !c.query.has('include_server_plays'))
+		).toBe(true);
+		expect(
+			userApi
+				.calls('GET /api/v3/library/albums')
+				.every((c) => c.query.get('sort') !== 'server_plays')
+		).toBe(true);
+		userView.unmount();
+
+		// Admin desktop: no 0 flash when server_plays is absent, canonical order, Most played above Least played, no refetch on toggle.
+		await screen(1280, 800);
+		authStore.setUser({ ...authStore.user!, id: 'admin-1', role: 'admin' });
+		testPage.url = new URL('http://localhost/library/albums?layout=list&columns=added,serverPlays');
+		let withPlays = false;
+		const api = fakeApi({
+			'GET /api/v3/library/albums': () => ({
+				items: [album('a1', 'First Light', 2024)],
+				total: 1,
+				next: null,
+				...(withPlays ? { server_plays: { a1: 123 } } : {})
+			}),
+			'GET /api/v3/library/albums/formats': { items: [] },
+			'GET /api/v3/library/albums/letters': { letters: [] }
+		});
+		const adminView = await renderWithQuery(AlbumsPage, {});
+		const list = page.getByRole('table', { name: 'All albums' });
+		await expect.element(list.getByRole('columnheader', { name: 'Server plays' })).toBeVisible();
+		await expect.element(list.getByText('First Light')).toBeVisible();
+		// When server_plays is not yet present on the page, never render a fabricated 0.
+		expect(list.getByRole('cell', { name: '0', exact: true }).elements()).toHaveLength(0);
+
+		withPlays = true;
+		await adminView.client.invalidateQueries();
+		await expect.element(list.getByRole('cell', { name: '123', exact: true })).toBeVisible();
+		expect(api.calls('GET /api/v3/library/albums').at(-1)?.query.get('include_server_plays')).toBe(
+			'true'
+		);
+
+		// Dropdown lists Most played on server above Least played on server.
+		const select = page.getByRole('combobox', { name: 'Sort albums' });
+		const optionLabels = [...select.element().querySelectorAll('option')].map((o) =>
+			o.textContent?.trim()
+		);
+		const mostIdx = optionLabels.indexOf('Most played on server');
+		const leastIdx = optionLabels.indexOf('Least played on server');
+		expect(mostIdx).toBeGreaterThan(-1);
+		expect(leastIdx).toBe(mostIdx + 1);
+
+		// Canonical order in Columns menu matches table header order (Date added before Server plays).
+		await expect.element(list.getByRole('columnheader').nth(1)).toHaveTextContent('Date added');
+		await expect.element(list.getByRole('columnheader').nth(2)).toHaveTextContent('Server plays');
+		const beforeQueries = api.calls('GET /api/v3/library/albums').map((c) => c.query.toString());
+		const beforeLast = beforeQueries.at(-1);
+		await page.getByRole('button', { name: 'Columns' }).click();
+		const checkboxes = page.getByRole('checkbox');
+		await expect.element(checkboxes.nth(4)).toHaveAccessibleName('Date added');
+		await expect.element(checkboxes.nth(5)).toHaveAccessibleName('Server plays');
+		await page.getByRole('checkbox', { name: 'Server plays', exact: true }).click();
+		await expect
+			.element(list.getByRole('columnheader', { name: 'Server plays' }))
+			.not.toBeInTheDocument();
+		await page.getByRole('checkbox', { name: 'Server plays', exact: true }).click();
+		await userEvent.keyboard('{Escape}');
+		await expect.element(list.getByRole('cell', { name: '123', exact: true })).toBeVisible();
+		expect(
+			new Set(
+				api
+					.calls('GET /api/v3/library/albums')
+					.map((c) => c.query.toString())
+					.slice(beforeQueries.length - 1)
+			)
+		).toEqual(new Set([beforeLast]));
+
+		await list.getByRole('button', { name: 'Server plays' }).click();
+		await expect.poll(() => testPage.url.searchParams.get('sort')).toBe('server_plays');
+		await expect
+			.poll(() => api.calls('GET /api/v3/library/albums').at(-1)?.query.get('sort'))
+			.toBe('server_plays');
+		expect(api.calls('GET /api/v3/library/albums').at(-1)?.query.get('order')).toBe('desc');
+
+		// Switching to phone width shows explicit "Server plays 123" label (never bare number).
+		await screen(390, 844);
+		await expect
+			.element(list.getByRole('cell', { name: 'Server plays 123', exact: true }))
+			.toBeVisible();
+		expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+		adminView.unmount();
+	});
+
+	it('keeps artist and sorting available in the compact album list', async () => {
+		await screen(390, 844);
+		testPage.url = new URL('http://localhost/library/albums?layout=list');
+		fakeApi({
+			'GET /api/v3/library/albums': {
+				items: [
+					album('a1', 'First Light', 2024, { date_added: 1_700_000_000 }),
+					album('a2', 'Untimed', null, { date_added: null })
+				],
+				total: 2,
+				next: null
+			},
+			'GET /api/v3/library/albums/formats': { items: [] }
+		});
+		await renderWithQuery(AlbumsPage, {});
+		const list = page.getByRole('table', { name: 'All albums' });
+		await expect
+			.element(list.getByRole('link', { name: 'First Light', exact: true }))
+			.toBeVisible();
+		await expect
+			.element(list.getByRole('cell', { name: 'Aurora', exact: true }).first())
+			.toBeVisible();
+		await expect
+			.element(list.getByRole('cell', { name: `Added ${date(1_700_000_000)}`, exact: true }))
+			.toBeVisible();
+		await expect
+			.element(list.getByRole('row').first())
+			.toHaveTextContent(`Aurora · 2024 · FLAC · 10 tracks · Added ${date(1_700_000_000)}`);
+		await expect
+			.element(list.getByRole('row').nth(1))
+			.toHaveTextContent('Aurora · FLAC · 10 tracks');
+		await expect.element(list.getByRole('row').nth(1)).not.toHaveTextContent('Unknown');
+		await expect.element(list).not.toHaveTextContent('—');
+		await expect.element(page.getByRole('combobox', { name: 'Sort albums' })).toBeVisible();
+		expect(page.getByRole('columnheader', { name: 'Album' }).elements()).toHaveLength(0);
+		expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+	});
+
 	it('lists the sort options and switches to release date newest and oldest', async () => {
 		const api = fakeApi({
 			'GET /api/v3/library/albums': {
@@ -76,11 +244,14 @@ describe('library albums page', () => {
 			opt.textContent?.trim()
 		);
 		expect(labels).toEqual([
-			'Recently Added',
-			'Release Date (Newest)',
-			'Release Date (Oldest)',
+			'Recently added',
+			'Oldest added',
+			'Release date (newest)',
+			'Release date (oldest)',
 			'Title A-Z',
-			'Artist A-Z'
+			'Title Z-A',
+			'Artist A-Z',
+			'Artist Z-A'
 		]);
 		expect(api.calls('GET /api/v3/library/albums').at(-1)?.query.get('sort')).toBe('date_added');
 		expect(api.calls('GET /api/v3/library/albums').at(-1)?.query.get('order')).toBe('desc');
@@ -110,6 +281,55 @@ describe('library albums page', () => {
 			sort: 'release_date_asc'
 		});
 		expect(api.calls('GET /api/v3/library/albums/letters')).toHaveLength(0);
+	});
+
+	it('sorts the album table through its headings and keeps the grid sort in sync', async () => {
+		const api = fakeApi({
+			'GET /api/v3/library/albums': {
+				items: [album('a1', 'First Light', null, { date_added: 1_700_000_000 })],
+				total: 1,
+				next: null
+			},
+			'GET /api/v3/library/albums/formats': { items: [] },
+			'GET /api/v3/library/albums/letters': { letters: [] }
+		});
+		await renderWithQuery(AlbumsPage, {});
+		await userEvent.click(page.getByRole('button', { name: 'Show album list' }));
+		const list = page.getByRole('table', { name: 'All albums' });
+		const sortMenu = page.getByRole('combobox', { name: 'Sort albums' });
+		await expect.element(list).toBeVisible();
+		await expect.element(sortMenu).toBeVisible();
+		await expect.element(sortMenu).toHaveValue('recent');
+		await expect.element(list).not.toHaveTextContent('—');
+		await expect.element(list.getByRole('cell', { name: 'Unknown', exact: true })).toBeVisible();
+		await expect
+			.element(list.getByRole('cell', { name: date(1_700_000_000), exact: true }))
+			.toBeVisible();
+
+		await userEvent.click(page.getByRole('button', { name: 'Album', exact: true }));
+		await expect
+			.element(page.getByRole('columnheader', { name: 'Album' }))
+			.toHaveAttribute('aria-sort', 'ascending');
+		await expect.element(sortMenu).toHaveValue('title');
+		await userEvent.click(page.getByRole('button', { name: 'Album', exact: true }));
+		await expect
+			.poll(() => api.calls('GET /api/v3/library/albums').at(-1)?.query.get('order'))
+			.toBe('desc');
+		expect(api.calls('GET /api/v3/library/albums').at(-1)?.query.get('sort')).toBe('name');
+		await expect.element(sortMenu).toHaveValue('title_desc');
+
+		await page.getByRole('button', { name: 'Columns' }).click();
+		await page.getByRole('checkbox', { name: 'Release year', exact: true }).click();
+		await expect
+			.element(list.getByRole('columnheader', { name: 'Release year' }))
+			.not.toBeInTheDocument();
+		expect(testPage.url.searchParams.get('columns')).toBe('artist,format,tracks,added');
+		await page.getByRole('checkbox', { name: 'Release year', exact: true }).click();
+		await expect.element(list.getByRole('columnheader', { name: 'Release year' })).toBeVisible();
+		await userEvent.keyboard('{Escape}');
+
+		await userEvent.click(page.getByRole('button', { name: 'Show album grid' }));
+		await expect.element(sortMenu).toHaveValue('title_desc');
 	});
 
 	it('honours ?sort=release_date from the URL', async () => {
@@ -213,5 +433,202 @@ describe('library albums page', () => {
 		expect(testPage.url.searchParams.get('missing_tracks')).toBeNull();
 		expect(testPage.url.searchParams.get('formats')).toBeNull();
 		expect(testPage.url.searchParams.get('sort')).toBe('title');
+	});
+
+	it('builds and applies album smart filters across release year, genre, artist, letters, phone layout, and bookmarked URLs', async () => {
+		await screen(1280, 800);
+		testPage.url = new URL('http://localhost/library/albums?sort=title');
+		const api = fakeApi({
+			'GET /api/v3/library/albums': ({ query }): AlbumPage => {
+				const hasRules = query.has('rule_group');
+				return {
+					items: hasRules
+						? [album('a2', 'Filtered LP', 1997)]
+						: [album('a1', 'All LP', 2024), album('a2', 'Filtered LP', 1997)],
+					total: hasRules ? 1 : 2,
+					next: null
+				};
+			},
+			'GET /api/v3/library/albums/letters': { letters: [{ key: 'F', position: 0, count: 1 }] },
+			'GET /api/v3/library/albums/formats': { items: [] },
+			'GET /api/v3/library/genres': {
+				items: [
+					{ name: 'Holiday', track_count: 14, album_count: 2 },
+					{ name: 'Single Track Only', track_count: 5, album_count: 0 }
+				]
+			},
+			'GET /api/v3/library/artists': {
+				items: [
+					{
+						id: 'artist-1',
+						name: 'Aurora',
+						artist_mbid: null,
+						identity_state: 'local_only',
+						album_count: 3,
+						track_count: 10,
+						led_track_count: 10,
+						appearance_album_count: 0,
+						appearance_track_count: 0,
+						date_added: 1,
+						art_missing: true,
+						favorite: false,
+						disambiguation: null
+					}
+				],
+				total: 1,
+				album_artist_total: 1,
+				contributor_total: 0,
+				next: null
+			}
+		});
+		const view = await renderWithQuery(AlbumsPage, {});
+
+		await expect.element(page.getByText('All LP')).toBeVisible();
+		await page.getByRole('button', { name: 'Smart filters' }).click();
+
+		const sheet = page.getByRole('dialog', { name: 'Smart filters' });
+		await expect.element(sheet).toBeVisible();
+		await expect.element(sheet.getByText('1 album matches')).toBeVisible();
+		const countCall = api
+			.calls('GET /api/v3/library/albums')
+			.find((call) => call.query.get('limit') === '1' && call.query.has('rule_group'));
+		expect(countCall?.query.get('sort')).toBeNull();
+		expect(countCall?.query.get('order')).toBeNull();
+
+		// Rule 1: Release year between 1990 and 1999.
+		await sheet.getByRole('combobox', { name: 'Rule 1 field' }).selectOptions('year');
+		await sheet.getByRole('combobox', { name: 'Rule 1 year operator' }).selectOptions('between');
+		await sheet.getByRole('spinbutton', { name: 'Rule 1 start year' }).fill('1990');
+		await sheet.getByRole('spinbutton', { name: 'Rule 1 end year' }).fill('1999');
+
+		// Rule 2: Genre is not Holiday (cue says untagged albums).
+		await sheet.getByRole('button', { name: 'Add rule' }).click();
+		await sheet.getByRole('combobox', { name: 'Rule 2 field' }).selectOptions('genre');
+		await sheet.getByRole('combobox', { name: 'Rule 2 genre operator' }).selectOptions('is_not');
+		await expect.element(sheet.getByText('Includes untagged albums.')).toBeVisible();
+		await sheet.getByRole('textbox', { name: 'Search genres' }).fill('hol');
+		await expect
+			.element(sheet.getByRole('button', { name: /Holiday/ }))
+			.toHaveTextContent('2 albums');
+		await sheet.getByRole('button', { name: /Holiday/ }).click();
+
+		// Rule 3: Artist is Aurora.
+		await sheet.getByRole('button', { name: 'Add rule' }).click();
+		await sheet.getByRole('combobox', { name: 'Rule 3 field' }).selectOptions('artist');
+		await sheet.getByRole('textbox', { name: 'Search artists' }).fill('Aur');
+		await sheet.getByRole('button', { name: /Aurora/ }).click();
+
+		await sheet.getByRole('button', { name: 'Apply' }).click();
+		await expect.element(sheet).not.toBeInTheDocument();
+
+		const expectedRuleGroup = JSON.stringify({
+			match: 'all',
+			rules: [
+				{ field: 'year', op: 'between', min: 1990, max: 1999 },
+				{ field: 'genre', op: 'is_not', value: 'Holiday' },
+				{ field: 'artist', op: 'is', artist_id: 'artist-1' }
+			]
+		});
+		await expect.poll(() => testPage.url.searchParams.get('rules')).toBe(expectedRuleGroup);
+		await expect
+			.element(page.getByRole('button', { name: 'Smart filters, 3 active' }))
+			.toBeVisible();
+		const strip = page.getByLabelText('Active smart filters');
+		await expect.element(strip.getByText('Release year 1990-1999')).toBeVisible();
+		await expect.element(strip.getByText('Genre is not Holiday')).toBeVisible();
+		await expect.element(strip.getByText('Artist is Aurora')).toBeVisible();
+		expect(strip.getByRole('button', { name: 'Save as smart playlist' }).elements()).toHaveLength(
+			0
+		);
+		await expect
+			.poll(() => api.calls('GET /api/v3/library/albums').at(-1)?.query.get('rule_group'))
+			.toBe(expectedRuleGroup);
+		await expect
+			.poll(() => api.calls('GET /api/v3/library/albums/letters').at(-1)?.query.get('rule_group'))
+			.toBe(expectedRuleGroup);
+
+		// 390px phone hides the expanded strip (relying on the Rules toolbar badge) with zero horizontal overflow.
+		await screen(390, 844);
+		await expect.element(strip).not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('button', { name: 'Smart filters, 3 active' }))
+			.toBeVisible();
+		expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+		await screen(1280, 900);
+
+		view.unmount();
+
+		// Bookmarked ?rules= URL skips remembered localStorage filters and hydrates retired artist names cleanly.
+		localStorage.setItem(
+			'library.filters.user-1.albums',
+			JSON.stringify({ formats: 'mp3', rating: '3' })
+		);
+		const bookmarked = JSON.stringify({
+			match: 'all',
+			rules: [{ field: 'artist', op: 'is', artist_id: 'artist-old' }]
+		});
+		testPage.url = new URL(
+			`http://localhost/library/albums?rules=${encodeURIComponent(bookmarked)}`
+		);
+		const apiBookmarked = fakeApi({
+			'GET /api/v3/library/albums': {
+				items: [album('a2', 'Filtered LP', 1997)],
+				total: 1,
+				next: null
+			},
+			'GET /api/v3/library/albums/formats': { items: [] },
+			'GET /api/v3/library/artists/{id}': {
+				id: 'artist-1',
+				name: 'Aurora',
+				artist_mbid: null,
+				identity_state: 'local_only',
+				album_count: 3,
+				track_count: 10,
+				led_track_count: 10,
+				appearance_album_count: 0,
+				appearance_track_count: 0,
+				date_added: 1,
+				art_missing: true,
+				favorite: false,
+				disambiguation: null
+			}
+		});
+		const bookmarkedView = await renderWithQuery(AlbumsPage, {});
+		await expect
+			.element(page.getByLabelText('Active smart filters').getByText('Artist is Aurora'))
+			.toBeVisible();
+		expect(testPage.url.searchParams.get('formats')).toBeNull();
+		expect(testPage.url.searchParams.get('rating')).toBeNull();
+		const lastAlbumCall = apiBookmarked.calls('GET /api/v3/library/albums').at(-1);
+		expect(lastAlbumCall?.query.get('rule_group')).toBe(bookmarked);
+		expect(lastAlbumCall?.query.get('formats')).toBeNull();
+		bookmarkedView.unmount();
+
+		// Malformed or track-only ?rules= (`play_count`, `last_played`) is ignored silently on albums.
+		for (const raw of [
+			'%7Bbroken',
+			encodeURIComponent(
+				JSON.stringify({ match: 'all', rules: [{ field: 'play_count', op: 'at_least', value: 1 }] })
+			),
+			encodeURIComponent(
+				JSON.stringify({ match: 'all', rules: [{ field: 'last_played', op: 'never' }] })
+			)
+		]) {
+			localStorage.clear();
+			testPage.url = new URL(`http://localhost/library/albums?rules=${raw}`);
+			const apiBad = fakeApi({
+				'GET /api/v3/library/albums': {
+					items: [album('a1', 'All LP', 2024)],
+					total: 1,
+					next: null
+				},
+				'GET /api/v3/library/albums/formats': { items: [] }
+			});
+			const badView = await renderWithQuery(AlbumsPage, {});
+			await expect.element(page.getByText('All LP')).toBeVisible();
+			expect(apiBad.calls('GET /api/v3/library/albums').at(-1)?.query.get('rule_group')).toBeNull();
+			await expect.element(page.getByLabelText('Active smart filters')).not.toBeInTheDocument();
+			badView.unmount();
+		}
 	});
 });

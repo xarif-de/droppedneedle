@@ -1,19 +1,14 @@
-//! SQL for the activity read model and the identification pause switch.
+//! SQL for the activity read model.
 //!
-//! Everything here reads or writes the application database through a
-//! borrowed connection: a pooled read, or the pause switch's foreground
-//! write. The pause switch is the `library_work_control`
-//! row; the queue counts read the identification jobs and
+//! Everything here reads the application database through a borrowed,
+//! pooled connection. The queue counts read the identification jobs and
 //! reviews tables; the change revisions read the library event streams.
 
 use std::collections::BTreeMap;
 
-use droppedneedle_kernel::db::DbError;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use super::sql::{
-    ControlRow, FailedJob, FailureCount, JobTotals, OperationRow, StateCount, WaitingJob,
-};
+use super::sql::{FailedJob, FailureCount, JobTotals, OperationRow, StateCount, WaitingJob};
 use crate::clock::at_secs;
 use crate::identify::models::JobState;
 use crate::jobs::{ControlRequest, OperationKind, OperationState};
@@ -36,58 +31,6 @@ droppedneedle_kernel::spelled!(EventStream {
     Operation => "operation",
 });
 
-/// What the identification pause switch says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QueueSwitch {
-    Running,
-    Paused,
-}
-
-droppedneedle_kernel::spelled!(QueueSwitch {
-    Running => "running",
-    Paused => "paused",
-});
-
-/// The identification pause switch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdentificationControl {
-    /// True while an administrator has identification paused.
-    pub paused: bool,
-    /// Bumped on every pause and resume; callers send it back to guard
-    /// against acting on a stale view.
-    pub row_revision: u64,
-}
-
-/// Why a pause or resume did not apply.
-#[derive(Debug)]
-pub enum ControlError {
-    /// The switch moved since the caller read it.
-    Stale,
-    /// The database refused the change, was busy, or is closing.
-    Store(DbError),
-}
-
-impl From<DbError> for ControlError {
-    fn from(error: DbError) -> Self {
-        Self::Store(error)
-    }
-}
-
-impl From<rusqlite::Error> for ControlError {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Store(error.into())
-    }
-}
-
-impl std::fmt::Display for ControlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stale => f.write_str("the identification switch moved"),
-            Self::Store(error) => write!(f, "{error}"),
-        }
-    }
-}
-
 /// One deferred identification job, named for the activity card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeferredJob {
@@ -105,18 +48,13 @@ pub struct DeferredJob {
 /// Aggregate identification queue state. Times are unix seconds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdentificationSnapshot {
-    pub paused: bool,
-    pub control_revision: u64,
     pub queued: u64,
     pub running: u64,
     /// Jobs waiting out a backoff after a failed attempt.
     pub backing_off: u64,
-    pub succeeded: u64,
     pub failed: u64,
     /// Jobs that ran out of retries or need a person to look.
     pub attention: u64,
-    /// Finished jobs whose album was identified without a review.
-    pub identified: u64,
     pub needs_review: u64,
     /// Reviews settled by keeping the album's own tags.
     pub kept_local: u64,
@@ -141,11 +79,6 @@ impl IdentificationSnapshot {
     pub fn waiting(&self) -> u64 {
         self.queued + self.running + self.backing_off
     }
-
-    /// Jobs that finished one way or another.
-    pub fn completed(&self) -> u64 {
-        self.succeeded + self.failed + self.attention
-    }
 }
 
 fn count(conn: &Connection, sql: &str) -> rusqlite::Result<u64> {
@@ -153,75 +86,12 @@ fn count(conn: &Connection, sql: &str) -> rusqlite::Result<u64> {
         .map(|value| value.max(0) as u64)
 }
 
-/// Read the pause switch. A database without the row reads as running.
-pub fn identification_control(conn: &Connection) -> rusqlite::Result<IdentificationControl> {
-    let row = conn
-        .query_row(
-            crate::activity::sql::IDENTIFICATION_CONTROL.text(),
-            [],
-            ControlRow::read,
-        )
-        .optional()?;
-    Ok(match row {
-        Some(row) => IdentificationControl {
-            paused: row.state == QueueSwitch::Paused,
-            row_revision: row.row_revision.max(0) as u64,
-        },
-        None => IdentificationControl {
-            paused: false,
-            row_revision: 1,
-        },
-    })
-}
-
-/// Pause or resume identification. With `expected` set, the switch must
-/// still be at that revision. Returns the new revision. Runs inside the
-/// caller's write.
-pub fn set_identification_paused(
-    tx: &Connection,
-    paused: bool,
-    requested_by_user_id: Option<&str>,
-    now: f64,
-    expected: Option<u64>,
-) -> Result<u64, ControlError> {
-    tx.execute(
-        crate::activity::sql::ENSURE_IDENTIFICATION_CONTROL.text(),
-        [],
-    )?;
-    let expected = expected.map(|revision| revision as i64);
-    let revision: Option<i64> = if paused {
-        tx.query_row(
-            crate::activity::sql::PAUSE_IDENTIFICATION.text(),
-            params![crate::clock::ms(now), requested_by_user_id, expected],
-            |row| row.get(0),
-        )
-        .optional()?
-    } else {
-        tx.query_row(
-            crate::activity::sql::RESUME_IDENTIFICATION.text(),
-            params![expected],
-            |row| row.get(0),
-        )
-        .optional()?
-    };
-    let Some(revision) = revision else {
-        return Err(ControlError::Stale);
-    };
-    tx.execute(crate::activity::sql::BUMP_IDENTIFICATION_STREAM.text(), [])?;
-    Ok(revision.max(0) as u64)
-}
-
 /// Aggregate identification state for the activity feed. `now` is unix seconds.
 pub fn identification_snapshot(
     conn: &Connection,
     now: f64,
 ) -> rusqlite::Result<IdentificationSnapshot> {
-    let control = identification_control(conn)?;
-    let mut snapshot = IdentificationSnapshot {
-        paused: control.paused,
-        control_revision: control.row_revision,
-        ..IdentificationSnapshot::default()
-    };
+    let mut snapshot = IdentificationSnapshot::default();
     let now_ms = (now * 1000.0) as i64;
     {
         // A running job whose lease ran out is not running: its worker is
@@ -238,7 +108,8 @@ pub fn identification_snapshot(
                 JobState::Queued => snapshot.queued = total,
                 JobState::Running => snapshot.running = total,
                 JobState::Deferred => snapshot.backing_off = total,
-                JobState::Succeeded => snapshot.succeeded = total,
+                // Settled history is left out: the card shows no all-time totals.
+                JobState::Succeeded => {}
                 JobState::Failed => snapshot.failed = total,
                 JobState::Attention => snapshot.attention = total,
             }
@@ -262,7 +133,6 @@ pub fn identification_snapshot(
         .optional()?;
     snapshot.needs_review = count(conn, crate::activity::sql::PENDING_REVIEW_COUNT.text())?;
     snapshot.kept_local = count(conn, crate::activity::sql::REJECTED_REVIEW_COUNT.text())?;
-    snapshot.identified = count(conn, crate::activity::sql::MATCHED_JOB_COUNT.text())?;
     // A failure the album's own later success settled needs nobody's
     // attention, and a job that ended because its album changed is no
     // failure at all.

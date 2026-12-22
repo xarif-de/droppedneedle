@@ -3,7 +3,7 @@
 
 use regex::Regex;
 
-use crate::common::sources::{is_sql_file, split_literals, workspace_sources};
+use crate::common::sources::{Source, is_sql_file, split_literals, workspace_sources};
 
 /// A literal allowed outside `sql.rs` for good, and why.
 struct AllowedLiteral {
@@ -23,6 +23,13 @@ const ALLOWED_LITERALS: &[AllowedLiteral] = &[
         whole: false,
         why: "bumps the schema cookie so readers reload the planner statistics; the marker \
               table is never in the schema, so there is nothing to prepare it against",
+    },
+    AllowedLiteral {
+        path: "kernel/src/db/analyze.rs",
+        starts_with: "DELETE FROM sqlite_stat1 WHERE tbl = ?1 AND idx IS NULL",
+        whole: true,
+        why: "drops a table's stale whole-table statistics row; SQLite creates `sqlite_stat1` \
+              at the first ANALYZE, so the schema it would be prepared against has none",
     },
     AllowedLiteral {
         path: "compat/src/jellyfin/router.rs",
@@ -47,6 +54,12 @@ const ALLOWED_LITERALS: &[AllowedLiteral] = &[
         starts_with: "DELETE",
         whole: true,
         why: "an HTTP method a plugin route may declare, not a statement",
+    },
+    AllowedLiteral {
+        path: "kernel/src/runtime_config/sections/custom_cards.rs",
+        starts_with: "DELETE",
+        whole: true,
+        why: "the HTTP method's name in a plugin card route key, not a statement",
     },
     AllowedLiteral {
         path: "kernel/src/data_dirs.rs",
@@ -86,12 +99,12 @@ const EXPORT_BUNDLE: &[&str] = &[
 /// fixture database, which writes the v2 schema, and [`EXPORT_BUNDLE`].
 /// `server/tests/`, `server/testkit/`, `server/gates/` and
 /// `server/migrations/` are never walked.
-fn exempt(path: &str) -> bool {
-    path.ends_with("/tests.rs")
-        || path.ends_with("_tests.rs")
-        || path.contains("/tests/")
-        || path == "tool/src/test_support/fixture.rs"
-        || EXPORT_BUNDLE.iter().any(|place| path.starts_with(place))
+fn exempt(source: &Source) -> bool {
+    source.is_unit_test_file()
+        || source.path == "tool/src/test_support/fixture.rs"
+        || EXPORT_BUNDLE
+            .iter()
+            .any(|place| source.path.starts_with(place))
 }
 
 /// Raw SQL lives only in `sql.rs` files. A string literal that starts with
@@ -113,7 +126,7 @@ fn raw_sql_stays_in_sql_files() {
     let mut allowed_used = vec![false; ALLOWED_LITERALS.len()];
     let mut wrong = Vec::new();
     for source in &sources {
-        if exempt(&source.path) {
+        if exempt(source) {
             continue;
         }
         for (line, value) in split_literals(&source.text).1 {

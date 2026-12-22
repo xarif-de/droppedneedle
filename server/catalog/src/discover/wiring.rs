@@ -1,6 +1,6 @@
 //! The builder that wires the discover services.
 //!
-//! ListenBrainz and Last.fm charts, Deezer/iTunes previews, YouTube search
+//! ListenBrainz and Last.fm charts, iTunes previews, YouTube search
 //! when a key is set, the weekly set and radio. A part
 //! that cannot run answers empty or with a typed "not available", never
 //! with invented rows.
@@ -34,6 +34,8 @@ pub struct DiscoverInputs {
     /// The database: catalog reads (ownership, local files), queue
     /// ignores and the page cache.
     pub db: Db,
+    /// The local catalog whose per-revision memo the reads share.
+    pub catalog: LocalCatalog,
     /// The factory's shared client.
     pub http: reqwest::Client,
     /// Shared limiters (ListenBrainz paces at 1/s).
@@ -50,6 +52,8 @@ pub struct DiscoverInputs {
     pub clock: Arc<dyn droppedneedle_kernel::clock::Clock>,
     /// Where built pages queue the warm of their covers and artist images.
     pub warm: crate::artwork::warm::CoverWarm,
+    /// The disk cover cache, for checking known-missing release-group covers.
+    pub covers: crate::artwork::cache::ArtworkCache,
     /// The jobs table Discover queues its background work for a person on.
     pub jobs: droppedneedle_kernel::jobs::queue::JobQueue,
     /// Whether a download source is on, for the "set up a download
@@ -171,6 +175,7 @@ fn deps_with(
         listening: listening.clone(),
         queue_db: queue::store::QueueDb::new(inputs.db.clone()),
         db: inputs.db.clone(),
+        catalog: catalog.local().clone(),
         clock: Arc::clone(&inputs.clock),
         advanced: config.live(),
         integrations: content::IntegrationSettings::new(config, inputs.download_readiness.clone()),
@@ -180,13 +185,16 @@ fn deps_with(
     });
     let (home, genre_art, charts) = home::wire(home::HomeWiring {
         db: inputs.db.clone(),
+        catalog: catalog.local().clone(),
         clock: Arc::clone(&inputs.clock),
         integrations: content::IntegrationSettings::new(config, inputs.download_readiness.clone()),
         listening: listening.clone(),
         discover: pages.clone(),
         warm: inputs.warm.clone(),
+        covers: inputs.covers.clone(),
         charts,
         forgets: forgets.clone(),
+        personalization: config.live(),
     });
     let fresh_feed = listening.fresh().clone();
     let new_releases =
@@ -299,7 +307,7 @@ fn deps_with(
 fn reads_catalog(inputs: &DiscoverInputs, config: &ConfigStore) -> Catalog {
     Catalog::new(
         live_upstream(inputs, config),
-        LocalCatalog::new(inputs.db.clone()),
+        inputs.catalog.clone(),
         PageSources {
             follows: Arc::new(NoFollows),
             purchase_links: Arc::new(NoPurchaseLinks),

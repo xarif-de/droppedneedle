@@ -51,6 +51,18 @@ fn repository(mock: &MockSlskd) -> SlskdRepository<ReqwestSlskdHttp> {
 }
 
 fn repository_with_key(mock: &MockSlskd, api_key: &str) -> SlskdRepository<ReqwestSlskdHttp> {
+    repository_with_clock(
+        mock,
+        api_key,
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    )
+}
+
+fn repository_with_clock(
+    mock: &MockSlskd,
+    api_key: &str,
+    clock: Arc<dyn droppedneedle_kernel::clock::Clock>,
+) -> SlskdRepository<ReqwestSlskdHttp> {
     let http = ReqwestSlskdHttp::new(reqwest::Client::new(), &mock.base_url(), api_key);
     // Never created: these repositories only talk to the mock.
     let mount = std::env::temp_dir().join(format!("slskd-unused-{}", std::process::id()));
@@ -60,6 +72,7 @@ fn repository_with_key(mock: &MockSlskd, api_key: &str) -> SlskdRepository<Reqwe
         api_key,
         mount,
         test_policy(),
+        clock,
     )
 }
 
@@ -433,24 +446,29 @@ async fn concurrent_enqueues_serialize_through_semaphore_one() {
 
 // Search fan-out tests.
 
-/// The album ladder: specific rungs first with wildcard siblings, the
-/// primary artist only, deduped; and a search falls back past silent
-/// specific rungs to a broader one that answers.
+/// The album ladder: un-yeared artist+album first with wildcard sibling for
+/// non-self-titled albums, yeared disambiguating rung later, primary artist
+/// only, deduped; self-titled albums keep the year at rung 0 and bound
+/// un-yeared fallbacks with `ARTIST_ONLY_LIMITS`.
 #[tokio::test]
 async fn album_ladder() {
     // Multi-artist credits query the primary artist only: Soulseek ANDs
     // every term (issue #373).
     let ladder = album_query_ladder("YMO, Some Guest", "Solid State Survivor", Some(1979));
-    assert_eq!(ladder[0], "YMO Solid State Survivor 1979", "built");
+    assert_eq!(ladder[0], "YMO Solid State Survivor", "built");
     // The blocked-artist wildcard sibling follows the exact rung.
     assert_eq!(
         ladder[1],
-        "YMO Solid State Survivor 1979".replace("YMO", "*MO"),
+        "YMO Solid State Survivor".replace("YMO", "*MO"),
         "built"
     );
+    let year_pos = ladder
+        .iter()
+        .position(|query| query == "YMO Solid State Survivor 1979")
+        .expect("yeared disambiguating rung present");
     assert!(
-        ladder.contains(&"YMO Solid State Survivor".to_owned()),
-        "built: {ladder:?}"
+        year_pos > 1,
+        "year rung comes after un-yeared exact and wildcard: {ladder:?}"
     );
     assert!(ladder.contains(&"YMO".to_owned()), "built: {ladder:?}");
     assert!(
@@ -461,30 +479,38 @@ async fn album_ladder() {
     let mut seen = std::collections::HashSet::new();
     for query in &ladder {
         assert!(!query.is_empty(), "built: {ladder:?}");
-        assert!(seen.insert(query.clone()), "ladder dedupes: {ladder:?}");
+        assert!(
+            seen.insert(query.to_lowercase()),
+            "ladder dedupes: {ladder:?}"
+        );
     }
 
+    // Standard non-self-titled album answers on rung 0 without needing the year rung.
     let mock = MockSlskd::start().await.expect("mock starts");
     let repo = repository(&mock);
     let hits = repo
         .search_album("Radiohead", "OK Computer", Some(1997))
         .await
         .expect("ladder search succeeds");
-    assert_eq!(hits.len(), 18, "walked: a broader rung fans out");
+    assert_eq!(hits.len(), 18, "rung 0 answers immediately");
     let texts = mock.search_texts();
-    assert!(
-        texts.len() >= 2,
-        "the year rungs ran and came back empty: {texts:?}"
+    assert_eq!(texts, ["Radiohead OK Computer"]);
+
+    // Self-titled album keeps year at rung 0 and bounds un-yeared fallbacks.
+    let st_mock = MockSlskd::start().await.expect("mock starts");
+    let st_repo = repository(&st_mock);
+    let st_hits = st_repo
+        .search_album("Weezer", "Weezer", Some(2016))
+        .await
+        .expect("self-titled ladder search succeeds");
+    assert_eq!(st_hits.len(), 18, "un-yeared fallback answers");
+    let st_texts = st_mock.search_texts();
+    let st_limits = st_mock.search_limits();
+    assert_eq!(
+        st_texts,
+        ["Weezer Weezer 2016", "*eezer Weezer 2016", "Weezer Weezer"]
     );
-    // The specific rung leads (verified-live escalation).
-    assert!(
-        texts[0].contains("1997"),
-        "most-specific rung first: {texts:?}"
-    );
-    assert!(
-        !texts.last().unwrap().contains("1997"),
-        "a broader rung answered: {texts:?}"
-    );
+    assert_eq!(st_limits, [None, None, Some((30, 2_000))]);
 }
 
 // Correlation + status tests.
@@ -544,8 +570,8 @@ async fn status_matches_and_judges_each_transfer() {
     assert_eq!(status.status, "failed", "latest attempt");
     assert_eq!(status.files_failed, 1, "latest attempt");
     assert_eq!(status.files_completed, 0, "latest attempt");
-    // Byte totals stay sum-over-all-records: both attempts count.
-    assert_eq!(status.bytes_total, 200, "latest attempt");
+    // Byte totals use the latest attempt per file, not double-counting retries.
+    assert_eq!(status.bytes_total, 100, "latest attempt");
 
     // And vice versa: a newer Succeeded beats an older Errored.
     mock.inject_transfer(
@@ -640,8 +666,9 @@ async fn status_matches_and_judges_each_transfer() {
     );
 }
 
-/// Track counts exclude sidecars in any transfer state, while the batch
-/// still waits for them and accounts for their bytes and outcomes.
+/// Track counts exclude sidecars in any transfer state, and once all audio
+/// tracks finish, an in-progress or errored sidecar never stalls or fails the
+/// batch. A partial audio failure still reports `partial`.
 #[test]
 fn status_counts_audio_tracks_and_accounts_for_sidecar_transfers() {
     let track = SlskdTransfer {
@@ -674,26 +701,61 @@ fn status_counts_audio_tracks_and_accounts_for_sidecar_transfers() {
         ],
     );
 
-    let moving = aggregate_status(&handle, &[&track, &cover, &cue]);
-    assert_eq!(moving.status, "downloading");
-    assert!(moving.has_active_transfer);
-    assert_eq!((moving.bytes_downloaded, moving.bytes_total), (130, 135));
+    // All audio tracks (1/1) succeeded -> completed immediately even while album.cue is InProgress.
+    let finished_audio = aggregate_status(&handle, &[&track, &cover, &cue]);
+    assert_eq!(finished_audio.status, "completed");
+    assert!(
+        !finished_audio.has_active_transfer,
+        "in-progress sidecar must not hold finished audio batch active"
+    );
+    assert_eq!(
+        (finished_audio.bytes_downloaded, finished_audio.bytes_total),
+        (130, 135)
+    );
 
     cue.state = "Completed, Errored".to_owned();
-    let partial = aggregate_status(&handle, &[&track, &cover, &cue]);
-    assert_eq!(partial.status, "partial");
+    let errored_sidecar = aggregate_status(&handle, &[&track, &cover, &cue]);
+    assert_eq!(errored_sidecar.status, "completed");
     assert_eq!(
-        partial.succeeded_filenames,
-        [track.filename, cover.filename]
+        errored_sidecar.succeeded_filenames,
+        [track.filename.clone(), cover.filename.clone()]
     );
+    assert_eq!(
+        (
+            errored_sidecar.files_total,
+            errored_sidecar.files_completed,
+            errored_sidecar.files_failed
+        ),
+        (1, 1, 0),
+        "total, completed and failed audio tracks"
+    );
+
+    // Adding a second audio track that errored reports `partial`.
+    let failed_track = SlskdTransfer {
+        filename: r"Album\02 Track.FLAC".to_owned(),
+        size: 120,
+        bytes_transferred: 0,
+        state: "Completed, Errored".to_owned(),
+        ..SlskdTransfer::default()
+    };
+    let two_track_handle = TaskHandle::new(
+        "peer",
+        vec![
+            track.filename.clone(),
+            failed_track.filename.clone(),
+            cover.filename.clone(),
+            cue.filename.clone(),
+        ],
+    );
+    let partial = aggregate_status(&two_track_handle, &[&track, &failed_track, &cover, &cue]);
+    assert_eq!(partial.status, "partial");
     assert_eq!(
         (
             partial.files_total,
             partial.files_completed,
             partial.files_failed
         ),
-        (1, 1, 0),
-        "total, completed and failed audio tracks"
+        (2, 1, 1)
     );
 }
 
@@ -829,6 +891,7 @@ async fn locator_finds_only_this_transfers_file() {
         MOCK_API_KEY,
         downloads.to_path_buf(),
         test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
     )
     .with_incomplete_mount(incomplete.to_path_buf());
     let handle = TaskHandle::new("alice", vec!["stranded.flac".to_owned()]);
@@ -1006,7 +1069,10 @@ async fn an_offline_peer_passes_to_the_next_folder() {
     use droppedneedle_acquire::sources::SlskdSource;
 
     let mock = MockSlskd::start().await.expect("mock starts");
-    let repo = std::sync::Arc::new(repository(&mock));
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_800_000_000_000,
+    ));
+    let repo = std::sync::Arc::new(repository_with_clock(&mock, MOCK_API_KEY, clock.clone()));
     mock.set_offline_peers(&["alice"]);
     let err = repo
         .enqueue(&[EnqueueFile {
@@ -1040,12 +1106,21 @@ async fn an_offline_peer_passes_to_the_next_folder() {
         .await
         .expect("task seeds");
     let source = SlskdSource::new(repo, journal.clone(), no_targets(&journal).await);
-    let best = source.enqueue("t1", 0).await.expect("enqueues").username;
+    let first = source.enqueue("t1", 0).await.expect("enqueues");
+    let best = first.username.clone();
 
     mock.set_offline_peers(&[best.as_str()]);
+    // Expire the 5-minute search cache so the next enqueue runs one live
+    // search and passes over the offline peer within that same search.
+    clock.advance(6 * 60 * 1_000);
     let searches = mock.search_texts().len();
     let next = source.enqueue("t1", 0).await.expect("takes the next peer");
     assert_ne!(next.username, best, "the offline peer is passed over");
+    // Each attempt gets its own job name, which keys the paths its landing
+    // stores for cleanup.
+    assert!(first.job_name.starts_with("slskd-"), "{}", first.job_name);
+    assert!(next.job_name.starts_with("slskd-"), "{}", next.job_name);
+    assert_ne!(first.job_name, next.job_name, "each attempt is named apart");
     assert_eq!(
         mock.search_texts().len(),
         searches + 1,
@@ -1112,6 +1187,322 @@ async fn a_refill_past_an_offline_peer_waits_rather_than_ends() {
     assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
 }
 
+/// A folder a landing turned down as the wrong album comes back from
+/// another peer with the same files (names and sizes). That copy would end
+/// the same way, so it is passed over for a different folder, and with no
+/// other folder the task ends with no source (#897).
+#[tokio::test]
+async fn a_wrong_album_copy_from_another_peer_is_passed_over() {
+    use droppedneedle_acquire::downloads::sources::SourceError;
+    use droppedneedle_acquire::reason::Reason;
+    use droppedneedle_acquire::sources::SlskdSource;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    // "other" differs in one file's size and ranks after "twin" on its queue.
+    let mut other = album_peer("other", "flac");
+    other["queueLength"] = 5.into();
+    other["files"][1]["size"] = 31_000_000.into();
+    mock.script_responses(vec![album_peer("twin", "flac"), other]);
+
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "U", "user").await.expect("user seeds");
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    seed_album_task(&journal, "t1").await;
+    seed_album_task(&journal, "t2").await;
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_800_000_000_000,
+    ));
+    let source = SlskdSource::new(
+        Arc::new(repository_with_clock(&mock, MOCK_API_KEY, clock.clone())),
+        journal.clone(),
+        no_targets(&journal).await,
+    );
+
+    let control = source.enqueue("t1", 0).await.expect("enqueues");
+    assert_eq!(
+        control.username, "twin",
+        "with nothing turned down, twin ranks first"
+    );
+
+    // An earlier task fetched the same files from "first", and its landing
+    // turned them down as the wrong album; the worker blocklisted them.
+    turn_down_as_wrong_album(&journal, control.filenames).await;
+
+    let handle = source.enqueue("t2", 0).await.expect("enqueues");
+    assert_eq!(handle.username, "other", "twin holds the turned-down copy");
+
+    clock.advance(6 * 60 * 1_000);
+    mock.script_responses(vec![album_peer("twin", "flac")]);
+    let err = source
+        .enqueue("t2", 0)
+        .await
+        .expect_err("only the turned-down copy is left");
+    assert!(
+        matches!(
+            &err,
+            SourceError::Rejected {
+                reason: Reason::NoSource,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// The search review's own pick of that copy from another peer is passed
+/// over the same way, for the next folder of a fresh search. A person's
+/// pick of it is asked as it is.
+#[tokio::test]
+async fn a_wrong_album_copy_the_search_review_took_is_passed_over() {
+    use droppedneedle_acquire::search_jobs::candidates::Pin;
+    use droppedneedle_acquire::search_jobs::store::{JobPayload, JobStatus, JobStore, NewJob};
+    use droppedneedle_acquire::sources::SlskdSource;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let mut other = album_peer("other", "flac");
+    other["queueLength"] = 5.into();
+    other["files"][1]["size"] = 31_000_000.into();
+    mock.script_responses(vec![album_peer("twin", "flac"), other]);
+
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "U", "user").await.expect("user seeds");
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    for task in ["t1", "t2", "t3"] {
+        seed_album_task(&journal, task).await;
+    }
+    let source = SlskdSource::new(
+        Arc::new(repository(&mock)),
+        journal.clone(),
+        no_targets(&journal).await,
+    );
+    let target = SearchTarget {
+        artist: "Artist".to_owned(),
+        album_title: "Album".to_owned(),
+        year: None,
+        tracklist: Vec::new(),
+        barcode: None,
+        wanted: Vec::new(),
+        track: None,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
+        tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
+    };
+    let candidates = source.search(&target).await.expect("search runs");
+    let Pin::Soulseek {
+        username, files, ..
+    } = &candidates[0].pin
+    else {
+        panic!("a Soulseek folder comes first: {:?}", candidates[0].pin);
+    };
+    assert_eq!(username, "twin");
+    let filenames = files.iter().map(|file| file.filename.clone()).collect();
+    let jobs = JobStore::new(journal.db().clone());
+    jobs.insert(NewJob {
+        id: "job-1".to_owned(),
+        user_id: "u1".to_owned(),
+        artist_name: "Artist".to_owned(),
+        album_title: "Album".to_owned(),
+        year: None,
+        release_group_mbid: Some("33333333-3333-4333-8333-333333333333".to_owned()),
+        release_mbid: None,
+    })
+    .await
+    .expect("job inserts");
+    let payload = JobPayload {
+        candidates,
+        ..JobPayload::default()
+    };
+    jobs.finish("job-1", JobStatus::Completed, payload, None)
+        .await
+        .expect("job finishes");
+    turn_down_as_wrong_album(&journal, filenames).await;
+    for (task, person) in [("t2", false), ("t3", true)] {
+        journal
+            .run("test.link", move |store| {
+                store.link_candidate(task, "soulseek", Some("twin"), "job-1", 0, person, 1.0)
+            })
+            .await
+            .expect("pick links");
+    }
+
+    let review = source.enqueue("t2", 0).await.expect("enqueues");
+    assert_eq!(review.username, "other", "twin holds the turned-down copy");
+    let picked = source.enqueue("t3", 0).await.expect("enqueues");
+    assert_eq!(picked.username, "twin", "a person's pick is asked as it is");
+}
+
+/// A copy this task's own landing held as a weak match is passed over for
+/// another peer's folder with the same files, as a wrong-album copy is. A
+/// weak match depends on the edition a task checks, so another task for the
+/// same album still gets that folder, and a hold for another reason passes
+/// nothing over (#897).
+#[tokio::test]
+async fn a_weak_match_copy_is_passed_over_by_its_own_task_only() {
+    use droppedneedle_acquire::downloads::landing_rows::ImportOutcome;
+    use droppedneedle_acquire::downloads::sources::SourceError;
+    use droppedneedle_acquire::reason::Reason;
+    use droppedneedle_acquire::sources::SlskdSource;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    // "other" differs in one file's size and ranks after "twin" on its queue.
+    let mut other = album_peer("other", "flac");
+    other["queueLength"] = 5.into();
+    other["files"][1]["size"] = 31_000_000.into();
+    mock.script_responses(vec![album_peer("twin", "flac"), other]);
+
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "U", "user").await.expect("user seeds");
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    for task in ["t0", "t1", "t2", "t3"] {
+        seed_album_task(&journal, task).await;
+    }
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_800_000_000_000,
+    ));
+    let source = SlskdSource::new(
+        Arc::new(repository_with_clock(&mock, MOCK_API_KEY, clock.clone())),
+        journal.clone(),
+        no_targets(&journal).await,
+    );
+
+    let control = source.enqueue("t0", 0).await.expect("enqueues");
+    assert_eq!(
+        control.username, "twin",
+        "with nothing held, twin ranks first"
+    );
+
+    // Task t1's landing held the same files from "first" as a weak match;
+    // the worker blocklisted them.
+    turn_down(
+        &journal,
+        "t1",
+        control.filenames.clone(),
+        ImportOutcome::Held,
+        Reason::WeakMatch,
+    )
+    .await;
+    // Task t3's landing held the same files for another reason, which says
+    // nothing about the next copy.
+    turn_down(
+        &journal,
+        "t3",
+        control.filenames,
+        ImportOutcome::Held,
+        Reason::TagMismatch,
+    )
+    .await;
+
+    let handle = source.enqueue("t1", 0).await.expect("enqueues");
+    assert_eq!(handle.username, "other", "twin holds t1's weak-match copy");
+    let elsewhere = source.enqueue("t2", 0).await.expect("enqueues");
+    assert_eq!(
+        elsewhere.username, "twin",
+        "another task checks its own editions, so it asks twin"
+    );
+
+    let other_hold = source.enqueue("t3", 0).await.expect("enqueues");
+    assert_eq!(
+        other_hold.username, "twin",
+        "only a weak match passes a copy over"
+    );
+
+    // Expire the 5-minute search cache so the next enqueue searches again.
+    clock.advance(6 * 60 * 1_000);
+    mock.script_responses(vec![album_peer("twin", "flac")]);
+    let err = source
+        .enqueue("t1", 0)
+        .await
+        .expect_err("only the weak-match copy is left");
+    assert!(
+        matches!(
+            &err,
+            SourceError::Rejected {
+                reason: Reason::NoSource,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// Records that task t1 fetched `filenames` from peer "first" and its
+/// landing turned them down as the wrong album, blocklisting each file.
+async fn turn_down_as_wrong_album(journal: &Journal, filenames: Vec<String>) {
+    use droppedneedle_acquire::downloads::landing_rows::ImportOutcome;
+    use droppedneedle_acquire::reason::Reason;
+
+    turn_down(
+        journal,
+        "t1",
+        filenames,
+        ImportOutcome::Rejected,
+        Reason::WrongAlbum,
+    )
+    .await;
+}
+
+/// Records that task `task` fetched `filenames` from peer "first" and its
+/// landing ended with `outcome` for `reason`, blocklisting each file.
+async fn turn_down(
+    journal: &Journal,
+    task: &str,
+    filenames: Vec<String>,
+    outcome: droppedneedle_acquire::downloads::landing_rows::ImportOutcome,
+    reason: droppedneedle_acquire::reason::Reason,
+) {
+    use droppedneedle_acquire::downloads::landing_rows::ImportDecisionRow;
+    use droppedneedle_acquire::downloads::quarantine::canonical_soulseek_identity;
+    use droppedneedle_acquire::downloads::state::AttemptState;
+
+    let first = SourceHandle {
+        username: "first".to_owned(),
+        sizes: vec![30_000_000; filenames.len()],
+        filenames,
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let json = serde_json::to_string(&first).expect("handle encodes");
+    let task = task.to_owned();
+    let attempt = format!("{task}-a9");
+    journal
+        .run("test.rejected", move |store| {
+            store.insert_attempt(
+                &attempt,
+                &task,
+                "soulseek",
+                0,
+                "",
+                &json,
+                AttemptState::Complete,
+                1.0,
+            )?;
+            store.record_import_decision(&ImportDecisionRow {
+                task_id: task.clone(),
+                attempt_id: Some(attempt.clone()),
+                outcome,
+                reason_code: Some(reason),
+                checks_json: "[]".to_owned(),
+                missing_positions: "[]".to_owned(),
+                decided_at: 1_000.0,
+                ..Default::default()
+            })?;
+            for file in &first.filenames {
+                store.record_quarantine(
+                    "soulseek",
+                    &canonical_soulseek_identity(&format!("first/{file}")),
+                    "verify_failed",
+                    None,
+                    Some("33333333-3333-4333-8333-333333333333"),
+                    1.0e12,
+                    86_400.0,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("rejection records");
+}
+
 /// When every album rung finds nothing, the artist-only rungs ask slskd
 /// for at most 30 peers and 2,000 files and the album rungs for slskd's own
 /// limits, and every search is deleted once read, so none piles up in
@@ -1149,11 +1540,16 @@ struct OpenSearchHttp {
 const OPEN_SEARCH: &[u8] = br#"{"id": "s1", "state": "InProgress", "isComplete": false}"#;
 
 impl SlskdHttp for OpenSearchHttp {
-    async fn get(&self, _: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+    async fn get(&self, path: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+        let body = if path.last() == Some(&"responses") {
+            b"[]".to_vec()
+        } else {
+            OPEN_SEARCH.to_vec()
+        };
         Ok(HttpReply {
             status: 200,
             retry_after: None,
-            body: OPEN_SEARCH.to_vec(),
+            body,
         })
     }
     async fn post(&self, _: &[&str], _: Vec<u8>) -> Result<HttpReply, HttpFault> {
@@ -1174,10 +1570,11 @@ impl SlskdHttp for OpenSearchHttp {
     }
 }
 
-/// A search slskd has not finished by the deadline is still gathering
-/// answers: it is left for slskd to finish, never deleted under it.
+/// A search slskd has not finished by the deadline still salvages responses
+/// and deletes the search record so timed-out searches do not accumulate in
+/// slskd's search database.
 #[tokio::test(start_paused = true)]
-async fn a_search_still_running_is_not_deleted() {
+async fn a_search_still_running_salvages_and_is_deleted() {
     let http = OpenSearchHttp::default();
     let repo = SlskdRepository::new(
         SlskdClient::new(http.clone()),
@@ -1185,6 +1582,7 @@ async fn a_search_still_running_is_not_deleted() {
         MOCK_API_KEY,
         std::env::temp_dir().join("slskd-unused-open-search"),
         test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
     );
 
     let found = repo
@@ -1193,8 +1591,13 @@ async fn a_search_still_running_is_not_deleted() {
         .expect("a search that runs out of time is not an error");
 
     assert!(found.is_empty());
-    assert!(http.started.load(Ordering::SeqCst) > 0, "searches started");
-    assert_eq!(http.deleted.load(Ordering::SeqCst), 0, "none deleted");
+    let started = http.started.load(Ordering::SeqCst);
+    assert!(started > 0, "searches started");
+    assert_eq!(
+        http.deleted.load(Ordering::SeqCst),
+        started,
+        "every timed-out search is deleted after salvage"
+    );
 }
 
 // Quality policy at the pick, through the production client builder.
@@ -1252,8 +1655,10 @@ async fn album_search_finds_the_same_title_with_different_punctuation() {
         barcode: None,
         wanted: vec![],
         track: None,
-        release_preferred: false,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
         tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
     };
 
     let result = choose(&repository(&mock), &target, |_| true).await;
@@ -1262,12 +1667,7 @@ async fn album_search_finds_the_same_title_with_different_punctuation() {
     assert_eq!(choice[0].pick.coverage, 2);
     assert_eq!(
         queries,
-        [
-            "Artist Album 1959–1986 2024",
-            "*rtist Album 1959–1986 2024",
-            "Artist Album 1959–1986",
-            neutral
-        ]
+        ["Artist Album 1959–1986", "*rtist Album 1959–1986", neutral]
     );
 }
 
@@ -1373,8 +1773,10 @@ async fn soulseek_picks_follow_the_saved_quality_policy() {
         barcode: None,
         wanted: Vec::new(),
         track: None,
-        release_preferred: false,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
         tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
     };
 
     seed_album_task(&journal, "task-mp3-only").await;
@@ -1419,8 +1821,11 @@ async fn soulseek_counts_only_readable_files_as_audio() {
     let mock = MockSlskd::start().await.expect("mock starts");
     let db = AcquireDb::scratch().expect("scratch db");
     let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_800_000_000_000,
+    ));
     let source = SlskdSource::new(
-        Arc::new(repository(&mock)),
+        Arc::new(repository_with_clock(&mock, MOCK_API_KEY, clock.clone())),
         journal.clone(),
         no_targets(&journal).await,
     );
@@ -1432,8 +1837,10 @@ async fn soulseek_counts_only_readable_files_as_audio() {
         barcode: None,
         wanted: Vec::new(),
         track: None,
-        release_preferred: false,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
         tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
     };
 
     mock.script_responses(vec![
@@ -1449,6 +1856,7 @@ async fn soulseek_counts_only_readable_files_as_audio() {
         .collect();
     assert_eq!(offered, ["lossless"], "the APE folder is not offered");
 
+    clock.advance(6 * 60 * 1_000);
     mock.script_responses(vec![album_peer("monkeys", "ape")]);
     let offered = source.search(&target).await.expect("search runs");
     assert!(offered.is_empty(), "an APE-only folder is never offered");
@@ -1592,6 +2000,7 @@ async fn empty_search_degrades_to_empty_when_application_check_fails() {
             MOCK_API_KEY,
             mount.clone(),
             test_policy(),
+            Arc::new(droppedneedle_kernel::clock::SystemClock),
         );
         let found = repo
             .search_album("Radiohead", "OK Computer", Some(1997))
@@ -1667,4 +2076,1115 @@ async fn a_file_a_peer_lists_twice_is_enqueued_once() {
     seed_album_task(&journal, "task-twice").await;
     worker.run_once(1).await;
     assert_eq!(enqueued_peer(&journal, "task-twice").await, "echo");
+}
+
+#[test]
+fn enqueue_response_decodes_camelcase_and_pascalcase_filenames() {
+    let body = serde_json::json!({
+        "enqueued": [{"Filename": "Share\\Album\\a.flac"}],
+        "failed": [{"filename": "Share\\Album\\b.flac"}],
+    });
+    let response: slskd::SlskdEnqueueResponse =
+        serde_json::from_value(body).expect("camelCase enqueue response decodes");
+    let accepted = slskd::repository::accepted_filenames(
+        &response,
+        &[
+            "Share\\Album\\a.flac".to_owned(),
+            "Share\\Album\\b.flac".to_owned(),
+        ],
+    );
+    assert_eq!(accepted, vec!["Share\\Album\\a.flac".to_owned()]);
+}
+
+#[test]
+fn transfer_recency_uses_subsecond_max_timestamp_and_attempts() {
+    let t_old: SlskdTransfer = serde_json::from_value(serde_json::json!({
+        "id": "t-1",
+        "username": "peer",
+        "filename": "Album\\01.flac",
+        "size": 100,
+        "bytesTransferred": 100,
+        "state": "Completed, Succeeded",
+        "requestedAt": "2026-02-19T13:04:05.100Z",
+        "endedAt": "2026-02-19T13:04:05.200Z",
+        "attempts": 1
+    }))
+    .expect("t_old");
+    let t_new: SlskdTransfer = serde_json::from_value(serde_json::json!({
+        "id": "t-2",
+        "username": "peer",
+        "filename": "Album\\01.flac",
+        "size": 100,
+        "bytesTransferred": 100,
+        "state": "Completed, Errored",
+        "requestedAt": "2026-02-19T13:04:05.100Z",
+        "endedAt": "2026-02-19T13:04:05.800Z",
+        "attempts": 1
+    }))
+    .expect("t_new");
+    let handle = TaskHandle::new("peer", vec!["Album\\01.flac".to_owned()]);
+    // Newer sub-second endedAt wins even when listed before the older record.
+    let status = aggregate_status(&handle, &[&t_new, &t_old]);
+    assert_eq!(status.status, "failed", "newer endedAt must win");
+    assert_eq!(status.bytes_total, 100, "bytes_total uses latest only");
+
+    // Higher attempts breaks exact timestamp ties even when listed first.
+    let a2: SlskdTransfer = serde_json::from_value(serde_json::json!({
+        "id": "t-a2",
+        "username": "peer",
+        "filename": "Album\\01.flac",
+        "size": 100,
+        "bytesTransferred": 100,
+        "state": "Completed, Succeeded",
+        "requestedAt": "2026-02-19T13:04:05.500Z",
+        "attempts": 2
+    }))
+    .expect("a2");
+    let a1: SlskdTransfer = serde_json::from_value(serde_json::json!({
+        "id": "t-a1",
+        "username": "peer",
+        "filename": "Album\\01.flac",
+        "size": 100,
+        "bytesTransferred": 0,
+        "state": "Completed, Errored",
+        "requestedAt": "2026-02-19T13:04:05.500Z",
+        "attempts": 1
+    }))
+    .expect("a1");
+    let tie = aggregate_status(&handle, &[&a2, &a1]);
+    assert_eq!(tie.status, "completed", "higher attempts wins tie");
+
+    // Bare "Completed": full size -> completed; short size -> failed.
+    let bare_full: SlskdTransfer = serde_json::from_value(serde_json::json!({
+        "id": "t-bf",
+        "username": "peer",
+        "filename": "Album\\01.flac",
+        "size": 100,
+        "bytesTransferred": 100,
+        "state": "Completed"
+    }))
+    .expect("bare_full");
+    assert_eq!(aggregate_status(&handle, &[&bare_full]).status, "completed");
+
+    let bare_short: SlskdTransfer = serde_json::from_value(serde_json::json!({
+        "id": "t-bs",
+        "username": "peer",
+        "filename": "Album\\01.flac",
+        "size": 100,
+        "bytesTransferred": 40,
+        "state": "Completed"
+    }))
+    .expect("bare_short");
+    assert_eq!(aggregate_status(&handle, &[&bare_short]).status, "failed");
+
+    // Empty latest with populated handle.sizes MUST keep bytes_total == 0 (never latch materialization).
+    let sized_handle = TaskHandle::new(
+        "peer",
+        vec!["Album\\01.flac".to_owned(), "Album\\02.flac".to_owned()],
+    )
+    .with_sizes(vec![100, 200]);
+    let unmaterialized = aggregate_status(&sized_handle, &[]);
+    assert_eq!(unmaterialized.bytes_total, 0);
+    assert_eq!(unmaterialized.bytes_downloaded, 0);
+
+    // Once at least one transfer materializes, bytes_total uses latest + handle.sizes fallback.
+    let partial_mat: SlskdTransfer = serde_json::from_value(serde_json::json!({
+        "id": "t-p1",
+        "username": "peer",
+        "filename": "Album\\01.flac",
+        "size": 100,
+        "bytesTransferred": 50,
+        "state": "InProgress"
+    }))
+    .expect("partial_mat");
+    let materialized = aggregate_status(&sized_handle, &[&partial_mat]);
+    assert_eq!(materialized.bytes_total, 300);
+    assert_eq!(materialized.bytes_downloaded, 50);
+}
+
+#[tokio::test]
+async fn get_status_recovers_removed_transfers_within_attempt_window_and_ignores_ancient_removed() {
+    struct RemovedHttp {
+        live_files: Vec<serde_json::Value>,
+        all_files: Vec<serde_json::Value>,
+        include_removed_calls: Arc<AtomicUsize>,
+    }
+
+    impl SlskdHttp for RemovedHttp {
+        async fn get(
+            &self,
+            _path: &[&str],
+            query: &[(&str, &str)],
+        ) -> Result<HttpReply, HttpFault> {
+            let include_removed = query
+                .iter()
+                .any(|(k, v)| *k == "includeRemoved" && *v == "true");
+            if include_removed {
+                self.include_removed_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            let files = if include_removed {
+                &self.all_files
+            } else {
+                &self.live_files
+            };
+            let body = serde_json::to_vec(&serde_json::json!({
+                "username": "peer",
+                "directories": [{
+                    "directory": "Album",
+                    "files": files
+                }]
+            }))
+            .expect("body");
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body,
+            })
+        }
+
+        async fn post(&self, _path: &[&str], _body: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            unreachable!("post unused")
+        }
+
+        async fn delete(
+            &self,
+            _path: &[&str],
+            _query: &[(&str, &str)],
+        ) -> Result<HttpReply, HttpFault> {
+            unreachable!("delete unused")
+        }
+    }
+
+    // Attempt enqueued at 2026-02-19T13:04:05.000Z = 1_771_506_245_000 ms.
+    const ENQUEUED_MS: i64 = 1_771_506_245_000;
+    let mount = std::env::temp_dir().join(format!("slskd-unused-{}", std::process::id()));
+
+    // Case 1: Full batch removed within window (e.g. slskd auto-cleared 2/2 tracks) -> completed.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let repo = SlskdRepository::new(
+        SlskdClient::new(RemovedHttp {
+            live_files: vec![],
+            all_files: vec![
+                serde_json::json!({
+                    "id": "r1", "username": "peer", "filename": "Album\\01.flac",
+                    "size": 100, "bytesTransferred": 100, "state": "Completed, Succeeded",
+                    "endedAt": "2026-02-19T13:04:10.000Z", "removed": true
+                }),
+                serde_json::json!({
+                    "id": "r2", "username": "peer", "filename": "Album\\02.flac",
+                    "size": 120, "bytesTransferred": 120, "state": "Completed, Succeeded",
+                    "endedAt": "2026-02-19T13:04:12.000Z", "removed": true
+                }),
+            ],
+            include_removed_calls: calls.clone(),
+        }),
+        "http://127.0.0.1:9",
+        MOCK_API_KEY,
+        mount.clone(),
+        test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    );
+    let handle = TaskHandle::new(
+        "peer",
+        vec!["Album\\01.flac".to_owned(), "Album\\02.flac".to_owned()],
+    )
+    .with_sizes(vec![100, 120])
+    .with_enqueued_at_ms(Some(ENQUEUED_MS));
+    let status = repo.get_status(&handle).await.expect("status");
+    assert_eq!(status.status, "completed");
+    assert_eq!(status.files_completed, 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Case 2: Split batch (1 recent removed + 1 skewed live transfer from 2 hours ago) ->
+    // live transfer is NEVER dropped by the 60s window, recent removed merges -> completed.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let live_skewed = serde_json::json!({
+        "id": "live-skew", "username": "peer", "filename": "Album\\02.flac",
+        "size": 120, "bytesTransferred": 120, "state": "Completed, Succeeded",
+        "endedAt": "2026-02-19T11:00:00.000Z", "removed": false
+    });
+    let removed_recent = serde_json::json!({
+        "id": "rem-recent", "username": "peer", "filename": "Album\\01.flac",
+        "size": 100, "bytesTransferred": 100, "state": "Completed, Succeeded",
+        "endedAt": "2026-02-19T13:04:10.000Z", "removed": true
+    });
+    let repo = SlskdRepository::new(
+        SlskdClient::new(RemovedHttp {
+            live_files: vec![live_skewed.clone()],
+            all_files: vec![live_skewed, removed_recent],
+            include_removed_calls: calls.clone(),
+        }),
+        "http://127.0.0.1:9",
+        MOCK_API_KEY,
+        mount.clone(),
+        test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    );
+    let split = repo.get_status(&handle).await.expect("split status");
+    assert_eq!(split.status, "completed");
+    assert_eq!(split.files_completed, 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Case 3: Ancient removed transfer from an hour earlier is ignored.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let repo = SlskdRepository::new(
+        SlskdClient::new(RemovedHttp {
+            live_files: vec![],
+            all_files: vec![serde_json::json!({
+                "id": "ancient", "username": "peer", "filename": "Album\\01.flac",
+                "size": 100, "bytesTransferred": 100, "state": "Completed, Succeeded",
+                "endedAt": "2026-02-19T12:00:00.000Z", "removed": true
+            })],
+            include_removed_calls: calls.clone(),
+        }),
+        "http://127.0.0.1:9",
+        MOCK_API_KEY,
+        mount.clone(),
+        test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    );
+    let single = TaskHandle::new("peer", vec!["Album\\01.flac".to_owned()])
+        .with_sizes(vec![100])
+        .with_enqueued_at_ms(Some(ENQUEUED_MS));
+    let ancient = repo.get_status(&single).await.expect("ancient status");
+    assert_eq!(ancient.status, "queued");
+    assert_eq!(ancient.matched_transfers, 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Case 4: Pre-upgrade handle with enqueued_at_ms == None skips includeRemoved HTTP round-trip.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let repo = SlskdRepository::new(
+        SlskdClient::new(RemovedHttp {
+            live_files: vec![],
+            all_files: vec![],
+            include_removed_calls: calls.clone(),
+        }),
+        "http://127.0.0.1:9",
+        MOCK_API_KEY,
+        mount,
+        test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    );
+    let legacy = TaskHandle::new("peer", vec!["Album\\01.flac".to_owned()]);
+    let _ = repo.get_status(&legacy).await.expect("legacy status");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn abort_active_and_remove_transfer_records_continue_past_single_delete_error() {
+    struct PartialDeleteFailHttp {
+        transfers_body: Vec<u8>,
+        fail_id: String,
+        deleted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SlskdHttp for PartialDeleteFailHttp {
+        async fn get(
+            &self,
+            path: &[&str],
+            _query: &[(&str, &str)],
+        ) -> Result<HttpReply, HttpFault> {
+            assert_eq!(path[0], "transfers");
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body: self.transfers_body.clone(),
+            })
+        }
+
+        async fn post(&self, _path: &[&str], _body: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            unreachable!("post unused")
+        }
+
+        async fn delete(
+            &self,
+            path: &[&str],
+            _query: &[(&str, &str)],
+        ) -> Result<HttpReply, HttpFault> {
+            let id = path.last().copied().unwrap_or_default().to_owned();
+            self.deleted.lock().expect("deleted").push(id.clone());
+            if id == self.fail_id {
+                return Ok(HttpReply {
+                    status: 500,
+                    retry_after: None,
+                    body: b"boom".to_vec(),
+                });
+            }
+            Ok(HttpReply {
+                status: 204,
+                retry_after: None,
+                body: Vec::new(),
+            })
+        }
+    }
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "username": "peer",
+        "directories": [{
+            "directory": "Album",
+            "files": [
+                {"id": "id-1", "username": "peer", "filename": "Album\\01.flac", "size": 100, "bytesTransferred": 20, "state": "InProgress"},
+                {"id": "id-2", "username": "peer", "filename": "Album\\02.flac", "size": 100, "bytesTransferred": 20, "state": "InProgress"},
+                {"id": "id-3", "username": "peer", "filename": "Album\\03.flac", "size": 100, "bytesTransferred": 100, "state": "Completed, Succeeded"}
+            ]
+        }]
+    }))
+    .expect("body");
+    let handle = TaskHandle::new(
+        "peer",
+        vec![
+            "Album\\01.flac".to_owned(),
+            "Album\\02.flac".to_owned(),
+            "Album\\03.flac".to_owned(),
+        ],
+    );
+    let mount = std::env::temp_dir().join(format!("slskd-unused-{}", std::process::id()));
+
+    // abort_active fails on id-1 but still cancels id-2 (skipping succeeded id-3).
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let repo = SlskdRepository::new(
+        SlskdClient::new(PartialDeleteFailHttp {
+            transfers_body: body.clone(),
+            fail_id: "id-1".to_owned(),
+            deleted: deleted.clone(),
+        }),
+        "http://127.0.0.1:9",
+        MOCK_API_KEY,
+        mount.clone(),
+        test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    );
+    assert!(
+        repo.abort_active(&handle).await.is_err(),
+        "first error is propagated"
+    );
+    assert_eq!(
+        *deleted.lock().expect("deleted"),
+        vec!["id-1".to_owned(), "id-2".to_owned()],
+        "abort_active must continue deleting id-2 past id-1 failure"
+    );
+
+    // remove_transfer_records (via abort) fails on id-1 but still deletes id-2 and id-3.
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let repo = SlskdRepository::new(
+        SlskdClient::new(PartialDeleteFailHttp {
+            transfers_body: body,
+            fail_id: "id-1".to_owned(),
+            deleted: deleted.clone(),
+        }),
+        "http://127.0.0.1:9",
+        MOCK_API_KEY,
+        mount,
+        test_policy(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
+    );
+    assert!(repo.abort(&handle).await.is_err(), "error is propagated");
+    assert_eq!(
+        *deleted.lock().expect("deleted"),
+        vec!["id-1".to_owned(), "id-2".to_owned(), "id-3".to_owned()],
+        "remove_transfer_records must continue deleting all remaining transfers"
+    );
+}
+
+/// Complete, non-empty search results are reused from memory until the
+/// 5-minute TTL expires; empty results, errors, and incomplete timed-out
+/// searches are never cached.
+#[tokio::test]
+async fn search_cache_reuses_complete_non_empty_results_until_ttl_and_skips_empty_error_or_salvaged()
+ {
+    use droppedneedle_kernel::test_support::ManualClock;
+
+    let clock = Arc::new(ManualClock::at(1_800_000_000_000));
+    let mock = MockSlskd::start().await.expect("mock starts");
+    mock.script_responses(vec![album_peer("alice", "flac")]);
+    let repo = repository_with_clock(&mock, MOCK_API_KEY, clock.clone());
+
+    // 1. Complete, non-empty results hit slskd once and reuse cache within 5 min.
+    let first = repo
+        .search_album("Massive Attack", "Blue Lines", None)
+        .await
+        .expect("first search");
+    assert!(!first.is_empty());
+    let posts_after_first = mock.search_texts().len();
+    assert!(posts_after_first >= 1);
+
+    clock.advance(4 * 60 * 1_000);
+    let second = repo
+        .search_album("Massive Attack", "Blue Lines", None)
+        .await
+        .expect("cached search");
+    assert_eq!(second, first, "cached hit returns identical results");
+    assert_eq!(
+        mock.search_texts().len(),
+        posts_after_first,
+        "identical query within 5 min must hit memory cache with zero POST /searches"
+    );
+
+    // 2. Advancing past 5 min (5m01s total elapsed) expires the entry.
+    clock.advance(61 * 1_000);
+    let third = repo
+        .search_album("Massive Attack", "Blue Lines", None)
+        .await
+        .expect("re-search after TTL");
+    assert_eq!(third, first);
+    assert!(
+        mock.search_texts().len() > posts_after_first,
+        "expired entry must re-search slskd"
+    );
+
+    // 3. Empty results are never cached.
+    mock.script_responses(vec![]);
+    let before_empty = mock.search_texts().len();
+    let empty_1 = repo
+        .search_album("Unknown Artist", "Nothing Here", None)
+        .await
+        .expect("empty 1");
+    assert!(empty_1.is_empty());
+    let after_empty_1 = mock.search_texts().len();
+    assert!(after_empty_1 > before_empty);
+    let empty_2 = repo
+        .search_album("Unknown Artist", "Nothing Here", None)
+        .await
+        .expect("empty 2");
+    assert!(empty_2.is_empty());
+    assert!(
+        mock.search_texts().len() > after_empty_1,
+        "empty search results must never be cached"
+    );
+
+    // 4. Error responses are never cached.
+    mock.refuse_while(Some("Disconnected"));
+    let err_1 = repo
+        .search_album("Error Artist", "Error Album", None)
+        .await
+        .expect_err("refused 1");
+    assert!(matches!(err_1, ClientError::Unavailable { .. }));
+    mock.refuse_while(None);
+    mock.script_responses(vec![album_peer("alice", "flac")]);
+    let after_err = repo
+        .search_album("Error Artist", "Error Album", None)
+        .await
+        .expect("succeeds once error clears");
+    assert!(!after_err.is_empty(), "error must never be cached");
+
+    // 5. Incomplete / timed-out searches are never cached.
+    let open_http = OpenSearchHttp::default();
+    let fast_policy = DownloadPolicy {
+        search_timeout: Duration::from_millis(5),
+        completion_grace: Duration::from_millis(5),
+        poll_interval: Duration::from_millis(2),
+        ..DownloadPolicy::default()
+    };
+    let open_repo = SlskdRepository::new(
+        SlskdClient::new(open_http.clone()),
+        "http://slskd.invalid",
+        MOCK_API_KEY,
+        std::env::temp_dir().join("slskd-unused-open-cache"),
+        fast_policy,
+        clock,
+    );
+    let first_open = open_repo
+        .search_track("Cave", "Incomplete", None)
+        .await
+        .expect("timed-out 1");
+    assert!(first_open.is_empty());
+    let starts_after_1 = open_http.started.load(Ordering::SeqCst);
+    assert!(starts_after_1 >= 1);
+    let second_open = open_repo
+        .search_track("Cave", "Incomplete", None)
+        .await
+        .expect("timed-out 2");
+    assert!(second_open.is_empty());
+    assert!(
+        open_http.started.load(Ordering::SeqCst) > starts_after_1,
+        "timed-out / incomplete search must never be cached"
+    );
+}
+
+#[tokio::test]
+async fn self_titled_album_keeps_year_at_rung_zero_and_bounds_unyeared_fallback() {
+    // With year: rung 0 and 1 carry the year with default limits; un-yeared
+    // fallback carries bounded limits (30 responses / 2,000 files).
+    let mock = MockSlskd::start().await.expect("mock starts");
+    mock.script_responses(Vec::new());
+    mock.script_query("Weezer Weezer", vec![album_peer("alice", "flac")]);
+    let repo = repository(&mock);
+    let found = repo
+        .search_album("Weezer", "Weezer", Some(2016))
+        .await
+        .expect("search succeeds");
+    assert!(!found.is_empty());
+    assert_eq!(
+        mock.search_texts(),
+        ["Weezer Weezer 2016", "*eezer Weezer 2016", "Weezer Weezer"]
+    );
+    assert_eq!(mock.search_limits(), [None, None, Some((30, 2_000))]);
+
+    // Without year: every self-titled rung is bounded.
+    let no_year_mock = MockSlskd::start().await.expect("mock starts");
+    no_year_mock.script_responses(Vec::new());
+    let no_year_repo = repository(&no_year_mock);
+    let empty = no_year_repo
+        .search_album("Weezer", "Weezer", None)
+        .await
+        .expect("search succeeds");
+    assert!(empty.is_empty());
+    let limits = no_year_mock.search_limits();
+    assert!(!limits.is_empty());
+    assert!(
+        limits.iter().all(|limit| *limit == Some((30, 2_000))),
+        "self-titled without year must bound every rung: {limits:?}"
+    );
+}
+
+#[tokio::test]
+async fn ladder_escalates_when_rung_zero_has_only_blocklisted_or_zero_coverage_folders() {
+    use droppedneedle_acquire::downloads::plan::ExpectedTrack;
+    use droppedneedle_acquire::target::soulseek::choose;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    mock.script_responses(Vec::new());
+    // Rung 0 returns only a blocklisted peer and an unrelated zero-coverage folder.
+    let unrelated = serde_json::json!({
+        "username": "junk",
+        "hasFreeUploadSlot": true,
+        "uploadSpeed": 1_000_000,
+        "queueLength": 0,
+        "fileCount": 1,
+        "lockedFileCount": 0,
+        "files": [{
+            "filename": "@@music\\Other\\01 Totally Different.flac",
+            "size": 30_000_000,
+            "extension": "flac",
+            "length": 500,
+            "bitDepth": 16,
+            "sampleRate": 44_100,
+        }],
+        "lockedFiles": [],
+        "token": 1
+    });
+    mock.script_query(
+        "Artist Album 1959–1986",
+        vec![album_peer("blocked-peer", "flac"), unrelated],
+    );
+    // Rung 2 (punctuation-neutral) returns the viable untried peer.
+    mock.script_query("Artist Album 1959 1986", vec![album_peer("good", "flac")]);
+
+    let target = SearchTarget {
+        artist: "Artist".to_owned(),
+        album_title: "Album 1959–1986".to_owned(),
+        year: Some(2024),
+        tracklist: ["Alpha", "Beta"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, title)| ExpectedTrack {
+                disc_number: 1,
+                track_number: index as i64 + 1,
+                duration_seconds: Some(200.0 + index as f64),
+                title: Some(title.to_owned()),
+                recording_mbid: None,
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            })
+            .collect(),
+        barcode: None,
+        wanted: vec![],
+        track: None,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
+        tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
+    };
+
+    let choices = choose(&repository(&mock), &target, |hit| {
+        hit.username != "blocked-peer"
+    })
+    .await
+    .expect("escalates past unviable rung 0");
+    assert_eq!(choices[0].pick.username, "good");
+    assert_eq!(choices[0].pick.coverage, 2);
+    assert_eq!(
+        mock.search_texts(),
+        [
+            "Artist Album 1959–1986",
+            "*rtist Album 1959–1986",
+            "Artist Album 1959 1986"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ladder_does_not_run_artist_only_when_title_rung_has_viable_partial() {
+    use droppedneedle_acquire::downloads::plan::ExpectedTrack;
+    use droppedneedle_acquire::target::soulseek::choose;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    mock.script_responses(Vec::new());
+    // Rung 0 returns 9 of 11 tracks (viable partial folder).
+    let partial_files: Vec<serde_json::Value> = (1..=9)
+        .map(|n| {
+            serde_json::json!({
+                "filename": format!("@@music\\Artist\\Album\\{n:02} Track {n}.flac"),
+                "size": 25_000_000,
+                "extension": "flac",
+                "length": 200,
+                "bitDepth": 16,
+                "sampleRate": 44_100,
+            })
+        })
+        .collect();
+    let partial_peer = serde_json::json!({
+        "username": "partial-peer",
+        "hasFreeUploadSlot": true,
+        "uploadSpeed": 1_000_000,
+        "queueLength": 0,
+        "fileCount": partial_files.len(),
+        "lockedFileCount": 0,
+        "files": partial_files,
+        "lockedFiles": [],
+        "token": 1
+    });
+    mock.script_query("Artist Album", vec![partial_peer]);
+
+    let target = SearchTarget {
+        artist: "Artist".to_owned(),
+        album_title: "Album".to_owned(),
+        year: None,
+        tracklist: (1..=11)
+            .map(|n| ExpectedTrack {
+                disc_number: 1,
+                track_number: n,
+                duration_seconds: Some(200.0),
+                title: Some(format!("Track {n}")),
+                recording_mbid: None,
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            })
+            .collect(),
+        barcode: None,
+        wanted: vec![],
+        track: None,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::AnyOfGroup,
+        tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
+    };
+
+    let choices = choose(&repository(&mock), &target, |_| true)
+        .await
+        .expect("picks viable partial");
+    assert_eq!(choices[0].pick.username, "partial-peer");
+    assert_eq!(choices[0].pick.coverage, 9);
+    let artist_only = slskd::artist_only_queries("Artist");
+    let texts = mock.search_texts();
+    assert!(
+        texts.iter().all(|q| !artist_only.contains(q)),
+        "artist-only rungs must not run when title rung found a viable partial: {texts:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn search_timeout_salvages_responses_and_delete_guard_cleans_up_on_abort_or_transport_error()
+{
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    // (a) Timed-out search with trickling responses salvages responses, never caches them,
+    //     and deletes the search.
+    #[derive(Clone)]
+    struct SalvageHttp {
+        next_id: Arc<AtomicUsize>,
+        deleted_ids: Arc<Mutex<Vec<String>>>,
+        responses_json: Vec<u8>,
+    }
+
+    impl SlskdHttp for SalvageHttp {
+        async fn get(&self, path: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            let body = if path.last() == Some(&"responses") {
+                self.responses_json.clone()
+            } else {
+                let id = path.get(1).copied().unwrap_or("s0");
+                format!(r#"{{"id":"{id}","state":"InProgress","isComplete":false}}"#).into_bytes()
+            };
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body,
+            })
+        }
+        async fn post(&self, _: &[&str], _: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            let n = self.next_id.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body: format!(r#"{{"id":"salvage-{n}","state":"InProgress","isComplete":false}}"#)
+                    .into_bytes(),
+            })
+        }
+        async fn delete(&self, path: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            if let Some(id) = path.get(1) {
+                self.deleted_ids
+                    .lock()
+                    .expect("lock")
+                    .push((*id).to_owned());
+            }
+            Ok(HttpReply {
+                status: 204,
+                retry_after: None,
+                body: Vec::new(),
+            })
+        }
+    }
+
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_000_000,
+    ));
+    let salvage_http = SalvageHttp {
+        next_id: Arc::new(AtomicUsize::new(0)),
+        deleted_ids: Arc::new(Mutex::new(Vec::new())),
+        responses_json: serde_json::to_vec(&vec![album_peer("trickle", "flac")]).expect("json"),
+    };
+    let fast_policy = DownloadPolicy {
+        search_timeout: Duration::from_millis(10),
+        completion_grace: Duration::from_millis(10),
+        poll_interval: Duration::from_millis(5),
+        ..DownloadPolicy::default()
+    };
+    let salvage_repo = SlskdRepository::new(
+        SlskdClient::new(salvage_http.clone()),
+        "http://slskd.invalid",
+        MOCK_API_KEY,
+        std::env::temp_dir().join("slskd-salvage-test"),
+        fast_policy.clone(),
+        clock.clone(),
+    );
+    let first = salvage_repo
+        .search_album("Artist", "Album", None)
+        .await
+        .expect("salvages partial responses");
+    assert_eq!(first.len(), 2, "salvaged peer files returned");
+    assert_eq!(
+        *salvage_http.deleted_ids.lock().expect("lock"),
+        vec!["salvage-0"]
+    );
+    // Second identical search must NOT hit cache (salvaged incomplete results are uncached).
+    let second = salvage_repo
+        .search_album("Artist", "Album", None)
+        .await
+        .expect("second search runs live");
+    assert_eq!(second.len(), 2);
+    assert_eq!(salvage_http.next_id.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *salvage_http.deleted_ids.lock().expect("lock"),
+        vec!["salvage-0", "salvage-1"]
+    );
+
+    // (b) Transport error on read_search skips inline DELETE and queues id into
+    //     pending_deletes (capped at 64, evicting oldest) for the next search.
+    #[derive(Clone)]
+    struct FaultThenRecoverHttp {
+        next_id: Arc<AtomicUsize>,
+        outage: Arc<std::sync::atomic::AtomicBool>,
+        delete_attempts: Arc<AtomicUsize>,
+        deleted_ids: Arc<Mutex<Vec<String>>>,
+        responses_json: Vec<u8>,
+    }
+
+    impl SlskdHttp for FaultThenRecoverHttp {
+        async fn get(&self, path: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            if self.outage.load(Ordering::SeqCst) {
+                return Err(HttpFault("connection reset".to_owned()));
+            }
+            let body = if path.last() == Some(&"responses") {
+                self.responses_json.clone()
+            } else {
+                let id = path.get(1).copied().unwrap_or("s0");
+                format!(r#"{{"id":"{id}","state":"Completed, Succeeded","isComplete":true}}"#)
+                    .into_bytes()
+            };
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body,
+            })
+        }
+        async fn post(&self, _: &[&str], _: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            let n = self.next_id.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body: format!(r#"{{"id":"fault-{n}","state":"InProgress","isComplete":false}}"#)
+                    .into_bytes(),
+            })
+        }
+        async fn delete(&self, path: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            self.delete_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.outage.load(Ordering::SeqCst) {
+                return Err(HttpFault("connection reset".to_owned()));
+            }
+            if let Some(id) = path.get(1) {
+                self.deleted_ids
+                    .lock()
+                    .expect("lock")
+                    .push((*id).to_owned());
+            }
+            Ok(HttpReply {
+                status: 204,
+                retry_after: None,
+                body: Vec::new(),
+            })
+        }
+    }
+
+    let fault_http = FaultThenRecoverHttp {
+        next_id: Arc::new(AtomicUsize::new(0)),
+        outage: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        delete_attempts: Arc::new(AtomicUsize::new(0)),
+        deleted_ids: Arc::new(Mutex::new(Vec::new())),
+        responses_json: serde_json::to_vec(&vec![album_peer("ok", "flac")]).expect("json"),
+    };
+    let fault_repo = SlskdRepository::new(
+        SlskdClient::new(fault_http.clone()),
+        "http://slskd.invalid",
+        MOCK_API_KEY,
+        std::env::temp_dir().join("slskd-fault-test"),
+        fast_policy.clone(),
+        clock.clone(),
+    );
+    // First failing search must NOT attempt an inline DELETE after read_search fails.
+    let first_err = fault_repo
+        .search_track("Artist", "Song0", None)
+        .await
+        .expect_err("transport error surfaces");
+    assert!(matches!(first_err, ClientError::Unavailable { .. }));
+    assert_eq!(
+        fault_http.delete_attempts.load(Ordering::SeqCst),
+        0,
+        "transport error on read_search must skip inline DELETE"
+    );
+    // Run 65 more searches that fail with transport error during the outage (66 total).
+    for i in 1..66 {
+        let err = fault_repo
+            .search_track("Artist", &format!("Song{i}"), None)
+            .await
+            .expect_err("transport error surfaces");
+        assert!(matches!(err, ClientError::Unavailable { .. }));
+    }
+    assert!(
+        fault_http.deleted_ids.lock().expect("lock").is_empty(),
+        "no delete succeeded during outage"
+    );
+    // Recover and run one search: drains the capped 64 pending deletes (fault-2..fault-65)
+    // plus deletes the new search (fault-66).
+    fault_http.outage.store(false, Ordering::SeqCst);
+    let ok = fault_repo
+        .search_track("Artist", "Recovered", None)
+        .await
+        .expect("recovered search succeeds");
+    assert_eq!(ok.len(), 2);
+    let deleted = fault_http.deleted_ids.lock().expect("lock").clone();
+    assert_eq!(deleted.len(), 65, "64 capped deferred deletes + 1 live");
+    assert_eq!(deleted[0], "fault-2", "oldest 2 evicted at cap 64");
+    assert_eq!(deleted[63], "fault-65");
+    assert_eq!(deleted[64], "fault-66");
+
+    // (c) Dropping the future mid-delete_search leaves guard armed and queues id
+    //     into pending_deletes for the next search.
+    #[derive(Clone)]
+    struct PauseOnFirstDeleteHttp {
+        next_id: Arc<AtomicUsize>,
+        delete_entered: Arc<Notify>,
+        block_first_delete: Arc<std::sync::atomic::AtomicBool>,
+        deleted_ids: Arc<Mutex<Vec<String>>>,
+        responses_json: Vec<u8>,
+    }
+
+    impl SlskdHttp for PauseOnFirstDeleteHttp {
+        async fn get(&self, path: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            let body = if path.last() == Some(&"responses") {
+                self.responses_json.clone()
+            } else {
+                let id = path.get(1).copied().unwrap_or("s0");
+                format!(r#"{{"id":"{id}","state":"Completed, Succeeded","isComplete":true}}"#)
+                    .into_bytes()
+            };
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body,
+            })
+        }
+        async fn post(&self, _: &[&str], _: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            let n = self.next_id.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpReply {
+                status: 200,
+                retry_after: None,
+                body: format!(r#"{{"id":"abort-{n}","state":"InProgress","isComplete":false}}"#)
+                    .into_bytes(),
+            })
+        }
+        async fn delete(&self, path: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            if self.block_first_delete.swap(false, Ordering::SeqCst) {
+                self.delete_entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if let Some(id) = path.get(1) {
+                self.deleted_ids
+                    .lock()
+                    .expect("lock")
+                    .push((*id).to_owned());
+            }
+            Ok(HttpReply {
+                status: 204,
+                retry_after: None,
+                body: Vec::new(),
+            })
+        }
+    }
+
+    let pause_http = PauseOnFirstDeleteHttp {
+        next_id: Arc::new(AtomicUsize::new(0)),
+        delete_entered: Arc::new(Notify::new()),
+        block_first_delete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        deleted_ids: Arc::new(Mutex::new(Vec::new())),
+        responses_json: serde_json::to_vec(&vec![album_peer("ok", "flac")]).expect("json"),
+    };
+    let pause_repo = SlskdRepository::new(
+        SlskdClient::new(pause_http.clone()),
+        "http://slskd.invalid",
+        MOCK_API_KEY,
+        std::env::temp_dir().join("slskd-abort-test"),
+        fast_policy,
+        clock,
+    );
+    {
+        let entered = pause_http.delete_entered.notified();
+        let search_fut = pause_repo.search_track("Artist", "AbortMe", None);
+        tokio::select! {
+            biased;
+            () = entered => {}
+            _ = search_fut => panic!("search should have paused inside delete_search"),
+        }
+    }
+    assert!(
+        pause_http.deleted_ids.lock().expect("lock").is_empty(),
+        "first delete never completed"
+    );
+    // Next search drains abort-0 and deletes its own abort-1.
+    pause_repo
+        .search_track("Artist", "AfterAbort", None)
+        .await
+        .expect("next search succeeds");
+    assert_eq!(
+        *pause_http.deleted_ids.lock().expect("lock"),
+        vec!["abort-0", "abort-1"]
+    );
+}
+
+#[tokio::test]
+async fn slskd_enqueue_500_peer_errors_map_to_peer_offline_without_catching_client_outages() {
+    #[derive(Clone)]
+    struct Fixed500Http(String);
+
+    impl SlskdHttp for Fixed500Http {
+        async fn get(&self, _: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            unreachable!()
+        }
+        async fn post(&self, _: &[&str], _: Vec<u8>) -> Result<HttpReply, HttpFault> {
+            Ok(HttpReply {
+                status: 500,
+                retry_after: None,
+                body: self.0.as_bytes().to_vec(),
+            })
+        }
+        async fn delete(&self, _: &[&str], _: &[(&str, &str)]) -> Result<HttpReply, HttpFault> {
+            unreachable!()
+        }
+    }
+
+    let files = vec![("Music\\Album\\01.flac".to_owned(), 1000)];
+
+    for body in [
+        "User alice appears to be offline",
+        "User is offline",
+        "Peer is not connected",
+        "User is not connected",
+        "Transfer rejected",
+        "User is blacklisted",
+    ] {
+        let client = SlskdClient::new(Fixed500Http(body.to_owned()));
+        let err = client
+            .enqueue("alice", &files)
+            .await
+            .expect_err("peer error must fail");
+        assert!(
+            matches!(err, ClientError::PeerOffline { .. }),
+            "expected PeerOffline for {body:?}, got {err:?}"
+        );
+    }
+
+    for body in [
+        "The Soulseek client is not connected",
+        "Not connected to the Soulseek network",
+        "The server connection must be connected and logged in",
+    ] {
+        let client = SlskdClient::new(Fixed500Http(body.to_owned()));
+        let err = client
+            .enqueue("alice", &files)
+            .await
+            .expect_err("outage must fail");
+        assert!(
+            !matches!(err, ClientError::PeerOffline { .. }),
+            "client/server outage {body:?} must NOT map to PeerOffline: {err:?}"
+        );
+        assert!(matches!(err, ClientError::Unavailable { .. }));
+    }
+}
+
+#[tokio::test]
+async fn note_attempt_failure_records_cooldown_for_all_peer_failure_reasons() {
+    use droppedneedle_acquire::db::AcquireDb;
+    use droppedneedle_acquire::downloads::journal::Journal;
+    use droppedneedle_acquire::downloads::source_tag::SourceTag;
+    use droppedneedle_acquire::downloads::sources::{DownloadSource, SourceHandle};
+    use droppedneedle_acquire::reason::Reason;
+    use droppedneedle_acquire::sources::SlskdSource;
+    use droppedneedle_kernel::test_support::ManualClock;
+
+    let clock = Arc::new(ManualClock::at(2_000_000));
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let repo = Arc::new(repository_with_clock(&mock, MOCK_API_KEY, clock.clone()));
+    let db = AcquireDb::scratch().expect("scratch db");
+    let journal = Arc::new(Journal::new(db, quiet_ticks()));
+    let source = SlskdSource::new(repo.clone(), journal.clone(), no_targets(&journal).await);
+
+    let reasons = [
+        ("peer-stalled", Reason::Stalled),
+        ("peer-source-failed", Reason::SourceFailed),
+        ("peer-deadline", Reason::Deadline),
+        ("peer-queue-timeout", Reason::QueueTimeout),
+        ("peer-never-started", Reason::NeverStarted),
+        ("peer-download-failed", Reason::DownloadFailed),
+        ("peer-give-way", Reason::QueueGaveWay),
+        ("peer-moved-on", Reason::MovedOn),
+    ];
+    for (peer, reason) in reasons {
+        let mut handle = SourceHandle::new(SourceTag::Soulseek);
+        handle.username = peer.to_owned();
+        source.note_attempt_failure(&handle, reason);
+        assert!(
+            repo.peer_in_cooldown(peer),
+            "{reason:?} must trigger peer cooldown"
+        );
+    }
+
+    // Unrelated reason must not trigger cooldown.
+    let mut cancelled = SourceHandle::new(SourceTag::Soulseek);
+    cancelled.username = "peer-cancelled".to_owned();
+    source.note_attempt_failure(&cancelled, Reason::Cancelled);
+    assert!(!repo.peer_in_cooldown("peer-cancelled"));
+
+    // After 30 minutes all cooldowns expire.
+    clock.advance(30 * 60 * 1_000 + 1);
+    assert!(repo.active_cooldown_peers().is_empty());
 }

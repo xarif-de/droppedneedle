@@ -178,17 +178,14 @@ impl VerifyProbes for FakeProbes {
         })
     }
 
-    fn ticketmaster<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ProbeVerdict> {
+    fn events_source<'a>(
+        &'a self,
+        source: droppedneedle_kernel::runtime_config::secret_sections::EventSource,
+        key: &'a str,
+    ) -> BoxFuture<'a, ProbeVerdict> {
         Box::pin(async move {
-            self.recorded("ticketmaster", &[key]);
-            self.verdict("ticketmaster")
-        })
-    }
-
-    fn skiddle<'a>(&'a self, key: &'a str) -> BoxFuture<'a, ProbeVerdict> {
-        Box::pin(async move {
-            self.recorded("skiddle", &[key]);
-            self.verdict("skiddle")
+            self.recorded(source.as_str(), &[key]);
+            self.verdict(source.as_str())
         })
     }
 
@@ -292,6 +289,13 @@ impl VerifyProbes for FakeProbes {
         Box::pin(async move {
             self.recorded("oidc", &[issuer]);
             self.verdict("oidc")
+        })
+    }
+
+    fn lyrics<'a>(&'a self, base: Option<&'a str>) -> BoxFuture<'a, ProbeVerdict> {
+        Box::pin(async move {
+            self.recorded("lyrics", &[base.unwrap_or("default")]);
+            self.verdict("lyrics")
         })
     }
 }
@@ -501,10 +505,11 @@ async fn a_switch_for_a_section_that_has_gone_never_fails_a_save() {
     );
 }
 
-/// A Home card's switch saves and reads back like a section's.
+/// Home is laid out by its page layout, so the section switches cover
+/// Discover and the sidebar only, and a switch for Home is refused.
 #[tokio::test]
-async fn a_home_card_switch_saves_and_reads_back() {
-    let rig = AuthRig::new("home-card-prefs").await;
+async fn section_switches_leave_home_to_its_layout() {
+    let rig = AuthRig::new("home-leaves-section-prefs").await;
     let ada = rig.seed_user("ada", Role::User).await;
     let prefs = SectionPrefs::new(
         rig.platform.db.clone(),
@@ -515,25 +520,34 @@ async fn a_home_card_switch_saves_and_reads_back() {
         listenbrainz: true,
         sound_analysis: false,
     };
-    let update = SectionPrefsUpdate {
-        page: SectionPage::Home,
+    let sidebar = SectionPrefsUpdate {
+        page: SectionPage::Sidebar,
         sections: vec![SectionPrefUpdateItem {
-            key: "your_music_card".to_owned(),
+            key: "youtube".to_owned(),
             enabled: false,
         }],
     };
-    section_prefs::save_page(&prefs, &ada.id, &update, masters)
+    section_prefs::save_page(&prefs, &ada.id, &sidebar, masters)
         .await
-        .expect("the card's switch saves");
-    let home = section_prefs::page(&prefs, &ada.id, SectionPage::Home, masters)
+        .expect("a sidebar switch saves");
+
+    let all = section_prefs::full_response(&prefs, &ada.id, masters)
         .await
-        .expect("Home's switches read");
-    let off: Vec<&str> = home
+        .expect("the switches read");
+    let pages: Vec<&str> = all.pages.keys().map(String::as_str).collect();
+    assert_eq!(pages, ["discover", "sidebar"]);
+    let off: Vec<&str> = all.pages["sidebar"]
         .iter()
         .filter(|item| !item.enabled)
         .map(|item| item.key.as_str())
         .collect();
-    assert_eq!(off, ["your_music_card"]);
+    assert_eq!(off, ["youtube"]);
+
+    let home = serde_json::from_value::<SectionPrefsUpdate>(json!({
+        "page": "home",
+        "sections": [{ "key": "your_music_card", "enabled": false }]
+    }));
+    assert!(home.is_err(), "{home:?}");
 }
 
 /// By ear follows the sound analysis switch in the section settings: turned
@@ -781,6 +795,51 @@ async fn verify_resolves_masks_and_maps_verdicts() {
         rig.probes.calls()
     );
 
+    // Live-events key test routes through the unified {source} path and
+    // returns the JSON ApiError envelope on unknown source names.
+    let (status, saved) = call(
+        rig.admin_app(),
+        "PUT",
+        "/api/v3/settings/events",
+        Some(json!({
+            "enabled": true,
+            "jambase_enabled": true,
+            "jambase_api_key": "jb-live",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["jambase_api_key"], SECRET_MASK);
+    let (status, verdict) = call(
+        rig.admin_app(),
+        "POST",
+        "/api/v3/settings/events/test/jambase",
+        Some(saved.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(verdict["valid"], true);
+    assert!(
+        rig.probes
+            .calls()
+            .iter()
+            .any(|call| call == "jambase(jb-live)"),
+        "probe saw the stored JamBase key: {:?}",
+        rig.probes.calls()
+    );
+    let (status, bogus) = call(
+        rig.admin_app(),
+        "POST",
+        "/api/v3/settings/events/test/bogus",
+        Some(saved),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bogus}");
+    assert_eq!(
+        bogus["error"]["code"], "INVALID_INPUT",
+        "unknown events source must answer in JSON ApiError envelope: {bogus}"
+    );
+
     // A failing probe maps to a body verdict, never an error status.
     let rig = Rig::open(false).await;
     let (status, verdict) = call(
@@ -803,26 +862,105 @@ async fn verify_resolves_masks_and_maps_verdicts() {
     assert_eq!(verdict["valid"], false);
 }
 
-/// The online lyrics lookup is on until an admin turns it off, and a
-/// saved "off" stays off.
+/// The online lyrics lookup is on until an admin turns it off, a saved
+/// "off" stays off, custom LRCLIB addresses validate and normalize, and
+/// the test route checks submitted values without persisting them.
 #[tokio::test]
 async fn lyrics_lookup_on_by_default_off_stays_off() {
     let rig = Rig::open(true).await;
     let (status, read) = call(rig.admin_app(), "GET", "/api/v3/settings/lyrics", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(read["enabled"], true);
+    assert!(read.get("base_url").is_none(), "{read}");
+
     let (status, saved) = call(
         rig.admin_app(),
         "PUT",
         "/api/v3/settings/lyrics",
-        Some(json!({"enabled": false})),
+        Some(json!({"enabled": false, "base_url": "http://lrclib:3300/api/get/"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["enabled"], false);
+    assert_eq!(saved["base_url"], "http://lrclib:3300");
+
     let (status, read) = call(rig.admin_app(), "GET", "/api/v3/settings/lyrics", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(read["enabled"], false);
+    assert_eq!(read["base_url"], "http://lrclib:3300");
+
+    for bad in [
+        "file:///etc/passwd",
+        "http://169.254.169.254",
+        "http://user:pass@lrclib:3300",
+        "http://lrclib:3300?a=1",
+    ] {
+        let (status, body) = call(
+            rig.admin_app(),
+            "PUT",
+            "/api/v3/settings/lyrics",
+            Some(json!({"enabled": true, "base_url": bad})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert_eq!(body["error"]["details"]["field"], "base_url", "{body}");
+
+        let (status, body) = call(
+            rig.admin_app(),
+            "POST",
+            "/api/v3/settings/lyrics/test",
+            Some(json!({"enabled": true, "base_url": bad})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "test {bad}: {body}");
+        assert_eq!(body["error"]["details"]["field"], "base_url", "{body}");
+    }
+
+    let (status, verdict) = call(
+        rig.admin_app(),
+        "POST",
+        "/api/v3/settings/lyrics/test",
+        Some(json!({"enabled": true, "base_url": "http://lrclib-alt:3300/api/"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdict}");
+    assert_eq!(verdict["valid"], true);
+    let (status, verdict) = call(
+        rig.admin_app(),
+        "POST",
+        "/api/v3/settings/lyrics/test",
+        Some(json!({"enabled": true, "base_url": "   "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verdict}");
+    assert_eq!(verdict["valid"], true);
+    assert!(
+        rig.probes
+            .calls()
+            .iter()
+            .any(|call| call == "lyrics(http://lrclib-alt:3300)"),
+        "{:?}",
+        rig.probes.calls()
+    );
+    assert!(
+        rig.probes
+            .calls()
+            .iter()
+            .any(|call| call == "lyrics(default)"),
+        "{:?}",
+        rig.probes.calls()
+    );
+
+    let (status, cleared) = call(
+        rig.admin_app(),
+        "PUT",
+        "/api/v3/settings/lyrics",
+        Some(json!({"enabled": true, "base_url": "   "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["enabled"], true);
+    assert!(cleared.get("base_url").is_none(), "{cleared}");
 }
 
 /// Saving Plex settings requires a valid http/https URL and a non-blank
@@ -1150,6 +1288,25 @@ fn stub_app(lastfm_hits: Arc<std::sync::atomic::AtomicUsize>) -> Router {
             }),
         )
         .route(
+            "/quota",
+            axum::routing::get(|headers: HeaderMap| async move {
+                if headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("Bearer bad")
+                {
+                    StatusCode::UNAUTHORIZED.into_response()
+                } else {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        include_str!("../fixtures/jambase/quota.json"),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
             "/api/v0/application",
             axum::routing::get(|headers: HeaderMap| async move {
                 if headers
@@ -1185,8 +1342,58 @@ fn stub_app(lastfm_hits: Arc<std::sync::atomic::AtomicUsize>) -> Router {
             axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
         )
         .route(
+            "/login/artist",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<title>Sign in</title>",
+                )
+            }),
+        )
+        .route("/plain/artist", axum::routing::get(|| async { "not json" }))
+        .route(
+            "/other/artist",
+            axum::routing::get(|| async { Json(json!({"status": "ok"})) }),
+        )
+        .route(
             "/.well-known/openid-configuration",
             axum::routing::get(|| async { Json(json!({"issuer": "https://stub.example"})) }),
+        )
+        .route(
+            "/lrclib-ok/api/get",
+            axum::routing::get(|| async {
+                Json(json!({
+                    "id": 1,
+                    "trackName": "test",
+                    "artistName": "test",
+                    "albumName": "test",
+                    "duration": 180.0,
+                    "instrumental": true
+                }))
+            }),
+        )
+        .route(
+            "/lrclib-404/api/get",
+            axum::routing::get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "message": "Failed to find specified track",
+                        "name": "TrackNotFound",
+                        "statusCode": 404
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/lrclib-html404/api/get",
+            axum::routing::get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html>404 Not Found</html>",
+                )
+            }),
         )
         .merge(lastfm_stub(lastfm_hits))
 }
@@ -1227,11 +1434,13 @@ async fn live_probes_answer_honest_verdicts() {
                 youtube: base.clone(),
                 ticketmaster: base.clone(),
                 skiddle: base.clone(),
+                jambase: base.clone(),
                 lastfm: format!("{base}/2.0/"),
                 ..droppedneedle_providers::ProviderEndpoints::closed()
             },
         ),
         install.clone(),
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
     );
     let dead = "http://127.0.0.1:9";
     let unreachable = LiveProbes::new(
@@ -1240,6 +1449,7 @@ async fn live_probes_answer_honest_verdicts() {
         http.public_no_redirect().clone(),
         &droppedneedle_providers::Providers::closed(),
         install,
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
     );
 
     // A server address that does not parse names no server: the media
@@ -1284,20 +1494,73 @@ async fn live_probes_answer_honest_verdicts() {
         "API key is invalid or YouTube Data API is not enabled."
     );
 
-    assert!(probes.ticketmaster("key").await.valid);
-    assert!(!unreachable.ticketmaster("key").await.valid);
+    use droppedneedle_kernel::runtime_config::secret_sections::EventSource;
+    assert!(
+        probes
+            .events_source(EventSource::Ticketmaster, "key")
+            .await
+            .valid
+    );
+    assert!(
+        !unreachable
+            .events_source(EventSource::Ticketmaster, "key")
+            .await
+            .valid
+    );
     // A rate limit says to wait, not that the key is bad; while the row
     // rests, a check of another key gets the same answer without sending.
     for key in ["limited", "key"] {
-        let resting = probes.ticketmaster(key).await;
+        let resting = probes.events_source(EventSource::Ticketmaster, key).await;
         assert!(!resting.valid);
         assert_eq!(
             resting.message,
             "Ticketmaster asked us to wait; try again in about 2 minutes."
         );
     }
-    assert!(probes.skiddle("key").await.valid);
-    assert!(!probes.skiddle("bad").await.valid);
+    assert!(
+        probes
+            .events_source(EventSource::Skiddle, "key")
+            .await
+            .valid
+    );
+    assert!(
+        !probes
+            .events_source(EventSource::Skiddle, "bad")
+            .await
+            .valid
+    );
+    assert_eq!(
+        probes
+            .events_source(EventSource::Skiddle, " ")
+            .await
+            .message,
+        "An API key is required."
+    );
+    assert!(
+        probes
+            .events_source(EventSource::Jambase, "key")
+            .await
+            .valid
+    );
+    assert!(
+        !probes
+            .events_source(EventSource::Jambase, "bad")
+            .await
+            .valid
+    );
+    assert!(
+        !unreachable
+            .events_source(EventSource::Jambase, "key")
+            .await
+            .valid
+    );
+    assert_eq!(
+        probes
+            .events_source(EventSource::Jambase, " ")
+            .await
+            .message,
+        "An API key is required."
+    );
 
     let slskd = probes.slskd(&base, "key").await;
     assert!(slskd.valid, "{}", slskd.message);
@@ -1363,11 +1626,41 @@ async fn live_probes_answer_honest_verdicts() {
     let boom = probes.musicbrainz(&mirror(format!("{base}/boom"))).await;
     assert!(!boom.valid);
     assert_eq!(boom.message, "MusicBrainz verification returned HTTP 500.");
+    let plain = probes.musicbrainz(&mirror(format!("{base}/plain"))).await;
+    assert!(!plain.valid);
+    assert_eq!(
+        plain.message,
+        "MusicBrainz sent an answer DroppedNeedle can't read. Check the URL."
+    );
+    let other = probes.musicbrainz(&mirror(format!("{base}/other"))).await;
+    assert!(!other.valid);
+    assert_eq!(
+        other.message,
+        "MusicBrainz sent an answer DroppedNeedle can't read. Check the URL."
+    );
+    let login = probes.musicbrainz(&mirror(format!("{base}/login"))).await;
+    assert!(!login.valid);
+    assert_eq!(
+        login.message,
+        "MusicBrainz didn't send an API answer. Check the URL or try again shortly."
+    );
 
     let oidc = probes.oidc(&base).await;
     assert!(oidc.valid);
     assert!(!probes.oidc(&format!("{base}/noidc")).await.valid);
     assert!(!probes.oidc("  ").await.valid);
+
+    let lrclib_ok = probes.lyrics(Some(&format!("{base}/lrclib-ok"))).await;
+    assert!(lrclib_ok.valid, "{}", lrclib_ok.message);
+    assert_eq!(lrclib_ok.message, format!("Connected to {base}/lrclib-ok"));
+    let lrclib_404 = probes.lyrics(Some(&format!("{base}/lrclib-404"))).await;
+    assert!(lrclib_404.valid, "{}", lrclib_404.message);
+    let lrclib_html = probes.lyrics(Some(&format!("{base}/lrclib-html404"))).await;
+    assert!(!lrclib_html.valid);
+    assert_eq!(
+        lrclib_html.message,
+        "The address did not answer as an LRCLIB server."
+    );
 
     let blank = probes.lastfm("  ", "lfm-secret").await;
     assert!(!blank.valid, "lastfm blank key");

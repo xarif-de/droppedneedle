@@ -13,8 +13,15 @@
 	import { libraryStore } from '$lib/stores/library';
 	import { getIntegrationStatusQuery } from '$lib/features/home/queries/home.svelte';
 	import { provideAlbumCardAccess } from '$lib/features/album/queries/albumCardAccess.svelte';
-	import { loadAdvancedSettings } from '$lib/features/settings/queries/AdvancedSettingsReads.svelte';
+	import { getDownloadActivitySummaryQuery } from '$lib/features/downloads/queries/DownloadQueries.svelte';
+	import {
+		createDownloadActivityObservation,
+		reconcileDownloadActivity,
+		refreshAfterDownloadActivity
+	} from '$lib/features/downloads/queries/downloadActivitySync';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
+	import { startQueueSync } from '$lib/features/player/state/queueSync.svelte';
+	import { restoreOwnQueue } from '$lib/features/player/state/restoreSession';
 	import { toastStore } from '$lib/stores/toast';
 	import { scrobbleManager } from '$lib/features/player/state/scrobble.svelte';
 	import { serviceStatusStore } from '$lib/stores/serviceStatus';
@@ -33,8 +40,12 @@
 		unregisterPlaylistModal,
 		type PlaylistModalHandle
 	} from '$lib/features/playlists/state/playlistModal.svelte';
+	import { readHosting } from '$lib/features/jam/queries/jam.svelte';
+	import { jamDrawer } from '$lib/features/jam/state/jamDrawer.svelte';
+	import { startJamFeed } from '$lib/features/jam/state/jamFeed.svelte';
 	import {
 		loadDiscographyModal,
+		loadJamDrawer,
 		loadMoreNavSheet,
 		loadPlayer,
 		loadPlaylistModal,
@@ -64,7 +75,7 @@
 	import TopBar from '$lib/shell/TopBar.svelte';
 	import SidebarNav from '$lib/shell/SidebarNav.svelte';
 	import BottomNav from '$lib/shell/BottomNav.svelte';
-	import { handlePlayerShortcut, restorePlayerSession } from '$lib/shell/playerSession';
+	import { handlePlayerShortcut } from '$lib/shell/playerSession';
 
 	let { children }: { children: Snippet } = $props();
 	type PlaylistModalComponent = Component<Record<string, never>, PlaylistModalHandle>;
@@ -79,6 +90,7 @@
 	let SearchDialog = $state<SearchDialogComponent | null>(null);
 	let MoreNavSheet = $state<MoreNavSheetComponent | null>(null);
 	let PlaylistModal = $state<PlaylistModalComponent | null>(null);
+	let JamDrawer = $state<Component | null>(null);
 	let DiscographyModal = $state<Component | null>(null);
 	let playlistModalRef = $state<PlaylistModalHandle | undefined>(undefined);
 	let showNavigationProgress = $state(false);
@@ -94,17 +106,35 @@
 			? window.matchMedia(DESKTOP_SIDEBAR_QUERY).matches
 			: false
 	);
-	// Settings runs as a fixed two-pane app surface: the tab rail and the content
-	// pane scroll, the document itself must not.
-	const isSettingsPane = $derived(currentPath.startsWith('/settings'));
+	// Only the Settings index has its own scrolling panes. The setup guide scrolls with the page.
+	const isSettingsPane = $derived(currentPath === '/settings');
 	// Working pages stay plain: Settings, Library Management and Downloads.
 	const PLAIN_PAGES = /^\/(settings|library\/management|downloads)(\/|$)/;
 	const framed = $derived(!PLAIN_PAGES.test(currentPath));
 
-	// Session-wide reads: the sidebar, page gates, album cards and images use them.
+	// Session-wide reads: the sidebar, page gates and album cards use them.
 	getIntegrationStatusQuery();
 	provideAlbumCardAccess();
-	loadAdvancedSettings();
+	// Kept in the shell so download landing reconciliation still runs on mobile when SidebarNav is unmounted.
+	const downloadActivityQuery = getDownloadActivitySummaryQuery();
+	const downloadActivityObserved = createDownloadActivityObservation();
+	let downloadActivityFromSse = false;
+	$effect(() => {
+		void downloadActivityQuery.dataUpdatedAt;
+		const userId = authStore.user?.id ?? null;
+		const actions = reconcileDownloadActivity(
+			downloadActivityObserved,
+			userId,
+			downloadActivityQuery.data
+		);
+		const fromSse = downloadActivityFromSse;
+		downloadActivityFromSse = false;
+		for (const mbid of actions.landedMbids) libraryStore.addMbid(mbid);
+
+		if (actions.refreshDetails && userId) {
+			void refreshAfterDownloadActivity(userId, actions, { fromSse });
+		}
+	});
 	const viewer = $derived({ isAdmin: authStore.isAdmin, isCurator: authStore.isTrusted });
 	// The account's theme, sidebar state, the site's CSS and the person's own, swapped when the account changes.
 	applyAppearance();
@@ -121,6 +151,8 @@
 		return () => mq.removeEventListener('change', onChange);
 	});
 
+	// A host's own queue showing for a moment is better than no player for long.
+	const JAM_WAIT_MS = 1000;
 	const NAV_PROGRESS_DELAY_MS = 120;
 	const NAV_PROGRESS_MIN_VISIBLE_MS = 220;
 	const navigationProgress = createNavigationProgressController({
@@ -169,11 +201,13 @@
 			cleanupResumeListeners?.();
 			cleanupResumeListeners = null;
 		};
-		document.addEventListener('click', resumeAudioContext, { once: true });
-		document.addEventListener('keydown', resumeAudioContext, { once: true });
+		// Before what was pressed hears of it: a deck it claims first stays locked.
+		const first = { once: true, capture: true };
+		document.addEventListener('click', resumeAudioContext, first);
+		document.addEventListener('keydown', resumeAudioContext, first);
 		cleanupResumeListeners = () => {
-			document.removeEventListener('click', resumeAudioContext);
-			document.removeEventListener('keydown', resumeAudioContext);
+			document.removeEventListener('click', resumeAudioContext, first);
+			document.removeEventListener('keydown', resumeAudioContext, first);
 		};
 
 		if (browser) {
@@ -210,6 +244,23 @@
 				if (cancelled) return;
 				discographyDownloadStore.close();
 				toastStore.notify('Could not load the discography dialog. Try again.', 'error');
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	$effect(() => {
+		if (!jamDrawer.open || JamDrawer) return;
+		let cancelled = false;
+		void loadJamDrawer()
+			.then((component) => {
+				if (!cancelled) JamDrawer = component;
+			})
+			.catch(() => {
+				if (cancelled) return;
+				jamDrawer.open = false;
+				toastStore.notify('Could not load the Jam. Try again.', 'error');
 			});
 		return () => {
 			cancelled = true;
@@ -321,7 +372,10 @@
 		if (sessionUserId) {
 			const cancelDeferred = untrack(() => {
 				return deferInit(() => {
-					void restorePlayerSession();
+					// A host's player shows the Jam instead. Their own queue waits for its end.
+					void readHosting(JAM_WAIT_MS).then((hosting) => {
+						if (!hosting) void restoreOwnQueue(true);
+					});
 					void scrobbleManager.init();
 					syncStatus.connect();
 				});
@@ -346,8 +400,23 @@
 		if (!sessionUserId) return;
 		// The lock screen's song or sample and its buttons, cleared at sign-out.
 		const stopMediaSession = untrack(() => startLockScreen(playerStore));
+		const unsubDownloadsChanged = untrack(() =>
+			serverEvents.on('downloads.changed', () => {
+				downloadActivityFromSse = true;
+			})
+		);
+		const stopQueueSync = untrack(() => startQueueSync(playerStore));
+		const stopJamFeed = untrack(() => {
+			serverEvents.start({
+				userId: sessionUserId,
+				// Their role can change while they are signed in.
+				get isAdmin() {
+					return authStore.isAdmin;
+				}
+			});
+			return startJamFeed(sessionUserId);
+		});
 		untrack(() => {
-			serverEvents.start({ userId: sessionUserId, isAdmin: authStore.isAdmin });
 			// presence is server-driven now (the backend polls upstream servers itself),
 			// so it no longer waits on integration status
 			nowPlayingStore.start();
@@ -357,9 +426,13 @@
 			// once via the first open instead of doubling with a direct
 			// refresh. syncStatus connects deferred after this on purpose - its
 			// seed/generation guard covers either order.
-			muxEventStream.connect();
+			muxEventStream.connect(sessionUserId);
 		});
 		return () => {
+			unsubDownloadsChanged();
+			stopQueueSync();
+			stopJamFeed();
+			downloadActivityFromSse = false;
 			serverEvents.stop();
 			nowPlayingStore.stop();
 			nowPlayingReporter.stop();
@@ -424,15 +497,17 @@
 		</div>
 	</div>
 
-	<SidebarNav
-		{currentPath}
-		{viewer}
-		updateAvailable={versionUpdateAvailable}
-		onsearch={() => (searchOpen = true)}
-		ontoggle={() => {
-			if (isDesktopSidebar) saveSidebar(!sidebarStore.expanded);
-		}}
-	/>
+	{#if isDesktopSidebar}
+		<SidebarNav
+			{currentPath}
+			{viewer}
+			updateAvailable={versionUpdateAvailable}
+			onsearch={() => (searchOpen = true)}
+			ontoggle={() => {
+				if (isDesktopSidebar) saveSidebar(!sidebarStore.expanded);
+			}}
+		/>
+	{/if}
 </div>
 
 <BottomNav
@@ -473,6 +548,9 @@
 {/if}
 {#if PlaylistModal}
 	<PlaylistModal bind:this={playlistModalRef} />
+{/if}
+{#if JamDrawer}
+	<JamDrawer />
 {/if}
 
 <style>

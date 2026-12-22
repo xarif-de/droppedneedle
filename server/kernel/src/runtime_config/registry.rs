@@ -102,6 +102,7 @@ section_list! {
         UsenetBackendSetting,
         GetIt,
         SecuritySettings,
+        NewAccounts,
         PublicAddress,
         ConnectApps,
         AppConnect,
@@ -114,6 +115,8 @@ section_list! {
         EditionPreferences,
         Appearance,
         Backups,
+        Personalization,
+        CustomCards,
     ],
     secret: [
         YouTubeConnection,

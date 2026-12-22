@@ -3,6 +3,8 @@ import type { components } from '$lib/api/v3/openapi';
 // The track and link shapes the player reads.
 export type LocalTrackInfo = {
 	track_file_id: string;
+	/** Server-selected cover of the track's local album, when resolved. */
+	cover_url?: string | null;
 	title: string;
 	track_number: number;
 	disc_number?: number | null;
@@ -66,6 +68,8 @@ export interface PlaybackSource {
 	setVolume(level: number): void;
 	getCurrentTime(): number;
 	getDuration(): number;
+	isLoaded?(seconds: number): boolean;
+	dropPipe?(): void;
 	isSeekable?(): boolean;
 	destroy(): void;
 
@@ -151,6 +155,8 @@ export interface QueueItem {
 	/** Plex ratingKey used for scrobble and now-playing calls. Streaming uses part_key in trackSourceId. */
 	plexRatingKey?: string;
 	queueOrigin?: QueueOrigin;
+	/** Its number among all songs put in a queue on this page: the same song twice is two entries. */
+	entry?: number;
 	/** Stable playlist-level track identifier that survives source changes. */
 	playlistTrackId?: string;
 	/** 30s preview stream (radio preview tier): never scrobbled/reported, fades out. */

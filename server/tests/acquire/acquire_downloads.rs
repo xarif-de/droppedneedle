@@ -32,9 +32,9 @@ use downloads::recovery::{FAILOVER_CLAIM_LIMIT, FAILOVER_LEASE_SECONDS, StartupA
 use downloads::state::{AttemptDisposition, AttemptState};
 use downloads::store::{NewTask, ReimportStart, TaskOutcome};
 use downloads::{
-    DownloadStore, OrphanDecision, OrphanEvidence, OrphanPolicy, PollSample, QuarantineDir,
-    RetryPolicy, TaskStatus, Watchdog, WatchdogConfig, WatchdogOutcome,
-    canonical_soulseek_identity, classify_startup, plan_retry,
+    DownloadStore, OrphanDecision, OrphanEvidence, OrphanPolicy, PollSample, RetryPolicy,
+    TaskStatus, Watchdog, WatchdogConfig, WatchdogOutcome, canonical_soulseek_identity,
+    classify_startup, plan_retry,
 };
 use rusqlite::Connection;
 
@@ -313,7 +313,6 @@ fn stale_tasks_reap_failed_but_keep_their_attempts() {
     let conn = scratch_store(&dir);
     let store = DownloadStore::new(&conn);
     let now = 1_700_000_000.0;
-    let watchdog = Watchdog::new(WatchdogConfig::default());
 
     store.insert_task(&new_task("dead"), now - 7200.0).unwrap();
     store
@@ -332,20 +331,7 @@ fn stale_tasks_reap_failed_but_keep_their_attempts() {
         )
         .unwrap();
 
-    store.insert_task(&new_task("live"), now).unwrap();
-    store
-        .transition_task("live", TaskStatus::Downloading, now, None)
-        .unwrap();
-
-    let unpolled = store
-        .list_unpolled_active(now, watchdog.reap_threshold_seconds())
-        .unwrap();
-    let ids: Vec<&str> = unpolled.iter().map(|task| task.id.as_str()).collect();
-    assert!(ids.contains(&"dead"));
-    assert!(!ids.contains(&"live"));
-
-    // The reap sweep fails the dead task but preserves its attempt, so
-    // cleanup evidence survives the reap.
+    // Failing a dead task preserves its attempt, so cleanup evidence survives.
     store
         .finalize_task_and_attempt(
             "dead",
@@ -587,9 +573,14 @@ fn quarantine_expires_and_holds_files_only_in_its_sandbox() {
             ttl,
         )
         .unwrap();
-    let rows = store.list_quarantine().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].identity, "job-1");
+    let stored: Vec<String> = conn
+        .prepare("SELECT identity FROM download_quarantine ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, vec!["job-1"]);
 
     // Manual retry clears the album scope so the release is reconsidered.
     store
@@ -604,20 +595,6 @@ fn quarantine_expires_and_holds_files_only_in_its_sandbox() {
         )
         .unwrap();
     assert_eq!(store.delete_quarantine_for_album("rg-1").unwrap(), 1);
-
-    // Suspect files move into the sandbox only, and a stamp that would
-    // climb out of it is refused with the file left where it was.
-    let sandbox = QuarantineDir::sandbox(dir.join("quarantine"));
-    let suspect = dir.join("suspect.flac");
-    std::fs::write(&suspect, b"bad bytes").unwrap();
-    assert!(sandbox.hold_file(&suspect, "../escape").is_err());
-    assert!(sandbox.hold_file(&suspect, "a/b").is_err());
-    assert!(sandbox.hold_file(&suspect, "..").is_err());
-    assert!(suspect.exists());
-    let held = sandbox.hold_file(&suspect, "20240101T000000").unwrap();
-    assert!(!suspect.exists());
-    assert!(held.exists());
-    assert!(held.starts_with(dir.join("quarantine")));
 }
 
 #[test]
@@ -1039,6 +1016,156 @@ async fn failing_cleanup_shows_on_service_health_until_it_clears() {
     assert!(health.current(Instant::now()).is_empty());
 }
 
+// Up to three songs are looked up at once, each holding a transfer slot
+// until it starts or fails: a slow search leaves another song free to
+// start, the transfer cap still holds, a song cancelled during its search
+// is never handed to the client, and a worker rebuilt mid-search hands each
+// song over once. Live downloads are checked beside the lookups, never
+// behind them: a finished one starts importing while a search is held, and
+// nothing is polled while nothing downloads.
+#[tokio::test]
+async fn song_lookups_overlap_inside_the_transfer_cap() {
+    use crate::common::acquire::{FixedAlbums, FixedPlugin, save_policy, worker_over};
+    use droppedneedle_acquire::downloads::store::TaskDetails;
+
+    let db = AcquireDb::scratch().unwrap();
+    db.add_user("u1", "brief", "user").await.unwrap();
+    let dir = db.path().parent().unwrap().to_path_buf();
+    let platform = crate::common::TestPlatform::on(db.db(), &dir).build().await;
+    let (library, _) = crate::common::library::library_at(&platform);
+    let source = FixedPlugin::install(&platform, library.core.clone());
+    source.serve(&dir.join("downloads"), &[]);
+    source.set_running(true);
+    let cap = |slots| {
+        save_policy(&platform.settings, |policy| {
+            policy.search_review = "off".to_owned();
+            policy.max_concurrent_downloads = slots;
+        });
+    };
+    let journal = Arc::new(Journal::new(db.clone(), quiet_ticks()));
+    let queue = |songs: &'static [&'static str], first: usize| {
+        journal.run("test.queue", move |store| {
+            for (n, song) in songs.iter().enumerate() {
+                let n = first + n;
+                let task = NewTask {
+                    release_group_mbid: format!("rg-{n}"),
+                    ..new_task(song)
+                };
+                store.insert_track_task(&task, &format!("rec-{n}"), n as f64)?;
+                let details = TaskDetails {
+                    track_title: Some((*song).to_owned()),
+                    ..Default::default()
+                };
+                store.set_task_details(song, &details, n as f64)?;
+            }
+            Ok(())
+        })
+    };
+    queue(&["Amber", "Birch", "Cedar", "Dune", "Elm"], 0)
+        .await
+        .unwrap();
+    let worker = || {
+        worker_over(
+            &db,
+            journal.clone(),
+            &platform.settings,
+            dir.join("slskd"),
+            Arc::new(FixedAlbums::default()),
+            Some(source.host.clone()),
+            platform.events.clone(),
+        )
+    };
+    let first = worker().await.0;
+    let run = |worker: &Arc<downloads::worker::DownloadWorker>, pass| {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.work_once(pass).await })
+    };
+    // A poll round that runs beside a held lookup, never behind it.
+    let poll = |worker: &Arc<downloads::worker::DownloadWorker>| {
+        let worker = worker.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), worker.poll_once())
+                .await
+                .expect("the poll round ran beside the held lookup")
+        }
+    };
+
+    // Nothing downloads yet: no round asks for another.
+    assert!(!poll(&first).await);
+
+    // Amber's search is slow. Birch starts beside it, and the two fill the
+    // cap of 2, so Cedar waits.
+    cap(2);
+    let gate = source.hold("Amber");
+    let pass = run(&first, 1);
+    source.held().await;
+    source.added("Birch").await;
+    gate.close();
+    pass.await.unwrap();
+    assert_eq!(source.adds(), ["Birch", "Amber"]);
+
+    // Cedar is cancelled while its search runs: it never reaches the
+    // client, and Dune takes the slot it held. Amber and Birch are polled
+    // meanwhile, and while they download the rounds keep coming.
+    cap(3);
+    let gate = source.hold("Cedar");
+    let pass = run(&first, 2);
+    source.held().await;
+    assert!(poll(&first).await);
+    journal
+        .run("test.cancel", |store| {
+            store.cancel_task("Cedar", 10.0).map(|_| ())
+        })
+        .await
+        .unwrap();
+    gate.close();
+    pass.await.unwrap();
+    assert_eq!(source.adds(), ["Birch", "Amber", "Dune"]);
+
+    // The worker stops while Elm's search runs; the one built next hands
+    // Elm over once.
+    cap(4);
+    let gate = source.hold("Elm");
+    let pass = run(&first, 3);
+    source.held().await;
+    pass.abort();
+    assert!(pass.await.unwrap_err().is_cancelled());
+    gate.close();
+    let next = worker().await.0;
+    next.work_once(4).await;
+    assert_eq!(source.adds(), ["Birch", "Amber", "Dune", "Elm"]);
+    for (song, attempts) in [
+        ("Amber", 1),
+        ("Birch", 1),
+        ("Cedar", 0),
+        ("Dune", 1),
+        ("Elm", 1),
+    ] {
+        assert_eq!(
+            journal.read_attempts(song).await.unwrap().len(),
+            attempts,
+            "{song}"
+        );
+    }
+
+    // The four downloads finish while Fir's search is held: the poll round
+    // starts their imports at once, without waiting for the lookup.
+    queue(&["Fir"], 5).await.unwrap();
+    cap(5);
+    let gate = source.hold("Fir");
+    let pass = run(&next, 5);
+    source.held().await;
+    source.set_running(false);
+    poll(&next).await;
+    for song in ["Amber", "Birch", "Dune", "Elm"] {
+        let task = journal.read_task(song).await.unwrap().unwrap();
+        assert_ne!(task.status, TaskStatus::Downloading, "{song}");
+    }
+    gate.close();
+    pass.await.unwrap();
+    next.wait_for_landings().await;
+}
+
 const HELD_GROUP: &str = "6d0b7a1e-0000-4000-8000-0000000000a1";
 const HELD_RELEASE: &str = "6d0b7a1e-0000-4000-8000-0000000000a2";
 
@@ -1049,52 +1176,7 @@ const REMASTER_RELEASE: &str = "6d0b7a1e-0000-4000-8000-0000000000a6";
 const MYSTERONS: &str = "6d0b7a1e-0000-4000-8000-0000000000c0";
 const SOUR_TIMES: &str = "6d0b7a1e-0000-4000-8000-0000000000c1";
 
-/// MusicBrainz as a fixed set of releases.
-struct Releases(Vec<droppedneedle_library::matching::Release>);
-
-impl droppedneedle_library::identify::sources::ReleaseSource for Releases {
-    fn search<'a>(
-        &'a self,
-        _title: &'a str,
-        _artist: &'a str,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Result<
-            Vec<droppedneedle_library::identify::sources::ReleaseHit>,
-            droppedneedle_library::identify::sources::SourceError,
-        >,
-    > {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn release<'a>(
-        &'a self,
-        mbid: &'a str,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Result<
-            Option<droppedneedle_library::matching::Release>,
-            droppedneedle_library::identify::sources::SourceError,
-        >,
-    > {
-        let found = self
-            .0
-            .iter()
-            .find(|release| release.answers_to(mbid))
-            .cloned();
-        Box::pin(async move { Ok(found) })
-    }
-
-    fn canonical_recording<'a>(
-        &'a self,
-        _mbid: &'a str,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Result<Option<String>, droppedneedle_library::identify::sources::SourceError>,
-    > {
-        Box::pin(async { Ok(None) })
-    }
-}
+use crate::common::library::LookupOnlyReleases;
 
 /// Portishead's "Dummy" with two tracks.
 fn held_release() -> droppedneedle_library::matching::Release {
@@ -1297,7 +1379,7 @@ impl HeldRig {
             .expect("root adds");
         let landing = droppedneedle_acquire::landing::library::LibraryLanding::new(
             &library,
-            crate::common::library::every_priority(Arc::new(Releases(releases))),
+            crate::common::library::every_priority(Arc::new(LookupOnlyReleases(releases))),
         );
         let acquire = crate::common::bundles::acquire_on(&platform, &library, Arc::new(landing));
         let held_dir = acquire.held.folders().held.clone();
@@ -1321,6 +1403,7 @@ async fn held_files_the_library_could_not_take_are_retried_by_themselves() {
     let tracks = held_release().tracks;
     let (clock, db, acquire, music, held_dir) =
         (&rig.clock, &rig.db, &rig.acquire, &rig.music, &rig.held_dir);
+    let uploaded = clock.now_ms() - MINUTE;
     held_copy(held_dir, "taken.flac", "flac_full_01.flac", "Mysterons", 1);
     held_copy(held_dir, "weak.flac", "flac_full_02.flac", "Sour Times", 2);
     held_copy(held_dir, "free.flac", "flac_full_02.flac", "Sour Times", 2);
@@ -1361,6 +1444,27 @@ async fn held_files_the_library_could_not_take_are_retried_by_themselves() {
     )
     .await;
 
+    // Ada's library is why the upgrade behind the fresh hold ran; she did
+    // not ask for the album. She did hand over the other one.
+    db.write("test.owners", move |tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO download_tasks (id, user_id, release_group_mbid, artist_name, \
+             album_title, status, origin, retry_count, created_at, updated_at) VALUES \
+             ('t-fresh', 'u-ada', '{HELD_GROUP}', 'Portishead', 'Dummy', 'completed', \
+              'upgrade', 0, 1, 1); \
+             UPDATE acquire_held_files SET source_task_id = 't-fresh' WHERE entry_id = {fresh}; \
+             UPDATE acquire_held_entries SET origin = 'upload', created_at = {uploaded} \
+             WHERE id = {waiting};"
+        ))?;
+        Ok(())
+    })
+    .await
+    .expect("owners");
+    let holding = || -> Vec<(String, String)> {
+        db.db()
+            .rows("SELECT user_id, state FROM library_user_albums", [])
+    };
+
     let start = clock.now_ms();
     acquire.held.tend().await;
     assert_eq!(
@@ -1368,6 +1472,7 @@ async fn held_files_the_library_could_not_take_are_retried_by_themselves() {
         "imported",
         "a fresh hold whose place is free goes in at the first pass"
     );
+    assert!(holding().is_empty(), "an upgrade lands nobody");
     assert!(album.join("0102 Sour Times.flac").is_file());
     assert_eq!(retry_of(db, fresh), ("resolved".to_owned(), 0, None));
     assert_eq!(
@@ -1412,10 +1517,27 @@ async fn held_files_the_library_could_not_take_are_retried_by_themselves() {
         "the next gap is fifteen minutes"
     );
 
+    // She took the album out after she uploaded the file that waits.
+    db.write("test.removed", move |tx| {
+        tx.execute(
+            "INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+             SELECT 'u-ada', local_album_id, 'removed', ?1 FROM local_tracks \
+             WHERE availability = 'indexed'",
+            [uploaded + 1],
+        )?;
+        Ok(())
+    })
+    .await
+    .expect("removed");
     std::fs::remove_file(&taken).expect("place freed");
     clock.advance(15 * MINUTE);
     acquire.held.tend().await;
     assert_eq!(held_file(db, "taken.flac").0, "imported");
+    assert_eq!(
+        holding(),
+        [("u-ada".to_owned(), "removed".to_owned())],
+        "the retried upload does not bring back what she removed since"
+    );
     assert!(taken.is_file(), "the held file took its place");
     assert!(!held_dir.join("taken.flac").exists());
     assert_eq!(
@@ -2391,4 +2513,1187 @@ async fn nzb_paced_retry_after_sets_task_backoff() {
     );
     assert_eq!(attempts().await.len(), 1, "one client job is journaled");
     assert_eq!(grabs.load(Ordering::SeqCst), 1, "the grab is sent");
+}
+
+#[test]
+fn watchdog_stalls_wedged_partial_download_at_stall_timeout() {
+    let config = WatchdogConfig::default();
+    let watchdog = Watchdog::new(config.clone());
+    let sample = PollSample {
+        elapsed_seconds: config.stall_timeout_seconds + 10.0,
+        idle_seconds: config.stall_timeout_seconds + 1.0,
+        has_active_transfer: false,
+        downloaded_bytes: 1_048_576,
+        all_terminal: false,
+        all_succeeded: false,
+        materialize_wait_seconds: 0.0,
+    };
+    assert_eq!(
+        watchdog.evaluate(&sample),
+        WatchdogOutcome::Stalled,
+        "wedged partial download with downloaded_bytes > 0 must stall at 30m, not wait 2h"
+    );
+}
+
+#[tokio::test]
+async fn poll_memory_latches_ever_materialized_and_never_started_survives_cleanup_deferral() {
+    use droppedneedle_acquire::downloads::SourceTag;
+    use droppedneedle_acquire::downloads::sources::SourceHandle;
+    use droppedneedle_kernel::runtime_config::secret_sections::SlskdConnection;
+    use droppedneedle_testkit::slskd::{MOCK_API_KEY, MockSlskd};
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "brief", "user").await.expect("user");
+    let dir = db.path().parent().expect("dir").to_path_buf();
+    let slskd_dir = dir.join("slskd");
+    let album_dir = slskd_dir.join("Album");
+    std::fs::create_dir_all(&album_dir).expect("album dir");
+    let on_disk = album_dir.join("01.flac");
+    std::fs::write(&on_disk, b"keep-my-file").expect("file on disk");
+
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_700_000_000_000,
+    ));
+    let db_clocked = AcquireDb::new(
+        db.db().clone(),
+        Arc::clone(&clock) as Arc<dyn droppedneedle_kernel::clock::Clock>,
+    );
+    let journal = Arc::new(Journal::new(db_clocked.clone(), quiet_ticks()));
+
+    let remote = r"@@music\Album\01.flac".to_owned();
+    let handle = SourceHandle {
+        username: "peer-ghost".to_owned(),
+        filenames: vec![remote.clone()],
+        sizes: vec![999_999],
+        job_name: "slskd-never-started".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let handle_json = serde_json::to_string(&handle).expect("encode");
+
+    // Seed a Downloading task whose slskd transfer never materialized.
+    journal
+        .run("test.seed", move |store| {
+            store.insert_task(&new_task("t-ns"), 1_700_000_000.0)?;
+            store.transition_task("t-ns", TaskStatus::Downloading, 1_700_000_000.0, None)?;
+            store.insert_attempt(
+                "t-ns-a0",
+                "t-ns",
+                "soulseek",
+                0,
+                "slskd-never-started",
+                &handle_json,
+                AttemptState::Acquiring,
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("seed");
+
+    let settings = droppedneedle_acquire::test_support::scratch_settings(&dir.join("settings"))
+        .expect("settings");
+    settings
+        .save_secret_blocking(SlskdConnection {
+            enabled: true,
+            url: mock.base_url(),
+            api_key: MOCK_API_KEY.into(),
+            ..SlskdConnection::default()
+        })
+        .expect("slskd saves");
+    crate::common::acquire::review_off_in(&settings);
+
+    // Make slskd fail removals so the deferral case below exercises cleanup retry.
+    mock.fail_removals(true);
+
+    let (worker, _) = crate::common::acquire::worker_over(
+        &db_clocked,
+        journal.clone(),
+        &settings,
+        slskd_dir.clone(),
+        Arc::new(crate::common::acquire::FixedAlbums::default()),
+        None,
+        droppedneedle_kernel::events::EventHub::new(),
+    )
+    .await;
+
+    // Advance past the 90s materialize timeout with populated handle.sizes and no slskd transfers.
+    clock.advance(95_000);
+    worker.run_once(1).await;
+
+    // 1. MaterializeTimeout must NOT quarantine peer-ghost in download_quarantine.
+    let quarantine_rows: i64 = journal
+        .db()
+        .db()
+        .one("SELECT COUNT(*) FROM download_quarantine", []);
+    assert_eq!(
+        quarantine_rows, 0,
+        "NeverStarted / MaterializeTimeout must not poison download_quarantine"
+    );
+    // 2. The file on disk must NOT be deleted by NeverStarted cleanup!
+    assert!(
+        on_disk.is_file(),
+        "NeverStarted cleanup must never call discard or delete files on disk"
+    );
+
+    // 3. Explicit deferral test: seed a second NeverStarted CleanupPending attempt whose abort
+    // fails once, verify error_code stays 'never_started', then retry succeeds without deleting on_disk.
+    let on_disk_2 = album_dir.join("02.flac");
+    std::fs::write(&on_disk_2, b"keep-after-defer").expect("file 2 on disk");
+    let remote2 = r"@@music\Album\02.flac".to_owned();
+    mock.inject_transfer_progress(
+        "peer-defer",
+        &remote2,
+        16,
+        0,
+        "Queued, Remotely",
+        None,
+        None,
+    );
+    let handle2 = SourceHandle {
+        username: "peer-defer".to_owned(),
+        filenames: vec![remote2.clone()],
+        sizes: vec![16],
+        job_name: "slskd-ns-defer".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let handle2_json = serde_json::to_string(&handle2).expect("encode");
+    journal
+        .run("test.seed_defer", move |store| {
+            store.insert_task(&new_task("t-ns-defer"), 1_700_000_000.0)?;
+            store.transition_task("t-ns-defer", TaskStatus::Failed, 1_700_000_000.0, None)?;
+            store.insert_attempt(
+                "t-ns-defer-a0",
+                "t-ns-defer",
+                "soulseek",
+                0,
+                "slskd-ns-defer",
+                &handle2_json,
+                AttemptState::CleanupPending,
+                1_700_000_000.0,
+            )?;
+            let moved = store.transition_attempt(
+                "t-ns-defer-a0",
+                1,
+                AttemptState::CleanupPending,
+                1_700_000_000.0,
+                Some(AttemptDisposition::Discard),
+                Some(Reason::NeverStarted.code()),
+                true,
+            )?;
+            assert!(moved.is_some(), "seed transition must stamp never_started");
+            Ok(())
+        })
+        .await
+        .expect("seed defer");
+
+    // Pass 1: fail_removals=true -> abort fails -> defers, preserving error_code = 'never_started'.
+    worker.run_once(2).await;
+    let deferred = journal.read_attempts("t-ns-defer").await.expect("attempts");
+    assert_eq!(deferred[0].state, AttemptState::CleanupPending);
+    assert_eq!(
+        deferred[0].error_code.as_deref(),
+        Some(Reason::NeverStarted.code()),
+        "cleanup deferral must preserve never_started error_code"
+    );
+    assert!(on_disk_2.is_file(), "file stays during deferral");
+
+    // Pass 2: removals succeed, make attempt due -> completes via abort without deleting on_disk_2!
+    mock.fail_removals(false);
+    db_clocked
+        .write("test.due", |tx| {
+            tx.execute(
+                "UPDATE download_attempts SET next_retry_at = 0 WHERE id = 't-ns-defer-a0'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("due");
+    worker.run_once(3).await;
+    let done = journal.read_attempts("t-ns-defer").await.expect("attempts");
+    assert_eq!(done[0].state, AttemptState::Complete);
+    assert!(
+        on_disk_2.is_file(),
+        "retried NeverStarted cleanup must still use abort and never delete files on disk"
+    );
+}
+
+#[tokio::test]
+async fn transitions_clear_stale_errors_finalize_completed_progress_and_reset_on_failover() {
+    use droppedneedle_acquire::downloads::SourceTag;
+    use droppedneedle_acquire::downloads::queue_rows::ProgressColumns;
+    use droppedneedle_acquire::downloads::sources::SourceHandle;
+    use droppedneedle_kernel::runtime_config::secret_sections::SlskdConnection;
+    use droppedneedle_testkit::slskd::{MOCK_API_KEY, MockSlskd};
+
+    let dir = scratch_dir("state-hygiene");
+    let conn = scratch_store(&dir);
+    let store = DownloadStore::new(&conn);
+
+    // 1. Downloading (outcome = None) clears stale outcome_code and error_message.
+    store.insert_task(&new_task("t-comp"), 100.0).unwrap();
+    store
+        .transition_task(
+            "t-comp",
+            TaskStatus::Queued,
+            101.0,
+            Some(TaskOutcome::new(Reason::Stalled, "prior peer stalled")),
+        )
+        .unwrap();
+    let stale = store.get_task("t-comp").unwrap().unwrap();
+    assert_eq!(stale.outcome_code, Some(Reason::Stalled));
+    assert_eq!(stale.error_message.as_deref(), Some("prior peer stalled"));
+
+    store
+        .transition_task("t-comp", TaskStatus::Downloading, 102.0, None)
+        .unwrap();
+    let live = store.get_task("t-comp").unwrap().unwrap();
+    assert_eq!(
+        live.outcome_code, None,
+        "Downloading with no outcome must clear stale outcome_code"
+    );
+    assert_eq!(
+        live.error_message, None,
+        "Downloading with no outcome must clear stale error_message"
+    );
+
+    // 2. Completed clears stale error/outcome, finalizes 100% progress,
+    // downloaded_bytes = total_size_bytes, files_failed = 0, and clears queue fields.
+    store
+        .transition_task(
+            "t-comp",
+            TaskStatus::Downloading,
+            103.0,
+            Some(TaskOutcome::new(
+                Reason::QueueGaveWay,
+                "queued at peer past wait",
+            )),
+        )
+        .unwrap();
+    store
+        .record_progress(
+            "t-comp",
+            &ProgressColumns {
+                downloaded_bytes: 700,
+                total_bytes: Some(1_000),
+                progress_percent: 70,
+                files_total: 4,
+                files_completed: 3,
+                files_failed: 1,
+                queue_position_start: Some(5),
+                queue_position_end: Some(8),
+                remote_queued: true,
+            },
+            104.0,
+        )
+        .unwrap();
+    store
+        .transition_task("t-comp", TaskStatus::Completed, 105.0, None)
+        .unwrap();
+    let done = store.get_task("t-comp").unwrap().unwrap();
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert_eq!(done.outcome_code, None);
+    assert_eq!(done.error_message, None);
+    assert_eq!(done.progress_percent, 100);
+    assert_eq!(done.downloaded_bytes, 1_000);
+    let (files_failed, remote_queued, q_start, q_end): (i64, i64, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT files_failed, remote_queued, queue_position_start, queue_position_end \
+             FROM download_tasks WHERE id = 't-comp'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(files_failed, 0);
+    assert_eq!(remote_queued, 0);
+    assert_eq!(q_start, None);
+    assert_eq!(q_end, None);
+
+    // 3. complete_after_manual_import also finalizes 100% progress and clears queue/failed fields.
+    store.insert_task(&new_task("t-manual"), 100.0).unwrap();
+    store
+        .transition_task("t-manual", TaskStatus::Downloading, 101.0, None)
+        .unwrap();
+    store
+        .record_progress(
+            "t-manual",
+            &ProgressColumns {
+                downloaded_bytes: 400,
+                total_bytes: Some(1_000),
+                progress_percent: 40,
+                files_total: 2,
+                files_completed: 1,
+                files_failed: 1,
+                queue_position_start: Some(2),
+                queue_position_end: Some(3),
+                remote_queued: true,
+            },
+            102.0,
+        )
+        .unwrap();
+    store
+        .transition_task(
+            "t-manual",
+            TaskStatus::Failed,
+            103.0,
+            Some(TaskOutcome::new(Reason::WeakMatch, "held")),
+        )
+        .unwrap();
+    assert!(
+        store
+            .complete_after_manual_import("t-manual", 104.0)
+            .unwrap()
+    );
+    let manual = store.get_task("t-manual").unwrap().unwrap();
+    assert_eq!(manual.status, TaskStatus::Completed);
+    assert_eq!(manual.progress_percent, 100);
+    assert_eq!(manual.downloaded_bytes, 1_000);
+    let (mf_failed, m_rq, m_qs, m_qe): (i64, i64, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT files_failed, remote_queued, queue_position_start, queue_position_end \
+             FROM download_tasks WHERE id = 't-manual'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((mf_failed, m_rq, m_qs, m_qe), (0, 0, None, None));
+
+    // 4. Worker fail_over and journal_enqueued zero all progress and queue counters.
+    let mock = MockSlskd::start().await.expect("mock starts");
+    mock.log_out(true); // prevent immediate re-enqueue after fail_over so we inspect Queued state
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "brief", "user").await.expect("user");
+    let work_dir = db.path().parent().expect("dir").to_path_buf();
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_700_000_000_000,
+    ));
+    let db_clocked = AcquireDb::new(
+        db.db().clone(),
+        Arc::clone(&clock) as Arc<dyn droppedneedle_kernel::clock::Clock>,
+    );
+    let journal = Arc::new(Journal::new(db_clocked.clone(), quiet_ticks()));
+    let remote = r"@@music\Album\01.flac".to_owned();
+    mock.inject_transfer_progress(
+        "peer-fail",
+        &remote,
+        1_000,
+        0,
+        "Completed, Errored",
+        None,
+        None,
+    );
+    let handle = SourceHandle {
+        username: "peer-fail".to_owned(),
+        filenames: vec![remote.clone()],
+        sizes: vec![1_000],
+        job_name: "slskd-failover-reset".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let handle_json = serde_json::to_string(&handle).expect("encode");
+    journal
+        .run("test.seed_failover", move |store| {
+            store.insert_task(&new_task("t-fo"), 1_700_000_000.0)?;
+            store.transition_task("t-fo", TaskStatus::Downloading, 1_700_000_000.0, None)?;
+            store.record_progress(
+                "t-fo",
+                &ProgressColumns {
+                    downloaded_bytes: 500,
+                    total_bytes: Some(1_000),
+                    progress_percent: 50,
+                    files_total: 2,
+                    files_completed: 1,
+                    files_failed: 1,
+                    queue_position_start: Some(4),
+                    queue_position_end: Some(9),
+                    remote_queued: true,
+                },
+                1_700_000_000.0,
+            )?;
+            store.insert_attempt(
+                "t-fo-a0",
+                "t-fo",
+                "soulseek",
+                0,
+                "slskd-failover-reset",
+                &handle_json,
+                AttemptState::Acquiring,
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("seed failover");
+
+    let settings =
+        droppedneedle_acquire::test_support::scratch_settings(&work_dir.join("settings"))
+            .expect("settings");
+    settings
+        .save_secret_blocking(SlskdConnection {
+            enabled: true,
+            url: mock.base_url(),
+            api_key: MOCK_API_KEY.into(),
+            ..SlskdConnection::default()
+        })
+        .expect("slskd saves");
+    crate::common::acquire::review_off_in(&settings);
+    let (worker, _) = crate::common::acquire::worker_over(
+        &db_clocked,
+        journal.clone(),
+        &settings,
+        work_dir.join("slskd"),
+        Arc::new(crate::common::acquire::FixedAlbums::default()),
+        None,
+        droppedneedle_kernel::events::EventHub::new(),
+    )
+    .await;
+
+    worker.run_once(1).await;
+    let fo_cols = db
+        .db()
+        .read("test.read_fo", |c| {
+            Ok::<_, droppedneedle_kernel::db::DbError>(c.query_row(
+                "SELECT downloaded_bytes, total_size_bytes, progress_percent, \
+                 files_total, files_completed, files_failed, \
+                 queue_position_start, queue_position_end, remote_queued \
+                 FROM download_tasks WHERE id = 't-fo'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                },
+            )?)
+        })
+        .await
+        .expect("read fo");
+    assert_eq!(
+        fo_cols,
+        (0, None, 0, 0, 0, 0, None, None, 0),
+        "fail_over must zero all progress and queue counters"
+    );
+
+    // Now test journal_enqueued zeroing stale progress columns on a fresh Queued task.
+    mock.log_out(false);
+    mock.queue_enqueued(true);
+    mock.script_responses(vec![crate::common::acquire::soulseek_peer(1)]);
+    db_clocked
+        .write("test.seed_enq", |tx| {
+            tx.execute(
+                "INSERT INTO download_tasks \
+                 (id, user_id, artist_name, album_title, release_group_mbid, origin, retry_count, \
+                  status, downloaded_bytes, total_size_bytes, progress_percent, files_total, \
+                  files_completed, files_failed, queue_position_start, queue_position_end, \
+                  remote_queued, outcome_code, error_message, created_at, updated_at) \
+                 VALUES ('t-enq', 'u1', 'artist', 'album', 'rg-enq', 'user', 0, 'queued', \
+                  888, 999, 88, 3, 2, 1, 7, 10, 1, 'stalled', 'stale err', 1700000000000, 1700000000000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed enq");
+    worker.run_once(2).await;
+    let enq_task = journal.read_task("t-enq").await.unwrap().unwrap();
+    assert_eq!(enq_task.status, TaskStatus::Downloading);
+    assert_eq!(enq_task.outcome_code, None);
+    assert_eq!(enq_task.error_message, None);
+    assert_eq!(enq_task.downloaded_bytes, 0);
+    assert_eq!(enq_task.progress_percent, 0);
+    let (e_failed, e_qs, e_qe, e_total): (i64, Option<i64>, Option<i64>, Option<i64>) = db
+        .db()
+        .read("test.read_enq", |c| {
+            Ok::<_, droppedneedle_kernel::db::DbError>(c.query_row(
+                "SELECT files_failed, queue_position_start, queue_position_end, total_size_bytes \
+                 FROM download_tasks WHERE id = 't-enq'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+        .await
+        .expect("read enq");
+    assert_eq!(e_failed, 0);
+    assert_eq!(e_qs, None);
+    assert_eq!(e_qe, None);
+    assert_ne!(
+        e_total,
+        Some(999),
+        "journal_enqueued must clear stale total_size_bytes from prior attempt"
+    );
+}
+
+#[tokio::test]
+async fn auto_retry_reimports_allowlisted_preserved_fault_before_spawning_successor() {
+    use droppedneedle_acquire::downloads::SourceTag;
+    use droppedneedle_acquire::downloads::sources::SourceHandle;
+    use droppedneedle_acquire::landing::library::LibraryLanding;
+    use droppedneedle_kernel::runtime_config::{ConfigStore, Crypto};
+    use droppedneedle_library::identify::sources::ReleaseSource;
+    use droppedneedle_library::scan::EffectivePolicy;
+
+    const GROUP_LOCAL: &str = "7d0b7a1e-0000-4000-8000-000000000001";
+    const REL_LOCAL: &str = "7d0b7a1e-0000-4000-8000-000000000002";
+
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "brief", "user").await.expect("user");
+    let dir = db.path().parent().expect("scratch dir").to_path_buf();
+    let config = Arc::new(
+        ConfigStore::scratch(&dir, Crypto::from_key_bytes(&[9u8; 32]).expect("key"))
+            .expect("config"),
+    );
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_700_000_000_000,
+    ));
+    let platform = crate::common::TestPlatform::on(db.db(), &dir)
+        .clock(Arc::clone(&clock) as Arc<dyn droppedneedle_kernel::clock::Clock>)
+        .settings(config)
+        .build()
+        .await;
+    crate::common::acquire::save_policy(&platform.settings, |policy| {
+        policy.search_review = "off".to_owned();
+        policy.auto_retry_max_attempts = 3;
+        policy.auto_retry_base_interval_minutes = 1;
+    });
+    let (library, _) = crate::common::library::library_at(&platform);
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).expect("music root");
+    library
+        .scans
+        .add_root(
+            Some("music".to_owned()),
+            music.to_string_lossy().into_owned(),
+            EffectivePolicy::Automatic,
+        )
+        .expect("root adds");
+
+    let downloads = dir.join("downloads");
+    let good = vec![
+        crate::acquire_landing::land_file(
+            &downloads.join("good"),
+            "01 - Mysterons.flac",
+            "flac_full_01.flac",
+            "Mysterons",
+            1,
+        ),
+        crate::acquire_landing::land_file(
+            &downloads.join("good"),
+            "02 - Sour Times.flac",
+            "flac_full_02.flac",
+            "Sour Times",
+            2,
+        ),
+    ];
+    let lengths: Vec<Option<u64>> = good
+        .iter()
+        .map(|path| crate::acquire_landing::length_ms(path))
+        .collect();
+    let releases: Arc<dyn ReleaseSource> = Arc::new(crate::acquire_landing::Releases(vec![
+        crate::acquire_landing::release(
+            REL_LOCAL,
+            GROUP_LOCAL,
+            &["Mysterons", "Sour Times"],
+            &lengths,
+        ),
+    ]));
+    let (acquire, fixed) = crate::common::bundles::acquire_serving(
+        &platform,
+        &library,
+        Arc::new(LibraryLanding::new(
+            &library,
+            crate::common::library::every_priority(releases),
+        )),
+    );
+    fixed.serve(&downloads, &good);
+
+    let handle_json = serde_json::to_string(&SourceHandle {
+        job_name: "fixed-job-local".to_owned(),
+        filenames: good
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        ..SourceHandle::new(SourceTag::plugin("fixed"))
+    })
+    .expect("encode handle");
+
+    // Case A: Allowlisted LocalFault with Preserved attempt -> reimports from disk without spawning successor.
+    acquire
+        .journal
+        .run("test.seed_local_fault", {
+            let handle_json = handle_json.clone();
+            move |store| {
+                store.insert_task(
+                    &NewTask {
+                        id: "t-local-fault".to_owned(),
+                        user_id: "u1".to_owned(),
+                        artist_name: "Portishead".to_owned(),
+                        album_title: "Dummy".to_owned(),
+                        release_group_mbid: GROUP_LOCAL.to_owned(),
+                        origin: "user".to_owned(),
+                        retry_count: 0,
+                    },
+                    10.0,
+                )?;
+                store.insert_attempt(
+                    "t-local-fault-a0",
+                    "t-local-fault",
+                    "plugin:fixed",
+                    0,
+                    "fixed-job-local",
+                    &handle_json,
+                    AttemptState::Preserved,
+                    10.0,
+                )?;
+                store.transition_task(
+                    "t-local-fault",
+                    TaskStatus::Failed,
+                    10.0,
+                    Some(TaskOutcome::new(
+                        Reason::LocalFault,
+                        "disk temporarily full",
+                    )),
+                )
+            }
+        })
+        .await
+        .expect("seed local fault");
+
+    acquire.worker.run_once(1).await;
+    acquire.worker.wait_for_landings().await;
+
+    let local_after = acquire
+        .journal
+        .read_task("t-local-fault")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        local_after.status,
+        TaskStatus::Completed,
+        "allowlisted LocalFault with Preserved attempt must auto-reimport and complete"
+    );
+    assert_eq!(
+        local_after.retry_count, 1,
+        "auto-reimport must bump retry_count"
+    );
+    let local_group_count: i64 = db.db().one(
+        "SELECT COUNT(*) FROM download_tasks WHERE release_group_mbid = ?1",
+        [GROUP_LOCAL],
+    );
+    assert_eq!(
+        local_group_count, 1,
+        "auto-reimport must not spawn a successor task"
+    );
+
+    // Case B: FilesMissing tries auto-reimport once on retry_count == 0, then spawns successor on retry_count == 1.
+    let missing_path = downloads.join("missing/01.flac");
+    fixed.serve(&downloads, std::slice::from_ref(&missing_path));
+    let missing_handle = serde_json::to_string(&SourceHandle {
+        job_name: "fixed-job-missing".to_owned(),
+        filenames: vec![missing_path.to_string_lossy().into_owned()],
+        ..SourceHandle::new(SourceTag::plugin("fixed"))
+    })
+    .expect("encode missing handle");
+    acquire
+        .journal
+        .run("test.seed_missing", move |store| {
+            store.insert_task(
+                &NewTask {
+                    id: "t-files-missing".to_owned(),
+                    user_id: "u1".to_owned(),
+                    artist_name: "Artist".to_owned(),
+                    album_title: "Missing".to_owned(),
+                    release_group_mbid: "rg-files-missing".to_owned(),
+                    origin: "user".to_owned(),
+                    retry_count: 0,
+                },
+                10.0,
+            )?;
+            store.insert_attempt(
+                "t-files-missing-a0",
+                "t-files-missing",
+                "plugin:fixed",
+                0,
+                "fixed-job-missing",
+                &missing_handle,
+                AttemptState::Preserved,
+                10.0,
+            )?;
+            store.transition_task(
+                "t-files-missing",
+                TaskStatus::Failed,
+                10.0,
+                Some(TaskOutcome::new(Reason::FilesMissing, "mount vanished")),
+            )
+        })
+        .await
+        .expect("seed missing");
+
+    // Pass 1: retry_count == 0 -> tries reimport, fails again with FilesMissing, bumps retry_count to 1, no successor.
+    acquire.worker.run_once(2).await;
+    acquire.worker.wait_for_landings().await;
+    let missing_after_1 = acquire
+        .journal
+        .read_task("t-files-missing")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(missing_after_1.status, TaskStatus::Failed);
+    assert_eq!(
+        missing_after_1.retry_count, 1,
+        "FilesMissing on retry_count == 0 must try auto-reimport once"
+    );
+    let missing_count_1: i64 = db.db().one(
+        "SELECT COUNT(*) FROM download_tasks WHERE release_group_mbid = 'rg-files-missing'",
+        [],
+    );
+    assert_eq!(
+        missing_count_1, 1,
+        "first FilesMissing retry must reimport rather than spawn successor"
+    );
+
+    // Pass 2: advance past the retry interval; retry_count == 1 -> skips reimport and spawns a fresh successor!
+    clock.advance(60 * 60 * 1_000);
+    acquire.worker.run_once(3).await;
+    acquire.worker.wait_for_landings().await;
+    let missing_count_2: i64 = db.db().one(
+        "SELECT COUNT(*) FROM download_tasks WHERE release_group_mbid = 'rg-files-missing'",
+        [],
+    );
+    assert_eq!(
+        missing_count_2, 2,
+        "second FilesMissing retry (retry_count == 1) must spawn a fresh successor"
+    );
+
+    // Case C: Non-allowlisted reasons (NeverStarted, SizeMismatch, ClientDropped, NoSource, None)
+    // skip reimport and spawn a fresh successor immediately.
+    fixed.serve(&downloads, &good);
+    let non_allowlisted: [(&str, &str, Option<Reason>); 5] = [
+        ("t-skip-ns", "rg-skip-ns", Some(Reason::NeverStarted)),
+        ("t-skip-sm", "rg-skip-sm", Some(Reason::SizeMismatch)),
+        ("t-skip-cd", "rg-skip-cd", Some(Reason::ClientDropped)),
+        ("t-skip-nosrc", "rg-skip-nosrc", Some(Reason::NoSource)),
+        ("t-skip-none", "rg-skip-none", None),
+    ];
+    acquire
+        .journal
+        .run("test.seed_non_allowlisted", {
+            let handle_json = handle_json.clone();
+            move |store| {
+                for (id, rg, reason) in non_allowlisted {
+                    store.insert_task(
+                        &NewTask {
+                            id: id.to_owned(),
+                            user_id: "u1".to_owned(),
+                            artist_name: "Artist".to_owned(),
+                            album_title: "Album".to_owned(),
+                            release_group_mbid: rg.to_owned(),
+                            origin: "user".to_owned(),
+                            retry_count: 0,
+                        },
+                        10.0,
+                    )?;
+                    store.insert_attempt(
+                        &format!("{id}-a0"),
+                        id,
+                        "plugin:fixed",
+                        0,
+                        &format!("fixed-job-{id}"),
+                        &handle_json,
+                        AttemptState::Preserved,
+                        10.0,
+                    )?;
+                    let outcome = reason.map(|r| TaskOutcome::new(r, "non-reimportable failure"));
+                    store.transition_task(id, TaskStatus::Failed, 10.0, outcome)?;
+                }
+                Ok(())
+            }
+        })
+        .await
+        .expect("seed non-allowlisted");
+
+    acquire.worker.run_once(4).await;
+    acquire.worker.wait_for_landings().await;
+
+    for (id, rg, reason) in non_allowlisted {
+        let orig = acquire.journal.read_task(id).await.unwrap().unwrap();
+        assert_eq!(
+            orig.status,
+            TaskStatus::Failed,
+            "non-allowlisted {reason:?} must not auto-reimport original task"
+        );
+        assert_eq!(
+            orig.retry_count, 0,
+            "non-allowlisted {reason:?} must not bump original task retry_count"
+        );
+        let count: i64 = db.db().one(
+            "SELECT COUNT(*) FROM download_tasks WHERE release_group_mbid = ?1",
+            [rg],
+        );
+        assert_eq!(
+            count, 2,
+            "non-allowlisted {reason:?} must spawn a fresh successor immediately"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_task_during_enqueue_skips_client_and_emits_no_warn() {
+    use droppedneedle_acquire::slskd::{ReqwestSlskdHttp, SlskdClient};
+    use droppedneedle_kernel::http_client::HttpClientFactory;
+    use droppedneedle_kernel::runtime_config::secret_sections::SlskdConnection;
+    use droppedneedle_testkit::slskd::{MOCK_API_KEY, MockSlskd};
+    use tracing::instrument::WithSubscriber as _;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    mock.script_responses(vec![crate::common::acquire::soulseek_peer(1)]);
+    mock.queue_enqueued(true);
+    mock.set_handler_delay_ms(300);
+
+    let db = AcquireDb::scratch().expect("scratch db");
+    db.add_user("u1", "brief", "user").await.expect("user");
+    let dir = db.path().parent().expect("dir").to_path_buf();
+    let journal = Arc::new(Journal::new(db.clone(), quiet_ticks()));
+    let settings = droppedneedle_acquire::test_support::scratch_settings(&dir.join("settings"))
+        .expect("settings");
+    settings
+        .save_secret_blocking(SlskdConnection {
+            enabled: true,
+            url: mock.base_url(),
+            api_key: MOCK_API_KEY.into(),
+            ..SlskdConnection::default()
+        })
+        .expect("slskd saves");
+    crate::common::acquire::review_off_in(&settings);
+    let (worker, _) = crate::common::acquire::worker_over(
+        &db,
+        journal.clone(),
+        &settings,
+        dir.join("slskd"),
+        Arc::new(crate::common::acquire::FixedAlbums::default()),
+        None,
+        droppedneedle_kernel::events::EventHub::new(),
+    )
+    .await;
+
+    let http = HttpClientFactory::new().expect("http");
+    let slskd_client = SlskdClient::new(ReqwestSlskdHttp::new(
+        http.same_host_redirects().clone(),
+        &mock.base_url(),
+        MOCK_API_KEY,
+    ));
+
+    // Race A: Cancel during the slow slskd search, BEFORE SlskdSource::enqueue_pick posts to slskd.
+    journal
+        .run("test.seed_race_a", |store| {
+            store.insert_task(&new_task("t-cancel-search"), 1_000.0)
+        })
+        .await
+        .expect("seed race A");
+
+    let (dispatch_a, warn_buf_a) = crate::common::logs::warnings();
+    let run_a = {
+        let worker = worker.clone();
+        async move { worker.run_once(1).await }.with_subscriber(dispatch_a)
+    };
+    let cancel_a = async {
+        // `max_in_flight` bumps before MockSlskd's search handler delay, whereas
+        // `search_texts` is recorded only after the sleep finishes.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while mock.max_in_flight() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Race A search entered mock handler within 10s");
+        journal
+            .run("test.cancel_a", |store| {
+                store.cancel_task("t-cancel-search", 1_001.0)
+            })
+            .await
+            .expect("cancel A");
+    };
+    tokio::join!(run_a, cancel_a);
+
+    let task_a = journal.read_task("t-cancel-search").await.unwrap().unwrap();
+    assert_eq!(task_a.status, TaskStatus::Cancelled);
+    assert!(
+        journal
+            .read_attempts("t-cancel-search")
+            .await
+            .unwrap()
+            .is_empty(),
+        "cancelled-during-search task must have no attempts"
+    );
+    let transfers_a = slskd_client
+        .get_downloads("peer-1")
+        .await
+        .expect("get downloads");
+    assert!(
+        transfers_a.is_empty(),
+        "pre-enqueue cancel check must skip posting to slskd: {transfers_a:?}"
+    );
+    // MockSlskd only inserts a peer bucket in `transfers` when POST /transfers/downloads/{peer}
+    // is called; an empty list from GET /api/v0/transfers/downloads proves enqueue was never sent.
+    let all_a_bytes = http
+        .no_redirect()
+        .get(format!("{}/api/v0/transfers/downloads", mock.base_url()))
+        .header("X-API-Key", MOCK_API_KEY)
+        .send()
+        .await
+        .expect("all_transfers A")
+        .bytes()
+        .await
+        .expect("bytes A");
+    let all_a: serde_json::Value = serde_json::from_slice(&all_a_bytes).expect("json A");
+    assert_eq!(
+        all_a,
+        serde_json::json!([]),
+        "pre-enqueue cancel must skip posting to slskd altogether: {all_a}"
+    );
+    let warns_a = String::from_utf8(warn_buf_a.lock().unwrap().clone()).unwrap();
+    let worker_warns_a: Vec<&str> = warns_a
+        .lines()
+        .filter(|line| line.contains("droppedneedle_acquire::downloads::"))
+        .collect();
+    assert!(
+        worker_warns_a.is_empty(),
+        "cancelling during search must emit zero download-worker WARN logs, got:\n{}",
+        worker_warns_a.join("\n")
+    );
+
+    // Race B: Cancel AFTER SlskdSource::enqueue_pick posts to slskd (while enqueue HTTP handler
+    // is in flight), so journal_enqueued sees Journaled::AlreadyTerminal, aborts cleanly, and
+    // emits zero WARN logs.
+    mock.reset();
+    mock.script_responses(vec![crate::common::acquire::soulseek_peer(1)]);
+    mock.queue_enqueued(true);
+    mock.set_handler_delay_ms(350);
+
+    journal
+        .run("test.seed_race_b", |store| {
+            store.insert_task(
+                &NewTask {
+                    album_title: "album-b".to_owned(),
+                    release_group_mbid: "rg-cancel-journal".to_owned(),
+                    ..new_task("t-cancel-journal")
+                },
+                1_000.0,
+            )
+        })
+        .await
+        .expect("seed race B");
+
+    let (dispatch_b, warn_buf_b) = crate::common::logs::warnings();
+    let run_b = {
+        let worker = worker.clone();
+        async move { worker.run_once(2).await }.with_subscriber(dispatch_b)
+    };
+    let cancel_b = async {
+        // Wait for the search to be deleted, then briefly for POST /transfers/downloads/peer-1
+        // to pass the pre-enqueue check and enter MockSlskd's 350ms delayed enqueue handler.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while mock.deleted_searches() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Race B search completed and deleted within 10s");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        journal
+            .run("test.cancel_b", |store| {
+                store.cancel_task("t-cancel-journal", 1_001.0)
+            })
+            .await
+            .expect("cancel B");
+    };
+    tokio::join!(run_b, cancel_b);
+
+    let task_b = journal
+        .read_task("t-cancel-journal")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task_b.status, TaskStatus::Cancelled);
+    assert!(
+        journal
+            .read_attempts("t-cancel-journal")
+            .await
+            .unwrap()
+            .is_empty(),
+        "cancelled-before-journal task must have no attempts"
+    );
+    let transfers_b = slskd_client
+        .get_downloads("peer-1")
+        .await
+        .expect("get downloads");
+    assert!(
+        transfers_b.is_empty(),
+        "journal_enqueued AlreadyTerminal must abort the untracked slskd job: {transfers_b:?}"
+    );
+    // Verify POST /transfers/downloads/peer-1 really did run before abort (so Race B exercised
+    // Journaled::AlreadyTerminal rather than the pre-enqueue check).
+    let all_b_bytes = http
+        .no_redirect()
+        .get(format!("{}/api/v0/transfers/downloads", mock.base_url()))
+        .header("X-API-Key", MOCK_API_KEY)
+        .send()
+        .await
+        .expect("all_transfers B")
+        .bytes()
+        .await
+        .expect("bytes B");
+    let all_b: serde_json::Value = serde_json::from_slice(&all_b_bytes).expect("json B");
+    assert_eq!(
+        all_b.as_array().map(Vec::len),
+        Some(1),
+        "Race B must have reached slskd enqueue and then aborted via Journaled::AlreadyTerminal: {all_b}"
+    );
+    let warns_b = String::from_utf8(warn_buf_b.lock().unwrap().clone()).unwrap();
+    let worker_warns_b: Vec<&str> = warns_b
+        .lines()
+        .filter(|line| line.contains("droppedneedle_acquire::downloads::"))
+        .collect();
+    assert!(
+        worker_warns_b.is_empty(),
+        "Journaled::AlreadyTerminal must emit zero download-worker WARN logs, got:\n{}",
+        worker_warns_b.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn away_source_keeps_trying_while_refused_source_waits_six_hours() {
+    use crate::common::{TestPlatform, acquire, library, plugin_fakes};
+    use droppedneedle_kernel::runtime_config::secret_sections::SlskdConnection;
+    use droppedneedle_kernel::{db::Db, test_support::ManualClock};
+    use droppedneedle_plugins::{
+        host::PluginHost, protocol::methods, runtime::CallError, wiring::tick_store,
+    };
+    use droppedneedle_testkit::slskd::{MOCK_API_KEY, MockSlskd};
+    use serde_json::json;
+
+    const NOW: i64 = 1_700_000_000;
+    const STEP_MS: i64 = 15 * 60 * 1000;
+    let clock = Arc::new(ManualClock::at(NOW * 1000));
+    let db = AcquireDb::new(Db::scratch("away-source-waits").unwrap(), clock.clone());
+    db.add_user("u1", "brief", "user").await.unwrap();
+    let dir = db.path().parent().unwrap().to_path_buf();
+    let journal = Arc::new(Journal::new(db.clone(), quiet_ticks()));
+    let platform = TestPlatform::on(db.db(), &dir)
+        .clock(clock.clone())
+        .build()
+        .await;
+    let settings = platform.settings.clone();
+
+    let folder = platform.config.plugins_dir().join("other");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.toml"),
+        "[plugin]\nname=\"other\"\nversion=\"1.0.0\"\napi_version=2\nentrypoint=\"plugin:Other\"\n\
+         capabilities=[\"download_client\",\"indexer\"]\n[[capability]]\nid=\"download_client\"\n\
+         source=\"other\"\ndisplay_name=\"Other\"\n[[capability]]\nid=\"indexer\"\n",
+    )
+    .unwrap();
+    let conn = Arc::new(plugin_fakes::FakeConnection::new());
+    conn.answer(methods::SEARCH_ALBUM, Ok(json!([])));
+    let plugins = PluginHost::new(
+        platform.config.plugins_dir(),
+        settings.clone(),
+        Arc::new(plugin_fakes::SingleLauncher(conn.clone())),
+        tick_store(&platform),
+        library::library_at(&platform).0.core,
+    );
+    plugins.load_all();
+    plugins
+        .update_settings("other", true, Default::default())
+        .unwrap();
+
+    let mock = MockSlskd::start().await.unwrap();
+    mock.refuse_while(Some("Disconnected"));
+    settings
+        .save_secret_blocking(SlskdConnection {
+            enabled: true,
+            url: mock.base_url(),
+            api_key: MOCK_API_KEY.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    acquire::review_off_in(&settings);
+    let (worker, _) = acquire::worker_over(
+        &db,
+        journal.clone(),
+        &settings,
+        dir.join("slskd"),
+        Arc::new(acquire::FixedAlbums::default()),
+        Some(plugins),
+        platform.events.clone(),
+    )
+    .await;
+    let searches = || conn.calls_to(methods::SEARCH_ALBUM).len();
+
+    // 1. Over 7 hours (29 passes, 15m apart): slskd tried every time, plugin only at 0h and 6h.
+    journal
+        .run("test.seed", |s| {
+            s.insert_task(&new_task("t-away"), NOW as f64)
+        })
+        .await
+        .unwrap();
+    for pass in 0u64..=28 {
+        if pass > 0 {
+            clock.advance(STEP_MS);
+        }
+        worker.work_once(pass + 1).await;
+    }
+    let waiting = journal.read_task("t-away").await.unwrap().unwrap();
+    assert_eq!(waiting.status, TaskStatus::Queued);
+    assert_eq!((mock.statuses().requests(), searches()), (29, 2));
+
+    // 2. Saving download policy re-asks the refused plugin at the next try; slskd returning starts it.
+    acquire::save_policy(&settings, |p| p.ignored_terms = vec!["promo".into()]);
+    clock.advance(STEP_MS);
+    worker.work_once(30).await;
+    assert_eq!(searches(), 3);
+    mock.refuse_while(None);
+    mock.script_responses(vec![acquire::soulseek_peer(1)]);
+    mock.queue_enqueued(true);
+    clock.advance(STEP_MS);
+    worker.work_once(31).await;
+    let started = journal.read_task("t-away").await.unwrap().unwrap();
+    assert_eq!((started.status, searches()), (TaskStatus::Downloading, 3));
+
+    // 3. A search that failed is asked again at the next try. When the away source returns with
+    // nothing, a remembered refusal keeps its precedence.
+    conn.answer(methods::SEARCH_ALBUM, Err(CallError::Timeout));
+    mock.refuse_while(Some("Disconnected"));
+    let second = NewTask {
+        release_group_mbid: "rg-2".into(),
+        ..new_task("t-prec")
+    };
+    journal
+        .run("test.seed", move |s| s.insert_task(&second, NOW as f64))
+        .await
+        .unwrap();
+    worker.work_once(32).await;
+    conn.answer(
+        methods::SEARCH_ALBUM,
+        Ok(json!([{"title": "artist - album promo", "size_bytes": 1, "score": 1.0, "payload": "p1"}])),
+    );
+    clock.advance(STEP_MS);
+    worker.work_once(33).await;
+    assert_eq!(searches(), 5);
+    mock.refuse_while(None);
+    mock.script_responses(vec![]);
+    clock.advance(STEP_MS);
+    worker.work_once(34).await;
+    let settled = journal.read_task("t-prec").await.unwrap().unwrap();
+    assert_eq!(
+        (settled.status, settled.outcome_code),
+        (TaskStatus::Failed, Some(Reason::NothingAllowed))
+    );
+    assert_eq!(searches(), 5);
 }

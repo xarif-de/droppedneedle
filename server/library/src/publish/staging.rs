@@ -18,10 +18,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::super::tags::save::{accepts, check_writable, writable};
+use super::super::tags::save::{accepts, check_writable, inspect_file, writable};
 
 use super::super::tags::{
-    AudioFormat, Refusal, TagEdit, TagField, TagsError, TrackFile, format_for_path, read_document,
+    AudioFormat, Refusal, TagEdit, TagField, TagsError, TrackFile, format_for_path,
 };
 use super::PublishError;
 use super::tags_seam::{
@@ -200,6 +200,7 @@ pub fn stage_normalized_tags(
     pictures: Option<&[super::super::tags::save::PictureSpec]>,
     original_bytes: Option<Vec<u8>>,
     source_sha256: &str,
+    planned_before: Option<(&Path, &str, &TagDocument)>,
 ) -> Result<
     (
         super::super::tags::save::SavedInPlace,
@@ -222,34 +223,46 @@ pub fn stage_normalized_tags(
         Some(bytes) => bytes,
         None => std::fs::read(temp)?,
     };
+    let original_len = original_bytes.len();
     let (raw_snapshot, raw_blob) =
         raw_header::capture_raw_header(format, &original_bytes).map_err(map_refusal)?;
     let healed_bytes =
         raw_header::heal_container_bytes(format, &original_bytes).map_err(map_refusal)?;
+    drop(original_bytes);
     overwrite_temp(temp, &healed_bytes)?;
-    let saved = if !managed_updates.is_empty()
+    if let Some((root, track_id, expected)) = planned_before {
+        let actual = document_for_write(TrackFile::new(root, temp), managed_updates, false)?;
+        if actual != *expected {
+            return Err(PublishError::Validation(
+                format!("repaired tags for track {track_id} differed from planning").into(),
+            ));
+        }
+    }
+    let (saved, final_bytes) = if !managed_updates.is_empty()
         || pictures.is_some()
         || raw_header::needs_structural_healing(format, &healed_bytes)
     {
         let edits = tag_edits(managed_updates);
-        super::super::tags::save::save_in_place_with_bytes(
+        let saved = super::super::tags::save::save_in_place_with_bytes(
             temp,
             &edits,
             pictures,
             Some(healed_bytes),
         )
-        .map_err(|error| map_tags_error(temp, error))?
+        .map_err(|error| map_tags_error(temp, error))?;
+        let final_bytes = std::fs::read(temp)?;
+        (saved, final_bytes)
     } else {
-        saved_from_bytes(temp, format, &healed_bytes, 1)?
+        let saved = saved_from_bytes(temp, format, &healed_bytes, 1)?;
+        (saved, healed_bytes)
     };
-    let final_bytes = std::fs::read(temp)?;
     let final_digest = raw_header::core_audio_digest(format, &final_bytes).map_err(map_refusal)?;
     if final_digest != raw_snapshot.original_audio_digest {
         return Err(PublishError::TagRefused(
             "normalized file audio digest diverged from original".into(),
         ));
     }
-    let mut round_trip = Vec::with_capacity(original_bytes.len());
+    let mut round_trip = Vec::with_capacity(original_len);
     raw_header::reconstruct_raw_header(
         format,
         &raw_blob,
@@ -258,6 +271,7 @@ pub fn stage_normalized_tags(
         &mut round_trip,
     )
     .map_err(map_refusal)?;
+    drop(final_bytes);
     if super::snapshots::sha256_hex(&round_trip) != source_sha256 {
         return Err(PublishError::TagRefused(
             "raw header undo round-trip did not reproduce original file bytes".into(),
@@ -272,13 +286,22 @@ pub fn stage_normalized_tags(
 /// round-trip; unknown frames and custom tags stay preserved by the
 /// save wrapper's byte-level handling, not by this document.
 pub fn document_from_file(file: TrackFile<'_>) -> Result<TagDocument, PublishError> {
+    document_from_file_with(file, false)
+}
+
+fn document_from_file_with(
+    file: TrackFile<'_>,
+    check_healing: bool,
+) -> Result<TagDocument, PublishError> {
     let name = message_name_path(file.path());
-    let fields = read_document(file).map_err(|error| match error {
-        TagsError::UnrecognizedExtension { extension } => {
-            PublishError::Capability(format!("format {extension} has no staged writer").into())
-        }
-        other => PublishError::Validation(sanitize_tags_message(&name, other).into()),
-    })?;
+    let fields = inspect_file(file, check_healing)
+        .and_then(|inspected| inspected.field_document())
+        .map_err(|error| match error {
+            TagsError::UnrecognizedExtension { extension } => {
+                PublishError::Capability(format!("format {extension} has no staged writer").into())
+            }
+            other => PublishError::Validation(sanitize_tags_message(&name, other).into()),
+        })?;
     Ok(document_from_fields(fields))
 }
 
@@ -334,8 +357,9 @@ pub fn document_from_fields(fields: super::super::tags::FieldDocument) -> TagDoc
 pub fn document_for_write(
     file: TrackFile<'_>,
     updates: &TagUpdates,
+    heal: bool,
 ) -> Result<TagDocument, PublishError> {
-    let mut document = document_from_file(file)?;
+    let mut document = document_from_file_with(file, heal)?;
     let opaque = updates.targets().find_map(|target| match target {
         TagTarget::Field(field) if document.opaque.iter().any(|name| name == field.name()) => {
             Some(field.name())

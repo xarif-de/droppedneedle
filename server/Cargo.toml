@@ -1,24 +1,25 @@
 [workspace]
 resolver = "2"
-members = [".", "acquire", "auth", "catalog", "compat", "gates", "kernel", "library", "media", "plugins", "providers", "testkit", "tool"]
+members = [".", "acquire", "auth", "catalog", "compat", "gates", "kernel", "library", "media", "plugins", "providers", "sound", "testkit", "tool"]
 
 [workspace.package]
-version = "3.4.0"
+version = "3.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
-droppedneedle-acquire = { path = "acquire", version = "3.4.0" }
-droppedneedle-auth = { path = "auth", version = "3.4.0" }
-droppedneedle-catalog = { path = "catalog", version = "3.4.0" }
-droppedneedle-compat = { path = "compat", version = "3.4.0" }
-droppedneedle-kernel = { path = "kernel", version = "3.4.0" }
-droppedneedle-library = { path = "library", version = "3.4.0" }
-droppedneedle-media = { path = "media", version = "3.4.0" }
-droppedneedle-plugins = { path = "plugins", version = "3.4.0" }
-droppedneedle-providers = { path = "providers", version = "3.4.0" }
-droppedneedle-tool = { path = "tool", version = "3.4.0" }
+droppedneedle-acquire = { path = "acquire", version = "3.5.0" }
+droppedneedle-auth = { path = "auth", version = "3.5.0" }
+droppedneedle-catalog = { path = "catalog", version = "3.5.0" }
+droppedneedle-compat = { path = "compat", version = "3.5.0" }
+droppedneedle-kernel = { path = "kernel", version = "3.5.0" }
+droppedneedle-library = { path = "library", version = "3.5.0" }
+droppedneedle-media = { path = "media", version = "3.5.0" }
+droppedneedle-plugins = { path = "plugins", version = "3.5.0" }
+droppedneedle-providers = { path = "providers", version = "3.5.0" }
+droppedneedle-sound = { path = "sound", version = "3.5.0" }
+droppedneedle-tool = { path = "tool", version = "3.5.0" }
 argon2 = { version = "0.6", features = ["alloc"] }
 axum = { version = "0.8", features = ["json", "query", "http1", "matched-path", "multipart"] }
 base64 = "0.22"
@@ -31,7 +32,7 @@ chacha20poly1305 = "0.10"
 deunicode = "1"
 flate2 = "1"
 futures-util = "0.3"
-getrandom = "0.3"
+getrandom = "0.4"
 hex = "0.4"
 ipnet = "2"
 libc = "0.2"
@@ -39,8 +40,8 @@ lofty = "0.25"
 md5 = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls"] }
 ring = "0.17"
-sha1 = "0.10"
-rubato = "0.16"
+sha1 = "0.11"
+rubato = { version = "0.16", default-features = false }
 realfft = "3.5"
 percent-encoding = "2"
 # fallible_uint keeps the u64 and usize conversions, which fail out of i64 range.
@@ -55,7 +56,7 @@ symphonia = { version = "0.6", features = ["aac", "alac", "isomp4", "mp3"] }
 symphonia-adapter-libopus = "0.3"
 thiserror = "2"
 # Sound analysis runs its two small ONNX models on this pure-Rust runtime.
-tract-onnx = "0.23.10"
+tract-onnx = { version = "0.23.10", default-features = false }
 unicode-normalization = "0.1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
@@ -69,7 +70,7 @@ utoipa = "5"
 # 0.3 needs utoipa 6.
 utoipa-axum = "=0.2.0"
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
 hmac = "0.13"
@@ -95,7 +96,7 @@ serde-saphyr = { version = "=2.2.0", default-features = false, features = ["dese
 # Unicode script classes for Picard's "is this name in Latin script" test
 # when translating artist names. Already in the tree under tracing's
 # env-filter (regex-automata, regex-syntax).
-regex = "1.13.1"
+regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-gencat", "unicode-script"] }
 # Joins the parts of a declared SQL statement at compile time, so a
 # statement built from a column list is still one `&'static str` the schema
 # test can prepare. Zlib. It brings three small crates of the same author
@@ -124,12 +125,14 @@ droppedneedle-library.workspace = true
 droppedneedle-media.workspace = true
 droppedneedle-plugins.workspace = true
 droppedneedle-providers.workspace = true
+droppedneedle-sound.workspace = true
 axum.workspace = true
 base64.workspace = true
 bcrypt.workspace = true
 futures-util.workspace = true
 libc.workspace = true
 percent-encoding.workspace = true
+quick-xml.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -157,6 +160,7 @@ test-support = [
     "droppedneedle-acquire/test-support",
     "droppedneedle-compat/test-support",
     "droppedneedle-plugins/test-support",
+    "droppedneedle-sound/test-support",
 ]
 
 [dev-dependencies]
@@ -169,23 +173,103 @@ hex.workspace = true
 image.workspace = true
 md5.workspace = true
 lofty.workspace = true
-regex.workspace = true
+regex = { workspace = true, features = ["default"] }
 ring.workspace = true
 toml.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 zip.workspace = true
 
+[package.metadata.cargo-machete]
+# Used by shared integration test helper `tests/common/sources.rs`, included via
+# `#[path = "../common/mod.rs"]` which cargo-machete does not walk.
+ignored = ["toml"]
+
 # The profile the shipped binaries are built with (the dev image and
-# releases): thin link-time optimisation, no symbols or debug info. Fat LTO
-# with one codegen unit linked the server alone for about 15 minutes and ran
-# the 16 GB arm64 runner out of memory.
+# releases): no symbols or debug info, and no cross-crate link-time
+# optimisation. Each crate is still fully optimised, without carrying
+# bitcode for a link that takes minutes and much more memory, and the hot
+# paths live inside single crates (libsqlite3-sys, tract-linalg, argon2,
+# brotli).
 [profile.release]
 strip = true
-lto = "thin"
+lto = false
+codegen-units = 16
 
-# Release without link-time optimisation, which builds much quicker and with
-# less memory: what `make image` builds by default.
+# Size-heavy crates off the hot paths build for size. rustfft alone adds
+# about 15 MB of AVX and SSE code at opt-level 3, and the tag parsers,
+# decoders, OpenAPI schema code and ONNX graph loaders are cold. The model
+# runtime's kernels (tract-linalg, tract-core, tract-data, tract-extra),
+# ndarray, SQLite, the password hashes, brotli and the resampler stay at
+# opt-level 3.
+[profile.release.package.rustfft]
+opt-level = "s"
+
+[profile.release.package.utoipa]
+opt-level = "s"
+
+[profile.release.package.lofty]
+opt-level = "s"
+
+[profile.release.package.tract-onnx]
+opt-level = "s"
+
+[profile.release.package.tract-hir]
+opt-level = "s"
+
+[profile.release.package.tract-nnef]
+opt-level = "s"
+
+[profile.release.package.tract-onnx-opl]
+opt-level = "s"
+
+[profile.release.package.symphonia-adapter-libopus]
+opt-level = "s"
+
+[profile.release.package.symphonia-bundle-flac]
+opt-level = "s"
+
+[profile.release.package.symphonia-bundle-mp3]
+opt-level = "s"
+
+[profile.release.package.symphonia-codec-aac]
+opt-level = "s"
+
+[profile.release.package.symphonia-codec-adpcm]
+opt-level = "s"
+
+[profile.release.package.symphonia-codec-alac]
+opt-level = "s"
+
+[profile.release.package.symphonia-codec-pcm]
+opt-level = "s"
+
+[profile.release.package.symphonia-codec-vorbis]
+opt-level = "s"
+
+[profile.release.package.symphonia-common]
+opt-level = "s"
+
+[profile.release.package.symphonia-core]
+opt-level = "s"
+
+[profile.release.package.symphonia-format-isomp4]
+opt-level = "s"
+
+[profile.release.package.symphonia-format-mkv]
+opt-level = "s"
+
+[profile.release.package.symphonia-format-ogg]
+opt-level = "s"
+
+[profile.release.package.symphonia-format-riff]
+opt-level = "s"
+
+[profile.release.package.symphonia-metadata]
+opt-level = "s"
+
+# The release profile under its own name, so its output folder stays apart
+# from a shipping build's: what `make image` builds by default.
 [profile.local]
 inherits = "release"
 lto = false
@@ -260,9 +344,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.tract-extra]
-opt-level = 3
-
-[profile.dev.package.tract-transformers]
 opt-level = 3
 
 [profile.dev.package.rubato]

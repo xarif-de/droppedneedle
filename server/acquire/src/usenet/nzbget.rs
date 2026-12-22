@@ -21,9 +21,9 @@ use tokio::sync::Mutex;
 use super::nzbget_models::{ConfigEntry, Group, HistoryItem, RpcReply};
 use super::policy::UsenetPolicy;
 use super::sabnzbd::{
-    DIAGNOSIS_SAMPLE, Health, MAX_NZB_BYTES, Materialization, MountDiagnosis, NzbFetchError,
-    NzbGrab, TaskHandle, TaskStatus, dir_has_file, exact_local_storage, fetch_nzb, grab_nzb,
-    local_storage, mount_has_any_file, mount_healthy, non_empty, redact_query_secrets,
+    Health, MAX_NZB_BYTES, Materialization, MountDiagnosis, NzbFetchError, NzbGrab, TaskHandle,
+    TaskStatus, diagnose_mount, exact_local_storage, fetch_nzb, grab_nzb, mount_healthy, non_empty,
+    redact_query_secrets,
 };
 use crate::client_error::{ClientError, Service};
 use crate::http::{check_and_read, join_url, retrying};
@@ -56,6 +56,10 @@ pub enum NzbgetError {
         /// The indexer's status code.
         status: u16,
     },
+    /// The indexer no longer has the release (code 300, HTTP 404 or 410):
+    /// the same link can never answer, so the release is blocklisted.
+    #[error("the indexer no longer has this release")]
+    NzbGone,
     /// The indexer is at its grab cap or asked us to slow down.
     #[error("the indexer is limiting NZB grabs")]
     NzbPaced {
@@ -527,6 +531,7 @@ impl NzbgetQueue {
             Err(NzbFetchError::Definitive { status, .. }) => {
                 return Err(NzbgetError::NzbRefused { status: *status });
             }
+            Err(NzbFetchError::Gone) => return Err(NzbgetError::NzbGone),
             Err(NzbFetchError::Paced { retry_after }) => {
                 return Err(NzbgetError::NzbPaced {
                     retry_after: *retry_after,
@@ -676,52 +681,17 @@ impl NzbgetQueue {
     /// is caught proactively. Never raises.
     pub async fn diagnose_downloads_mount(&self) -> MountDiagnosis {
         let client_dir = self.complete_dir().await;
-        let empty = |client_dir: String| MountDiagnosis {
-            supported: true,
-            completed_downloads: 0,
-            mount_has_files: true,
-            resolvable_downloads: 0,
-            sampled_downloads: 0,
-            client_downloads_dir: non_empty(client_dir),
-        };
-        let Ok(history) = self.client.history(self.policy.poll_timeout).await else {
-            return empty(client_dir);
-        };
-        let completed: Vec<&HistoryItem> = history
+        let history = self
+            .client
+            .history(self.policy.poll_timeout)
+            .await
+            .unwrap_or_default();
+        let completed: Vec<&str> = history
             .iter()
             .filter(|item| outcome(item) == Outcome::Completed && !item.storage().is_empty())
+            .map(HistoryItem::storage)
             .collect();
-        if completed.is_empty() {
-            return empty(client_dir);
-        }
-        let mut resolvable = 0;
-        let sample = &completed[..completed.len().min(DIAGNOSIS_SAMPLE)];
-        for item in sample {
-            let Some(local) =
-                local_storage(&self.mount, &client_dir, item.storage(), "nzbget").await
-            else {
-                continue;
-            };
-            let mount = self.mount.clone();
-            if tokio::task::spawn_blocking(move || dir_has_file(&mount, &local))
-                .await
-                .unwrap_or(false)
-            {
-                resolvable += 1;
-            }
-        }
-        let mount = self.mount.clone();
-        let has_files = tokio::task::spawn_blocking(move || mount_has_any_file(&mount))
-            .await
-            .unwrap_or(false);
-        MountDiagnosis {
-            supported: true,
-            completed_downloads: completed.len(),
-            mount_has_files: has_files,
-            resolvable_downloads: resolvable,
-            sampled_downloads: sample.len(),
-            client_downloads_dir: non_empty(client_dir),
-        }
+        diagnose_mount(&self.mount, client_dir, &completed, "nzbget").await
     }
 
     async fn find_group(&self, handle: &TaskHandle) -> Result<Option<Group>, NzbgetError> {

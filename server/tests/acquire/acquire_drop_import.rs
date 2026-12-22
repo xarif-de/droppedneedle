@@ -70,36 +70,10 @@ async fn entry_of(
 }
 const RELEASE: &str = "7d0b7a1e-0000-4000-8000-000000000002";
 
-/// MusicBrainz knowing one release; every search returns it.
-struct OneRelease(Release);
+use crate::common::library::FixedReleases;
 
-impl ReleaseSource for OneRelease {
-    fn search<'a>(
-        &'a self,
-        _title: &'a str,
-        _artist: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<ReleaseHit>, SourceError>> {
-        let hit = ReleaseHit {
-            id: self.0.id.clone(),
-            release_group_id: self.0.release_group_id.clone(),
-            score: 100,
-            track_count: Some(self.0.tracks.len() as u32),
-            title: self.0.title.clone(),
-        };
-        Box::pin(async move { Ok(vec![hit]) })
-    }
-
-    fn release<'a>(&'a self, mbid: &'a str) -> BoxFuture<'a, Result<Option<Release>, SourceError>> {
-        let found = self.0.answers_to(mbid).then(|| self.0.clone());
-        Box::pin(async move { Ok(found) })
-    }
-
-    fn canonical_recording<'a>(
-        &'a self,
-        _mbid: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>, SourceError>> {
-        Box::pin(async { Ok(None) })
-    }
+fn one_release(release: Release) -> FixedReleases {
+    FixedReleases::one(release)
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -257,7 +231,7 @@ async fn dropped_album_lands_and_the_unknown_folder_waits_for_review() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(
+            every_priority(Arc::new(one_release(release(
                 &["Mysterons", "Sour Times"],
                 &lengths,
             )))),
@@ -273,6 +247,16 @@ async fn dropped_album_lands_and_the_unknown_folder_waits_for_review() {
                  album_title, requested_at, status, user_id, request_kind) \
                  VALUES (?1, ?1, 'Portishead', 'Dummy', 1700000000000, 'pending', 'u-asker', \
                  'album')",
+                [GROUP],
+            )?;
+            tx.execute(
+                "INSERT INTO request_history_requesters (user_id, musicbrainz_id_lower, \
+                 requested_at) VALUES ('u-asker', ?1, 1700000000000)",
+                [GROUP],
+            )?;
+            tx.execute(
+                "INSERT INTO acquire_album_waits (request_key, user_id, approved, asked_at) \
+                 VALUES (?1, 'u-asker', 0, 1700000000000)",
                 [GROUP],
             )?;
             Ok(())
@@ -327,6 +311,16 @@ async fn dropped_album_lands_and_the_unknown_folder_waits_for_review() {
     assert_eq!(
         request, "imported",
         "the complete album resolves the request"
+    );
+    let holders: String = acquire.db.db().one(
+        "SELECT group_concat(user_id || ' ' || state, ', ') FROM (SELECT m.user_id, m.state \
+         FROM library_user_albums m WHERE m.local_album_id = (SELECT local_album_id \
+         FROM local_tracks WHERE ingest_source = 'drop' LIMIT 1) ORDER BY m.user_id)",
+        [],
+    );
+    assert_eq!(
+        holders, "u-asker added, u-curator added",
+        "the album joins the uploader's library and the asker's"
     );
 
     let odd = job
@@ -428,7 +422,7 @@ async fn same_named_files_on_two_discs_both_wait() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(&["Mysterons"], &[None])))),
+            every_priority(Arc::new(one_release(release(&["Mysterons"], &[None])))),
         )),
     );
     let curator = Viewer {
@@ -471,7 +465,7 @@ async fn an_unmatched_loose_upload_keeps_the_names_its_tags_give() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(&["Mysterons"], &[None])))),
+            every_priority(Arc::new(one_release(release(&["Mysterons"], &[None])))),
         )),
     );
     let curator = Viewer {
@@ -524,7 +518,7 @@ async fn an_upload_nothing_identifies_goes_in_as_a_local_album() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(&["Mysterons"], &[None])))),
+            every_priority(Arc::new(one_release(release(&["Mysterons"], &[None])))),
         )),
     );
     let curator = Viewer {
@@ -603,7 +597,7 @@ async fn an_upload_nothing_identifies_goes_in_as_a_local_album() {
 
 /// A release source that counts the calls reaching it.
 struct Counted {
-    inner: OneRelease,
+    inner: FixedReleases,
     calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -654,7 +648,7 @@ async fn an_old_unmatched_upload_gets_one_look_and_a_twin_none() {
     std::fs::create_dir_all(&work).expect("work dir");
     let glory = tagged(&work, "flac_full_01.flac", "Nothing Alike", "Glory Box", 9);
     let source = Arc::new(Counted {
-        inner: OneRelease(release(&["Mysterons"], &[None])),
+        inner: one_release(release(&["Mysterons"], &[None])),
         calls: 0.into(),
     });
     let acquire = acquire_over(
@@ -783,7 +777,7 @@ async fn a_local_only_upload_put_off_is_placed_once_the_library_is_back() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(&["Mysterons"], &[None])))),
+            every_priority(Arc::new(one_release(release(&["Mysterons"], &[None])))),
         )),
     );
     let switch = |on: bool| {
@@ -853,7 +847,7 @@ async fn an_upload_whose_tags_cannot_be_kept_says_so() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(
+            every_priority(Arc::new(one_release(release(
                 &["Mysterons", "Sour Times"],
                 &lengths,
             )))),
@@ -921,7 +915,7 @@ async fn an_upgrade_the_bin_cannot_take_keeps_the_upload() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(&["Mysterons"], &[None])))),
+            every_priority(Arc::new(one_release(release(&["Mysterons"], &[None])))),
         )),
     );
     let curator = Viewer {
@@ -1259,7 +1253,7 @@ async fn a_deferred_upload_match_leaves_its_files_as_they_were() {
 
 /// An automatic upload held at a gate, the library switched off or an
 /// AcoustID outage, lands nothing while it lasts and is placed by the held
-/// loop by itself once the gate clears.
+/// loop by itself once the gate clears, in its uploader's library.
 #[tokio::test]
 async fn a_held_upload_is_placed_once_its_gate_clears() {
     use droppedneedle_kernel::runtime_config::secret_sections::TypedLibrary;
@@ -1280,7 +1274,7 @@ async fn a_held_upload_is_placed_once_its_gate_clears() {
             &library,
             Arc::new(LibraryLanding::new(
                 &library,
-                every_priority(Arc::new(OneRelease(release(&["Mysterons"], &lengths)))),
+                every_priority(Arc::new(one_release(release(&["Mysterons"], &lengths)))),
             )),
         );
         let switch = |on: bool| {
@@ -1356,6 +1350,14 @@ async fn a_held_upload_is_placed_once_its_gate_clears() {
             files_under(&music).len(),
             1,
             "{case}: the held loop placed it"
+        );
+        let holders: String = acquire.db.db().one(
+            "SELECT group_concat(user_id || ' ' || state) FROM library_user_albums",
+            [],
+        );
+        assert_eq!(
+            holders, "u-curator added",
+            "{case}: it lands in the uploader's library"
         );
     }
 }
@@ -1566,7 +1568,7 @@ async fn a_damaged_entry_discards_the_whole_archive() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(
+            every_priority(Arc::new(one_release(release(
                 &["Mysterons", "Sour Times", "Big"],
                 &[None, None, None],
             )))),
@@ -1754,7 +1756,7 @@ async fn a_cut_off_upload_is_grouped_whole_or_not_at_all() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(&["Mysterons"], &[None])))),
+            every_priority(Arc::new(one_release(release(&["Mysterons"], &[None])))),
         )),
     );
     let staging = dir.join("cut-staging");
@@ -1818,7 +1820,7 @@ async fn an_archive_cut_off_while_unpacking_unpacks_again_whole() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(release(&["Mysterons"], &[None])))),
+            every_priority(Arc::new(one_release(release(&["Mysterons"], &[None])))),
         )),
     );
     let staging = dir.join("cut-unpack");
@@ -1954,7 +1956,7 @@ async fn an_upload_of_the_missing_tracks_joins_the_album() {
         &library,
         Arc::new(LibraryLanding::new(
             &library,
-            every_priority(Arc::new(OneRelease(dummy.clone()))),
+            every_priority(Arc::new(one_release(dummy.clone()))),
         )),
     );
 

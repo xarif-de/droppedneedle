@@ -1,8 +1,6 @@
 import type { components } from '$lib/api/v3/openapi';
 import type { DownloadPolicySettings } from '$lib/features/downloads/queries/DownloadClientsQueries.svelte';
 
-export type QualityRecipeFormat = components['schemas']['RecipeFormat'];
-
 export type QualityRecipeQuality = components['schemas']['RecipeQuality'];
 
 export type QualityRecipeEntry = components['schemas']['QualityRecipeEntry'];
@@ -338,6 +336,16 @@ export function validateRecipeEntry(
 	}
 	const duplicate = standardEntryDuplicate(entry, existing, excludeId);
 	return duplicate ? `Already in the recipe at position ${existing.indexOf(duplicate) + 1}.` : null;
+}
+
+/** What to fix before the order can be saved, naming the step, or null. */
+export function recipeProblem(recipe: readonly RecipeDraftEntry[]): string | null {
+	if (recipe.length === 0) return 'Add at least one quality to the order.';
+	for (let index = 0; index < recipe.length; index += 1) {
+		const error = validateRecipeEntry(recipe[index], recipe.slice(0, index), recipe[index].id);
+		if (error) return `Step ${index + 1}: ${error}`;
+	}
+	return null;
 }
 
 export function moveRecipeEntry(

@@ -4,7 +4,8 @@ import { render } from 'vitest-browser-svelte';
 import SearchSuggestionsTestHarness from './SearchSuggestionsTestHarness.svelte';
 import type { SuggestResultV3 } from '$lib/features/search/queries/SearchV3Adapters';
 import { authStore } from '$lib/stores/authStore.svelte';
-import { resetQueryCacheForUserSwitch } from '$lib/queries/QueryClient';
+import { clearPersistedQueryCache } from '$lib/queries/IndexedDbPersister.svelte';
+import { queryClient } from '$lib/queries/QueryClient';
 
 const mockRows: SuggestResultV3[] = [
 	{
@@ -13,6 +14,7 @@ const mockRows: SuggestResultV3[] = [
 		title: 'Muse',
 		musicbrainz_id: 'mbid-artist-1',
 		in_library: true,
+		place: 'yours',
 		requested: false,
 		score: 95
 	},
@@ -23,6 +25,7 @@ const mockRows: SuggestResultV3[] = [
 		artist: 'Muse',
 		musicbrainz_id: 'mbid-album-1',
 		in_library: true,
+		place: 'yours',
 		requested: false,
 		score: 90
 	}
@@ -63,7 +66,8 @@ describe('SearchSuggestions.svelte', () => {
 
 	beforeEach(async () => {
 		originalFetch = globalThis.fetch;
-		await resetQueryCacheForUserSwitch();
+		queryClient.clear();
+		await clearPersistedQueryCache();
 		authStore.setUser({
 			id: 'suggest-user',
 			display_name: 'Suggest User',
@@ -79,7 +83,8 @@ describe('SearchSuggestions.svelte', () => {
 
 	afterEach(async () => {
 		globalThis.fetch = originalFetch;
-		await resetQueryCacheForUserSwitch();
+		queryClient.clear();
+		await clearPersistedQueryCache();
 		authStore.clear();
 		vi.useRealTimers();
 	});
@@ -175,7 +180,7 @@ describe('SearchSuggestions.svelte', () => {
 
 	it('pastes a link from the clipboard and searches it', async () => {
 		globalThis.fetch = mockFetchSuccess();
-		const link = 'https://www.deezer.com/track/13791930';
+		const link = 'https://music.apple.com/us/song/smells-like-teen-spirit/1440783625';
 		vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue(`  ${link}\n`);
 		const onSearch = vi.fn();
 		await renderComponent({ onSearch });

@@ -76,6 +76,11 @@ vi.mock('$lib/features/playlists/queries/PlaylistV3Mutations.svelte', () => ({
 	forgetPlaylistSources: mockForgetSources
 }));
 
+// A row's Add album, stubbed as the playlist mutations are.
+vi.mock('$lib/features/library/queries/LibraryPlaces.svelte', () => ({
+	createAddToLibraryMutation: () => ({ mutate: vi.fn(), isPending: false })
+}));
+
 // A real client with no persister.
 vi.mock('$lib/queries/QueryClient', async () => {
 	const { QueryClient } = await import('@tanstack/svelte-query');
@@ -121,8 +126,8 @@ const mockPlayNext = vi.fn();
 vi.mock('$lib/features/player/state/player.svelte', () => ({
 	playerStore: {
 		playQueue: (...args: unknown[]) => mockPlayQueue(...args),
-		addToQueue: (...args: unknown[]) => mockAddToQueue(...args),
-		playNext: (...args: unknown[]) => mockPlayNext(...args)
+		addMultipleToQueue: (...args: unknown[]) => mockAddToQueue(...args),
+		playMultipleNext: (...args: unknown[]) => mockPlayNext(...args)
 	}
 }));
 

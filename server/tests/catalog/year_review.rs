@@ -47,7 +47,7 @@ fn album(id: &str, title: &str, artist: &str) -> String {
     )
 }
 
-/// A track of `seconds` on `album`, indexed or `missing`.
+/// A track of `seconds` on `album`, `indexed`, `excluded` or `missing`.
 fn track(id: &str, album: &str, title: &str, seconds: f64, availability: &str) -> String {
     format!(
         "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
@@ -103,18 +103,67 @@ fn ids(list: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Clear seeded catalog, play, listen, and playback tables between phases on
+/// the shared boot so every phase sees a clean database.
+async fn clear_year_review_tables(app: &TestApp) {
+    app.seed(
+        "DELETE FROM library_play_history;
+         DELETE FROM media_imported_listens;
+         DELETE FROM media_playback_events;
+         DELETE FROM local_track_genres;
+         DELETE FROM local_track_artists;
+         DELETE FROM local_track_external_identities;
+         DELETE FROM local_tracks;
+         DELETE FROM local_album_artwork;
+         DELETE FROM local_album_external_identities;
+         DELETE FROM local_albums;
+         DELETE FROM local_artist_external_identities;
+         DELETE FROM local_artists;
+         DELETE FROM catalog_artist_genres;"
+            .to_owned(),
+    )
+    .await;
+}
+
+/// All year-in-review journeys share one boot configured with `Asia/Tokyo`
+/// server timezone (phases that pin UTC pass `?zone=UTC` explicitly), using
+/// distinct users and clearing seeded tables between phases.
+#[tokio::test]
+async fn year_in_review_counts_genres_zones_new_artists_and_listens() {
+    let app = TestApp::start_configured("year-review", |mut config| {
+        config.timezone = Some("Asia/Tokyo".to_owned());
+        config
+    })
+    .await;
+
+    phase_counts_callers_own_plays(&app).await;
+    clear_year_review_tables(&app).await;
+    phase_genres_uppercase_mbids_and_punctuation(&app).await;
+    clear_year_review_tables(&app).await;
+    phase_zones(&app).await;
+    clear_year_review_tables(&app).await;
+    phase_new_to_you(&app).await;
+    clear_year_review_tables(&app).await;
+    phase_listens_count_only_when_asked(&app).await;
+    clear_year_review_tables(&app).await;
+    phase_listens_hardened_and_stored_pref(&app).await;
+
+    app.stop().await;
+}
+
 /// Only the caller's own plays here count: not an imported listen, not a
 /// playback event, not another person's plays. A play counts for the album
 /// its track is on now, a removed album's plays count in the totals but
 /// it tops no list, a length falls back to the track's, and under 30 plays
-/// the lists are empty.
-#[tokio::test]
-async fn a_year_counts_the_callers_own_plays_here() {
+/// the lists are empty. A top song shows a copy that plays over a missing
+/// one with more plays; one whose only copy is missing says so and keeps its
+/// album, one whose only copy is excluded is not in the library, and
+/// neither has a track to queue.
+async fn phase_counts_callers_own_plays(app: &TestApp) {
     const GROUP: &str = "1f9e3a5c-7b2d-4c8e-9a6f-0d1e2b3c4a5d";
     const ARTIST: &str = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
-    let app = TestApp::start("year-review-counts").await;
-    let ada = app.login_user("ada").await;
-    let bob = app.login_user("bob").await;
+    let ada = app.login_user("counts-ada").await;
+    let bob = app.login_user("counts-bob").await;
     let mut seed = [
         artist("art-1", "Ada Lovelace Band"),
         artist("art-2", "Second"),
@@ -125,8 +174,13 @@ async fn a_year_counts_the_callers_own_plays_here() {
         album("alb-then", "Where It Was", "art-1"),
         album("alb-gone", "Gone Away", "art-1"),
         track("trk-1", "alb-now", "Moved Song", 180.0, "indexed"),
+        track("trk-1-old", "alb-now", "Moved Song", 180.0, "missing"),
         track("trk-then", "alb-then", "Stayed", 180.0, "indexed"),
         track("trk-gone", "alb-gone", "Lost Song", 100.0, "missing"),
+        track("trk-out", "alb-gone", "A Song", 0.0, "excluded"),
+        "UPDATE local_tracks SET embedded_recording_mbid = \
+         '2e3f4a5b-6c7d-4e8f-9a0b-1c2d3e4f5a6b' WHERE id IN ('trk-1', 'trk-1-old');"
+            .to_owned(),
         format!(
             "INSERT INTO local_album_external_identities (local_album_id, \
              release_group_mbid, decision_source, selected_at) \
@@ -136,18 +190,21 @@ async fn a_year_counts_the_callers_own_plays_here() {
         format!(
             "INSERT INTO local_track_genres (local_track_id, position, name, folded_name, \
              source) VALUES ('trk-1', 0, 'Shoegaze', 'shoegaze', 'local'), \
-             ('trk-1', 1, 'Dream Pop', 'dream pop', 'local'); \
+             ('trk-1', 1, 'Dream Pop', 'dream pop', 'local'), \
+             ('trk-1-old', 0, 'Shoegaze', 'shoegaze', 'local'), \
+             ('trk-1-old', 1, 'Dream Pop', 'dream pop', 'local'); \
              INSERT INTO catalog_artist_genres (artist_mbid, genre_folded, genre, learned_at) \
              VALUES ('{ARTIST}', 'indie', 'Indie', 0), ('{ARTIST}', 'shoegaze', 'Shoegaze', 0);"
         ),
     ]
     .concat();
     let march = at(2025, 3, 10, 12, 0);
+    // The missing copy of Moved Song has the most plays.
     for n in 0..20 {
         seed += &play(
             &format!("ada-now-{n}"),
             &ada.user_id,
-            Some("trk-1"),
+            Some(if n < 8 { "trk-1" } else { "trk-1-old" }),
             Some("alb-then"),
             Some("art-1"),
             ("Moved Song", "Ada Lovelace Band"),
@@ -180,7 +237,7 @@ async fn a_year_counts_the_callers_own_plays_here() {
         seed += &play(
             &format!("ada-named-{n}"),
             &ada.user_id,
-            None,
+            (n == 0).then_some("trk-out"),
             None,
             id,
             ("A Song", name),
@@ -214,7 +271,7 @@ async fn a_year_counts_the_callers_own_plays_here() {
     app.seed(seed).await;
 
     let year = review(
-        &app,
+        app,
         &ada.authorization,
         "/api/v3/me/year-in-review/2025?zone=UTC",
     )
@@ -252,9 +309,27 @@ async fn a_year_counts_the_callers_own_plays_here() {
     );
     assert_eq!(year["top_artists"][4]["name"], "The Busker", "{year}");
     assert_eq!(
-        ids(&year["top_songs"])[..2],
-        [json!("trk-1"), json!("trk-gone")],
+        ids(&year["top_songs"])[..3],
+        [json!("trk-1"), Value::Null, Value::Null],
+        "only a copy that plays is queued: {year}"
+    );
+    let copies: Vec<Value> = year["top_songs"]
+        .as_array()
+        .map(|songs| songs[..3].iter().map(|song| song["copy"].clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        copies,
+        [json!("plays"), json!("missing"), json!("not_in_library")],
         "{year}"
+    );
+    assert_eq!(
+        (
+            year["top_songs"][0]["plays"].clone(),
+            year["top_songs"][1]["album_id"].clone(),
+            year["top_songs"][2]["name"].clone()
+        ),
+        (json!(20), json!("alb-gone"), json!("A Song")),
+        "a missing song keeps its album: {year}"
     );
     assert_eq!(year["top_songs"][0]["album_id"], "alb-now", "{year}");
     assert_eq!(year["top_songs"][0]["album_name"], "Where It Is", "{year}");
@@ -305,7 +380,7 @@ async fn a_year_counts_the_callers_own_plays_here() {
     assert_eq!(year["genres"], 3, "{year}");
 
     let years = review(
-        &app,
+        app,
         &bob.authorization,
         "/api/v3/me/year-in-review?zone=UTC",
     )
@@ -323,7 +398,7 @@ async fn a_year_counts_the_callers_own_plays_here() {
     app.seed("DELETE FROM library_play_history WHERE id IN ('ada-now-0', 'ada-now-1')")
         .await;
     let year = review(
-        &app,
+        app,
         &ada.authorization,
         "/api/v3/me/year-in-review/2025?zone=UTC",
     )
@@ -342,18 +417,15 @@ async fn a_year_counts_the_callers_own_plays_here() {
     assert_eq!(year["songs"], 0, "{year}");
     assert_eq!(year["genres"], 0, "{year}");
     assert_eq!(year["new_artists"], Value::Null, "{year}");
-    app.stop().await;
 }
 
 /// Learned artist genres match an artist whose MusicBrainz id is stored in
 /// uppercase, and genre spellings that differ only by case or punctuation
 /// ("hip hop" vs "Hip-Hop") fold into one genre keeping the highest-play form.
-#[tokio::test]
-async fn genres_match_uppercase_mbids_and_fold_punctuation() {
+async fn phase_genres_uppercase_mbids_and_punctuation(app: &TestApp) {
     const UPPER_ARTIST: &str = "AA4C3B2A-1F0E-4D9C-8B7A-6F5E4D3C2B1A";
     const LOWER_ARTIST: &str = "aa4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
-    let app = TestApp::start("year-review-genres").await;
-    let ada = app.login_user("ada").await;
+    let ada = app.login_user("genres-ada").await;
     let mut seed = [
         artist("art-1", "Upper Case Artist"),
         artist("art-2", "Second"),
@@ -437,7 +509,7 @@ async fn genres_match_uppercase_mbids_and_fold_punctuation() {
     app.seed(seed).await;
 
     let year = review(
-        &app,
+        app,
         &ada.authorization,
         "/api/v3/me/year-in-review/2025?zone=UTC",
     )
@@ -452,21 +524,14 @@ async fn genres_match_uppercase_mbids_and_fold_punctuation() {
         "uppercase artist MBIDs join learned genres and punctuation variants fold: {year}"
     );
     assert_eq!(year["genres"], 2, "{year}");
-    app.stop().await;
 }
 
 /// The calendar is the zone asked for: one play on New Year's morning in
 /// London is New Year's Eve in Los Angeles. A zone the server does not
 /// know falls back to the server's and says so, one that cannot be a name
 /// is refused, and a year after this one has no review.
-#[tokio::test]
-async fn the_year_follows_the_zone_asked_for() {
-    let app = TestApp::start_configured("year-review-zones", |mut config| {
-        config.timezone = Some("Asia/Tokyo".to_owned());
-        config
-    })
-    .await;
-    let ada = app.login_user("ada").await;
+async fn phase_zones(app: &TestApp) {
+    let ada = app.login_user("zones-ada").await;
     let auth = ada.authorization.as_str();
     app.seed(play(
         "new-year",
@@ -481,14 +546,14 @@ async fn the_year_follows_the_zone_asked_for() {
     .await;
     let base = "/api/v3/me/year-in-review";
 
-    let la = review(&app, auth, &format!("{base}/2025?zone=America/Los_Angeles")).await;
+    let la = review(app, auth, &format!("{base}/2025?zone=America/Los_Angeles")).await;
     assert_eq!(
         (la["plays"].clone(), la["zone"].clone()),
         (json!(1), json!("America/Los_Angeles"))
     );
-    let london = review(&app, auth, &format!("{base}/2026?zone=Europe/London")).await;
+    let london = review(app, auth, &format!("{base}/2026?zone=Europe/London")).await;
     assert_eq!(london["plays"], 1, "{london}");
-    let (status, body) = get(&app, auth, &format!("{base}/2025?zone=Europe/London")).await;
+    let (status, body) = get(app, auth, &format!("{base}/2025?zone=Europe/London")).await;
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,
@@ -497,7 +562,7 @@ async fn the_year_follows_the_zone_asked_for() {
     assert_eq!(body["error"]["code"], "YEAR_NOT_FOUND", "{body}");
 
     for asked in ["?zone=Mars/Olympus_Mons", "?zone=Etc/Unknown", ""] {
-        let fallen = review(&app, auth, &format!("{base}/2026{asked}")).await;
+        let fallen = review(app, auth, &format!("{base}/2026{asked}")).await;
         assert_eq!(
             (fallen["zone"].clone(), fallen["plays"].clone()),
             (json!("Asia/Tokyo"), json!(1)),
@@ -506,31 +571,28 @@ async fn the_year_follows_the_zone_asked_for() {
     }
     let long = "A".repeat(65);
     for malformed in [long.as_str(), "Europe%2FLon%01don"] {
-        let (status, body) = get(&app, auth, &format!("{base}?zone={malformed}")).await;
+        let (status, body) = get(app, auth, &format!("{base}?zone={malformed}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed}: {body}");
     }
 
-    let years = review(&app, auth, &format!("{base}?zone=Europe/London")).await;
+    let years = review(app, auth, &format!("{base}?zone=Europe/London")).await;
     let current = years["years"][0]["year"]
         .as_i64()
         .expect("the current year");
     assert_eq!(years["zone"], "Europe/London", "{years}");
     for year in [current + 1, 99_999, 0] {
-        let (status, body) = get(&app, auth, &format!("{base}/{year}?zone=Europe/London")).await;
+        let (status, body) = get(app, auth, &format!("{base}/{year}?zone=Europe/London")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{year}: {body}");
     }
-    app.stop().await;
 }
 
 /// An artist first played here this year is new unless an imported listen
 /// from before the year names it; an artist played here before is never
 /// new, nor a play filed by name alone; in a first year (no history before
 /// it) there is no list at all.
-#[tokio::test]
-async fn new_to_you_skips_artists_heard_before_the_year() {
-    let app = TestApp::start("year-review-new").await;
-    let cy = app.login_user("cyril").await;
-    let dee = app.login_user("deirdre").await;
+async fn phase_new_to_you(app: &TestApp) {
+    let cy = app.login_user("new-cyril").await;
+    let dee = app.login_user("new-deirdre").await;
     let heard = "6c5a1c8e-2f0b-4d8a-9b7e-3f1d2c4a5b60";
     let fresh = "7d6b2d9f-3a1c-4e9b-8c8f-4a2e3d5b6c71";
     let mut seed = [
@@ -591,7 +653,7 @@ async fn new_to_you_skips_artists_heard_before_the_year() {
     app.seed(seed).await;
     let uri = "/api/v3/me/year-in-review/2025?zone=UTC";
 
-    let year = review(&app, &cy.authorization, uri).await;
+    let year = review(app, &cy.authorization, uri).await;
     let new = &year["new_artists"];
     assert_eq!(new["count"], 2, "{year}");
     let mut found = ids(&new["artists"]);
@@ -604,31 +666,46 @@ async fn new_to_you_skips_artists_heard_before_the_year() {
     assert_eq!(new["first"]["artist"]["id"], "art-fresh", "{year}");
     assert_eq!(new["first"]["date"], "2025-02-01", "{year}");
 
-    let first_year = review(&app, &dee.authorization, uri).await;
+    let first_year = review(app, &dee.authorization, uri).await;
     assert_eq!(first_year["state"], "complete", "{first_year}");
     assert_eq!(first_year["new_artists"], Value::Null, "{first_year}");
-    app.stop().await;
 }
 
 /// Imported ListenBrainz listens count only when the person asks: a year
 /// of listens alone has no review without them, and with them it counts
 /// each listen, files one whose recording a track carries under that track
-/// and its album, one whose artist id an artist carries under that artist,
-/// and the rest under their own names, with the track's length as minutes.
-#[tokio::test]
-async fn listens_count_only_when_asked() {
+/// and its album, one of another recording with an owned track's title and
+/// artist under that track (one song with the track's plays here), one whose
+/// artist id an artist carries under that artist, and the rest under their
+/// own names (a same-titled track by another artist takes none), with the
+/// track's length as minutes.
+async fn phase_listens_count_only_when_asked(app: &TestApp) {
+    const IMPORTED_RELEASE: &str = "12345678-1234-4234-8234-123456789012";
     const RECORDING: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
     const ARTIST: &str = "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e";
-    let app = TestApp::start("year-review-listens").await;
-    let ada = app.login_user("ada").await;
+    let ada = app.login_user("listens-ada").await;
     let mut seed = [
         artist("art-1", "Library Band"),
         artist_mbid("art-1", ARTIST),
         album("alb-1", "Held Here", "art-1"),
+        track("trk-0", "alb-1", "Different Song", 180.0, "indexed"),
         track("trk-1", "alb-1", "Known Song", 200.0, "indexed"),
+        track("trk-2", "alb-1", "Other Take", 150.0, "indexed"),
+        track("trk-3", "alb-1", "Imported Original", 120.0, "indexed"),
+        "INSERT INTO local_track_external_identities (local_track_id, recording_mbid, \
+         decision_source, selected_at) VALUES \
+         ('trk-2', '22222222-2222-4222-8222-222222222222', 'manual', 0); \
+         INSERT INTO local_track_artists (local_track_id, local_artist_id, role, position) \
+         VALUES ('trk-2', 'art-1', 'primary', 0), ('trk-3', 'art-1', 'primary', 0);"
+            .to_owned(),
         format!(
-            "INSERT INTO local_track_external_identities (local_track_id, recording_mbid, \
-             decision_source, selected_at) VALUES ('trk-1', '{RECORDING}', 'manual', 0);"
+            "UPDATE local_tracks SET embedded_recording_mbid = '{RECORDING}' \
+             WHERE id IN ('trk-0', 'trk-1'); \
+             INSERT INTO local_track_external_identities (local_track_id, recording_mbid, \
+             decision_source, selected_at) VALUES \
+             ('trk-0', '11111111-1111-4111-8111-111111111111', 'manual', 0); \
+             INSERT INTO local_album_artwork (local_album_id, source, source_locator, updated_at) \
+             VALUES ('alb-1', 'folder', '/music/cover.jpg', 0);"
         ),
     ]
     .concat();
@@ -660,18 +737,52 @@ async fn listens_count_only_when_asked() {
             seed += &listen(100 + n as i64 * 10 + k, None, None, name);
         }
     }
+    seed += &format!(
+        "UPDATE media_imported_listens SET track_name = 'Imported Original', \
+         recording_mbid = '87654321-1234-4234-8234-123456789012', \
+         release_mbid = '{IMPORTED_RELEASE}' WHERE artist_name = 'Elsewhere One'; \
+         UPDATE media_imported_listens SET track_name = 'Imported Unverified', \
+         recording_mbid = '97654321-1234-4234-8234-123456789012', \
+         release_mbid = 'not-a-uuid' WHERE artist_name = 'Elsewhere Two';"
+    );
+    // ListenBrainz mapped these to another recording of the owned Other Take.
+    for (n, mbid) in [
+        (200, "NULL".to_owned()),
+        (201, "NULL".to_owned()),
+        (202, format!("'{ARTIST}'")),
+    ] {
+        seed += &format!(
+            "INSERT INTO media_imported_listens (user_id, listened_at, recording_mbid, \
+             artist_mbid, artist_name, track_name, imported_at) VALUES ('{user}', {at}, \
+             '33333333-3333-4333-8333-333333333333', {mbid}, 'Library Band', 'Other Take', 0);",
+            user = ada.user_id,
+            at = at(2025, 6, 1, 12, 0) + n * 60_000,
+        );
+    }
     app.seed(seed).await;
 
     let (status, body) = get(
-        &app,
+        app,
         &ada.authorization,
         "/api/v3/me/year-in-review/2025?zone=UTC",
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "no plays here: {body}");
 
+    app.seed(play(
+        "p-take",
+        &ada.user_id,
+        Some("trk-2"),
+        Some("alb-1"),
+        Some("art-1"),
+        ("Other Take", "Library Band"),
+        Some(150_000),
+        at(2025, 3, 1, 12, 0),
+    ))
+    .await;
+
     let year = review(
-        &app,
+        app,
         &ada.authorization,
         "/api/v3/me/year-in-review/2025?zone=UTC&listens=true",
     )
@@ -680,17 +791,64 @@ async fn listens_count_only_when_asked() {
     assert_eq!(year["state"], "complete", "{year}");
     assert_eq!(
         (year["plays"].clone(), year["artists"].clone()),
-        (json!(32), json!(5)),
+        (json!(36), json!(5)),
         "{year}"
     );
-    assert_eq!(year["listened_ms"], 20 * 200_000, "{year}");
+    assert_eq!(year["listened_ms"], 20 * 200_000 + 4 * 150_000, "{year}");
     assert_eq!(year["top_songs"][0]["id"], "trk-1", "{year}");
     assert_eq!(year["top_songs"][0]["plays"], 20, "{year}");
+    assert_eq!(year["top_songs"][0]["cover_available"], true, "{year}");
+    let take = &year["top_songs"][1];
+    assert_eq!(
+        (
+            take["id"].clone(),
+            take["album_id"].clone(),
+            take["plays"].clone()
+        ),
+        (json!("trk-2"), json!("alb-1"), json!(4)),
+        "{year}"
+    );
+    let imported = &year["top_songs"][2];
+    assert_eq!(imported["name"], "Imported Original", "{year}");
+    assert_eq!(imported["release_mbid"], IMPORTED_RELEASE, "{year}");
+    assert_eq!(imported["id"], Value::Null, "{year}");
+    assert_eq!(imported["album_id"], Value::Null, "{year}");
+    assert_eq!(imported["art_missing"], false, "{year}");
+    let invalid_release = &year["top_songs"][3];
+    assert_eq!(invalid_release["name"], "Imported Unverified", "{year}");
+    assert_eq!(invalid_release["release_mbid"], Value::Null, "{year}");
+    assert_eq!(invalid_release["art_missing"], true, "{year}");
     assert_eq!(year["top_albums"][0]["id"], "alb-1", "{year}");
     assert_eq!(year["top_artists"][0]["id"], "art-1", "{year}");
+    assert_eq!(year["top_artists"][0]["plays"], 24, "{year}");
     assert_eq!(year["top_artists"][1]["id"], Value::Null, "{year}");
     assert_eq!(year["top_artists"][1]["name"], "Elsewhere One", "{year}");
-    app.stop().await;
+
+    // Once the cover cache records a 404 for the imported release, the review
+    // reports art_missing so the web UI draws the placeholder without refetching.
+    let miss_key = format!("caa:release:{IMPORTED_RELEASE}:500");
+    app.state()
+        .catalog
+        .artwork
+        .cache()
+        .put_miss(&miss_key, 600)
+        .await;
+    let after_miss = review(
+        app,
+        &ada.authorization,
+        "/api/v3/me/year-in-review/2025?zone=UTC&listens=true",
+    )
+    .await;
+    assert_eq!(
+        after_miss["top_songs"][2]["art_missing"], true,
+        "{after_miss}"
+    );
+    app.state()
+        .catalog
+        .artwork
+        .cache()
+        .forget_keys(&[miss_key])
+        .await;
 }
 
 /// Opt-in ListenBrainz listens deduplicate against local plays within 30
@@ -699,13 +857,11 @@ async fn listens_count_only_when_asked() {
 /// genres for matched listens, stay false on `includes_listens` when zero
 /// listens counted in a year, and follow the account-level preference saved
 /// through `PUT /api/v3/me/scrobble-preferences` across both year routes.
-#[tokio::test]
-async fn listens_dedupe_prefer_live_tracks_count_genres_and_honor_stored_pref() {
+async fn phase_listens_hardened_and_stored_pref(app: &TestApp) {
     const REC_LIVE: &str = "aaaaaaaa-1111-4111-8111-111111111111";
     const ART_LIVE_MBID: &str = "bbbbbbbb-2222-4222-8222-222222222222";
     const ART_RETIRED_MBID: &str = "cccccccc-3333-4333-8333-333333333333";
-    let app = TestApp::start("year-review-listens-hardened").await;
-    let ada = app.login_user("ada").await;
+    let ada = app.login_user("hardened-ada").await;
     let auth = ada.authorization.as_str();
 
     let mut seed = [
@@ -866,7 +1022,7 @@ async fn listens_dedupe_prefer_live_tracks_count_genres_and_honor_stored_pref() 
     app.seed(seed).await;
 
     // Default (pref off): 2024 is absent from year list; has_imported_listens is true.
-    let (status, years_off) = get(&app, auth, "/api/v3/me/year-in-review?zone=UTC").await;
+    let (status, years_off) = get(app, auth, "/api/v3/me/year-in-review?zone=UTC").await;
     assert_eq!(status, StatusCode::OK, "{years_off}");
     assert_eq!(years_off["has_imported_listens"], true, "{years_off}");
     assert_eq!(years_off["listens_enabled"], false, "{years_off}");
@@ -894,7 +1050,7 @@ async fn listens_dedupe_prefer_live_tracks_count_genres_and_honor_stored_pref() 
     assert_eq!(saved["year_review_include_listens"], true, "{saved}");
 
     // Now GET /api/v3/me/year-in-review without ?listens honors the stored pref and includes 2024.
-    let (status, years_on) = get(&app, auth, "/api/v3/me/year-in-review?zone=UTC").await;
+    let (status, years_on) = get(app, auth, "/api/v3/me/year-in-review?zone=UTC").await;
     assert_eq!(status, StatusCode::OK, "{years_on}");
     assert_eq!(years_on["has_imported_listens"], true, "{years_on}");
     assert_eq!(years_on["listens_enabled"], true, "{years_on}");
@@ -910,7 +1066,7 @@ async fn listens_dedupe_prefer_live_tracks_count_genres_and_honor_stored_pref() 
     );
 
     // 2025 honors stored pref: 17 local + 1 replay + 14 + 10 + 6 = 48 plays (1 duplicate dropped, 1 replay kept).
-    let year_2025 = review(&app, auth, "/api/v3/me/year-in-review/2025?zone=UTC").await;
+    let year_2025 = review(app, auth, "/api/v3/me/year-in-review/2025?zone=UTC").await;
     assert_eq!(year_2025["has_imported_listens"], true, "{year_2025}");
     assert_eq!(year_2025["listens_enabled"], true, "{year_2025}");
     assert_eq!(year_2025["includes_listens"], true, "{year_2025}");
@@ -965,9 +1121,8 @@ async fn listens_dedupe_prefer_live_tracks_count_genres_and_honor_stored_pref() 
     );
 
     // 2023 had 0 imported listens, so includes_listens is false even while listens_enabled is true.
-    let year_2023 = review(&app, auth, "/api/v3/me/year-in-review/2023?zone=UTC").await;
+    let year_2023 = review(app, auth, "/api/v3/me/year-in-review/2023?zone=UTC").await;
     assert_eq!(year_2023["has_imported_listens"], true, "{year_2023}");
     assert_eq!(year_2023["listens_enabled"], true, "{year_2023}");
     assert_eq!(year_2023["includes_listens"], false, "{year_2023}");
-    app.stop().await;
 }

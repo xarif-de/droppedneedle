@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse as _, Response};
+use droppedneedle_catalog::local::view::LibraryView;
 use droppedneedle_kernel::error::ApiError;
 
 use super::models::{BaseItemDtoQueryResult, CreatePlaylistDto};
@@ -11,7 +12,7 @@ use super::params::{self, CiParams};
 use super::playstate::*;
 use super::query::page;
 use super::router::*;
-use super::views::ReadFailed;
+use super::views::{ReadFailed, WriteRefusal};
 
 // ===== Playlists =====
 
@@ -24,6 +25,24 @@ pub(super) async fn decode_playlist(
         Ok(_) => Err(Box::new(error(StatusCode::NOT_FOUND))),
         Err(failed) => Err(Box::new(ApiError::from(failed).into_response())),
     }
+}
+
+/// A playlist the caller may change: a smart playlist is the caller's own
+/// or 404, then always refused with 403.
+async fn decode_editable_playlist(
+    state: &JellyfinState,
+    view: &LibraryView,
+    jf_id: &str,
+) -> Result<String, Box<Response>> {
+    let internal = decode_playlist(state, jf_id).await?;
+    if let Some(smart_id) = internal.strip_prefix("smart:") {
+        return match state.library.owns_smart_playlist(view, smart_id).await {
+            Ok(true) => Err(Box::new(refused(WriteRefusal::Forbidden))),
+            Ok(false) => Err(Box::new(error(StatusCode::NOT_FOUND))),
+            Err(failed) => Err(Box::new(ApiError::from(failed).into_response())),
+        };
+    }
+    Ok(internal)
 }
 
 /// The track file ids of `jf_ids`, in order; unknown and non-track ids
@@ -79,7 +98,7 @@ pub(super) async fn create_playlist(
     };
     json(
         StatusCode::OK,
-        &serde_json::json!({ "Id": state.ids.to_jf("playlist", &internal).await }),
+        &serde_json::json!({ "Id": state.ids.to_jf("playlist", &internal) }),
     )
 }
 
@@ -92,7 +111,8 @@ pub(super) async fn get_playlist(
         Ok(internal) => internal,
         Err(denied) => return *denied,
     };
-    let detail = match state.library.playlist(&ctx.principal.id, &internal).await {
+    let view = ctx.principal.view();
+    let detail = match state.library.playlist(&view, &internal).await {
         Ok(Some(detail)) => detail,
         Ok(None) => return error(StatusCode::NOT_FOUND),
         Err(failed) => return ApiError::from(failed).into_response(),
@@ -100,7 +120,7 @@ pub(super) async fn get_playlist(
     let mut item_ids = Vec::new();
     for entry in &detail.entries {
         if let Some(file_id) = entry.file_id.as_deref() {
-            item_ids.push(state.ids.to_jf("track", file_id).await);
+            item_ids.push(state.ids.to_jf("track", file_id));
         }
     }
     json(
@@ -123,15 +143,16 @@ pub(super) async fn playlist_items(
     ctx: Authed,
     request: Request<Body>,
 ) -> Response {
+    let view = ctx.principal.view();
     let raw_query = request.uri().query().map(str::to_owned);
     let q = CiParams::parse(raw_query.as_deref());
-    playlist_items_inner(&state, &ctx.principal.id, &playlist_id, &q).await
+    playlist_items_inner(&state, &view, &playlist_id, &q).await
 }
 
 /// Real playlist-items body, split out so the auth gate stays readable.
 pub(super) async fn playlist_items_inner(
     state: &JellyfinState,
-    user_id: &str,
+    view: &LibraryView,
     playlist_id: &str,
     q: &CiParams,
 ) -> Response {
@@ -139,7 +160,11 @@ pub(super) async fn playlist_items_inner(
         Ok(internal) => internal,
         Err(denied) => return *denied,
     };
-    let detail = match state.library.playlist(user_id, &internal).await {
+    if let Some(smart_id) = internal.strip_prefix("smart:") {
+        return super::smart::items(state, view, smart_id, q).await;
+    }
+    let user_id = view.user_id();
+    let detail = match state.library.playlist(view, &internal).await {
         Ok(Some(detail)) => detail,
         Ok(None) => return error(StatusCode::NOT_FOUND),
         Err(failed) => return ApiError::from(failed).into_response(),
@@ -157,7 +182,11 @@ pub(super) async fn playlist_items_inner(
         .iter()
         .filter_map(|entry| entry.file_id.clone())
         .collect::<Vec<_>>();
-    let tracks = match state.library.tracks_by_ids(user_id, &file_ids).await {
+    let tracks = match state
+        .library
+        .tracks_by_ids(user_id, &LibraryView::everything(), &file_ids)
+        .await
+    {
         Ok(tracks) => tracks,
         Err(failed) => return ApiError::from(failed).into_response(),
     };
@@ -174,10 +203,10 @@ pub(super) async fn playlist_items_inner(
         })
         .collect::<Vec<_>>();
     let (served, total) = page(&served, start, limit);
-    let b = builder(state);
+    let mut b = builder(state);
     let mut items = Vec::with_capacity(served.len());
     for (entry_id, track) in served {
-        let mut dto = b.audio(track).await;
+        let mut dto = b.audio(track);
         dto.playlist_item_id = Some(entry_id);
         items.push(dto);
     }
@@ -198,7 +227,8 @@ pub(super) async fn playlist_add(
     request: Request<Body>,
 ) -> Response {
     let raw_query = request.uri().query().map(str::to_owned);
-    let internal = match decode_playlist(&state, &playlist_id).await {
+    let view = authed.principal.view();
+    let internal = match decode_editable_playlist(&state, &view, &playlist_id).await {
         Ok(internal) => internal,
         Err(denied) => return *denied,
     };
@@ -224,7 +254,8 @@ pub(super) async fn playlist_remove(
     request: Request<Body>,
 ) -> Response {
     let raw_query = request.uri().query().map(str::to_owned);
-    let internal = match decode_playlist(&state, &playlist_id).await {
+    let view = authed.principal.view();
+    let internal = match decode_editable_playlist(&state, &view, &playlist_id).await {
         Ok(internal) => internal,
         Err(denied) => return *denied,
     };
@@ -249,7 +280,8 @@ pub(super) async fn playlist_move(
     let Ok(index) = new_index.parse::<usize>() else {
         return error(StatusCode::BAD_REQUEST);
     };
-    let internal = match decode_playlist(&state, &playlist_id).await {
+    let view = authed.principal.view();
+    let internal = match decode_editable_playlist(&state, &view, &playlist_id).await {
         Ok(internal) => internal,
         Err(denied) => return *denied,
     };

@@ -5,7 +5,8 @@ import { v3 } from '$lib/api/v3/endpoint';
 import { createQuery } from '@tanstack/svelte-query';
 import { api } from '$lib/api/client';
 import type { components } from '$lib/api/v3/openapi';
-import { setQueryDataWithPersister } from '$lib/queries/QueryClient';
+import { queryClient, setQueryDataWithPersister } from '$lib/queries/QueryClient';
+import { bumpCoverPreferenceEpoch } from '$lib/media/coverRefresh.svelte';
 import { authStore } from '$lib/stores/authStore.svelte';
 import { SettingsQueryKeyFactory } from './SettingsQueryKeyFactory';
 import {
@@ -14,6 +15,7 @@ import {
 	concertsChanged,
 	createAppMutation,
 	importFolderChanged,
+	myAppearanceChanged,
 	soundAnalysisChanged,
 	type Effect
 } from '$lib/queries/effects';
@@ -21,6 +23,7 @@ import {
 type Schemas = components['schemas'];
 export type AdvancedSettings = Schemas['AdvancedSettings'];
 export type EditionPreferences = Schemas['EditionPreferences'];
+export type EventSource = Schemas['EventSource'];
 export type EventsSettings = Schemas['EventsSettings'];
 export type GetItSettings = Schemas['GetIt'];
 export type ImportFolderSettings = Schemas['ImportFolder'];
@@ -28,6 +31,7 @@ export type ImportFolderStatus = Schemas['ImportFolderStatusResponse'];
 export type LastFmSettings = Schemas['LastFmSettings'];
 export type LibraryWatcherSettings = Schemas['FilesystemWatcher'];
 export type NavidromeSettings = Schemas['NavidromeConnection'];
+export type NewAccounts = Schemas['NewAccounts'];
 export type OidcSettings = Schemas['OidcConnection'];
 export type PlexSettings = Schemas['PlexConnection'];
 export type PlexVerifyResult = Schemas['PlexVerifyResponse'];
@@ -44,7 +48,8 @@ function section<T>(
 	name: string,
 	read: (signal: AbortSignal) => Promise<T>,
 	write: (body: T) => Promise<T>,
-	effects: () => Effect[] = () => []
+	effects: () => Effect[] = () => [],
+	onSaved?: (saved: T, previous: T | undefined) => void
 ) {
 	const keys = {
 		saved: (userId: string | null | undefined) => SettingsQueryKeyFactory.section(userId, name)
@@ -60,7 +65,12 @@ function section<T>(
 		save: () =>
 			createAppMutation(() => ({
 				mutationFn: write,
-				onSuccess: (saved: T) => setQueryDataWithPersister(keys.saved(authStore.user?.id), saved),
+				onSuccess: (saved: T) => {
+					const key = keys.saved(authStore.user?.id);
+					const previous = queryClient.getQueryData<T>(key);
+					setQueryDataWithPersister(key, saved);
+					onSaved?.(saved, previous);
+				},
 				effects
 			}))
 	};
@@ -69,9 +79,15 @@ function section<T>(
 const advanced = section<AdvancedSettings>(
 	'advanced',
 	(signal) => api.v3.GET(v3('/api/v3/settings/advanced'), { signal }),
-	(body) => api.v3.PUT(v3('/api/v3/settings/advanced'), body)
+	(body) => api.v3.PUT(v3('/api/v3/settings/advanced'), body),
+	// the admin's own appearance carries the direct remote images choice
+	() => [myAppearanceChanged(authStore.user?.id)],
+	(saved, previous) => {
+		if (saved.prefer_local_cover_art !== previous?.prefer_local_cover_art) {
+			bumpCoverPreferenceEpoch();
+		}
+	}
 );
-export const AdvancedSettingsQueryKeyFactory = advanced.keys;
 export const getAdvancedSettingsQuery = advanced.query;
 export const createSaveAdvancedSettingsMutation = advanced.save;
 
@@ -170,6 +186,15 @@ const navidrome = section<NavidromeSettings>(
 );
 export const getNavidromeSettingsQuery = navidrome.query;
 export const createSaveNavidromeSettingsMutation = navidrome.save;
+
+// What a new account starts with: its library, and whether its adds wait.
+const newAccounts = section<NewAccounts>(
+	'new-accounts',
+	(signal) => api.v3.GET(v3('/api/v3/settings/new-accounts'), { signal }),
+	(body) => api.v3.PUT(v3('/api/v3/settings/new-accounts'), body)
+);
+export const getNewAccountsQuery = newAccounts.query;
+export const createSaveNewAccountsMutation = newAccounts.save;
 
 // Which release types artist pages and search show.
 const releasePreferences = section<ReleasePreferences>(
@@ -280,19 +305,8 @@ export const createVerifyHibpMutation = () =>
 export const createTestEventsSourceMutation = () =>
 	createAppMutation(() => ({
 		effects: () => [],
-		mutationFn: ({
-			provider,
-			body
-		}: {
-			provider: 'ticketmaster' | 'skiddle';
-			body: EventsSettings;
-		}) => {
-			const endpoint =
-				provider === 'ticketmaster'
-					? v3('/api/v3/settings/events/test-ticketmaster')
-					: v3('/api/v3/settings/events/test-skiddle');
-			return api.v3.POST(endpoint, body);
-		}
+		mutationFn: ({ source, body }: { source: EventSource; body: EventsSettings }) =>
+			api.v3.POST(v3('/api/v3/settings/events/test/{source}', { path: { source } }), body)
 	}));
 
 /** Writes the playlists to Navidrome, from the saved settings. */

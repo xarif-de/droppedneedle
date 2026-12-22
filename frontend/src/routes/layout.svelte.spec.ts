@@ -1,7 +1,7 @@
 import { page } from 'vitest/browser';
-import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { render } from 'vitest-browser-svelte';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 
 const { routeState, shellModuleState } = vi.hoisted(() => ({
 	routeState: { pathname: '/' },
@@ -72,10 +72,6 @@ vi.mock('$lib/features/home/queries/home.svelte', () => ({
 	getIntegrationStatusQuery: vi.fn(() => ({ data: integrationState })),
 	useIntegrationStatus: () => ({ current: integrationState })
 }));
-vi.mock('$lib/features/settings/queries/AdvancedSettingsReads.svelte', () => ({
-	loadAdvancedSettings: vi.fn(() => ({ data: undefined })),
-	useDirectRemoteImages: () => ({ current: true })
-}));
 vi.mock('$lib/features/player/state/nowPlayingSessions.svelte', () => ({
 	nowPlayingStore: { sessions: [], start: vi.fn(), stop: vi.fn() }
 }));
@@ -95,12 +91,15 @@ const { muxMock } = vi.hoisted(() => ({
 		disconnect: vi.fn(),
 		on: vi.fn(() => () => {}),
 		onConnect: vi.fn(() => () => {}),
+		onMissed: vi.fn(() => () => {}),
+		serverBack: vi.fn(),
 		isConnected: false
 	}
 }));
 vi.mock('$lib/queries/events/MuxEventStream', () => ({
 	muxEventStream: muxMock,
-	createMuxEventStream: vi.fn(() => muxMock)
+	createMuxEventStream: vi.fn(() => muxMock),
+	clearStoredMuxCursor: vi.fn()
 }));
 const { syncStatusMock } = vi.hoisted(() => ({
 	syncStatusMock: { connect: vi.fn(), disconnect: vi.fn() }
@@ -117,8 +116,7 @@ vi.mock('$lib/features/player/state/player.svelte', () => ({
 		currentQueueItem: null,
 		togglePlay: vi.fn(),
 		seekTo: vi.fn(),
-		setVolume: vi.fn(),
-		restoreSession: vi.fn(() => null)
+		setVolume: vi.fn()
 	}
 }));
 vi.mock('$lib/features/player/playback/launchYouTubePlayback', () => ({
@@ -130,7 +128,8 @@ vi.mock('$lib/features/player/state/scrobble.svelte', () => ({
 vi.mock('$lib/media/lazyImage', () => ({
 	cancelPendingImages: vi.fn(),
 	lazyImage: vi.fn(() => ({ destroy: vi.fn(), update: vi.fn() })),
-	resetLazyImage: vi.fn()
+	resetLazyImage: vi.fn(),
+	swapEagerImage: vi.fn()
 }));
 vi.mock('$lib/features/downloads/queries/DownloadMutations.svelte', () => ({
 	createRequestBatchMutation: () => ({ mutateAsync: batchRequestMock })
@@ -191,6 +190,8 @@ vi.mock('$lib/shell/lazyComponentLoaders', () => ({
 		return (await import('$lib/features/downloads/components/DiscographyDownloadModal.svelte'))
 			.default;
 	},
+	loadJamDrawer: async () =>
+		(await import('$lib/features/jam/components/JamDrawer.svelte')).default,
 	loadWhatsNewModal: async () => (await import('$lib/shell/WhatsNewModal.svelte')).default,
 	loadPlayer: async () => (await import('$lib/features/player/components/Player.svelte')).default,
 	loadPreviewWidget: async () =>
@@ -211,6 +212,14 @@ import { discographyDownloadStore } from '$lib/features/downloads/state/discogra
 import { batchDownloadStore } from '$lib/features/downloads/state/batchDownloadStatus.svelte';
 import { resetPlaylistModal } from '$lib/features/playlists/state/playlistModal.svelte';
 import { fakeApi } from '$lib/test/api';
+
+const NO_SAVED_QUEUE = {
+	tracks: [],
+	current_index: null,
+	position_ms: 0,
+	changed_at: 0,
+	changed_by: ''
+};
 
 type IntegrationState = {
 	download_client: boolean;
@@ -286,6 +295,7 @@ describe('+layout.svelte sidebar', () => {
 	});
 
 	it('shows the labelled admin section with Library Management to an admin only', async () => {
+		await page.viewport(1280, 800);
 		authStore.setUser(testUser('admin'));
 		const admin = await renderLayout();
 		await expect.element(page.getByText('Admin', { exact: true })).toBeInTheDocument();
@@ -315,7 +325,7 @@ describe('+layout.svelte sidebar', () => {
 			custom_css: { text: '', enabled: true, saved_at: null },
 			sidebar_expanded: true,
 			track_popularity_flames: 'all',
-			site: { css: '', allow_user_css: true },
+			site: { css: '', allow_user_css: true, direct_remote_images: true },
 			stored: true
 		};
 		const api = fakeApi({
@@ -331,7 +341,7 @@ describe('+layout.svelte sidebar', () => {
 			},
 			'GET /api/v3/admin/problems': { checked_at: 0, problems: [] },
 			'GET /api/v3/system/health': { degraded: [] },
-			'GET /api/v3/version': { version: '3.2.0', build_date: '' },
+			'GET /api/v3/version': { version: '3.2.0', build_date: '', channel: 'stable' },
 			'GET /api/v3/version/check-update': {
 				check_failed: false,
 				comparison_failed: false,
@@ -341,6 +351,13 @@ describe('+layout.svelte sidebar', () => {
 			},
 			'GET /api/v3/version/releases': [],
 			'GET /api/v3/download/access': { allowed: false },
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 0,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/library/activity': { items: [], revisions: {}, work_items: [] },
 			'GET /api/v3/library/stats': {
 				check_count: 0,
@@ -356,11 +373,15 @@ describe('+layout.svelte sidebar', () => {
 				total_albums: 0,
 				total_artists: 0,
 				total_size_bytes: 0,
-				total_tracks: 0
+				total_tracks: 0,
+				lossless_tracks: 0,
+				your_plays: 0
 			},
 			'GET /api/v3/following/concerts/unseen-count': { count: 0 },
 			'GET /api/v3/following/new-releases/unseen-count': { count: 0 },
-			'GET /api/v3/me/section-prefs': { pages: {} }
+			'GET /api/v3/me/section-prefs': { pages: {} },
+			'GET /api/v3/me/play-queue': NO_SAVED_QUEUE,
+			'GET /api/v3/jam': { jam: null, invites: [] }
 		});
 		authStore.setUser({ ...testUser('user'), id: 'user-shell-sidebar' });
 		await renderLayout();
@@ -405,20 +426,21 @@ describe('+layout.svelte sidebar', () => {
 		await expect.element(page.getByText('Collapse sidebar', { exact: true })).toBeVisible();
 	});
 
-	it('shows Settings label in the expanded sidebar footer and marks it active on /settings', async () => {
+	it('marks Settings active and lets the standalone setup page scroll', async () => {
+		await page.viewport(1280, 800);
 		const appearance: components['schemas']['MyAppearance'] = {
 			theme: 'dark',
 			custom_css: { text: '', enabled: true, saved_at: null },
 			sidebar_expanded: true,
 			track_popularity_flames: 'all',
-			site: { css: '', allow_user_css: true },
+			site: { css: '', allow_user_css: true, direct_remote_images: true },
 			stored: true
 		};
 		fakeApi({
 			'GET /api/v3/me/appearance': () => appearance,
 			'GET /api/v3/admin/problems': { checked_at: 0, problems: [] },
 			'GET /api/v3/system/health': { degraded: [] },
-			'GET /api/v3/version': { version: '3.2.0', build_date: '' },
+			'GET /api/v3/version': { version: '3.2.0', build_date: '', channel: 'stable' },
 			'GET /api/v3/version/check-update': {
 				check_failed: false,
 				comparison_failed: false,
@@ -428,6 +450,13 @@ describe('+layout.svelte sidebar', () => {
 			},
 			'GET /api/v3/version/releases': [],
 			'GET /api/v3/download/access': { allowed: false },
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 0,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/library/activity': { items: [], revisions: {}, work_items: [] },
 			'GET /api/v3/library/stats': {
 				check_count: 0,
@@ -443,23 +472,38 @@ describe('+layout.svelte sidebar', () => {
 				total_albums: 0,
 				total_artists: 0,
 				total_size_bytes: 0,
-				total_tracks: 0
+				total_tracks: 0,
+				lossless_tracks: 0,
+				your_plays: 0
 			},
 			'GET /api/v3/following/concerts/unseen-count': { count: 0 },
 			'GET /api/v3/following/new-releases/unseen-count': { count: 0 },
-			'GET /api/v3/me/section-prefs': { pages: {} }
+			'GET /api/v3/me/section-prefs': { pages: {} },
+			'GET /api/v3/me/play-queue': NO_SAVED_QUEUE,
+			'GET /api/v3/jam': { jam: null, invites: [] }
 		});
 		const prevPath = window.location.pathname;
 		window.history.replaceState({}, '', '/settings');
 		routeState.pathname = '/settings';
 		try {
 			authStore.setUser({ ...testUser('admin'), id: 'admin-shell-sidebar' });
-			await renderLayout();
+			const settings = await renderLayout();
 
 			const settingsLink = page.getByRole('link', { name: /Settings/i }).first();
 			await expect.element(settingsLink).toBeVisible();
 			await expect.element(settingsLink).toHaveAttribute('aria-current', 'page');
 			await expect.element(settingsLink.getByText('Settings', { exact: true })).toBeVisible();
+			settings.unmount();
+
+			window.history.replaceState({}, '', '/settings/setup');
+			routeState.pathname = '/settings/setup';
+			await renderLayout();
+			const content = page.getByTestId('page-content');
+			await expect.element(content).toBeVisible();
+			content.element().style.minHeight = '150vh';
+			await expect
+				.poll(() => document.scrollingElement?.scrollHeight ?? 0)
+				.toBeGreaterThan(window.innerHeight);
 		} finally {
 			window.history.replaceState({}, '', prevPath);
 		}
@@ -472,7 +516,7 @@ describe('+layout.svelte sidebar', () => {
 			custom_css: { text: '', enabled: true, saved_at: null },
 			sidebar_expanded: true,
 			track_popularity_flames: 'all',
-			site: { css: '', allow_user_css: true },
+			site: { css: '', allow_user_css: true, direct_remote_images: true },
 			stored: true
 		};
 		const api = fakeApi({
@@ -480,7 +524,7 @@ describe('+layout.svelte sidebar', () => {
 			'PUT /api/v3/me/appearance': () => appearance,
 			'GET /api/v3/admin/problems': { checked_at: 0, problems: [] },
 			'GET /api/v3/system/health': { degraded: [] },
-			'GET /api/v3/version': { version: '3.2.0', build_date: '' },
+			'GET /api/v3/version': { version: '3.2.0', build_date: '', channel: 'stable' },
 			'GET /api/v3/version/check-update': {
 				check_failed: false,
 				comparison_failed: false,
@@ -490,6 +534,13 @@ describe('+layout.svelte sidebar', () => {
 			},
 			'GET /api/v3/version/releases': [],
 			'GET /api/v3/download/access': { allowed: false },
+			'GET /api/v3/downloads/activity-summary': {
+				revision: 0,
+				active_count: 0,
+				held_count: 0,
+				failed_count: 0,
+				landed_release_group_mbids: []
+			},
 			'GET /api/v3/library/activity': { items: [], revisions: {}, work_items: [] },
 			'GET /api/v3/library/stats': {
 				check_count: 0,
@@ -505,11 +556,15 @@ describe('+layout.svelte sidebar', () => {
 				total_albums: 0,
 				total_artists: 0,
 				total_size_bytes: 0,
-				total_tracks: 0
+				total_tracks: 0,
+				lossless_tracks: 0,
+				your_plays: 0
 			},
 			'GET /api/v3/following/concerts/unseen-count': { count: 0 },
 			'GET /api/v3/following/new-releases/unseen-count': { count: 0 },
-			'GET /api/v3/me/section-prefs': { pages: {} }
+			'GET /api/v3/me/section-prefs': { pages: {} },
+			'GET /api/v3/me/play-queue': NO_SAVED_QUEUE,
+			'GET /api/v3/jam': { jam: null, invites: [] }
 		});
 		try {
 			await page.viewport(390, 844);
@@ -521,12 +576,14 @@ describe('+layout.svelte sidebar', () => {
 			await expect
 				.element(page.getByRole('checkbox', { name: 'Collapse sidebar', includeHidden: true }))
 				.not.toBeChecked();
+			expect(document.querySelector('.dn-rail')).toBeNull();
 			expect(getComputedStyle(document.documentElement).overflow).not.toBe('hidden');
 
 			await page.viewport(1280, 800);
 			await expect
 				.element(page.getByRole('checkbox', { name: 'Collapse sidebar', includeHidden: true }))
 				.toBeChecked();
+			expect(document.querySelector('.dn-rail')).not.toBeNull();
 			expect(api.calls('PUT /api/v3/me/appearance')).toEqual([]);
 		} finally {
 			await page.viewport(1280, 800);
@@ -590,6 +647,27 @@ describe('+layout.svelte auth-reactive session state (#155)', () => {
 			vi.mocked(nowPlayingStore.start).mock.invocationCallOrder[0]
 		);
 		expect(lastStart).toBeLessThan(muxMock.connect.mock.invocationCallOrder[0]);
+
+		// Another name, picture or role is the same person: nothing starts over, and a role counts.
+		authStore.setUser({ ...testUser('admin'), display_name: 'Renamed' });
+		await tick();
+		expect(authStore.user?.display_name).toBe('Renamed');
+		for (const start of [serverEventsMock.start, nowPlayingStore.start, muxMock.connect]) {
+			expect(start).toHaveBeenCalledOnce();
+		}
+		expect(syncStatusMock.connect).toHaveBeenCalledOnce();
+		expect(serverEventsMock.start.mock.calls[0]).toEqual([
+			{ userId: testUser().id, isAdmin: true }
+		]);
+
+		// The first press lets every deck play before what was pressed claims one.
+		const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+		onTestFinished(() => play.mockRestore());
+		const unlocked: number[] = [];
+		const onPress = () => unlocked.push(play.mock.calls.length);
+		document.body.addEventListener('click', onPress, { once: true });
+		await page.getByTestId('page-content').click();
+		expect(unlocked).toEqual([2]);
 	});
 
 	it('starts session services after a warm in-app login without a remount', async () => {

@@ -504,7 +504,7 @@ impl DropImports {
                 None => Some(self.root.join(&file.path)),
             };
             let Some(path) = path else { continue };
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
                 continue;
             };
             if !meta.is_file() {
@@ -1264,6 +1264,8 @@ impl DropImports {
                 release: release.clone(),
                 join: None,
                 asked: Vec::new(),
+                require_tag_write: false,
+                read_only_tag_reason: None,
             },
             origin,
             gate: if manual {
@@ -1272,6 +1274,7 @@ impl DropImports {
                 intake::Gate::Automatic
             },
             owner: job.user_id.clone(),
+            holders: job.uploader(),
             sidecars,
         };
         let pairing_of = |file: usize, track: Option<usize>| {
@@ -1521,10 +1524,13 @@ impl DropImports {
                 release: droppedneedle_library::matching::Release::default(),
                 join: None,
                 asked: Vec::new(),
+                require_tag_write: false,
+                read_only_tag_reason: None,
             },
             origin,
             gate: intake::Gate::Automatic,
             owner: job.user_id.clone(),
+            holders: job.uploader(),
             sidecars,
         };
         let placed = match intake::place_local(library, &batch, &local).await {
@@ -1940,9 +1946,10 @@ impl DropImports {
         paths: Vec<PathBuf>,
         beneath: Option<&Path>,
     ) -> Landing {
-        let libraries = canonical_dirs(&library.library_dirs());
+        let library_dirs = library.library_dirs();
         let beneath = beneath.map(Path::to_path_buf);
         match tokio::task::spawn_blocking(move || {
+            let libraries = canonical_dirs(&library_dirs);
             probe_beneath(&paths, &libraries, beneath.as_deref())
         })
         .await
@@ -2206,15 +2213,23 @@ async fn batch_origin(
 /// Why an item waits when the library put its whole import off: the
 /// reason its files are held for, the specifics, and what the caller is
 /// told. A library that changed under the import twice keeps the
-/// publisher's words, and a tag refusal the writer's.
+/// publisher's words, and a tag refusal the writer's cause.
 fn put_off(deferred: intake::Deferred) -> (Reason, Option<String>, Reason) {
     let (reason, specifics) = match deferred.reason {
         Reason::LibraryChanged => (Reason::LibraryChanged, Some(deferred.detail)),
-        Reason::TagsUnsupported => (Reason::TagsUnsupported, Some(deferred.detail)),
         Reason::NamingScriptFailed => (Reason::NamingScriptFailed, None),
         Reason::LibraryFolderMissing => (Reason::LibraryFolderMissing, Some(deferred.detail)),
         Reason::LibraryOff => (Reason::LibraryOff, None),
         Reason::AcoustidUnavailable => (Reason::AcoustidUnavailable, None),
+        // The writer's sentence starts with the name of its temporary file,
+        // which means nothing to a person: keep the cause behind it.
+        Reason::TagsUnsupported => {
+            let cause = match deferred.detail.split_once("': ") {
+                Some((_, cause)) => cause.to_owned(),
+                None => deferred.detail,
+            };
+            (Reason::TagsUnsupported, Some(cause))
+        }
         _ => (Reason::LibraryUnavailable, None),
     };
     let told = match deferred.reason {
@@ -2397,5 +2412,25 @@ fn remove_empty_dirs(root: &Path) {
     walk(root);
     if std::fs::remove_dir(root).is_err() {
         tracing::debug!(dir = %root.display(), "drop staging folder kept: files remain");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_off_says_why_the_tags_were_refused_without_leaking_temp_path() {
+        let (reason, specifics, told) = put_off(intake::Deferred {
+            reason: Reason::TagsUnsupported,
+            detail: "tag write refused for '.droppedneedle-management-1.tmp.flac': no byte inventory possible: comment 'COMMENT' is not UTF-8".to_owned(),
+            outage: false,
+        });
+        assert_eq!(reason, Reason::TagsUnsupported);
+        assert_eq!(
+            specifics.as_deref(),
+            Some("no byte inventory possible: comment 'COMMENT' is not UTF-8")
+        );
+        assert_eq!(told, Reason::TagsUnsupported);
     }
 }

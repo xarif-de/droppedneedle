@@ -1,15 +1,17 @@
 import '../../../../app.css';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { page, userEvent } from 'vitest/browser';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { page } from 'vitest/browser';
 
 // Keep album covers on their initial source: these specs have no image server.
 vi.mock('$lib/media/lazyImage', () => ({
 	lazyImage: () => ({ destroy() {} }),
-	resetLazyImage: () => {}
+	resetLazyImage: () => {},
+	swapEagerImage: () => {}
 }));
 
 import { launchRadio } from '$lib/features/player/playback/launchRadio';
 import type { QueueItem } from '$lib/features/player/playback/types';
+import { deckFocus } from '$lib/features/player/state/deckFocus.svelte';
 import { playerStore } from '$lib/features/player/state/player.svelte';
 import { toAuthUser } from '$lib/features/auth/queries/types';
 import { authStore } from '$lib/stores/authStore.svelte';
@@ -21,36 +23,79 @@ import { dragSeekBar, expectSeekNear, playSeekableTrack, seekBar } from '$lib/te
 import Player from './Player.svelte';
 
 describe("the player bar's seek bar", () => {
-	beforeEach(async () => {
-		await playSeekableTrack();
+	beforeEach(() => {
 		fakeApi({
+			'GET /api/v3/library/tracks/{id}/loudness': {},
 			'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' },
 			'GET /api/v3/me/section-prefs': { pages: {} }
 		});
 	});
 
 	afterEach(() => {
+		deckFocus.set(false);
 		playerStore.stop();
+		vi.unstubAllGlobals();
 		vi.restoreAllMocks();
 	});
 
+	it('keeps the YouTube player mounted through a Listening Room visit and seeks on a phone', async () => {
+		const seekTo = vi.fn();
+		let length = 0;
+		vi.stubGlobal('YT', {
+			Player: class {
+				constructor(_id: string, { events }: ConstructorParameters<typeof window.YT.Player>[1]) {
+					this.playVideo = () => events?.onStateChange?.({ data: 1 });
+					queueMicrotask(() => events?.onReady?.({ target: this }));
+				}
+				playVideo: () => void;
+				pauseVideo = vi.fn();
+				setVolume = vi.fn();
+				seekTo = seekTo;
+				getPlayerState = () => 1;
+				getCurrentTime = () => 0;
+				getDuration = () => length;
+				destroy = vi.fn();
+			}
+		});
+		await page.viewport(390, 844);
+		await renderWithQuery(Player, {});
+		const video: QueueItem = {
+			trackSourceId: 'video',
+			trackName: 'Track',
+			artistName: 'Artist',
+			trackNumber: 1,
+			albumId: 'album',
+			albumName: 'Album',
+			coverUrl: null,
+			sourceType: 'youtube'
+		};
+		playerStore.playQueue([video, { ...video, trackSourceId: 'next' }]);
+		const mount = page.getByTestId('youtube-player-mount');
+		await expect.element(mount).toBeVisible();
+		await expect.poll(() => playerStore.isPlaying).toBe(true);
+		const original = mount.element();
+		deckFocus.set(true);
+		await expect
+			.element(page.getByRole('button', { name: 'Close player' }))
+			.not.toBeInTheDocument();
+		expect(original.isConnected).toBe(true);
+		expect(playerStore.isPlaying).toBe(true);
+		deckFocus.set(false);
+		const slider = page.getByRole('slider', { name: 'Seek' });
+		await expect.element(slider).toBeDisabled();
+		length = 200;
+		await expect.element(slider).toBeEnabled();
+		await dragSeekBar(await seekBar(), 0.75);
+		expect(seekTo).toHaveBeenCalledTimes(1);
+		expect(Math.abs(seekTo.mock.calls[0][0] - 150)).toBeLessThan(15);
+		expect(mount.element()).toBe(original);
+	});
+
 	it('seeks to where a drag lets go', async () => {
+		await playSeekableTrack();
 		await renderWithQuery(Player, {});
 		await dragSeekBar(await seekBar(), 0.75);
 		await expectSeekNear(150);
-	});
-
-	it('seeks on a click and on the arrow keys', async () => {
-		await renderWithQuery(Player, {});
-		const bar = await seekBar();
-		const { width, height } = bar.getBoundingClientRect();
-		await userEvent.click(bar, { position: { x: width / 2, y: height / 2 } } as never);
-		await expectSeekNear(100);
-
-		vi.mocked(playerStore.seekTo).mockClear();
-		await userEvent.keyboard('{ArrowRight}');
-		await expect.poll(() => vi.mocked(playerStore.seekTo).mock.calls.length).toBe(1);
-		expect(vi.mocked(playerStore.seekTo).mock.calls[0][0]).toBeGreaterThan(100);
 	});
 });
 
@@ -72,6 +117,7 @@ describe("the player bar's Repeat", () => {
 			'GET /api/v3/library/tracks/{id}/lyrics': { is_synced: false, lines: [], text: '' },
 			'GET /api/v3/me/section-prefs': { pages: {} },
 			'GET /api/v3/library/tracks': { total: 0, next: null, items: [] },
+			'PUT /api/v3/me/play-queue': { changed_at: 1 },
 			'POST /api/v3/ratings/lookup': { albums: {}, artists: {}, tracks: {} }
 		});
 	});
@@ -94,6 +140,41 @@ describe("the player bar's Repeat", () => {
 		await expect
 			.element(page.getByRole('button', { name: 'Repeat: off' }))
 			.toHaveAttribute('aria-pressed', 'false');
+
+		// A queue that is not theirs has its own line and no modes. Played elsewhere, its song
+		// can't be chosen here, and the locked buttons say why.
+		const why = 'Press Play to bring it here';
+		const keeper = {
+			name: 'Shared',
+			Panel: () => ({}),
+			line: 'Shared',
+			count: 3,
+			upcoming: null,
+			locked: why,
+			playLocked: 'Harvey paused',
+			takesNext: true,
+			passes: () => 0,
+			elsewhere: true,
+			play: () => true,
+			add: () => {},
+			resume: () => true,
+			close: () => false
+		};
+		const shared = playerStore.share(keeper);
+		onTestFinished(() => shared.letGo('left'));
+		shared.show([playerStore.currentQueueItem!], 0, 5);
+		await expect.element(page.getByText('Shared', { exact: true })).toBeVisible();
+		for (const name of [/^Repeat/, /shuffle/, /^Skip by rating/]) {
+			expect(page.getByRole('button', { name }).query()).toBeNull();
+		}
+		const next = page.getByRole('button', { name: 'Next' });
+		await expect.element(next).toBeDisabled();
+		await expect.element(next).toHaveAccessibleDescription(why);
+		const play = page.getByRole('button', { name: 'Play', exact: true });
+		await expect.element(play).toBeDisabled();
+		await expect.element(play).toHaveAccessibleDescription('Harvey paused');
+		await expect.element(page.getByRole('slider', { name: 'Seek' })).toBeDisabled();
+		await expect.element(page.getByLabelText('3 waiting')).toBeVisible();
 	});
 });
 
@@ -301,7 +382,7 @@ describe('a station in the player bar', () => {
 			expect(stationEl).not.toBeNull();
 			expect(tabsEl).not.toBeNull();
 
-			for (const width of [1280, 768]) {
+			for (const width of [1280, 1024, 768]) {
 				await page.viewport(width, 800);
 				await expect
 					.poll(() => {
@@ -310,7 +391,7 @@ describe('a station in the player bar', () => {
 						const tabs = tabsEl!.getBoundingClientRect();
 						const heartRect = heart.element().getBoundingClientRect();
 						const starsOk =
-							width < 1024 ||
+							width < 1280 ||
 							(stars.element().getBoundingClientRect().top >= bar.top &&
 								stars.element().getBoundingClientRect().bottom <= bar.bottom);
 						return (

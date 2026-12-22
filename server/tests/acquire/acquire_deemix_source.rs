@@ -1,6 +1,5 @@
 //! The Deezer source over the Deemix mock, which answers from the
-//! recordings in `tests/fixtures/deemix/`, Deezer's barcode lookup over
-//! its recorded answers, and a real download journal. Each test drives
+//! recordings in `tests/fixtures/deemix/`, and a real download journal. Each test drives
 //! the source the way the worker does: enqueue, poll, landed, discard,
 //! abort.
 
@@ -8,9 +7,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Router;
-use axum::http::{Uri, header};
-use axum::response::IntoResponse;
 use droppedneedle_acquire::db::AcquireDb;
 use droppedneedle_acquire::deemix::client::DeemixClient;
 use droppedneedle_acquire::deemix::session::DeemixSession;
@@ -29,7 +25,6 @@ use droppedneedle_kernel::http_client::HttpClientFactory;
 use droppedneedle_kernel::runtime_config::ConfigStore;
 use droppedneedle_kernel::runtime_config::sections::{DownloadPolicy, recipe_for_range};
 use droppedneedle_kernel::test_support::ManualClock;
-use droppedneedle_providers::Providers;
 use droppedneedle_testkit::deemix::DeemixMock;
 use droppedneedle_testkit::usenet::{ServerGuard, serve_loopback};
 use serde_json::{Value, json};
@@ -83,18 +78,6 @@ fn plan(tracks: Vec<ExpectedTrack>, barcode: Option<&str>) -> TaskPlan {
     }
 }
 
-/// Deezer's public API: the recorded barcode answers.
-fn deezer_api() -> Router {
-    Router::new().fallback(|uri: Uri| async move {
-        let body = if uri.path() == format!("/deezer/album/upc:{IN_RAINBOWS_BARCODE}") {
-            fixture("deezer/album_upc_12.json")
-        } else {
-            fixture("deezer/album_upc_unknown.json")
-        };
-        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-    })
-}
-
 /// Deemix's "Overwrite files" on every `/connect` answer.
 fn overwrite(mock: &DeemixMock, value: &str) {
     let mut state = mock.state();
@@ -110,7 +93,7 @@ struct Rig {
     mount: ScratchDir,
     overlaps: Arc<Mutex<Vec<PathBuf>>>,
     source: DeemixSource,
-    _servers: (ServerGuard, ServerGuard),
+    _server: ServerGuard,
     _settings_dir: ScratchDir,
 }
 
@@ -121,16 +104,8 @@ async fn rig_at(path: &str) -> Rig {
     mock.offer_saved_login();
     overwrite(&mock, "y");
     let (base, deemix) = serve_loopback(mock.router()).await.expect("Deemix mock");
-    let (deezer_base, deezer) = serve_loopback(deezer_api()).await.expect("Deezer mock");
     let db = AcquireDb::scratch().expect("scratch db");
     db.add_user("u1", "U", "user").await.expect("user seeds");
-    let dir = db.path().parent().expect("scratch dir").to_path_buf();
-    let platform = crate::common::TestPlatform::on(db.db(), &dir).build().await;
-    let providers = Providers::build(
-        &platform,
-        crate::common::outbound_at(&deezer_base).providers(),
-        droppedneedle_kernel::db::cache::CacheDb::scratch(),
-    );
     let journal = Arc::new(Journal::new(db, quiet_ticks()));
     let settings_dir = ScratchDir::new("deemix-settings");
     let settings =
@@ -157,7 +132,6 @@ async fn rig_at(path: &str) -> Rig {
     .expect("a usable base URL");
     let source = DeemixSource::new(DeemixParts {
         client,
-        previews: providers.previews.clone(),
         journal: journal.clone(),
         targets: no_targets(&journal).await,
         policy: settings.live(),
@@ -174,7 +148,7 @@ async fn rig_at(path: &str) -> Rig {
         mount,
         overlaps,
         source,
-        _servers: (deemix, deezer),
+        _server: deemix,
         _settings_dir: settings_dir,
     }
 }
@@ -496,37 +470,40 @@ async fn what_deemix_or_the_settings_must_fix_waits() {
     assert_eq!(rig.calls("/api/addToQueue"), 1);
 }
 
-/// The barcode finds the album through Deezer's API, and an album whose
-/// every track pairs by ISRC is taken without a name search. Without a
-/// barcode the name search finds it. Either way the add sends the album's
-/// link at the account's bitrate.
+/// Deemix searches by artist and album (with or without a barcode on the
+/// plan), matches the tracklist (with or without MusicBrainz ISRCs), caches
+/// tracklists in memory, and adds the album's link at the account's bitrate.
 #[tokio::test]
-async fn an_album_is_found_by_barcode_else_by_name() {
-    let barcode = rig().await;
-    barcode.allow_low();
-    barcode
-        .album_task("t1", plan(in_rainbows(), Some(IN_RAINBOWS_BARCODE)))
+async fn an_album_is_found_by_name_search_and_tracklist_fit() {
+    let rig = rig().await;
+    rig.allow_low();
+    rig.album_task("t1", plan(in_rainbows(), Some(IN_RAINBOWS_BARCODE)))
         .await;
-    let handle = barcode.enqueue("t1").await.expect("barcode pick");
-    assert_eq!(barcode.calls("/api/search"), 0);
-    assert_eq!(barcode.calls("/api/getTracklist"), 1);
+    let handle = rig.enqueue("t1").await.expect("name pick");
+    let searched = rig.mock.calls_to("/api/search");
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].query["term"], "Radiohead In Rainbows");
+    let tracklists_after_first = rig.calls("/api/getTracklist");
+    assert!(tracklists_after_first <= 5);
     assert_eq!(
-        barcode.adds()[0],
+        rig.adds()[0],
         json!({"url": "https://www.deezer.com/album/14880659", "bitrate": 1})
     );
     assert_eq!(handle.job_name, "album_14880659_1:t1:0");
     assert_eq!(handle.release_identity, "deezer:album:14880659");
     assert!(!handle.adopted);
+    rig.journal_attempt_in("a-t1", "t1", &handle, AttemptState::Complete)
+        .await;
 
-    let rig = rig().await;
-    rig.allow_low();
-    rig.album_task("t1", plan(in_rainbows(), None)).await;
-    let handle = rig.enqueue("t1").await.expect("name pick");
-    let searched = rig.mock.calls_to("/api/search");
-    assert_eq!(searched.len(), 1);
-    assert_eq!(searched[0].query["term"], "Radiohead In Rainbows");
-    assert!(rig.calls("/api/getTracklist") <= 5);
-    assert_eq!(handle.release_identity, "deezer:album:14880659");
+    // Without ISRCs, tracklist fit still matches and reuses cached tracklists.
+    let mut no_isrcs = in_rainbows();
+    for track in &mut no_isrcs {
+        track.isrcs.clear();
+    }
+    rig.album_task("t2", plan(no_isrcs, None)).await;
+    let handle2 = rig.enqueue("t2").await.expect("name pick without isrcs");
+    assert_eq!(rig.calls("/api/getTracklist"), tracklists_after_first);
+    assert_eq!(handle2.release_identity, "deezer:album:14880659");
 }
 
 /// A pinned edition without the bonus track Deezer's album has is not
@@ -540,6 +517,35 @@ async fn a_bonus_track_album_under_a_pin_sends_no_add() {
     rig.album_task("t1", plan(tracks, None)).await;
     assert_eq!(rejected(rig.enqueue("t1").await), Reason::NoSource);
     assert_eq!(rig.calls("/api/addToQueue"), 0);
+
+    // An unread tracklist (MusicBrainz unreachable) rejects enqueue and search
+    // with SourceUnanswered; a release with no tracklist stays NoSource / Ok([]).
+    rig.album_task("t-no-tracks", plan(Vec::new(), None)).await;
+    assert_eq!(rejected(rig.enqueue("t-no-tracks").await), Reason::NoSource);
+    rig.album_task("t-unread", TaskPlan::default()).await;
+    assert_eq!(
+        rejected(rig.enqueue("t-unread").await),
+        Reason::SourceUnanswered
+    );
+    let mut target = SearchTarget {
+        artist: "Radiohead".into(),
+        album_title: "In Rainbows".into(),
+        year: None,
+        tracklist: Vec::new(),
+        barcode: None,
+        wanted: Vec::new(),
+        track: None,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
+        tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
+    };
+    assert!(rig.source.search(&target).await.expect("empty").is_empty());
+    target.tracklist_unread = true;
+    assert_eq!(
+        rejected(rig.source.search(&target).await),
+        Reason::SourceUnanswered
+    );
 }
 
 /// A song is queued as its one track, by the track's link, taken from the
@@ -608,6 +614,8 @@ async fn items_already_in_deemix_are_taken_over() {
     assert!(!rig.source.discard(&handle).await.expect("discard answers"));
     assert!(!rig.source.abort(&handle).await.expect("abort answers"));
     assert_eq!(rig.calls("/api/removeFromQueue"), 0);
+    rig.journal_attempt_in("a-t1", "t1", &handle, AttemptState::Complete)
+        .await;
 
     rig.album_task("t2", plan(in_rainbows(), None)).await;
     rig.queue(queue_of(
@@ -625,6 +633,8 @@ async fn items_already_in_deemix_are_taken_over() {
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].query["uuid"], "album_14880659_1");
     assert_eq!(rig.calls("/api/addToQueue"), 1);
+    rig.journal_attempt_in("a-t2", "t2", &handle, AttemptState::Complete)
+        .await;
 
     // An earlier attempt of this task names the item: it is ours.
     rig.album_task("t3", plan(in_rainbows(), None)).await;
@@ -661,6 +671,8 @@ async fn adds_keep_deemixs_uuid_and_give_up_after_three_empty_answers() {
     );
     let handle = rig.enqueue("t1").await.expect("an add");
     assert_eq!(handle.job_name, "album_14880659_3:t1:0");
+    rig.journal_attempt_in("a-t1", "t1", &handle, AttemptState::Complete)
+        .await;
 
     rig.album_task("t2", plan(in_rainbows(), None)).await;
     rig.mock.state().scripted.clear();
@@ -788,6 +800,36 @@ async fn account_errors_add_again_once_with_no_blame() {
         assert_eq!(reason, Reason::AccountRefused, "{status}");
         assert!(!reason.against_source());
     }
+}
+
+/// A sign-in lost while an item is added again after account errors waits
+/// as unavailable instead of burning a failover with an account refusal.
+#[tokio::test]
+async fn account_errors_when_sign_in_is_lost_wait_as_unavailable() {
+    let rig = rig().await;
+    rig.allow_low();
+    rig.album_task("t1", plan(in_rainbows(), None)).await;
+    let handle = rig.enqueue("t1").await.expect("an add");
+    rig.journal_attempt("a1", "t1", &handle).await;
+    let ended = queue_of(
+        &[item(
+            "album_14880659_1",
+            "failed",
+            &["/downloads//a/01.mp3"],
+            &["notLoggedIn"],
+        )],
+        None,
+    );
+    rig.clock.advance(SIGN_IN_WAIT_MS);
+    rig.mock.state().login_fails = true;
+    rig.queue(ended);
+    let text = match rig.source.poll(&handle).await {
+        Err(SourceError::Unavailable(text)) => text,
+        other => panic!("expected Unavailable, got {other:?}"),
+    };
+    assert!(text.contains("lost its Deezer sign-in"), "{text}");
+    assert_eq!(rig.calls("/api/removeFromQueue"), 0);
+    assert_eq!(rig.calls("/api/addToQueue"), 1);
 }
 
 /// An item Deemix no longer holds was dropped there, which blames nothing.
@@ -928,8 +970,10 @@ async fn a_persons_pick_skips_the_fit_and_a_review_pick_must_fit() {
         barcode: None,
         wanted: Vec::new(),
         track: None,
-        release_preferred: false,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
         tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
     };
     let candidates = rig.source.search(&target).await.expect("search lists");
     assert_eq!(
@@ -1214,8 +1258,10 @@ async fn a_song_search_lists_an_album_without_the_song() {
             duration_seconds: None,
             no_album: None,
         }),
-        release_preferred: false,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
         tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
     };
     let candidates = rig.source.search(&target).await.expect("search lists");
     assert_eq!(candidates.len(), 1);
@@ -1224,4 +1270,723 @@ async fn a_song_search_lists_an_album_without_the_song() {
         droppedneedle_acquire::search_jobs::candidates::CandidateTier::Possible
     );
     assert!(!candidates[0].view.note.text.is_empty());
+}
+
+#[tokio::test]
+async fn deemix_upgrade_bitrate_returns_no_better_copy_not_unavailable_and_step_down_respects_held_tier()
+ {
+    use droppedneedle_acquire::target::Targets;
+    use droppedneedle_acquire::target::lookup::{AlbumRelease, AlbumTrack, ReleaseCandidate};
+    use droppedneedle_acquire::usenet::policy::QualityTier;
+
+    let rig = rig().await;
+    // Seed a library copy of rg-in-rainbows at MP3 320.
+    rig.journal
+        .db()
+        .write("test.seed_library_mp3_320", |tx| {
+            tx.execute_batch(
+                "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at)
+                   VALUES ('ar-rh', 'Radiohead', 'radiohead', 'group', 0, 0);
+                 INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                   album_artist_id, album_artist_name, grouping_source, has_indexed_track, created_at, updated_at)
+                   VALUES ('al-ir', 'r1', 'al-ir', 'In Rainbows', 'in rainbows', 'ar-rh', 'Radiohead', 'automatic', 1, 0, 0);
+                 INSERT INTO local_album_external_identities (local_album_id, provider,
+                   release_group_mbid, decision_source, selected_at)
+                   VALUES ('al-ir', 'musicbrainz', 'rg-in-rainbows', 'manual', 1);
+                 INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path,
+                   path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded,
+                   album_title, album_title_folded, file_format, bit_rate, ingest_source,
+                   imported_at, membership_source, availability, embedded_release_group_mbid)
+                   VALUES ('tr-ir-1', 'al-ir', 'r1', '/m/01.mp3', '01.mp3', 'h-ir-1', 1, 0, 's',
+                     '15 Step', '15 step', 'In Rainbows', 'in rainbows', 'mp3', 320,
+                     'scan', 0, 'automatic', 'indexed', 'rg-in-rainbows');",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("library seeds");
+
+    // Set quality_cutoff = mp3_320 so only held_tier = Mp3_320 blocks MP3 320.
+    {
+        let mut policy = (**rig
+            .settings
+            .live::<DownloadPolicy>()
+            .read()
+            .expect("policy"))
+        .clone();
+        policy.quality_min = "mp3_320".to_owned();
+        policy.quality_max = "lossless".to_owned();
+        policy.quality_cutoff = "mp3_320".to_owned();
+        policy.quality_recipe = recipe_for_range("mp3_320", "lossless", &[]);
+        rig.settings.save_blocking(policy).expect("policy saves");
+    }
+
+    // 1. MP3-320-only account upgrading held_tier = Some(Mp3_320) returns Rejected(NoBetterCopy), NOT Unavailable.
+    {
+        let mut state = rig.mock.state();
+        state.connect_signed_in["currentUser"]["can_stream_lossless"] = json!(false);
+        state.connect_signed_in["currentUser"]["can_stream_hq"] = json!(true);
+        state.account_bitrates = vec![1, 3];
+    }
+    rig.album_task_from("u-album", plan(in_rainbows(), None), "upgrade")
+        .await;
+    let err = rig
+        .enqueue("u-album")
+        .await
+        .expect_err("upgrade over mp3_320 must reject on MP3-only account");
+    match err {
+        SourceError::Rejected {
+            reason: Reason::NoBetterCopy,
+            ..
+        } => {}
+        other => panic!("expected Rejected(NoBetterCopy), got {other:?}"),
+    }
+    assert_eq!(rig.calls("/api/addToQueue"), 0);
+
+    // 2. step_down from FLAC on held_tier = Some(Mp3_320) returns NoBetterCopy instead of stepping down to MP3 320.
+    {
+        let mut state = rig.mock.state();
+        state.connect_signed_in["currentUser"]["can_stream_lossless"] = json!(true);
+        state.connect_signed_in["currentUser"]["can_stream_hq"] = json!(true);
+        state.account_bitrates = vec![1, 3, 9];
+    }
+    rig.clock.advance(2_000);
+    rig.album_task_from("u-step", plan(in_rainbows(), None), "upgrade")
+        .await;
+    let handle = rig.enqueue("u-step").await.expect("FLAC enqueues");
+    assert_eq!(handle.job_name, "album_14880659_9:u-step:0");
+    rig.journal_attempt("a-step", "u-step", &handle).await;
+    rig.queue(queue_of(
+        &[item(
+            "album_14880659_9",
+            "failed",
+            &[],
+            &["wrongBitrate", "wrongBitrateNoAlternative"],
+        )],
+        None,
+    ));
+    let step_err = rig
+        .source
+        .poll(&handle)
+        .await
+        .expect_err("step_down must not downgrade to mp3_320");
+    match step_err {
+        SourceError::Rejected {
+            reason: Reason::NoBetterCopy,
+            ..
+        } => {}
+        other => panic!("expected step_down Rejected(NoBetterCopy), got {other:?}"),
+    }
+
+    // 3. add_for reads fresh store.get_task(&task_id) so a newly resolved single-track
+    // upgrade enforces held_tier immediately on enqueue_pick.
+    let mut fixed = crate::common::acquire::FixedAlbums::default();
+    fixed.recordings.insert(
+        "rec-nude".to_owned(),
+        vec![ReleaseCandidate {
+            id: "rel-in-rainbows".to_owned(),
+            status: Some("Official".to_owned()),
+            date: Some("2007-10-10".to_owned()),
+            release_group_mbid: "rg-in-rainbows".to_owned(),
+            primary_type: Some("Album".to_owned()),
+            secondary_types: Vec::new(),
+        }],
+    );
+    fixed.releases.insert(
+        "rel-in-rainbows".to_owned(),
+        AlbumRelease {
+            id: "rel-in-rainbows".to_owned(),
+            title: "In Rainbows".to_owned(),
+            release_group_mbid: "rg-in-rainbows".to_owned(),
+            artist: "Radiohead".to_owned(),
+            various_artists: false,
+            year: Some(2007),
+            barcode: None,
+            tracks: in_rainbows()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, track)| AlbumTrack {
+                    disc: u32::try_from(track.disc_number).expect("disc"),
+                    position: u32::try_from(track.track_number).expect("pos"),
+                    title: track.title.unwrap_or_default(),
+                    duration_seconds: track.duration_seconds,
+                    recording_mbid: if idx == 2 {
+                        "rec-nude".to_owned()
+                    } else {
+                        format!("rec-other-{idx}")
+                    },
+                    release_track_mbid: format!("rt-ir-{idx}"),
+                    isrcs: track.isrcs,
+                })
+                .collect(),
+        },
+    );
+    let track_targets = Arc::new(Targets::new(
+        rig.journal.clone(),
+        Arc::new(fixed),
+        crate::common::bundles::closed_catalog(rig.journal.db().db()).await,
+    ));
+    let factory = HttpClientFactory::new().expect("http client factory");
+    let (track_deemix_base, _track_deemix_server) =
+        serve_loopback(rig.mock.router()).await.expect("deemix");
+    let track_client = DeemixClient::new(
+        factory.no_redirect().clone(),
+        &track_deemix_base,
+        Arc::new(DeemixSession::new()),
+        TIMEOUT,
+    )
+    .expect("client");
+    let track_source = DeemixSource::new(DeemixParts {
+        client: track_client,
+        journal: rig.journal.clone(),
+        targets: track_targets,
+        policy: rig.settings.live(),
+        downloads_mount: rig.mount.to_path_buf(),
+        neighbours: Arc::new(|| Some(Vec::new())),
+        clock: Arc::new(rig.clock.clone()),
+        memory: Arc::default(),
+    });
+    {
+        let mut state = rig.mock.state();
+        state.connect_signed_in["currentUser"]["can_stream_lossless"] = json!(false);
+        state.connect_signed_in["currentUser"]["can_stream_hq"] = json!(true);
+        state.account_bitrates = vec![1, 3];
+    }
+    rig.clock.advance(2_000);
+    rig.journal
+        .run("test.seed_track_upgrade", |store| {
+            store.insert_track_task(
+                &NewTask {
+                    id: "u-track".to_owned(),
+                    user_id: "u1".to_owned(),
+                    artist_name: "Radiohead".to_owned(),
+                    album_title: "Nude".to_owned(),
+                    release_group_mbid: String::new(),
+                    origin: "upgrade".to_owned(),
+                    retry_count: 0,
+                },
+                "rec-nude",
+                2.0,
+            )
+        })
+        .await
+        .expect("track upgrade seeds");
+    let adds_before = rig.calls("/api/addToQueue");
+    let track_err = track_source
+        .enqueue("u-track", 0)
+        .await
+        .expect_err("newly resolved track upgrade must enforce held_tier immediately");
+    match track_err {
+        SourceError::Rejected {
+            reason: Reason::NoBetterCopy,
+            ..
+        } => {}
+        other => panic!("expected Rejected(NoBetterCopy), got {other:?}"),
+    }
+    assert_eq!(rig.calls("/api/addToQueue"), adds_before);
+
+    // 4. search_albums on an upgrade with quality_cutoff = Lossless and MP3-320-only account
+    // returns empty immediately with 0 Deemix search calls.
+    {
+        let mut policy = (**rig
+            .settings
+            .live::<DownloadPolicy>()
+            .read()
+            .expect("policy"))
+        .clone();
+        policy.quality_cutoff = "lossless".to_owned();
+        rig.settings.save_blocking(policy).expect("policy saves");
+    }
+    let searches_before = rig.calls("/api/search");
+    let upgrade_target = SearchTarget {
+        artist: "Radiohead".to_owned(),
+        album_title: "In Rainbows".to_owned(),
+        year: None,
+        tracklist: in_rainbows(),
+        barcode: None,
+        wanted: Vec::new(),
+        track: None,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
+        tracklist_unread: false,
+        is_upgrade: true,
+        held_tier: Some(QualityTier::Mp3_192),
+    };
+    let listed = rig
+        .source
+        .search(&upgrade_target)
+        .await
+        .expect("upgrade search succeeds with empty list");
+    assert!(listed.is_empty(), "expected no unlandable upgrade cards");
+    assert_eq!(
+        rig.calls("/api/search"),
+        searches_before,
+        "must not hit Deemix search when account cannot meet upgrade cutoff"
+    );
+
+    // 5. FLAC-only policy: MP3-320-only account upgrading held_tier = Mp3_320 returns
+    // Rejected(NoBetterCopy) (not Unavailable), and paid account step_down from FLAC over
+    // held_tier = Mp3_320 returns Rejected(NoBetterCopy) (not NothingAllowed).
+    {
+        let mut policy = (**rig
+            .settings
+            .live::<DownloadPolicy>()
+            .read()
+            .expect("policy"))
+        .clone();
+        policy.quality_min = "lossless".to_owned();
+        policy.quality_max = "lossless".to_owned();
+        policy.quality_cutoff = "lossless".to_owned();
+        policy.quality_recipe = recipe_for_range("lossless", "lossless", &[]);
+        rig.settings
+            .save_blocking(policy)
+            .expect("flac policy saves");
+    }
+    rig.clock.advance(2_000);
+    rig.album_task_from("u-flac-only-mp3", plan(in_rainbows(), None), "upgrade")
+        .await;
+    let flac_only_err = rig
+        .enqueue("u-flac-only-mp3")
+        .await
+        .expect_err("FLAC-only policy on MP3-320-only account must reject as NoBetterCopy");
+    match flac_only_err {
+        SourceError::Rejected {
+            reason: Reason::NoBetterCopy,
+            ..
+        } => {}
+        other => panic!("expected Rejected(NoBetterCopy), got {other:?}"),
+    }
+
+    {
+        let mut state = rig.mock.state();
+        state.connect_signed_in["currentUser"]["can_stream_lossless"] = json!(true);
+        state.connect_signed_in["currentUser"]["can_stream_hq"] = json!(true);
+        state.account_bitrates = vec![1, 3, 9];
+    }
+    rig.journal
+        .run("test.release_u_step", |store| {
+            store.cancel_task("u-step", 10.0)
+        })
+        .await
+        .expect("u-step cancelled");
+    rig.clock.advance(2_000);
+    rig.queue(queue_of(&[], None));
+    rig.album_task_from("u-flac-only-step", plan(in_rainbows(), None), "upgrade")
+        .await;
+    let flac_handle = rig
+        .enqueue("u-flac-only-step")
+        .await
+        .expect("FLAC enqueues under FLAC-only policy");
+    rig.journal_attempt("a-flac-only-step", "u-flac-only-step", &flac_handle)
+        .await;
+    rig.queue(queue_of(
+        &[item(
+            "album_14880659_9",
+            "failed",
+            &[],
+            &["wrongBitrate", "wrongBitrateNoAlternative"],
+        )],
+        None,
+    ));
+    let flac_step_err = rig.source.poll(&flac_handle).await.expect_err(
+        "step_down under FLAC-only policy over held_tier=Mp3_320 must reject as NoBetterCopy",
+    );
+    match flac_step_err {
+        SourceError::Rejected {
+            reason: Reason::NoBetterCopy,
+            ..
+        } => {}
+        other => panic!("expected step_down Rejected(NoBetterCopy), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deemix_pre_ranks_by_nb_tracks_and_falls_back_with_primary_artist_and_stripped_title() {
+    use droppedneedle_acquire::edition::EditionMode;
+    use droppedneedle_acquire::search_jobs::candidates::CandidateTier;
+
+    let rig = rig().await;
+    rig.allow_low();
+
+    let make_tracklist = |id: u64, title: &str, artist: &str, count: u64| -> Value {
+        let tracks: Vec<Value> = (1..=count)
+            .map(|n| {
+                json!({
+                    "id": id * 100 + n,
+                    "readable": true,
+                    "title": format!("Song {n}"),
+                    "title_short": format!("Song {n}"),
+                    "title_version": "",
+                    "isrc": null,
+                    "duration": 200,
+                    "track_position": n,
+                    "disk_number": 1,
+                    "type": "track",
+                })
+            })
+            .collect();
+        json!({
+            "id": id,
+            "title": title,
+            "artist": { "name": artist },
+            "explicit_lyrics": false,
+            "tracks": tracks,
+        })
+    };
+
+    let make_expected = |count: i64| -> Vec<ExpectedTrack> {
+        (1..=count)
+            .map(|n| ExpectedTrack {
+                track_number: n,
+                disc_number: 1,
+                duration_seconds: Some(200.0),
+                recording_mbid: None,
+                title: Some(format!("Song {n}")),
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            })
+            .collect()
+    };
+
+    // 1. nb_tracks pre-ranking + SEARCH_HITS = 20 + CLOSEST_HITS = 6:
+    // Eight hits share the exact artist and title; the first 7 have mismatched nb_tracks
+    // (1..=2 and 25) and the 8th hit (id 808) has exact nb_tracks: 10. Pre-ranking must
+    // pull id 808 into the top 6 tracklist reads and recommend it, while capping reads at 6.
+    {
+        let mut state = rig.mock.state();
+        let hits = vec![
+            json!({"id": 801, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 1}),
+            json!({"id": 802, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 2}),
+            json!({"id": 803, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 25}),
+            json!({"id": 804, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 3}),
+            json!({"id": 805, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 22}),
+            json!({"id": 806, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 4}),
+            json!({"id": 807, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 20}),
+            json!({"id": 808, "title": "Dummy", "artist": {"name": "Portishead"}, "nb_tracks": 10}),
+        ];
+        state.searches.insert(
+            "Portishead Dummy".to_owned(),
+            json!({ "data": hits, "total": 8, "type": "album" }),
+        );
+        for (id, count) in [
+            (801, 1),
+            (802, 2),
+            (803, 25),
+            (804, 3),
+            (805, 22),
+            (806, 4),
+            (807, 20),
+            (808, 10),
+        ] {
+            state.tracklists.insert(
+                id.to_string(),
+                make_tracklist(id, "Dummy", "Portishead", count),
+            );
+        }
+    }
+
+    let target = SearchTarget {
+        artist: "Portishead".to_owned(),
+        album_title: "Dummy".to_owned(),
+        year: None,
+        tracklist: make_expected(10),
+        barcode: None,
+        wanted: Vec::new(),
+        track: None,
+        edition_mode: EditionMode::AnyOfGroup,
+        tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
+    };
+    let candidates = rig
+        .source
+        .search(&target)
+        .await
+        .expect("nb_tracks search succeeds");
+    assert_eq!(candidates.len(), 6, "CLOSEST_HITS cap is 6");
+    assert_eq!(candidates[0].view.tier, CandidateTier::Recommended);
+    assert_eq!(
+        candidates[0].pin,
+        Pin::Release {
+            identity: "deezer:album:808".to_owned(),
+        },
+        "exact nb_tracks hit must pre-rank ahead of mismatched counts"
+    );
+
+    let search_calls = rig.mock.calls_to("/api/search");
+    assert_eq!(search_calls.len(), 1);
+    assert_eq!(
+        search_calls[0].query.get("nb").map(String::as_str),
+        Some("20"),
+        "SEARCH_HITS must request 20 hits"
+    );
+    assert_eq!(
+        rig.mock.calls_to("/api/getTracklist").len(),
+        6,
+        "at most CLOSEST_HITS = 6 tracklists are fetched"
+    );
+
+    // 2. primary_artist + strip_edition_words fallback:
+    // Target "Portishead feat. Guest" / "Dummy (Deluxe Edition)" searches primary
+    // "Portishead Dummy (Deluxe Edition)" first; when that yields no plausible hit,
+    // it falls back to "Portishead dummy", merges unseen hits, and skips title-only search.
+    {
+        let mut state = rig.mock.state();
+        state.calls.clear();
+        state.searches.insert(
+            "Portishead Dummy (Deluxe Edition)".to_owned(),
+            json!({
+                "data": [{
+                    "id": 901,
+                    "title": "Unrelated Compilation",
+                    "artist": { "name": "Portishead" },
+                    "nb_tracks": 10,
+                }],
+                "total": 1,
+                "type": "album",
+            }),
+        );
+        state.searches.insert(
+            "Portishead dummy".to_owned(),
+            json!({
+                "data": [{
+                    "id": 902,
+                    "title": "Dummy",
+                    "artist": { "name": "Portishead" },
+                    "nb_tracks": 10,
+                }],
+                "total": 1,
+                "type": "album",
+            }),
+        );
+        state.tracklists.insert(
+            "901".to_owned(),
+            make_tracklist(901, "Unrelated Compilation", "Portishead", 10),
+        );
+        state.tracklists.insert(
+            "902".to_owned(),
+            make_tracklist(902, "Dummy", "Portishead", 10),
+        );
+    }
+    let feat_target = SearchTarget {
+        artist: "Portishead feat. Guest".to_owned(),
+        album_title: "Dummy (Deluxe Edition)".to_owned(),
+        ..target.clone()
+    };
+    let feat_candidates = rig
+        .source
+        .search(&feat_target)
+        .await
+        .expect("primary_artist + stripped fallback succeeds");
+    assert_eq!(feat_candidates[0].view.tier, CandidateTier::Recommended);
+    assert_eq!(
+        feat_candidates[0].pin,
+        Pin::Release {
+            identity: "deezer:album:902".to_owned(),
+        }
+    );
+    let terms: Vec<String> = rig
+        .mock
+        .calls_to("/api/search")
+        .into_iter()
+        .filter_map(|call| call.query.get("term").cloned())
+        .collect();
+    assert_eq!(
+        terms,
+        vec![
+            "Portishead Dummy (Deluxe Edition)".to_owned(),
+            "Portishead dummy".to_owned(),
+        ],
+        "must try primary_artist + stripped_target and skip title-only once plausible"
+    );
+
+    // 3. When both primary and primary+stripped yield no plausible hit, fall back to
+    // title-only stripped search with artists_agree filter.
+    {
+        let mut state = rig.mock.state();
+        state.calls.clear();
+        state.searches.insert(
+            "Portishead dummy".to_owned(),
+            json!({ "data": [], "total": 0, "type": "album" }),
+        );
+        state.searches.insert(
+            "dummy".to_owned(),
+            json!({
+                "data": [
+                    {
+                        "id": 903,
+                        "title": "Dummy",
+                        "artist": { "name": "Wrong Band" },
+                        "nb_tracks": 10,
+                    },
+                    {
+                        "id": 904,
+                        "title": "Dummy",
+                        "artist": { "name": "Portishead" },
+                        "nb_tracks": 10,
+                    },
+                ],
+                "total": 2,
+                "type": "album",
+            }),
+        );
+        state.tracklists.insert(
+            "903".to_owned(),
+            make_tracklist(903, "Dummy", "Wrong Band", 10),
+        );
+        state.tracklists.insert(
+            "904".to_owned(),
+            make_tracklist(904, "Dummy", "Portishead", 10),
+        );
+    }
+    let title_only_candidates = rig
+        .source
+        .search(&feat_target)
+        .await
+        .expect("title-only fallback succeeds");
+    assert_eq!(
+        title_only_candidates[0].view.tier,
+        CandidateTier::Recommended
+    );
+    assert_eq!(
+        title_only_candidates[0].pin,
+        Pin::Release {
+            identity: "deezer:album:904".to_owned(),
+        }
+    );
+    assert!(
+        title_only_candidates.iter().all(|c| c.pin
+            != Pin::Release {
+                identity: "deezer:album:903".to_owned()
+            }),
+        "title-only fallback must filter out non-matching artists"
+    );
+    let terms: Vec<String> = rig
+        .mock
+        .calls_to("/api/search")
+        .into_iter()
+        .filter_map(|call| call.query.get("term").cloned())
+        .collect();
+    assert_eq!(
+        terms,
+        vec![
+            "Portishead Dummy (Deluxe Edition)".to_owned(),
+            "Portishead dummy".to_owned(),
+            "dummy".to_owned(),
+        ]
+    );
+
+    // 3b. Plain title with no edition suffix skips duplicate stripped primary query
+    // and jumps straight from "Portishead Dummy" to title-only "Dummy".
+    {
+        let mut state = rig.mock.state();
+        state.calls.clear();
+        state.searches.insert(
+            "Portishead Dummy".to_owned(),
+            json!({ "data": [], "total": 0, "type": "album" }),
+        );
+        state.searches.insert(
+            "Dummy".to_owned(),
+            json!({
+                "data": [{
+                    "id": 904,
+                    "title": "Dummy",
+                    "artist": { "name": "Portishead" },
+                    "nb_tracks": 10,
+                }],
+                "total": 1,
+                "type": "album",
+            }),
+        );
+    }
+    let plain_candidates = rig
+        .source
+        .search(&target)
+        .await
+        .expect("plain title fallback succeeds");
+    assert_eq!(plain_candidates[0].view.tier, CandidateTier::Recommended);
+    let plain_terms: Vec<String> = rig
+        .mock
+        .calls_to("/api/search")
+        .into_iter()
+        .filter_map(|call| call.query.get("term").cloned())
+        .collect();
+    assert_eq!(
+        plain_terms,
+        vec!["Portishead Dummy".to_owned(), "Dummy".to_owned()],
+        "plain title must not issue a duplicate lowercased primary+stripped search"
+    );
+
+    // 4. Flattened multi-disc search reports all tracks_held and Recommended under AnyOfGroup.
+    {
+        let mut state = rig.mock.state();
+        state.calls.clear();
+        state.searches.insert(
+            "Portishead Double".to_owned(),
+            json!({
+                "data": [{
+                    "id": 910,
+                    "title": "Double",
+                    "artist": { "name": "Portishead" },
+                    "nb_tracks": 4,
+                }],
+                "total": 1,
+                "type": "album",
+            }),
+        );
+        state.tracklists.insert(
+            "910".to_owned(),
+            make_tracklist(910, "Double", "Portishead", 4),
+        );
+    }
+    let multidisc_target = SearchTarget {
+        artist: "Portishead".to_owned(),
+        album_title: "Double".to_owned(),
+        tracklist: vec![
+            ExpectedTrack {
+                track_number: 1,
+                disc_number: 1,
+                duration_seconds: Some(200.0),
+                recording_mbid: None,
+                title: Some("Song 1".to_owned()),
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            },
+            ExpectedTrack {
+                track_number: 2,
+                disc_number: 1,
+                duration_seconds: Some(200.0),
+                recording_mbid: None,
+                title: Some("Song 2".to_owned()),
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            },
+            ExpectedTrack {
+                track_number: 1,
+                disc_number: 2,
+                duration_seconds: Some(200.0),
+                recording_mbid: None,
+                title: Some("Song 3".to_owned()),
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            },
+            ExpectedTrack {
+                track_number: 2,
+                disc_number: 2,
+                duration_seconds: Some(200.0),
+                recording_mbid: None,
+                title: Some("Song 4".to_owned()),
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            },
+        ],
+        ..target
+    };
+    let multi_candidates = rig
+        .source
+        .search(&multidisc_target)
+        .await
+        .expect("flattened multi-disc search succeeds");
+    assert_eq!(multi_candidates.len(), 1);
+    assert_eq!(multi_candidates[0].view.tier, CandidateTier::Recommended);
+    assert_eq!(multi_candidates[0].view.tracks_matched, Some(4));
 }

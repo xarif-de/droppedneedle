@@ -156,6 +156,11 @@ const RATE: Rule = Rule {
             why: LOCAL,
         },
         Allow {
+            path: "compat/src/jam_guests.rs",
+            shapes: &["semaphore"],
+            why: LOCAL,
+        },
+        Allow {
             path: "src/upgrade_mode/sign_in.rs",
             shapes: &["semaphore"],
             why: LOCAL,
@@ -192,7 +197,7 @@ const HTTP: Rule = Rule {
         },
         Shape {
             name: "factory",
-            pattern: r"\bHttpClientFactory\b|\.\s*(?:no_redirect|remote_audio|direct_no_redirect|lan_probe|public_no_redirect)\(\)|\b\w*(?:http|factory)\w*\s*\.\s*shared\(\)",
+            pattern: r"\bHttpClientFactory\b|\.\s*(?:no_redirect|remote_audio|direct_no_redirect|lan_probe|public_no_redirect|card_feed_public|card_feed)\(\)|\b\w*(?:http|factory)\w*\s*\.\s*shared\(\)",
         },
         Shape {
             name: "send",
@@ -255,7 +260,14 @@ const HTTP: Rule = Rule {
             path: "media/src/lib.rs",
             shapes: &["client", "factory"],
             why: "passes the factory's clients to the user's media servers through \
-                  `ConnectionResolver` and to the plugin stream opener",
+                  `ConnectionResolver`, to the plugin stream opener and its `card_feed` client to \
+                  admin-listed scrobble servers",
+        },
+        Allow {
+            path: "media/src/scrobblers/client.rs",
+            shapes: &["client", "send"],
+            why: "admin-configured ListenBrainz-compatible scrobble servers over the factory's \
+                  `card_feed()` client",
         },
         Allow {
             path: "media/src/playback/reports.rs",
@@ -344,6 +356,18 @@ const HTTP: Rule = Rule {
             shapes: &["client", "send"],
             why: "the setup guide's one keyless GET to each candidate service the user may run, \
                   over the factory's `lan_probe` client",
+        },
+        Allow {
+            path: "src/cards/wiring.rs",
+            shapes: &["factory"],
+            why: "passes the factory's `card_feed_public` and `card_feed` clients to admin-configured \
+                  named read-only card feeds",
+        },
+        Allow {
+            path: "src/cards/feeds/fetch.rs",
+            shapes: &["client", "send"],
+            why: "admin-configured named read-only card feeds over the factory's `card_feed_public` \
+                  and `card_feed` clients",
         },
         Allow {
             path: "auth/src/federated/jellyfin_http.rs",

@@ -21,6 +21,7 @@ function review(state: YearReview['state'] = 'complete'): YearReview {
 	});
 	const song = (n: number) => ({
 		id: `s${n}`,
+		copy: 'plays' as const,
 		name: `Song ${n}`,
 		artist_name: `Artist ${n}`,
 		album_id: null,
@@ -169,7 +170,7 @@ describe('Play your year', () => {
 
 	it('falls back to CoverPlaceholder when an album cover answers 404 and cleans up on unmount', async () => {
 		fakeApi({
-			'GET /api/v3/library/albums/{id}/artwork': () => textReply(404, '')
+			'GET /api/v3/covers/album/{album_id}': () => textReply(404, '')
 		});
 		const data = review();
 		data.top_albums = [

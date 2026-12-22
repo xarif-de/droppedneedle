@@ -843,18 +843,6 @@ function triggersOf(assignment: LibraryManagementRootAssignment): AutomaticTrigg
 	};
 }
 
-export function profileAspects(profile: LibraryManagementProfile): string[] {
-	const aspects: string[] = [];
-	if (profile.metadata.enabled) aspects.push('tags');
-	if (profile.genres.enabled) aspects.push('genres');
-	if (profile.artwork.embedded_enabled || profile.artwork.external_enabled) aspects.push('artwork');
-	if (profile.enrichment.lyrics.enabled) aspects.push('lyrics');
-	if (profile.enrichment.replaygain.enabled) aspects.push('ReplayGain');
-	if (profile.organization.rename_enabled) aspects.push('rename');
-	if (profile.organization.move_enabled) aspects.push('move');
-	return aspects;
-}
-
 export function emptyOverrides(): LibraryManagementRootOverrides {
 	return {
 		metadata_enabled: null,
@@ -1306,10 +1294,15 @@ export function classifyAssignmentDrift(
 	return drift;
 }
 
-/** Root ids whose draft changes widen automatic file-writing scope and need Sample Check. */
+/**
+ * Root ids whose draft changes widen automatic file-writing scope and need Sample Check.
+ * With `knownRootIds`, an assignment for a folder the library no longer has is left out:
+ * a save drops it, and no Sample Check can run for a missing folder.
+ */
 export function widenedAutomaticRootIds(
 	saved: LibraryManagementSettings | undefined,
-	draft: LibraryManagementSettings | undefined
+	draft: LibraryManagementSettings | undefined,
+	knownRootIds?: readonly string[]
 ): string[] {
 	if (!saved || !draft) return [];
 	const rootIds: string[] = [];
@@ -1318,6 +1311,7 @@ export function widenedAutomaticRootIds(
 	}
 	const widened: string[] = [];
 	for (const rootId of rootIds) {
+		if (knownRootIds && !knownRootIds.includes(rootId)) continue;
 		const oldAssignment = saved.root_assignments.find(
 			(assignment) => assignment.root_id === rootId
 		);
@@ -1368,7 +1362,7 @@ function findAssignment(
 	);
 }
 
-export function createManagementSettings() {
+export function createManagementSettings(knownRootIds?: () => readonly string[]) {
 	const queryClient = useQueryClient();
 	const query = getLibraryManagementSettingsQuery(
 		() => authStore.user?.id,
@@ -1468,7 +1462,9 @@ export function createManagementSettings() {
 	});
 
 	const profiles = $derived(section.draft?.profiles ?? []);
-	const widenedRootIds = $derived(widenedAutomaticRootIds(section.saved, section.draft));
+	const widenedRootIds = $derived(
+		widenedAutomaticRootIds(section.saved, section.draft, knownRootIds?.())
+	);
 	const combinedDirty = $derived(section.dirty || editionDirty);
 
 	// Clear any transient save banner as soon as new edits start.
@@ -1806,5 +1802,3 @@ export function createManagementSettings() {
 		}
 	};
 }
-
-export type ManagementSettings = ReturnType<typeof createManagementSettings>;

@@ -1,6 +1,16 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { Check, Disc3, FileUp, FolderCog, FolderTree, Link, Play, Trash2 } from 'lucide-svelte';
+	import {
+		Disc3,
+		FileUp,
+		FolderCog,
+		FolderTree,
+		Image as ImageIcon,
+		Link,
+		Pencil,
+		Play,
+		Trash2
+	} from 'lucide-svelte';
 	import { createShareLink } from '$lib/features/profile/queries/shares.svelte';
 	import ShareLinkModal from '$lib/features/profile/components/ShareLinkModal.svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
@@ -16,6 +26,7 @@
 	import AlbumGroupingDialog from '$lib/features/library-management/components/AlbumGroupingDialog.svelte';
 	import SingleAlbumOrganizeModal from '$lib/features/library-management/components/SingleAlbumOrganizeModal.svelte';
 	import LocalAlbumTrackList from '$lib/features/library/components/LocalAlbumTrackList.svelte';
+	import TagEditor from '$lib/features/library/components/TagEditor.svelte';
 	import LocalFilesIcon from '$lib/media/icons/LocalFilesIcon.svelte';
 	import AlbumDownloadButton from './AlbumDownloadButton.svelte';
 	import AlbumHero from './AlbumHero.svelte';
@@ -31,7 +42,6 @@
 	import PaperPanel from '$lib/ui/PaperPanel.svelte';
 	import LazySection from '$lib/ui/LazySection.svelte';
 	import RatingStars from '$lib/ui/RatingStars.svelte';
-	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import { formatTotalDurationSec } from '$lib/utils/formatting';
 	import {
 		getRatingsQuery,
@@ -39,6 +49,9 @@
 		createSetRatingMutation
 	} from '$lib/features/library/queries/ratings.svelte';
 	import FavoriteHeart from '$lib/features/library/components/FavoriteHeart.svelte';
+	import AlbumPlaceActions from './AlbumPlaceActions.svelte';
+	import PlaceMark from './PlaceMark.svelte';
+	import { mayPlay } from '$lib/features/library/state/place';
 	import { createSetFavoriteMutation } from '$lib/features/library/queries/FavoriteMutations.svelte';
 	import { getDownloadAccessQuery } from '$lib/features/album/queries/DownloadAccessQuery.svelte';
 	import { createTrackPopularity } from '../state/trackPopularity.svelte';
@@ -54,6 +67,7 @@
 		notesByFile
 	} from './albumEdition';
 	import AddToPlaylistModal from '$lib/features/playlists/components/AddToPlaylistModal.svelte';
+	import TrackCopiesDialog from './TrackCopiesDialog.svelte';
 	import { getTrackContextMenuItems } from './albumPlaybackHandlers';
 	import type { QueueItem } from '$lib/features/player/playback/types';
 	import { authStore } from '$lib/stores/authStore.svelte';
@@ -71,6 +85,10 @@
 	import type { AlbumBasicInfo, LocalTrackInfo } from '$lib/features/album/queries/types';
 	import type { TrackView } from '$lib/features/library/queries/types';
 	import { createLibraryContributionMutation } from '$lib/features/library/queries/LibraryContributionMutations.svelte';
+	import {
+		albumCoverRefreshToast,
+		createRefreshAlbumCoverMutation
+	} from '$lib/features/library/queries/LibraryMutations.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
 	import { artistHref, libraryAlbumHref } from '$lib/utils/entityRoutes';
 
@@ -93,10 +111,13 @@
 		(copiesQuery.data?.items ?? []).filter((copy) => copy.track_count > 0)
 	);
 	const canForget = $derived(Boolean(album && !hasFiles && album.can_forget && authStore.isAdmin));
+	const playable = $derived(mayPlay(album?.place));
+	let placeMenu = $state<{ items: () => MenuItem[] } | null>(null);
 	// The download buttons follow the admin's "Library downloads" setting.
 	const downloadAccessQuery = getDownloadAccessQuery(() => authStore.user?.id);
 	const downloadAllowed = $derived(downloadAccessQuery.data?.allowed === true);
 	const contributionMutation = createLibraryContributionMutation();
+	const refreshCover = createRefreshAlbumCoverMutation();
 
 	// One ratings read for the album and its tracks, once the tracks are in.
 	const ratingsQuery = getRatingsQuery(() =>
@@ -133,6 +154,7 @@
 	);
 
 	function play(shuffle: boolean): void {
+		if (!playable) return;
 		const queue = buildDiscoveryQueueFromLocal(tracks);
 		if (!queue.length) return;
 		playerStore.playQueue(withPlayedFrom(queue, { kind: 'album', id: albumId }), 0, shuffle);
@@ -141,7 +163,18 @@
 	let playlistModal = $state<{ open: (tracks: QueueItem[]) => void } | null>(null);
 	const shareLink = createShareLink();
 
-	// Same 4-item menu as provider rows, via the shared builder: the native
+	let tagEditorTrack = $state<TrackView | null>(null);
+	let tagEditorOpen = $state(false);
+	// The track whose other copies are shown, '' while none.
+	let copiesTrackId = $state('');
+	const verifiedTrackIds = $derived(new Set(tracksQuery.data?.verified_track_ids ?? []));
+
+	function openTagEditor(track: TrackView): void {
+		tagEditorTrack = track;
+		tagEditorOpen = true;
+	}
+
+	// The shared builder's menu plus the admin-only tag editor: the native
 	// track adapts to the provider shapes (the backend download param is the
 	// file id, which is track.id on this path).
 	function getLocalTrackMenuItems(track: TrackView): MenuItem[] {
@@ -150,7 +183,8 @@
 			musicbrainz_id: track.release_group_mbid ?? track.album_id,
 			artist_name: track.artist_name,
 			artist_id: track.artist_id ?? '',
-			in_library: true
+			in_library: true,
+			place: album?.place ?? 'on_server'
 		};
 		const resolvedLocal: LocalTrackInfo = {
 			track_file_id: track.id,
@@ -164,7 +198,7 @@
 			sample_rate: track.sample_rate ?? null,
 			channels: track.channels ?? null
 		};
-		return getTrackContextMenuItems(
+		const items = getTrackContextMenuItems(
 			{ position: track.track_number, disc_number: track.disc_number, title: track.title },
 			albumForMenu,
 			resolvedLocal,
@@ -174,8 +208,17 @@
 			playlistModal,
 			downloadAllowed,
 			undefined,
-			shareLink.can ? () => void shareLink.share('track', track.id) : undefined
+			shareLink.can ? () => void shareLink.share('track', track.id) : undefined,
+			verifiedTrackIds.has(track.id) ? () => (copiesTrackId = track.id) : undefined
 		);
+		if (authStore.isAdmin) {
+			items.push({
+				label: 'Edit tags',
+				icon: Pencil,
+				onclick: () => openTagEditor(track)
+			});
+		}
+		return items;
 	}
 
 	const formatLabel = $derived.by(() => {
@@ -206,6 +249,22 @@
 		organizeFilesOpen = true;
 	}
 
+	async function handleRefreshCover(): Promise<void> {
+		if (!album) return;
+		try {
+			const result = await refreshCover.mutateAsync({
+				localAlbumId: album.id,
+				bustMbids: [album.release_group_mbid, album.release_mbid]
+			});
+			toastStore.show(albumCoverRefreshToast(result));
+		} catch (e) {
+			toastStore.show({
+				message: e instanceof Error ? e.message : 'Cover refresh failed.',
+				type: 'error'
+			});
+		}
+	}
+
 	// The hero's menu: Album organization's four actions and Remove for an
 	// album with files, for admins, and the MusicBrainz contribution for a
 	// curator on a local-only album.
@@ -219,7 +278,16 @@
 				onclick: () => void shareLink.share('album', shared.id)
 			});
 		}
+		if (placeMenu) items.push(...placeMenu.items());
 		if (authStore.isAdmin) {
+			if (album && Boolean(album.release_mbid || album.release_group_mbid)) {
+				items.push({
+					label: refreshCover.isPending ? 'Refreshing cover...' : 'Refresh cover',
+					icon: ImageIcon,
+					disabled: refreshCover.isPending,
+					onclick: () => void handleRefreshCover()
+				});
+			}
 			if (canManageFiles && album) {
 				items.push({
 					label: 'Organize this album...',
@@ -243,7 +311,7 @@
 			);
 			if (hasFiles) {
 				items.push({
-					label: 'Remove album...',
+					label: 'Remove from server...',
 					icon: Trash2,
 					className: 'text-error',
 					onclick: () => (removeDialogOpen = true)
@@ -382,23 +450,34 @@
 
 			{#snippet actions()}
 				{#if hasFiles}
-					<Button
-						variant="primary"
-						icon={Play}
-						class="min-w-28 [&_svg]:fill-current"
-						disabled={!tracks.length}
-						onclick={() => play(false)}
-					>
-						Play
-					</Button>
-					<StatusChip size="md" icon={Check}>In Library</StatusChip>
-					<AlbumDownloadButton
+					{#if playable}
+						<Button
+							variant="primary"
+							icon={Play}
+							class="min-w-28 [&_svg]:fill-current"
+							disabled={!tracks.length}
+							onclick={() => play(false)}
+						>
+							Play
+						</Button>
+					{/if}
+					<AlbumPlaceActions
+						bind:this={placeMenu}
 						albumId={album.id}
-						mbid={null}
-						totalSizeBytes={album.total_size_bytes}
-						trackCount={tracks.length}
-						{downloadAllowed}
+						title={album.title}
+						artist={album.artist_name}
+						place={album.place}
 					/>
+					{#if album.place === 'yours'}
+						<PlaceMark place="yours" long size="md" />
+						<AlbumDownloadButton
+							albumId={album.id}
+							mbid={null}
+							totalSizeBytes={album.total_size_bytes}
+							trackCount={tracks.length}
+							{downloadAllowed}
+						/>
+					{/if}
 				{:else if canForget}
 					<Button variant="danger-outline" icon={Trash2} onclick={() => (forgetDialogOpen = true)}>
 						Forget album
@@ -444,29 +523,35 @@
 					{#if editionNote}
 						<p class="text-sm text-info">{editionNote}</p>
 					{/if}
+					{#if album.place === 'waiting'}
+						<p class="text-sm text-muted">Plays once an admin approves it.</p>
+					{/if}
 					<PaperPanel>
 						{#snippet head()}
-							<AlbumSourceBar
-								sourceLabel="Local Files"
-								sourceColor="var(--color-accent)"
-								trackCount={tracks.length}
-								totalTracks={tracks.length}
-								extraBadge={formatLabel}
-								onPlayAll={() => play(false)}
-								onShuffle={() => play(true)}
-							>
-								{#snippet icon()}
-									<LocalFilesIcon class="h-5 w-5" />
-								{/snippet}
-							</AlbumSourceBar>
+							{#if playable}
+								<AlbumSourceBar
+									sourceLabel="Local Files"
+									sourceColor="var(--color-accent)"
+									trackCount={tracks.length}
+									totalTracks={tracks.length}
+									extraBadge={formatLabel}
+									onPlayAll={() => play(false)}
+									onShuffle={() => play(true)}
+								>
+									{#snippet icon()}
+										<LocalFilesIcon class="h-5 w-5" />
+									{/snippet}
+								</AlbumSourceBar>
+							{/if}
 							<TrackPopularityLegend tiers={popularity.legend} />
 						{/snippet}
 						<LocalAlbumTrackList
 							{tracks}
 							popularRecordings={popularity.tiers}
 							framed={false}
+							{playable}
 							notes={fileNotes}
-							getTrackMenuItems={getLocalTrackMenuItems}
+							getTrackMenuItems={playable ? getLocalTrackMenuItems : undefined}
 							trackRatings={ratingsQuery.data?.tracks}
 							onRateTrack={(trackId, rating) =>
 								rate.mutate({ kind: 'track', itemId: trackId, rating })}
@@ -505,6 +590,8 @@
 					bind:open={organizeFilesOpen}
 					albumId={organizeFilesAlbumId}
 					albumTitle={organizeFilesAlbumTitle}
+					hasMusicBrainzLink={Boolean(album?.release_mbid || album?.release_group_mbid)}
+					releaseGroupMbid={album?.release_group_mbid ?? null}
 				/>
 			{/if}
 		{/if}
@@ -531,6 +618,14 @@
 		{/if}
 		<AddToPlaylistModal bind:this={playlistModal} />
 		<ShareLinkModal link={shareLink} />
+		{#if copiesTrackId}
+			<TrackCopiesDialog trackId={copiesTrackId} onclose={() => (copiesTrackId = '')} />
+		{/if}
+		{#if authStore.isAdmin && tagEditorTrack}
+			{#key tagEditorTrack.id}
+				<TagEditor track={tagEditorTrack} bind:open={tagEditorOpen} />
+			{/key}
+		{/if}
 	{/if}
 </div>
 

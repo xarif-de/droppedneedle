@@ -8,10 +8,31 @@ use droppedneedle_kernel::db::time::Millis;
 
 use crate::identify::sql::CURRENT_PROOF;
 use crate::identity::sql::PERSONS;
+use crate::identity::sql::REVISABLE;
 use crate::identity::sql::accepted;
 use crate::jobs::sql::live_job;
 use crate::publish::sql::HAS_BYTES_RECORD;
 use crate::scan::sqlite_store::sql::holds;
+
+/// The track a local id names now: the track itself while its file is
+/// indexed, else the track its alias names (a missing track that continued
+/// into another), else the id itself, so a read's own availability test
+/// answers for it as for any id. `$id` is a bind or a column.
+#[macro_export]
+macro_rules! current_track {
+    ($id:literal) => {
+        concat!(
+            "SELECT id FROM ( SELECT id, 0 AS rank FROM local_tracks WHERE id = ",
+            $id,
+            " AND availability = 'indexed' \
+             UNION ALL SELECT local_track_id, 1 FROM local_track_aliases WHERE alias = ",
+            $id,
+            " UNION ALL SELECT ",
+            $id,
+            ", 2) ORDER BY rank LIMIT 1"
+        )
+    };
+}
 
 droppedneedle_kernel::sql_choice! {
     /// A kind of reference to an artist, counted for a merge.
@@ -341,15 +362,8 @@ droppedneedle_kernel::sql! {
     pub(super) RETIRED_INTO = "SELECT retired_into_album_id FROM local_albums WHERE id = ?1";
     pub(super) SUCCESSOR = "SELECT COALESCE(retired_into_album_id, id) FROM local_albums WHERE id = ?1";
     pub(super) REPLAY = "SELECT after_json FROM library_catalog_actions WHERE idempotency_key = ?1";
-    /// The track a local id names now: the track itself while its file is
-    /// indexed, else the track its alias names (a missing track that
-    /// continued into another), else the id itself, so a read's own
-    /// availability test answers for it as for any id.
-    pub fragment CURRENT_TRACK = "SELECT id FROM ( \
-    SELECT id, 0 AS rank FROM local_tracks WHERE id = ?1 AND availability = 'indexed' \
-    UNION ALL SELECT local_track_id, 1 FROM local_track_aliases WHERE alias = ?1 \
-    UNION ALL SELECT ?1, 2) \
-    ORDER BY rank LIMIT 1";
+    /// [`current_track!`] for the id `?1`.
+    pub fragment CURRENT_TRACK = (current_track!("?1"));
     /// Albums with a missing, unaliased row mapped to a release track that an
     /// indexed row of the same album is also mapped to, over every missing
     /// row. Reads each album's indexed rows by album.
@@ -469,7 +483,8 @@ droppedneedle_kernel::sql! {
     /// identity naming a release track, on albums whose match names a release
     /// and that have no custom edition, no queued placement and no match state
     /// but a choice that fitted no file. A row whose embedded release-track id
-    /// an indexed row of the album already holds (a second copy) is left out.
+    /// an indexed row of the album already holds (a second copy) is left out,
+    /// and so is a person's row while the album's match is revisable.
     /// Starts from the albums' identities and reads each album's indexed rows
     /// by album.
     pub(super) CANDIDATES = CANDIDATE_ROWS + " ORDER BY t.local_album_id, t.id";
@@ -488,7 +503,8 @@ droppedneedle_kernel::sql! {
       OR trim(COALESCE(t.embedded_recording_mbid, '')) <> '') \
     AND NOT EXISTS (SELECT 1 FROM local_track_external_identities i \
       WHERE i.local_track_id = t.id AND i.provider = 'musicbrainz' \
-      AND trim(COALESCE(i.release_track_mbid, '')) <> '') \
+      AND (trim(COALESCE(i.release_track_mbid, '')) <> '' \
+        OR (i.decision_source IN " + PERSONS + " AND ae.decision_source IN " + REVISABLE + "))) \
     AND NOT EXISTS (SELECT 1 FROM library_custom_edition_active c \
       WHERE c.local_album_id = ae.local_album_id) \
     AND NOT EXISTS (SELECT 1 FROM library_edition_remap_queue q \

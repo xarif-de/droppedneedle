@@ -4,8 +4,8 @@
 //! Album and artist ids are a MAC under the data key, so nobody without an
 //! account can work one out; every other id is `sha256("kind:internal")`.
 //! Every id handed out has a row, written by the fill loop
-//! ([`JOB_NAME`]) after the catalog or the playlists change, never by a
-//! request, or carried from v2 by the upgrade. So an id an app cached before
+//! ([`JOB_NAME`]) after the catalog, playlists or saved smart playlists
+//! change, never by a request, or carried from v2 by the upgrade. So an id an app cached before
 //! a restart resolves with one read by primary key, and nothing on a request
 //! path lists the catalog.
 //!
@@ -194,7 +194,12 @@ impl JellyfinIds {
     /// keep it; for an album or artist it is the old id.
     pub fn derive(kind: &str, internal: &str) -> String {
         use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(format!("{kind}:{internal}").as_bytes()))[..32].to_owned()
+        let mut hasher = Sha256::new();
+        hasher.update(kind.as_bytes());
+        hasher.update(b":");
+        hasher.update(internal.as_bytes());
+        let digest = hasher.finalize();
+        hex::encode(&digest[..16])
     }
 
     /// The id an item gets under today's data key. Album and artist ids
@@ -205,10 +210,8 @@ impl JellyfinIds {
             return Self::derive(kind, internal);
         }
         let message = [kind.as_bytes(), b"\0", internal.as_bytes()].concat();
-        self.crypto.mac(ITEM_ID_PURPOSE, &message)[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        let mac = self.crypto.mac(ITEM_ID_PURPOSE, &message);
+        hex::encode(&mac[..16])
     }
 
     /// Whether a full fill pass has committed since this process started
@@ -223,11 +226,11 @@ impl JellyfinIds {
     pub fn handed_out(&self, kind: &str, internal: &str) -> String {
         let stored = IdKind::parse(kind).and_then(|named| {
             let progress = self.progress.borrow();
-            progress
-                .exceptions
-                .as_ref()?
-                .get(&(named, internal.to_owned()))
-                .cloned()
+            let exceptions = progress.exceptions.as_ref()?;
+            if exceptions.is_empty() {
+                return None;
+            }
+            exceptions.get(&(named, internal.to_owned())).cloned()
         });
         stored.unwrap_or_else(|| self.computed(kind, internal))
     }
@@ -433,8 +436,10 @@ impl Fill {
             self.catalog_items(&mut pictures, &mut others, &mut aliases)
                 .await?;
         }
-        for id in self.list(sql::NEW_PLAYLISTS).await? {
-            others.push(vec![self.current(IdKind::Playlist, id)]);
+        for statement in [sql::NEW_PLAYLISTS, sql::NEW_SMART_PLAYLISTS] {
+            for id in self.list(statement).await? {
+                others.push(vec![self.current(IdKind::Playlist, id)]);
+            }
         }
         let mut rows = 0;
         for mut items in [pictures, others, aliases] {

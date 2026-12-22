@@ -68,7 +68,7 @@ export const getMyCssSavesQuery = (enabled: () => boolean = () => true) =>
 		enabled: Boolean(authStore.user?.id) && enabled()
 	}));
 
-async function keepAnswer(userId: string | undefined, answer: MyAppearance): Promise<void> {
+export async function keepAnswer(userId: string | undefined, answer: MyAppearance): Promise<void> {
 	if (!userId || authStore.user?.id !== userId) return;
 	const { theme, custom_css, sidebar_expanded, track_popularity_flames, site, stored } = answer;
 	await setQueryDataWithPersister(AppearanceQueryKeyFactory.mine(userId), {

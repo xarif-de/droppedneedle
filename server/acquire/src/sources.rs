@@ -28,30 +28,34 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use unicode_normalization::UnicodeNormalization as _;
 
 use super::client_error::ClientError;
 use super::downloads::TrackPosition;
 use super::downloads::journal::Journal;
-use super::downloads::quarantine::Blocklist;
+use super::downloads::plan::ExpectedTrack;
+use super::downloads::quarantine::{Blocklist, QUARANTINE_TTL_SECONDS, QuarantineReason};
 use super::downloads::source_tag::SourceTag;
 use super::downloads::sources::{
     DownloadSource, Materialization, OrphanOwnership, SourceError, SourceHandle, TransferProgress,
 };
-use super::downloads::store::TaskRow;
+use super::downloads::store::{TaskOutcome, TaskRow};
 use super::landing::ports::LandingLibrary;
+use super::landing::specs::EditionMarkerSeverity;
 use super::reason::Reason;
 use super::search_jobs::candidates::{Candidate, CandidateRefusal, MAX_PER_SOURCE, Pin};
-use super::search_jobs::pinned;
+use super::search_jobs::{JobCandidatePlan, job_candidates};
 use super::slskd::folders::{RankRequest, rank_listing};
+use super::slskd::query::LadderStage;
 use super::slskd::{EnqueueFile, ReqwestSlskdHttp, SlskdRepository};
 use super::target::reasons::TrackReason;
-use super::target::releases::order_releases;
+use super::target::releases::{album_size_bound, order_releases, order_track_releases};
 use super::target::soulseek::{self, SoulseekMiss};
 use super::target::{SearchTarget, TargetError, Targets};
-use super::usenet::indexer::{Indexer, IndexerQuery};
+use super::usenet::indexer::{Indexer, IndexerQuery, IndexerSearch};
 use super::usenet::newznab::{IndexerResult, usenet_identity};
 use super::usenet::nzbget::NzbgetError;
-use super::usenet::policy::UsenetPolicy;
+use super::usenet::policy::{QualityTier, UsenetPolicy};
 use super::usenet::queue::{UsenetClients, UsenetError, client_for_id};
 use super::usenet::sabnzbd::{NzbGrab, SabnzbdError};
 use droppedneedle_providers::RequestPriority;
@@ -59,6 +63,106 @@ use droppedneedle_providers::RequestPriority;
 /// How many offline peers one enqueue passes over before it waits like an
 /// outage: each costs slskd a lookup on the Soulseek server.
 const OFFLINE_PEERS_PER_PASS: usize = 5;
+
+/// Live policy defense-in-depth check on a cached Soulseek candidate before
+/// failover or tail enqueueing.
+fn cached_soulseek_allowed(
+    candidate: &Candidate,
+    policy: &super::slskd::DownloadPolicy,
+    held_tier: Option<crate::usenet::policy::QualityTier>,
+) -> bool {
+    use crate::landing::quality::RecipeFit;
+    use crate::slskd::policy::search_tier;
+    use droppedneedle_library::tags::{AudioFormat, format_for_extension};
+
+    if policy.max_size_mb > 0 {
+        let file_bytes: u64 = if !candidate.view.files.is_empty() {
+            candidate
+                .view
+                .files
+                .iter()
+                .filter_map(|file| u64::try_from(file.size).ok())
+                .fold(0_u64, u64::saturating_add)
+        } else if let Pin::Soulseek { files, .. } = &candidate.pin {
+            files
+                .iter()
+                .filter_map(|file| u64::try_from(file.size).ok())
+                .fold(0_u64, u64::saturating_add)
+        } else {
+            0
+        };
+        let size_bytes = file_bytes.max(candidate.view.size_bytes);
+        if size_bytes > policy.max_size_mb.saturating_mul(1024 * 1024) {
+            return false;
+        }
+    }
+
+    if !policy.ignored_terms.is_empty() || !policy.required_terms.is_empty() {
+        let folder = match &candidate.pin {
+            Pin::Soulseek { folder, .. } if !folder.is_empty() => folder.as_str(),
+            _ => candidate.view.title.as_str(),
+        };
+        let haystack = if !candidate.view.files.is_empty() {
+            super::slskd::folders::term_haystack(
+                folder,
+                candidate
+                    .view
+                    .files
+                    .iter()
+                    .map(|file| file.filename.as_str()),
+            )
+        } else if let Pin::Soulseek { files, .. } = &candidate.pin {
+            super::slskd::folders::term_haystack(
+                folder,
+                files.iter().map(|file| file.filename.as_str()),
+            )
+        } else {
+            super::slskd::folders::term_haystack(folder, std::iter::empty())
+        };
+        if crate::settings::has_ignored_term(&haystack, &policy.ignored_terms)
+            || crate::settings::missing_required_term(&haystack, &policy.required_terms)
+        {
+            return false;
+        }
+    }
+
+    let check_file = |extension: &str, bitrate: Option<i32>| -> bool {
+        let Some(format) =
+            format_for_extension(&extension.to_ascii_lowercase()).map(AudioFormat::as_str)
+        else {
+            return true;
+        };
+        if let Some(held) = held_tier
+            && crate::slskd::folders::max_possible_tier(format, bitrate, None) <= held
+        {
+            return false;
+        }
+        if let Some(tier) = search_tier(format, bitrate, None)
+            && !policy.in_band(tier)
+        {
+            return false;
+        }
+        policy.recipe_fit(format, bitrate, None, None) != RecipeFit::Outside
+    };
+
+    if !candidate.view.files.is_empty() {
+        return candidate.view.files.iter().all(|file| {
+            let ext = if file.extension.is_empty() {
+                super::slskd::extension_from_filename(&file.filename)
+            } else {
+                file.extension.clone()
+            };
+            check_file(&ext, file.bitrate)
+        });
+    }
+    if let Pin::Soulseek { files, .. } = &candidate.pin {
+        return files.iter().all(|file| {
+            let ext = super::slskd::extension_from_filename(&file.filename);
+            check_file(&ext, None)
+        });
+    }
+    false
+}
 
 /// A refused request or an answer of the wrong shape is the client
 /// rejecting this request; a refused key, a missing item, a rate limit, an
@@ -94,6 +198,7 @@ fn sab_error(error: SabnzbdError) -> SourceError {
         SabnzbdError::RejectedNzb
         | SabnzbdError::RejectedNzbUrl
         | SabnzbdError::MissingNzbUrl
+        | SabnzbdError::NzbGone
         | SabnzbdError::NzbTooLarge => {
             SourceError::rejected(Reason::DownloadFailed, error.to_string())
         }
@@ -114,6 +219,7 @@ fn nzbget_error(error: NzbgetError) -> SourceError {
         NzbgetError::RejectedNzb
         | NzbgetError::RejectedNzbUrl
         | NzbgetError::MissingNzbUrl
+        | NzbgetError::NzbGone
         | NzbgetError::NzbTooLarge => {
             SourceError::rejected(Reason::DownloadFailed, error.to_string())
         }
@@ -179,6 +285,20 @@ async fn task_row(journal: &Arc<Journal>, task_id: &str) -> Result<TaskRow, Sour
         })
 }
 
+/// A lookup may outlive its task. Check the journal again before adding a client job.
+pub(crate) async fn check_before_enqueue(
+    journal: &Arc<Journal>,
+    task_id: &str,
+) -> Result<(), SourceError> {
+    if task_row(journal, task_id).await?.status.is_terminal() {
+        return Err(SourceError::rejected(
+            Reason::Cancelled,
+            "task cancelled before enqueue",
+        ));
+    }
+    Ok(())
+}
+
 /// The task's search target, or why it cannot be worked out yet.
 pub(super) async fn resolve_target(
     targets: &Targets,
@@ -228,7 +348,9 @@ impl SlskdSource {
     /// Where the handle's files sit on the downloads mount. Located from
     /// the mount alone (no transfer records needed), so a reimport after
     /// the client forgot the transfers still finds them. Files that cannot
-    /// be located are left out; the landing reports them missing.
+    /// be located are left out; the landing reports them missing. The
+    /// paths read are stored on the attempt, so its cleanup removes these
+    /// files and never another attempt's numbered copy.
     pub async fn locate_files(
         &self,
         handle: &SourceHandle,
@@ -236,19 +358,44 @@ impl SlskdSource {
         let repo_handle =
             super::slskd::repository::TaskHandle::new(&handle.username, handle.filenames.clone());
         let mut paths = Vec::new();
+        // One entry per filename, in order; empty for a file not located.
+        let mut read = Vec::with_capacity(handle.filenames.len());
         for (index, filename) in handle.filenames.iter().enumerate() {
             let size = handle.sizes.get(index).copied().filter(|size| *size > 0);
-            if let Some(path) = self
+            let located = self
                 .repo
                 .get_file_path(&repo_handle, filename, size)
                 .await
-                .map_err(client_error)?
-            {
+                .map_err(client_error)?;
+            read.push(located.clone().unwrap_or_default());
+            if let Some(path) = located {
                 // Each located copy keeps the size advertised for it.
                 paths.push(crate::landing::Reported {
                     path,
                     size: size.and_then(|size| u64::try_from(size).ok()),
                 });
+            }
+        }
+        // Handles enqueued before job names were given to slskd attempts
+        // have none, and their cleanup locates the files as before. These
+        // paths only steer cleanup, so a failed write never holds up the
+        // landing: cleanup then uses an earlier read, or finds the files by
+        // name as for an older attempt.
+        if !handle.job_name.is_empty() {
+            let job = handle.job_name.clone();
+            let now = self.journal.db().now_unix_f64();
+            if let Err(error) = self
+                .journal
+                .run("slskd.store_paths", move |store| {
+                    store.store_paths(&SourceTag::Soulseek, &job, &read, now)
+                })
+                .await
+            {
+                tracing::warn!(
+                    job = %handle.job_name,
+                    %error,
+                    "could not keep the paths a slskd landing read"
+                );
             }
         }
         Ok(paths)
@@ -262,25 +409,73 @@ impl SlskdSource {
             return Ok(Vec::new());
         }
         let blocked = blocklist(&self.journal, &SourceTag::Soulseek).await?;
+        let cooled_down_peers = self.repo.active_cooldown_peers();
+        let request = RankRequest {
+            tracklist: &target.tracklist,
+            wanted: &[],
+            single_track: false,
+            artist_name: &target.artist,
+            album_title: &target.album_title,
+            edition_mode: target.edition_mode,
+            cooled_down_peers: &cooled_down_peers,
+            held_tier: target.held_tier,
+        };
+        let policy = self.repo.policy();
         let hits: Vec<_> = self
             .repo
-            .search_album(&target.artist, &target.album_title, target.year)
+            .search_album_until(
+                &target.artist,
+                &target.album_title,
+                target.year,
+                |accumulated, stage| {
+                    let filtered: Vec<_> = accumulated
+                        .iter()
+                        .filter(|hit| !blocked.blocks_file(&hit.username, &hit.filename))
+                        .cloned()
+                        .collect();
+                    let listed = rank_listing(&filtered, request, policy);
+                    match stage {
+                        LadderStage::Specific => listed.iter().any(|pick| {
+                            !pick.out_of_band
+                                && pick.refusals.is_empty()
+                                && !pick.not_an_upgrade
+                                && !pick.holds_nothing()
+                                && !matches!(
+                                    pick.edition_marker,
+                                    Some(EditionMarkerSeverity::Hard(_))
+                                )
+                                && (pick.total == 0 || pick.coverage == pick.total)
+                        }),
+                        LadderStage::ArtistOnly => listed.iter().any(|pick| {
+                            !pick.not_an_upgrade
+                                && !pick.holds_nothing()
+                                && !matches!(
+                                    pick.edition_marker,
+                                    Some(EditionMarkerSeverity::Hard(_))
+                                )
+                        }),
+                    }
+                },
+            )
             .await
             .map_err(client_error)?
             .into_iter()
             .filter(|hit| !blocked.blocks_file(&hit.username, &hit.filename))
             .collect();
-        let request = RankRequest {
-            tracklist: &target.tracklist,
-            wanted: &[],
-            single_track: false,
-            release_preferred: target.release_preferred,
-        };
-        let policy = self.repo.policy();
         Ok(rank_listing(&hits, request, policy)
             .into_iter()
+            .filter(|pick| !pick.not_an_upgrade)
             .take(MAX_PER_SOURCE)
-            .map(|pick| Candidate::from_listed_folder(pick, policy))
+            .map(|pick| {
+                Candidate::from_listed_folder(
+                    pick,
+                    policy,
+                    &target.artist,
+                    &target.album_title,
+                    false,
+                    target.held_tier,
+                )
+            })
             .collect())
     }
 }
@@ -306,6 +501,50 @@ impl SlskdSource {
             blocklist(&self.journal, &SourceTag::Soulseek).await?
         } else {
             blocked.clone()
+        };
+        // A folder whose every file (name and size) was in a folder a landing
+        // turned down for this album as the wrong album, or one this task's
+        // own landing held as a weak match, is that copy again, from another
+        // peer: it would end the same way. Only while that copy's files stay
+        // blocklisted, so a manual retry clears it too. The wrong-album read
+        // is skipped for a single track. A weak match is measured against the
+        // editions this task checks, so only the task's own landings count
+        // for it, a song's included.
+        let mut copies = if target.track.is_none() {
+            self.journal
+                .read_wrong_album_copies(&task.release_group_mbid)
+                .await
+                .map_err(|error| SourceError::LocalFault(error.to_string()))?
+        } else {
+            Vec::new()
+        };
+        copies.extend(
+            self.journal
+                .read_weak_match_copies(task_id)
+                .await
+                .map_err(|error| SourceError::LocalFault(error.to_string()))?,
+        );
+        let mut turned_down_copies: Vec<HashSet<(String, i64)>> = Vec::new();
+        for json in copies {
+            match serde_json::from_str::<SourceHandle>(&json) {
+                Ok(handle)
+                    if handle
+                        .filenames
+                        .iter()
+                        .any(|file| blocked.blocks_file(&handle.username, file)) =>
+                {
+                    turned_down_copies.push(file_keys(
+                        handle.filenames.iter().zip(handle.sizes.iter().copied()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(task_id, %error, "stored slskd handle does not decode");
+                }
+            }
+        }
+        let turned_down = |keys: &HashSet<(String, i64)>| {
+            !keys.is_empty() && turned_down_copies.iter().any(|copy| keys.is_subset(copy))
         };
         let mut tried = Vec::new();
         for json in self
@@ -355,25 +594,103 @@ impl SlskdSource {
                 .map(|&(disc, track)| TrackPosition { disc, track })
                 .collect();
         }
-        // The folder a person picked from a manual search goes first,
-        // minus any file blocklisted since.
-        let picked = match pinned(&self.journal, &task, &SourceTag::Soulseek, candidate_index).await
-        {
-            Some(Pin::Soulseek {
-                username, files, ..
-            }) => files
-                .into_iter()
-                .filter(|file| !pin_blocked.blocks_file(&username, &file.filename))
-                .map(|file| EnqueueFile {
-                    username: username.clone(),
-                    filename: file.filename,
-                    size: file.size,
-                })
-                .collect(),
-            _ => Vec::new(),
+        let can_reuse_failover = !refill
+            && !by_name
+            && target.wanted.is_empty()
+            && target.track.is_none()
+            && !(self.repo.policy().policy_revision.is_none()
+                && self.repo.policy().has_narrow_flac_recipe());
+        let filter_cached = |candidates: Vec<Candidate>| -> Vec<Vec<EnqueueFile>> {
+            let mut out = Vec::new();
+            for candidate in candidates {
+                let Pin::Soulseek {
+                    username, files, ..
+                } = &candidate.pin
+                else {
+                    continue;
+                };
+                if tried.contains(username) {
+                    continue;
+                }
+                if !cached_soulseek_allowed(&candidate, self.repo.policy(), target.held_tier) {
+                    continue;
+                }
+                let kept: Vec<EnqueueFile> = files
+                    .iter()
+                    .filter(|file| !blocked.blocks_file(username, &file.filename))
+                    .map(|file| EnqueueFile {
+                        username: username.clone(),
+                        filename: file.filename.clone(),
+                        size: file.size,
+                    })
+                    .collect();
+                if kept.is_empty()
+                    || turned_down(&file_keys(
+                        kept.iter().map(|file| (&file.filename, file.size)),
+                    ))
+                {
+                    continue;
+                }
+                out.push(kept);
+            }
+            out
         };
-        let pinned_pick = !picked.is_empty();
-        let mut choices = if pinned_pick {
+        // The folder picked from a manual search goes first, minus any file
+        // blocklisted since. A pin the search review took by itself is
+        // checked against the turned-down copies too; a person's pick is
+        // not. Fresh cached failover candidates (and a review pick's tail)
+        // are walked before falling back to a live search.
+        let plan = job_candidates(
+            &self.journal,
+            &task,
+            &SourceTag::Soulseek,
+            candidate_index,
+            self.repo.policy().policy_revision,
+        )
+        .await;
+        let mut cached_queue: Vec<(Vec<EnqueueFile>, bool)> = Vec::new();
+        match plan {
+            JobCandidatePlan::Pinned { pin, tail } => {
+                let picked: Vec<EnqueueFile> = match pin {
+                    Pin::Soulseek {
+                        username, files, ..
+                    } => files
+                        .into_iter()
+                        .filter(|file| !pin_blocked.blocks_file(&username, &file.filename))
+                        .map(|file| EnqueueFile {
+                            username: username.clone(),
+                            filename: file.filename,
+                            size: file.size,
+                        })
+                        .collect(),
+                    Pin::Release { .. } => Vec::new(),
+                };
+                let picked = if !task.picked_by_person
+                    && turned_down(&file_keys(
+                        picked.iter().map(|file| (&file.filename, file.size)),
+                    )) {
+                    Vec::new()
+                } else {
+                    picked
+                };
+                if !picked.is_empty() {
+                    cached_queue.push((picked, true));
+                }
+                if !task.picked_by_person && can_reuse_failover {
+                    for files in filter_cached(tail) {
+                        cached_queue.push((files, false));
+                    }
+                }
+            }
+            JobCandidatePlan::CachedFailover(candidates) if can_reuse_failover => {
+                for files in filter_cached(candidates) {
+                    cached_queue.push((files, false));
+                }
+            }
+            JobCandidatePlan::CachedFailover(_) | JobCandidatePlan::LiveSearch => {}
+        }
+        let use_cached = !cached_queue.is_empty();
+        let choices = if use_cached {
             Vec::new()
         } else {
             let keep = |hit: &super::slskd::SearchResult| {
@@ -388,15 +705,43 @@ impl SlskdSource {
                     }
                 })?
         }
-        .into_iter();
+        .into_iter()
+        .filter(|choice| {
+            !turned_down(&file_keys(
+                choice
+                    .pick
+                    .files
+                    .iter()
+                    .map(|hit| (&hit.filename, hit.size)),
+            ))
+        })
+        .collect::<Vec<_>>();
+        if !use_cached && choices.is_empty() {
+            return Err(SourceError::rejected(
+                Reason::NoSource,
+                "slskd has only copies that were already turned down",
+            ));
+        }
+        let mut cached_queue = cached_queue.into_iter();
+        let mut choices = choices.into_iter();
         // A person's pick is asked as it is. Otherwise a peer slskd finds
-        // offline passes to the next folder of the same search.
-        let mut picked = pinned_pick.then_some(picked);
+        // offline passes to the next folder of the same search or cached list.
         let mut offline: Vec<String> = Vec::new();
         let mut lone_reason = None;
-        let (payload, handle) = loop {
-            let payload: Vec<EnqueueFile> = if let Some(picked) = picked.take() {
-                picked
+        let (payload, handle, pinned_pick) = loop {
+            let (payload, attempt_pinned): (Vec<EnqueueFile>, bool) = if use_cached {
+                let Some((files, is_pinned)) = cached_queue.find(|(files, is_pinned)| {
+                    (task.picked_by_person && *is_pinned)
+                        || files
+                            .first()
+                            .is_some_and(|file| !offline.contains(&file.username))
+                }) else {
+                    return Err(SourceError::Unavailable(format!(
+                        "no online slskd peer with this release is left ({} offline)",
+                        offline.len()
+                    )));
+                };
+                (files, is_pinned)
             } else {
                 let Some(choice) = choices.find(|choice| !offline.contains(&choice.pick.username))
                 else {
@@ -406,7 +751,7 @@ impl SlskdSource {
                     )));
                 };
                 lone_reason = choice.lone_reason;
-                choice
+                let files = choice
                     .pick
                     .files
                     .into_iter()
@@ -420,7 +765,8 @@ impl SlskdSource {
                         filename: hit.filename,
                         size: hit.size,
                     })
-                    .collect()
+                    .collect();
+                (files, false)
             };
             let Some(peer) = payload.first().map(|file| file.username.clone()) else {
                 // Past an offline peer that may hold the missing tracks,
@@ -434,13 +780,22 @@ impl SlskdSource {
                     "slskd's best remaining peer has none of the missing tracks",
                 ));
             };
+            check_before_enqueue(&self.journal, task_id).await?;
+            let manual_pin = task.picked_by_person && attempt_pinned;
             match self.repo.enqueue(&payload).await {
-                Ok(handle) => break (payload, handle),
-                Err(ClientError::PeerOffline { .. })
-                    if !pinned_pick && offline.len() < OFFLINE_PEERS_PER_PASS =>
-                {
-                    tracing::info!(task_id, %peer, "slskd peer is offline; trying the next folder");
-                    offline.push(peer);
+                Ok(handle) => break (payload, handle, attempt_pinned),
+                Err(error @ ClientError::PeerOffline { .. }) => {
+                    self.repo.record_peer_cooldown(&peer);
+                    if !manual_pin && offline.len() < OFFLINE_PEERS_PER_PASS {
+                        tracing::info!(
+                            task_id,
+                            %peer,
+                            "slskd peer is offline; trying the next folder"
+                        );
+                        offline.push(peer);
+                    } else {
+                        return Err(client_error(error));
+                    }
                 }
                 Err(error) => return Err(client_error(error)),
             }
@@ -459,21 +814,115 @@ impl SlskdSource {
             .collect();
         Ok(SourceHandle {
             sizes,
+            // Names this attempt alone, so its landing's paths are stored
+            // on it and its cleanup reads them back.
+            job_name: format!("slskd-{}", uuid::Uuid::new_v4().simple()),
             username: handle.username,
             filenames: handle.filenames,
             pinned: pinned_pick,
+            enqueued_at_ms: Some(self.journal.db().clock().now_ms()),
             ..SourceHandle::new(SourceTag::Soulseek)
         })
     }
 
     async fn progress(&self, handle: &SourceHandle) -> Result<TransferProgress, SourceError> {
         let repo_handle =
-            super::slskd::repository::TaskHandle::new(&handle.username, handle.filenames.clone());
+            super::slskd::repository::TaskHandle::new(&handle.username, handle.filenames.clone())
+                .with_sizes(handle.sizes.clone())
+                .with_enqueued_at_ms(handle.enqueued_at_ms);
         let status = self
             .repo
             .get_status(&repo_handle)
             .await
             .map_err(client_error)?;
+
+        if status.status != "completed"
+            && !status.has_active_transfer
+            && handle.sizes.len() == handle.filenames.len()
+        {
+            let is_audio = |filename: &str| {
+                droppedneedle_library::tags::format_for_extension(
+                    &super::slskd::extension_from_filename(filename),
+                )
+                .is_some()
+            };
+            let audio_entries: Vec<(&str, i64)> = handle
+                .filenames
+                .iter()
+                .zip(handle.sizes.iter().copied())
+                .filter(|(name, _)| is_audio(name))
+                .map(|(name, size)| (name.as_str(), size))
+                .collect();
+            let missing_records = status.audio_matched < status.files_total
+                && status.files_failed == 0
+                && status.files_completed == status.audio_matched;
+            if status.files_total > 0
+                && audio_entries.len() == status.files_total
+                && audio_entries.iter().all(|(_, size)| *size > 0)
+                && missing_records
+            {
+                let mut resolved_paths: HashSet<PathBuf> =
+                    HashSet::with_capacity(audio_entries.len());
+                let mut all_verified = true;
+                for &(filename, expected_size) in &audio_entries {
+                    match self
+                        .repo
+                        .get_file_path_exact(&repo_handle, filename, expected_size)
+                        .await
+                    {
+                        Ok(Some(path)) => {
+                            if !resolved_paths.insert(path) {
+                                all_verified = false;
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            all_verified = false;
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                peer = %handle.username,
+                                %error,
+                                "slskd disk verification error; failing closed"
+                            );
+                            all_verified = false;
+                            break;
+                        }
+                    }
+                }
+                if all_verified && resolved_paths.len() == audio_entries.len() {
+                    tracing::info!(
+                        peer = %handle.username,
+                        files = audio_entries.len(),
+                        "slskd transfers cleared; verified all audio files on disk"
+                    );
+                    let total_bytes: u64 = audio_entries
+                        .iter()
+                        .map(|(_, size)| *size as u64)
+                        .fold(0_u64, u64::saturating_add);
+                    let audio_count = u32::try_from(audio_entries.len()).unwrap_or(u32::MAX);
+                    return Ok(TransferProgress {
+                        all_terminal: true,
+                        all_succeeded: true,
+                        has_active_transfer: false,
+                        downloaded_bytes: total_bytes,
+                        succeeded_filenames: audio_entries
+                            .into_iter()
+                            .map(|(name, _)| name.to_owned())
+                            .collect(),
+                        queue_position_start: None,
+                        queue_position_end: None,
+                        total_bytes: Some(total_bytes),
+                        files_total: audio_count,
+                        files_completed: audio_count,
+                        files_failed: 0,
+                        queued_at_client: false,
+                    });
+                }
+            }
+        }
+
         let all_terminal = matches!(status.status.as_str(), "completed" | "partial" | "failed");
         Ok(TransferProgress {
             all_terminal,
@@ -526,6 +975,60 @@ impl SlskdSource {
         let succeeded_only = (status.matched_transfers > 0 && !status.has_active_transfer)
             .then_some(status.succeeded_filenames.as_slice());
         let files = slskd_cleanup_files(handle, succeeded_only);
+        // The paths this attempt's landing read, by filename. A file it did
+        // not read is left alone: a numbered copy beside it can be a later
+        // attempt's download.
+        let read: Option<HashMap<String, PathBuf>> = if handle.job_name.is_empty() {
+            None
+        } else {
+            self.journal
+                .read_stored_paths(&SourceTag::Soulseek, &handle.job_name)
+                .await
+                .map_err(|error| SourceError::LocalFault(error.to_string()))?
+                .map(|paths| {
+                    handle
+                        .filenames
+                        .iter()
+                        .cloned()
+                        .zip(paths)
+                        .filter(|(_, path)| !path.as_os_str().is_empty())
+                        .collect()
+                })
+        };
+
+        // When no landing-recorded paths exist, protect files referenced by
+        // active or preserved sibling Soulseek attempts (both exact peer+path
+        // and cross-peer shared `{mount}/{leaf_dir}/{basename}` layout).
+        let (protected_exact, protected_leaf) = if read.is_none() {
+            let mut exact: HashSet<(String, String)> = HashSet::new();
+            let mut leaf: HashSet<(String, String)> = HashSet::new();
+            let siblings = self
+                .journal
+                .read_active_slskd_handles(&handle.job_name)
+                .await
+                .map_err(|error| SourceError::LocalFault(error.to_string()))?;
+            for json in siblings {
+                match serde_json::from_str::<SourceHandle>(&json) {
+                    Ok(sib) => {
+                        for f in &sib.filenames {
+                            exact.insert((
+                                sib.username.clone(),
+                                super::slskd::repository::exact_transfer_path(f),
+                            ));
+                            if let Some(key) = remote_leaf_key(f) {
+                                leaf.insert(key);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "active slskd sibling handle does not decode");
+                    }
+                }
+            }
+            (exact, leaf)
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
 
         let removed = tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
             let real_mount = match downloads_folder.resolve() {
@@ -549,7 +1052,22 @@ impl SlskdSource {
             let mut parents: HashSet<PathBuf> = HashSet::new();
 
             for (filename, size) in &files {
-                let Some(located) = locator.locate_for_removal(&username, filename, *size)? else {
+                let located = match &read {
+                    Some(read) => read.get(filename).cloned(),
+                    None => {
+                        let owned_by_sibling = protected_exact.contains(&(
+                            username.clone(),
+                            super::slskd::repository::exact_transfer_path(filename),
+                        )) || remote_leaf_key(filename)
+                            .is_some_and(|key| protected_leaf.contains(&key));
+                        if owned_by_sibling {
+                            None
+                        } else {
+                            locator.locate_for_removal(&username, filename, *size)?
+                        }
+                    }
+                };
+                let Some(located) = located else {
                     continue;
                 };
                 let crate::landing::confine::Place::Inside(resolved) =
@@ -640,6 +1158,25 @@ impl SlskdSource {
     }
 }
 
+/// Normalized `(leaf_dir, basename)` key for cross-peer sibling protection
+/// under slskd's default `{mount}/{leaf_dir}/{basename}` layout.
+fn remote_leaf_key(remote_filename: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = remote_filename
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let basename = *parts.last()?;
+    let leaf_dir = if parts.len() >= 2 {
+        parts[parts.len() - 2]
+    } else {
+        ""
+    };
+    Some((
+        leaf_dir.nfc().collect::<String>().to_lowercase(),
+        basename.nfc().collect::<String>().to_lowercase(),
+    ))
+}
+
 impl DownloadSource for SlskdSource {
     fn tag(&self) -> SourceTag {
         SourceTag::Soulseek
@@ -681,6 +1218,35 @@ impl DownloadSource for SlskdSource {
     fn abort<'a>(&'a self, handle: &'a SourceHandle) -> BoxFuture<'a, Result<bool, SourceError>> {
         Box::pin(self.abort_job(handle))
     }
+
+    fn note_attempt_failure(&self, handle: &SourceHandle, reason: Reason) {
+        if matches!(
+            reason,
+            Reason::Stalled
+                | Reason::SourceFailed
+                | Reason::Deadline
+                | Reason::QueueTimeout
+                | Reason::NeverStarted
+                | Reason::DownloadFailed
+                | Reason::QueueGaveWay
+                | Reason::MovedOn
+        ) && !handle.username.is_empty()
+        {
+            self.repo.record_peer_cooldown(&handle.username);
+        }
+    }
+}
+
+/// Each file as its name in the folder (after the last `\` or `/`) and its
+/// advertised size, leaving out files with no size.
+fn file_keys<'a>(files: impl Iterator<Item = (&'a String, i64)>) -> HashSet<(String, i64)> {
+    files
+        .filter(|(_, size)| *size > 0)
+        .map(|(name, size)| {
+            let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+            (base.to_owned(), size)
+        })
+        .collect()
 }
 
 /// Build the deduplicated `(filename, positive_size)` list to clean up from
@@ -809,27 +1375,15 @@ impl UsenetSource {
         }
     }
 
-    /// What an automatic pick has to go on: [`Self::listed`] split into the
-    /// releases it may take and those outside the download settings. Nobody
-    /// waits on a pick, so the indexers are asked at background priority.
-    async fn candidates(
+    /// Whether a release's highest plausible quality tier cannot strictly beat
+    /// the library's `held_tier`.
+    fn not_an_upgrade(
         &self,
-        query: &IndexerQuery<'_>,
-    ) -> (Vec<IndexerResult>, Vec<IndexerResult>) {
-        let names: Vec<&str> = match query {
-            IndexerQuery::Album(target) => {
-                let mut names = vec![target.artist.as_str(), target.album_title.as_str()];
-                if let Some(track) = &target.track {
-                    names.extend([track.artist.as_str(), track.title.as_str()]);
-                }
-                names
-            }
-            IndexerQuery::Track { artist, title } => vec![*artist, *title],
-        };
-        self.listed(query, RequestPriority::BackgroundSync)
-            .await
-            .into_iter()
-            .partition(|hit| self.refusals(hit, &names).is_empty())
+        hit: &IndexerResult,
+        names: &[&str],
+        held_tier: Option<QualityTier>,
+    ) -> bool {
+        usenet_not_an_upgrade(hit, names, held_tier)
     }
 
     /// Search every indexer and drop what cannot be fetched: an NZB URL is
@@ -838,107 +1392,15 @@ impl UsenetSource {
     /// provider's retention. Album results are ordered against the
     /// target's tracklist. Blocklisted releases are left to the caller,
     /// which needs the count found before them.
-    async fn listed(
-        &self,
-        query: &IndexerQuery<'_>,
-        priority: RequestPriority,
-    ) -> Vec<IndexerResult> {
-        let found = futures_util::future::join_all(
-            self.indexers
-                .iter()
-                .map(|indexer| indexer.search(query, priority)),
+    async fn listed(&self, query: &IndexerQuery<'_>, priority: RequestPriority) -> IndexerSearch {
+        list_usenet_releases(
+            &self.indexers,
+            &self.policy,
+            self.journal.db().now_unix_f64(),
+            query,
+            priority,
         )
-        .await;
-        // The first copy of a release wins.
-        let mut seen = std::collections::HashSet::new();
-        let now = self.journal.db().now_unix_f64();
-        let hits = found
-            .into_iter()
-            .flatten()
-            .filter(|hit| seen.insert(usenet_identity(&hit.usenet.title, hit.usenet.size_bytes)))
-            .filter(|hit| !hit.usenet.nzb_url.is_empty())
-            .filter(|hit| hit.usenet.password <= 0)
-            .filter(|hit| self.policy.within_retention(hit.usenet.usenet_date, now))
-            .collect();
-        match query {
-            IndexerQuery::Album(target) => order_releases(hits, target),
-            IndexerQuery::Track { .. } => hits,
-        }
-    }
-
-    /// How a release is outside the download settings: a category or a
-    /// title that says the recipe does not list it, or a size over the cap.
-    /// `names` is what was asked for, which the title's words never count
-    /// against.
-    fn refusals(&self, hit: &IndexerResult, names: &[&str]) -> Vec<CandidateRefusal> {
-        let mut refusal = Vec::new();
-        if !self.policy.accepts_categories(&hit.usenet.category_ids)
-            || !self.policy.accepts_title(&hit.usenet.title, names)
-        {
-            refusal.push(CandidateRefusal::QualityOutsideRange);
-        }
-        if !self.policy.within_size_cap(hit.usenet.size_bytes) {
-            refusal.push(CandidateRefusal::OverSizeCap);
-        }
-        refusal
-    }
-
-    /// The best releases for a task that are neither blocklisted nor
-    /// already tried, in preference order. Usenet has no folder search, so
-    /// a single track is fetched as part of an album release; only when
-    /// every album release is used up does the walk go on to releases
-    /// found for the track alone, with the reason recorded. Nothing to
-    /// take answers why: [`Reason::NothingAllowed`] when the settings
-    /// refused what was listed.
-    async fn pick(
-        &self,
-        task: &TaskRow,
-        target: &SearchTarget,
-        blocked: &Blocklist,
-        tried: &HashSet<String>,
-    ) -> Result<Vec<IndexerResult>, Reason> {
-        let usable = |hit: &IndexerResult| {
-            let identity = usenet_identity(&hit.usenet.title, hit.usenet.size_bytes);
-            !blocked.blocks(&identity) && !tried.contains(&identity)
-        };
-        let (albums, mut refused) = if target.has_album() {
-            self.candidates(&IndexerQuery::Album(target)).await
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let album_count = albums.len();
-        let albums: Vec<IndexerResult> = albums.into_iter().filter(usable).collect();
-        if !albums.is_empty() {
-            return Ok(albums);
-        }
-        let miss = |refused: &[IndexerResult]| {
-            if refused.iter().any(usable) {
-                Reason::NothingAllowed
-            } else {
-                Reason::NoSource
-            }
-        };
-        let Some(track) = target.track.as_ref() else {
-            return Err(miss(&refused));
-        };
-        let (found, more_refused) = self
-            .candidates(&IndexerQuery::Track {
-                artist: &track.artist,
-                title: &track.title,
-            })
-            .await;
-        refused.extend(more_refused);
-        let found: Vec<IndexerResult> = found.into_iter().filter(usable).collect();
-        if found.is_empty() {
-            return Err(miss(&refused));
-        }
-        let reason = match (track.no_album, album_count) {
-            (Some(reason), _) => reason,
-            (None, 0) => TrackReason::NoAlbumRelease,
-            (None, _) => TrackReason::AlbumReleasesExhausted,
-        };
-        self.targets.record_lone_track(task, reason);
-        Ok(found)
+        .await
     }
 
     /// The shortest grab wait any configured indexer asks for right now.
@@ -972,42 +1434,54 @@ impl UsenetSource {
     }
 
     /// A manual search: the album's releases from every indexer, ordered
-    /// as the automatic path orders them, with those outside the download
-    /// settings after the rest. Blocklisted releases are left out.
+    /// as the automatic path orders them, with the refused ones after the
+    /// rest. Blocklisted releases are left out.
     async fn search_album(&self, target: &SearchTarget) -> Result<Vec<Candidate>, SourceError> {
         if !self.clients.adds().is_configured() || !target.has_album() {
             return Ok(Vec::new());
         }
         let blocked = blocklist(&self.journal, &SourceTag::Usenet).await?;
-        let (mut listing, refused): (Vec<Candidate>, Vec<Candidate>) = self
+        let names = [target.artist.as_str(), target.album_title.as_str()];
+        let search = self
             .unblocked_albums(target, &blocked, RequestPriority::UserInitiated)
-            .await
+            .await;
+        let (mut listing, refused): (Vec<Candidate>, Vec<Candidate>) = search
+            .hits
             .iter()
+            .filter(|hit| !self.not_an_upgrade(hit, &names, target.held_tier))
             .map(|hit| {
-                let names = [target.artist.as_str(), target.album_title.as_str()];
-                Candidate::from_release(hit, target, self.refusals(hit, &names))
+                Candidate::from_release(
+                    hit,
+                    target,
+                    &self.policy,
+                    usenet_refusals(&self.policy, hit, &names, &target.tracklist),
+                )
             })
             .partition(|candidate| !candidate.is_refused());
         listing.extend(refused);
         listing.truncate(MAX_PER_SOURCE);
+        if listing.is_empty() && !search.complete {
+            return Err(SourceError::rejected(
+                Reason::SourceUnanswered,
+                "A Usenet indexer did not answer the search.",
+            ));
+        }
         Ok(listing)
     }
 
-    /// The album's releases minus the blocklisted ones, including those
-    /// outside the download settings (a person may pick one).
+    /// The album's releases minus the blocklisted ones, including the
+    /// refused ones (a person may pick one).
     async fn unblocked_albums(
         &self,
         target: &SearchTarget,
         blocked: &Blocklist,
         priority: RequestPriority,
-    ) -> Vec<IndexerResult> {
-        self.listed(&IndexerQuery::Album(target), priority)
-            .await
-            .into_iter()
-            .filter(|hit| {
-                !blocked.blocks(&usenet_identity(&hit.usenet.title, hit.usenet.size_bytes))
-            })
-            .collect()
+    ) -> IndexerSearch {
+        let mut search = self.listed(&IndexerQuery::Album(target), priority).await;
+        search.hits.retain(|hit| {
+            !blocked.blocks(&usenet_identity(&hit.usenet.title, hit.usenet.size_bytes))
+        });
+        search
     }
 
     /// Whether the Usenet client still lists the job in its queue or history (orphan
@@ -1040,12 +1514,21 @@ impl UsenetSource {
         // The automatic search review's pick of a copy a landing turned
         // down for the album is dropped: the walk below finds another.
         let automatic = automatic_blocklist(&self.journal, &task, &SourceTag::Usenet).await?;
-        let pin = pinned(&self.journal, &task, &SourceTag::Usenet, candidate_index)
-            .await
-            .filter(|pin| match pin {
+        let pin = match job_candidates(
+            &self.journal,
+            &task,
+            &SourceTag::Usenet,
+            candidate_index,
+            self.policy.policy_revision,
+        )
+        .await
+        {
+            JobCandidatePlan::Pinned { pin, .. } => Some(pin).filter(|pin| match pin {
                 Pin::Release { identity } => task.picked_by_person || !automatic.blocks(identity),
                 Pin::Soulseek { .. } => true,
-            });
+            }),
+            JobCandidatePlan::CachedFailover(_) | JobCandidatePlan::LiveSearch => None,
+        };
         // Crash-retry dedup: the job name is deterministic per
         // (task, index), so a repeat enqueue after a crash between the
         // client add and the journal write re-attaches to the existing
@@ -1091,14 +1574,22 @@ impl UsenetSource {
             .filter(|cat| !cat.is_empty() && *cat != "*");
         // The release a person picked, found again by its identity (even
         // outside the download settings: they judged it): the NZB link is
-        // never stored. A paced grab waits for that release; another one is
-        // never fetched behind the person's back.
+        // never stored. A paced grab waits for that release; no other Usenet
+        // release is fetched in its place.
+        let mut tried = tried_releases(&self.journal, task_id, &SourceTag::Usenet).await?;
+        let mut gone = false;
+        let mut prefetched_albums: Option<IndexerSearch> = None;
         if let Some(Pin::Release { identity }) = &pin {
-            let found = self
-                .unblocked_albums(&target, &blocked, RequestPriority::BackgroundSync)
-                .await
-                .into_iter()
-                .find(|hit| usenet_identity(&hit.usenet.title, hit.usenet.size_bytes) == *identity);
+            let search = self
+                .listed(
+                    &IndexerQuery::Album(&target),
+                    RequestPriority::BackgroundSync,
+                )
+                .await;
+            let found = search.hits.iter().find(|hit| {
+                let id = usenet_identity(&hit.usenet.title, hit.usenet.size_bytes);
+                !blocked.blocks(&id) && id == *identity
+            });
             let Some(pick) = found else {
                 // A capped indexer lists nothing, the picked release
                 // included: wait for its cap rather than call it gone.
@@ -1110,53 +1601,204 @@ impl UsenetSource {
                         retry_after: Some(wait.as_secs()),
                     });
                 }
+                if !search.complete {
+                    return Err(SourceError::rejected(
+                        Reason::SourceUnanswered,
+                        "A Usenet indexer did not answer when looking up the release you picked.",
+                    ));
+                }
                 return Err(SourceError::rejected(
                     Reason::NoSource,
                     "The Usenet release you picked is no longer listed by your indexers.",
                 ));
             };
-            let handle = self
-                .add_release(adds, &task, &job_name, &pick, category)
+            check_before_enqueue(&self.journal, task_id).await?;
+            match self
+                .add_release(adds, &task, &job_name, pick, category)
                 .await
-                .map_err(usenet_error)?;
-            return Ok(SourceHandle {
-                job_name: handle.job_name,
-                nzo_id: handle.nzo_id,
-                release_identity: usenet_identity(&pick.usenet.title, pick.usenet.size_bytes),
-                pinned: true,
-                ..SourceHandle::new(SourceTag::Usenet)
-            });
-        }
-        let tried = tried_releases(&self.journal, task_id, &SourceTag::Usenet).await?;
-        let hits = match self.pick(&task, &target, &automatic, &tried).await {
-            Ok(hits) => hits,
-            Err(reason) => {
-                // A capped indexer may hold the release; wait it out instead
-                // of failing the task as having no source.
-                if let Some(wait) = self.indexer_wait() {
-                    return Err(SourceError::Paced {
-                        detail: format!("usenet indexers are at their grab caps for {task_id}"),
-                        retry_after: Some(wait.as_secs()),
+            {
+                Ok(handle) => {
+                    return Ok(SourceHandle {
+                        job_name: handle.job_name,
+                        nzo_id: handle.nzo_id,
+                        release_identity: usenet_identity(
+                            &pick.usenet.title,
+                            pick.usenet.size_bytes,
+                        ),
+                        pinned: true,
+                        ..SourceHandle::new(SourceTag::Usenet)
                     });
                 }
-                return Err(SourceError::rejected(
-                    reason,
-                    format!("usenet has no candidate {candidate_index} for {task_id}"),
-                ));
+                Err(error) if error.is_gone() => {
+                    self.block_gone(&task, pick).await?;
+                    // No other Usenet release takes the place of the one a
+                    // person picked; the worker still asks the other
+                    // download sources.
+                    if task.picked_by_person {
+                        return Err(SourceError::rejected(
+                            Reason::DownloadFailed,
+                            "The Usenet release you picked is no longer at its indexer.",
+                        ));
+                    }
+                    // The review's pick is gone: reuse this album search so
+                    // the walk below tries another release without searching
+                    // indexers again.
+                    gone = true;
+                    tried.insert(identity.clone());
+                    prefetched_albums = Some(search);
+                }
+                Err(error) => return Err(usenet_error(error)),
             }
+        }
+        let usable = |hit: &IndexerResult, tried: &HashSet<String>| {
+            let identity = usenet_identity(&hit.usenet.title, hit.usenet.size_bytes);
+            !automatic.blocks(&identity) && !tried.contains(&identity)
         };
         let mut pacing = Pacing::default();
-        if let Some(handle) = self
-            .enqueue_hits(&task, &job_name, category, hits, &mut pacing)
-            .await?
+        let mut album_hits = if let Some(search) = prefetched_albums {
+            partition_candidates(search, &self.policy, &IndexerQuery::Album(&target), &target)
+        } else if target.has_album() {
+            let query = IndexerQuery::Album(&target);
+            let search = self.listed(&query, RequestPriority::BackgroundSync).await;
+            partition_candidates(search, &self.policy, &query, &target)
+        } else {
+            UsenetCandidates {
+                allowed: Vec::new(),
+                refused: Vec::new(),
+                not_upgrade: Vec::new(),
+                complete: true,
+            }
+        };
+        let album_count = album_hits.allowed.len();
+        let albums: Vec<IndexerResult> = std::mem::take(&mut album_hits.allowed)
+            .into_iter()
+            .filter(|hit| usable(hit, &tried))
+            .collect();
+        if !albums.is_empty()
+            && let Some(handle) = self
+                .enqueue_hits(
+                    &task,
+                    &job_name,
+                    category,
+                    albums,
+                    &mut pacing,
+                    &mut tried,
+                    &mut gone,
+                )
+                .await?
         {
             return Ok(handle);
         }
-        // Every eligible release was on an indexer that is pacing grabs.
-        Err(SourceError::Paced {
-            detail: format!("usenet indexers are pacing grabs for {task_id}"),
-            retry_after: pacing.shortest,
-        })
+        if pacing.indexers.is_empty()
+            && let Some(track) = target.track.as_ref()
+        {
+            let query = IndexerQuery::Track {
+                artist: &track.artist,
+                title: &track.title,
+            };
+            let search = self.listed(&query, RequestPriority::BackgroundSync).await;
+            let track_hits = partition_candidates(search, &self.policy, &query, &target);
+            album_hits.complete &= track_hits.complete;
+            album_hits.refused.extend(track_hits.refused);
+            album_hits.not_upgrade.extend(track_hits.not_upgrade);
+            let found: Vec<IndexerResult> = track_hits
+                .allowed
+                .into_iter()
+                .filter(|hit| usable(hit, &tried))
+                .collect();
+            if !found.is_empty() {
+                let found = order_track_releases(found, track);
+                let reason = match (track.no_album, album_count) {
+                    (Some(reason), _) => reason,
+                    (None, 0) => TrackReason::NoAlbumRelease,
+                    (None, _) => TrackReason::AlbumReleasesExhausted,
+                };
+                self.targets.record_lone_track(&task, reason);
+                if let Some(handle) = self
+                    .enqueue_hits(
+                        &task,
+                        &job_name,
+                        category,
+                        found,
+                        &mut pacing,
+                        &mut tried,
+                        &mut gone,
+                    )
+                    .await?
+                {
+                    return Ok(handle);
+                }
+            }
+        }
+        if !pacing.indexers.is_empty() {
+            return Err(SourceError::Paced {
+                detail: format!("usenet indexers are pacing grabs for {task_id}"),
+                retry_after: pacing.shortest,
+            });
+        }
+        // A capped indexer may hold the release; wait it out instead of
+        // failing the task as having no source.
+        if let Some(wait) = self.indexer_wait() {
+            return Err(SourceError::Paced {
+                detail: format!("usenet indexers are at their grab caps for {task_id}"),
+                retry_after: Some(wait.as_secs()),
+            });
+        }
+        let reason = if album_hits.refused.iter().any(|hit| usable(hit, &tried)) {
+            Reason::NothingAllowed
+        } else if !album_hits.complete {
+            Reason::SourceUnanswered
+        } else if album_hits.not_upgrade.iter().any(|hit| usable(hit, &tried)) {
+            Reason::NoBetterCopy
+        } else if gone {
+            Reason::DownloadFailed
+        } else {
+            Reason::NoSource
+        };
+        let detail = if reason == Reason::DownloadFailed {
+            format!("usenet indexers no longer have the releases for {task_id}")
+        } else {
+            format!("usenet has no candidate {candidate_index} for {task_id}")
+        };
+        Err(SourceError::rejected(reason, detail))
+    }
+
+    /// Blocklist a release its indexer no longer has, as a failed download
+    /// is: this identity, the task's album, the usual 7 days. A journal that
+    /// cannot be written is a local fault, so the task backs off and asks
+    /// the indexer again, never loops on the release unrecorded.
+    async fn block_gone(&self, task: &TaskRow, hit: &IndexerResult) -> Result<(), SourceError> {
+        const DETAIL: &str = "the indexer no longer has this release";
+        let source = SourceTag::Usenet.to_string();
+        let recorded = source.clone();
+        let identity = usenet_identity(&hit.usenet.title, hit.usenet.size_bytes);
+        let scope = Some(task.release_group_mbid.clone()).filter(|group| !group.is_empty());
+        let now = self.journal.db().now_unix_f64();
+        self.journal
+            .run("downloads.quarantine", move |store| {
+                store.record_quarantine(
+                    &recorded,
+                    &identity,
+                    QuarantineReason::DownloadFailed.as_str(),
+                    Some(TaskOutcome::new(Reason::DownloadFailed, DETAIL)),
+                    scope.as_deref(),
+                    now,
+                    QUARANTINE_TTL_SECONDS,
+                )
+            })
+            .await
+            .map_err(|error| SourceError::LocalFault(error.to_string()))?;
+        // The line the worker writes for every block, with the indexer.
+        tracing::info!(
+            task_id = %task.id,
+            source = %source,
+            blocklist = QuarantineReason::DownloadFailed.as_str(),
+            code = Reason::DownloadFailed.code(),
+            detail = DETAIL,
+            indexer = %hit.usenet.indexer_id,
+            "download source blocklisted"
+        );
+        Ok(())
     }
 
     /// Add one release through the client new jobs go to.
@@ -1203,8 +1845,11 @@ impl UsenetSource {
 
     /// Enqueue the first release that can be grabbed now. A release whose
     /// indexer is at its cap or resting is left for another indexer's; a
-    /// grab the indexer paces moves on the same way. `None` when every
-    /// release was paced, with `pacing` naming the wait.
+    /// grab the indexer paces moves on the same way, and one its indexer no
+    /// longer has is blocklisted, added to `tried`, and noted in `gone`.
+    /// `None` when none was taken, with `pacing` naming the indexers that
+    /// paced and the shortest wait.
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue_hits(
         &self,
         task: &TaskRow,
@@ -1212,6 +1857,8 @@ impl UsenetSource {
         category: Option<&str>,
         hits: Vec<IndexerResult>,
         pacing: &mut Pacing,
+        tried: &mut HashSet<String>,
+        gone: &mut bool,
     ) -> Result<Option<SourceHandle>, SourceError> {
         let adds = self.clients.adds();
         for hit in hits {
@@ -1228,6 +1875,7 @@ impl UsenetSource {
                 pacing.note(&indexer_id, Some(wait.as_secs()));
                 continue;
             }
+            check_before_enqueue(&self.journal, &task.id).await?;
             match self.add_release(adds, task, job_name, &hit, category).await {
                 Ok(handle) => {
                     return Ok(Some(SourceHandle {
@@ -1242,6 +1890,11 @@ impl UsenetSource {
                 }
                 Err(UsenetError::Nzbget(NzbgetError::NzbPaced { retry_after })) => {
                     pacing.note(&indexer_id, retry_after);
+                }
+                Err(error) if error.is_gone() => {
+                    self.block_gone(task, &hit).await?;
+                    tried.insert(usenet_identity(&hit.usenet.title, hit.usenet.size_bytes));
+                    *gone = true;
                 }
                 Err(error) => return Err(usenet_error(error)),
             }
@@ -1273,7 +1926,7 @@ impl UsenetSource {
             files_total: status.files_total,
             files_completed: status.files_completed,
             files_failed: u32::from(status.status == "failed"),
-            queued_at_client: false,
+            queued_at_client: status.matched_transfers > 0 && status.status == "queued",
         })
     }
 
@@ -1406,8 +2059,8 @@ impl UsenetSource {
     }
 }
 
-/// The indexers one enqueue walk found pacing grabs, and the shortest wait
-/// any of them named.
+/// What one enqueue walk found: the indexers pacing grabs and the shortest
+/// wait any of them named.
 #[derive(Default)]
 struct Pacing {
     indexers: HashSet<String>,
@@ -1543,6 +2196,484 @@ impl OrphanOwnership for JournalOwnership {
                 );
                 Ok(false)
             }
+        }
+    }
+}
+
+fn usenet_not_an_upgrade(
+    hit: &IndexerResult,
+    names: &[&str],
+    held_tier: Option<QualityTier>,
+) -> bool {
+    held_tier.is_some_and(|held| {
+        crate::usenet::policy::max_possible_tier(&hit.usenet.category_ids, &hit.usenet.title, names)
+            .is_some_and(|max_tier| max_tier <= held)
+    })
+}
+
+/// Why an automatic pick never takes a release: it is outside the download
+/// settings, or larger than the album of `tracklist` can be. `names` is what
+/// was asked for, which the title's words never count against for quality
+/// checks.
+fn usenet_refusals(
+    policy: &UsenetPolicy,
+    hit: &IndexerResult,
+    names: &[&str],
+    tracklist: &[ExpectedTrack],
+) -> Vec<CandidateRefusal> {
+    let mut refusal = Vec::new();
+    if !policy.accepts_release(&hit.usenet.category_ids, &hit.usenet.title, names) {
+        refusal.push(CandidateRefusal::QualityOutsideRange);
+    }
+    if !policy.within_size_cap(hit.usenet.size_bytes) {
+        refusal.push(CandidateRefusal::OverSizeCap);
+    }
+    if album_size_bound(tracklist).is_some_and(|bound| hit.usenet.size_bytes > bound) {
+        refusal.push(CandidateRefusal::TooLargeForAlbum);
+    }
+    if policy.has_ignored_term(&hit.usenet.title) {
+        refusal.push(CandidateRefusal::IgnoredTerm);
+    }
+    if policy.missing_required_term(&hit.usenet.title) {
+        refusal.push(CandidateRefusal::RequiredTermMissing);
+    }
+    refusal
+}
+
+async fn list_usenet_releases(
+    indexers: &[Arc<dyn Indexer>],
+    policy: &UsenetPolicy,
+    now: f64,
+    query: &IndexerQuery<'_>,
+    priority: RequestPriority,
+) -> IndexerSearch {
+    let found = futures_util::future::join_all(
+        indexers
+            .iter()
+            .map(|indexer| indexer.search(query, priority)),
+    )
+    .await;
+    let complete = found.iter().all(|search| search.complete);
+    // The first copy of a release wins.
+    let mut seen = std::collections::HashSet::new();
+    let hits = found
+        .into_iter()
+        .flat_map(|search| search.hits)
+        .filter(|hit| seen.insert(usenet_identity(&hit.usenet.title, hit.usenet.size_bytes)))
+        .filter(|hit| !hit.usenet.nzb_url.is_empty())
+        .filter(|hit| hit.usenet.password <= 0)
+        .filter(|hit| policy.within_retention(hit.usenet.usenet_date, now))
+        .collect();
+    let hits = match query {
+        IndexerQuery::Album(target) => order_releases(hits, target, policy),
+        IndexerQuery::Track { .. } => hits,
+    };
+    IndexerSearch { hits, complete }
+}
+
+struct UsenetCandidates {
+    allowed: Vec<IndexerResult>,
+    refused: Vec<IndexerResult>,
+    not_upgrade: Vec<IndexerResult>,
+    complete: bool,
+}
+
+fn partition_candidates(
+    search: IndexerSearch,
+    policy: &UsenetPolicy,
+    query: &IndexerQuery<'_>,
+    target: &SearchTarget,
+) -> UsenetCandidates {
+    let names: Vec<&str> = match query {
+        IndexerQuery::Album(target) => {
+            let mut names = vec![target.artist.as_str(), target.album_title.as_str()];
+            if let Some(track) = &target.track {
+                names.extend([track.artist.as_str(), track.title.as_str()]);
+            }
+            names
+        }
+        IndexerQuery::Track { artist, title } => vec![*artist, *title],
+    };
+    let listed = search.hits.into_iter().filter(|hit| match query {
+        IndexerQuery::Album(target) => !matches!(
+            super::landing::specs::preflight_edition_marker(
+                &hit.usenet.title,
+                &target.artist,
+                &target.album_title,
+            ),
+            Some(EditionMarkerSeverity::Hard(_))
+        ),
+        IndexerQuery::Track { .. } => true,
+    });
+    let (upgrade_eligible, not_upgrade): (Vec<_>, Vec<_>) =
+        listed.partition(|hit| !usenet_not_an_upgrade(hit, &names, target.held_tier));
+    let (allowed, refused): (Vec<_>, Vec<_>) = upgrade_eligible
+        .into_iter()
+        .partition(|hit| usenet_refusals(policy, hit, &names, &target.tracklist).is_empty());
+    UsenetCandidates {
+        allowed,
+        refused,
+        not_upgrade,
+        complete: search.complete,
+    }
+}
+
+#[cfg(test)]
+async fn usenet_candidates(
+    indexers: &[Arc<dyn Indexer>],
+    policy: &UsenetPolicy,
+    now: f64,
+    query: &IndexerQuery<'_>,
+    target: &SearchTarget,
+) -> UsenetCandidates {
+    let search = list_usenet_releases(
+        indexers,
+        policy,
+        now,
+        query,
+        RequestPriority::BackgroundSync,
+    )
+    .await;
+    partition_candidates(search, policy, query, target)
+}
+
+#[cfg(test)]
+async fn pick_usenet_releases(
+    indexers: &[Arc<dyn Indexer>],
+    policy: &UsenetPolicy,
+    now: f64,
+    target: &SearchTarget,
+    blocked: &Blocklist,
+    tried: &HashSet<String>,
+) -> Result<(Vec<IndexerResult>, Option<TrackReason>), Reason> {
+    let usable = |hit: &IndexerResult| {
+        let identity = usenet_identity(&hit.usenet.title, hit.usenet.size_bytes);
+        !blocked.blocks(&identity) && !tried.contains(&identity)
+    };
+    let mut album_hits = if target.has_album() {
+        usenet_candidates(indexers, policy, now, &IndexerQuery::Album(target), target).await
+    } else {
+        UsenetCandidates {
+            allowed: Vec::new(),
+            refused: Vec::new(),
+            not_upgrade: Vec::new(),
+            complete: true,
+        }
+    };
+    let album_count = album_hits.allowed.len();
+    let albums: Vec<IndexerResult> = std::mem::take(&mut album_hits.allowed)
+        .into_iter()
+        .filter(usable)
+        .collect();
+    if !albums.is_empty() {
+        return Ok((albums, None));
+    }
+    let miss = |pool: &UsenetCandidates| {
+        if pool.refused.iter().any(usable) {
+            Reason::NothingAllowed
+        } else if !pool.complete {
+            Reason::SourceUnanswered
+        } else if pool.not_upgrade.iter().any(usable) {
+            Reason::NoBetterCopy
+        } else {
+            Reason::NoSource
+        }
+    };
+    let Some(track) = target.track.as_ref() else {
+        return Err(miss(&album_hits));
+    };
+    let track_hits = usenet_candidates(
+        indexers,
+        policy,
+        now,
+        &IndexerQuery::Track {
+            artist: &track.artist,
+            title: &track.title,
+        },
+        target,
+    )
+    .await;
+    album_hits.complete &= track_hits.complete;
+    album_hits.refused.extend(track_hits.refused);
+    album_hits.not_upgrade.extend(track_hits.not_upgrade);
+    let found: Vec<IndexerResult> = track_hits.allowed.into_iter().filter(usable).collect();
+    if found.is_empty() {
+        return Err(miss(&album_hits));
+    }
+    let found = order_track_releases(found, track);
+    let reason = match (track.no_album, album_count) {
+        (Some(reason), _) => reason,
+        (None, 0) => TrackReason::NoAlbumRelease,
+        (None, _) => TrackReason::AlbumReleasesExhausted,
+    };
+    Ok((found, Some(reason)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edition::EditionMode;
+    use crate::target::TrackWant;
+    use crate::usenet::newznab::UsenetRelease;
+
+    struct StaticIndexer {
+        album_hits: Vec<IndexerResult>,
+        track_hits: Vec<IndexerResult>,
+        complete: bool,
+    }
+
+    impl Indexer for StaticIndexer {
+        fn search<'a>(
+            &'a self,
+            query: &'a IndexerQuery<'a>,
+            _priority: RequestPriority,
+        ) -> BoxFuture<'a, IndexerSearch> {
+            let hits = match query {
+                IndexerQuery::Album(_) => self.album_hits.clone(),
+                IndexerQuery::Track { .. } => self.track_hits.clone(),
+            };
+            let complete = self.complete;
+            Box::pin(async move { IndexerSearch { hits, complete } })
+        }
+    }
+
+    fn hit(title: &str, category_ids: &[i32]) -> IndexerResult {
+        IndexerResult {
+            source: SourceTag::Usenet,
+            usenet: UsenetRelease {
+                indexer_id: "idx".to_owned(),
+                indexer_name: "Idx".to_owned(),
+                guid: title.to_owned(),
+                title: title.to_owned(),
+                nzb_url: "http://idx.invalid/nzb".to_owned(),
+                size_bytes: 300_000_000,
+                category_ids: category_ids.to_vec(),
+                grabs: None,
+                files: None,
+                usenet_date: None,
+                password: 0,
+            },
+        }
+    }
+
+    fn base_target() -> SearchTarget {
+        SearchTarget {
+            artist: "Portishead".to_owned(),
+            album_title: "Dummy".to_owned(),
+            year: Some(1994),
+            tracklist: Vec::new(),
+            barcode: None,
+            wanted: Vec::new(),
+            track: None,
+            edition_mode: EditionMode::Pinned,
+            tracklist_unread: false,
+            is_upgrade: false,
+            held_tier: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn edition_markers_hard_excluded_before_album_count_and_refusals() {
+        let policy = UsenetPolicy::v2_defaults();
+        let blocked = Blocklist::default();
+        let tried = HashSet::new();
+
+        // Ten four-minute tracks: the album can weigh 5,529,600,000 bytes.
+        let sized = |title: &str, bytes: u64| {
+            let mut hit = hit(title, &[3040]);
+            hit.usenet.size_bytes = bytes;
+            hit
+        };
+        let mut timed = base_target();
+        timed.tracklist = (1..=10)
+            .map(|number| ExpectedTrack {
+                track_number: number,
+                disc_number: 1,
+                duration_seconds: Some(240.0),
+                recording_mbid: None,
+                title: None,
+                release_track_mbid: None,
+                isrcs: Vec::new(),
+            })
+            .collect();
+
+        // Single-track fallback records NoAlbumRelease (not AlbumReleasesExhausted)
+        // when only [Discography] / [Karaoke] album releases existed. Of the
+        // track's own releases the discography is larger than the album can be
+        // and goes; the rest are ordered by size against the track's length.
+        let track_indexer: Arc<dyn Indexer> = Arc::new(StaticIndexer {
+            album_hits: vec![
+                hit("Portishead - Dummy [Discography] [FLAC]", &[3040]),
+                hit("Portishead - Dummy [Karaoke] [FLAC]", &[3040]),
+            ],
+            track_hits: vec![
+                sized("Portishead - Discography [FLAC]", 9_000_000_000),
+                sized("Portishead - Sour Times EP [FLAC]", 300_000_000),
+                sized("Portishead - Sour Times [FLAC]", 40_000_000),
+            ],
+            complete: true,
+        });
+        let mut single_track = timed.clone();
+        single_track.track = Some(TrackWant {
+            artist: "Portishead".to_owned(),
+            title: "Sour Times".to_owned(),
+            duration_seconds: Some(251.0),
+            no_album: None,
+        });
+        let (picked, lone_reason) = pick_usenet_releases(
+            &[track_indexer],
+            &policy,
+            1_700_000_000.0,
+            &single_track,
+            &blocked,
+            &tried,
+        )
+        .await
+        .expect("falls back to single track");
+        let titles: Vec<&str> = picked.iter().map(|hit| hit.usenet.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Portishead - Sour Times [FLAC]",
+                "Portishead - Sour Times EP [FLAC]",
+            ]
+        );
+        assert_eq!(lone_reason, Some(TrackReason::NoAlbumRelease));
+
+        // One byte over the album's bound goes and one at it stays; alone, the
+        // one over leaves nothing allowed. With one length unknown there is no
+        // bound and it is taken.
+        let over = sized("Portishead - Dummy [WEB] [FLAC]", 5_529_600_001);
+        let at = sized("Portishead - Dummy (1994) [FLAC]", 5_529_600_000);
+        let mut gap = timed.clone();
+        gap.tracklist[0].duration_seconds = None;
+        for (listed, target, expected) in [
+            (
+                vec![over.clone(), at.clone()],
+                &timed,
+                Ok(vec![at.usenet.title]),
+            ),
+            (vec![over.clone()], &timed, Err(Reason::NothingAllowed)),
+            (
+                vec![over.clone()],
+                &gap,
+                Ok(vec![over.usenet.title.clone()]),
+            ),
+        ] {
+            let indexer: Arc<dyn Indexer> = Arc::new(StaticIndexer {
+                album_hits: listed,
+                track_hits: Vec::new(),
+                complete: true,
+            });
+            let picked = pick_usenet_releases(
+                &[indexer],
+                &policy,
+                1_700_000_000.0,
+                target,
+                &blocked,
+                &tried,
+            )
+            .await
+            .map(|(hits, _)| hits.into_iter().map(|hit| hit.usenet.title).collect());
+            assert_eq!(picked, expected);
+        }
+
+        // [Discography] [OGG] is filtered by Hard marker before refusals,
+        // returning Reason::NoSource (never Reason::NothingAllowed).
+        let ogg_pack: Arc<dyn Indexer> = Arc::new(StaticIndexer {
+            album_hits: vec![hit("Portishead - Dummy [Discography] [OGG]", &[3000])],
+            track_hits: Vec::new(),
+            complete: true,
+        });
+        let err = pick_usenet_releases(
+            &[ogg_pack],
+            &policy,
+            1_700_000_000.0,
+            &base_target(),
+            &blocked,
+            &tried,
+        )
+        .await
+        .expect_err("no eligible album release");
+        assert_eq!(err, Reason::NoSource);
+
+        // [MP3 128] on upgrade with held_tier = Some(Mp3_320) partitions into
+        // not_upgrade before refusals, returning Reason::NoBetterCopy (not NothingAllowed).
+        let mp3_128: Arc<dyn Indexer> = Arc::new(StaticIndexer {
+            album_hits: vec![hit("Portishead - Dummy [MP3 128]", &[3010])],
+            track_hits: Vec::new(),
+            complete: true,
+        });
+        let mut upgrade = base_target();
+        upgrade.is_upgrade = true;
+        upgrade.held_tier = Some(QualityTier::Mp3_320);
+        let err = pick_usenet_releases(
+            &[mp3_128],
+            &policy,
+            1_700_000_000.0,
+            &upgrade,
+            &blocked,
+            &tried,
+        )
+        .await
+        .expect_err("not an upgrade");
+        assert_eq!(err, Reason::NoBetterCopy);
+
+        // Completeness precedence table across silent and healthy indexers.
+        let mk = |hits: Vec<IndexerResult>, complete: bool| -> Arc<dyn Indexer> {
+            Arc::new(StaticIndexer {
+                album_hits: hits,
+                track_hits: Vec::new(),
+                complete,
+            })
+        };
+        let flac = hit("Portishead - Dummy (1994) [FLAC]", &[3040]);
+        let mp3_hit = hit("Portishead - Dummy [MP3 128]", &[3010]);
+        let cases = [
+            (
+                "silent + empty",
+                vec![mk(vec![], false), mk(vec![], true)],
+                &timed,
+                Err(Reason::SourceUnanswered),
+            ),
+            (
+                "silent + hit",
+                vec![mk(vec![], false), mk(vec![flac], true)],
+                &timed,
+                Ok(1),
+            ),
+            (
+                "all empty",
+                vec![mk(vec![], true)],
+                &timed,
+                Err(Reason::NoSource),
+            ),
+            ("none on", vec![], &timed, Err(Reason::NoSource)),
+            (
+                "silent + refused",
+                vec![mk(vec![], false), mk(vec![over], true)],
+                &timed,
+                Err(Reason::NothingAllowed),
+            ),
+            (
+                "silent + not an upgrade",
+                vec![mk(vec![], false), mk(vec![mp3_hit], true)],
+                &upgrade,
+                Err(Reason::SourceUnanswered),
+            ),
+        ];
+        for (label, indexers, target, expected) in cases {
+            let got = pick_usenet_releases(
+                &indexers,
+                &policy,
+                1_700_000_000.0,
+                target,
+                &blocked,
+                &tried,
+            )
+            .await
+            .map(|(hits, _)| hits.len());
+            assert_eq!(got, expected, "{label}");
         }
     }
 }

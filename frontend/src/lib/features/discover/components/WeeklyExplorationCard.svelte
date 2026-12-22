@@ -7,6 +7,7 @@
 	import type { WeeklyTrack } from '$lib/features/discover/queries/types';
 	import CoverPlaceholder from '$lib/ui/CoverPlaceholder.svelte';
 	import { albumHrefOrNull, artistHrefOrNull } from '$lib/utils/entityRoutes';
+	import { formatDuration } from '$lib/utils/formatting';
 	import { libraryStore } from '$lib/stores/library';
 	import AlbumRequestButton from '$lib/features/requests/components/AlbumRequestButton.svelte';
 	import SampleButton from './SampleButton.svelte';
@@ -17,22 +18,16 @@
 		track: WeeklyTrack;
 		/** The page the shelf is on. */
 		madeFrom: MadeFrom;
+		/** Fills the place a board widget's shelf gives it rather than sizing itself. */
+		fitted?: boolean;
 	}
 
-	let { track, madeFrom }: Props = $props();
+	let { track, madeFrom, fitted = false }: Props = $props();
 
 	const albumHref = $derived(albumHrefOrNull(track.release_group_mbid));
 	const artistHref = $derived(artistHrefOrNull(track.artist_mbid));
 	const albumMbid = $derived(track.release_group_mbid);
 	const isRequested = $derived(albumMbid ? libraryStore.isRequested(albumMbid) : false);
-
-	function formatDuration(ms: number | null): string {
-		if (!ms) return '';
-		const totalSec = Math.floor(ms / 1000);
-		const min = Math.floor(totalSec / 60);
-		const sec = totalSec % 60;
-		return `${min}:${sec.toString().padStart(2, '0')}`;
-	}
 </script>
 
 {#snippet cover()}
@@ -50,11 +45,11 @@
 		</div>
 	{/if}
 	{#if track.duration_ms}
-		<span class="duration">{formatDuration(track.duration_ms)}</span>
+		<span class="duration">{formatDuration(track.duration_ms, '')}</span>
 	{/if}
 {/snippet}
 
-<div class="weekly-card w-32 shrink-0 sm:w-36 md:w-44">
+<div class="weekly-card shrink-0 {fitted ? 'w-full' : 'w-32 sm:w-36 md:w-44'}">
 	<div class="relative">
 		{#if albumHref}
 			<a href={albumHref} class="art" aria-label={track.album_name || track.title}>

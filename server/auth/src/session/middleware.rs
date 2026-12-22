@@ -78,7 +78,7 @@ use axum::{
 use super::{
     cookies::is_secure_trusted,
     extract::{CredentialKind, Transport},
-    origin::{OriginDecision, check_origin, is_unsafe_method, named_origin},
+    origin::{OriginDecision, check_origin, is_same_origin_fetch, is_unsafe_method, named_origin},
     rate_limit::{AUTH_FAILURE_CLASS, RateLimiter, classify, rate_limited},
     scope,
     stated::StatedAddresses,
@@ -86,6 +86,7 @@ use super::{
     tokens::hash_token,
 };
 use crate::sqlite::{ApiKeys, Sessions};
+use crate::users::models::LibrarySetting;
 use crate::users::roles::Principal;
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::config::TrustedProxies;
@@ -224,6 +225,7 @@ pub async fn require_session(
             key.user_id,
             key.username,
             key.username_display,
+            LibrarySetting::from_stored(key.library_mode, false),
             key.id,
             extracted.transport,
         ));
@@ -249,22 +251,23 @@ pub async fn require_session(
     let Some(valid) = record else {
         return auth_failure(&auth.limits, &request, "Invalid or expired token");
     };
-    let target = effective_origin(&request, &auth.trusted_proxies);
-    let stated = if transport == Transport::Cookie && is_unsafe_method(request.method()) {
-        auth.stated.origins()
-    } else {
-        Vec::new()
-    };
-    if check_origin(
-        request.headers(),
-        target.as_ref(),
-        &stated,
-        request.method(),
-        transport,
-    ) == OriginDecision::Deny
+    if transport == Transport::Cookie
+        && is_unsafe_method(request.method())
+        && !is_same_origin_fetch(request.headers())
     {
-        warn_refused_origin(&auth, request.headers(), target.as_ref());
-        return ApiError::forbidden("Origin not allowed").into_response();
+        let target = effective_origin(&request, &auth.trusted_proxies);
+        let stated = auth.stated.origins();
+        if check_origin(
+            request.headers(),
+            target.as_ref(),
+            &stated,
+            request.method(),
+            transport,
+        ) == OriginDecision::Deny
+        {
+            warn_refused_origin(&auth, request.headers(), target.as_ref());
+            return ApiError::forbidden("Origin not allowed").into_response();
+        }
     }
     let mut request = request;
     let record = valid.record;
@@ -273,6 +276,7 @@ pub async fn require_session(
         valid.username,
         valid.username_display,
         valid.role,
+        valid.library,
         record.id,
         record.kind,
         transport,
@@ -284,7 +288,7 @@ pub async fn require_session(
 /// that budget is spent the answer is 429, so junk tokens on protected
 /// paths are throttled even though the request limiter never sees them.
 fn auth_failure(limits: &RateLimiter, request: &Request, message: &str) -> Response {
-    let outcome = limits.check(AUTH_FAILURE_CLASS, &limits.caller_key(request));
+    let outcome = limits.check_request(AUTH_FAILURE_CLASS, request);
     let error = if outcome.allowed {
         ApiError::unauthorized(message)
     } else {
@@ -400,7 +404,7 @@ fn warn_refused_origin(
             "Refused a change from a page at {source}: this server sees itself at {target}. \
              If that page is DroppedNeedle, the reverse proxy {fault}. Fix the proxy (see \
              docs/reverse-proxy-and-security.md), or state the address \
-             under Settings > Security > Public address or with `droppedneedle-tool \
+             under Settings > Network > Public address or with `droppedneedle-tool \
              public-address`."
         );
     }

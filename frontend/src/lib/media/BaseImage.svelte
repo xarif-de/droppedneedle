@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { coverSrc, coverSrcset, type CoverKind } from '$lib/api/covers';
-	import { useDirectRemoteImages } from '$lib/features/settings/queries/AdvancedSettingsReads.svelte';
+	import { directRemoteImages } from '$lib/features/profile/state/appearance.svelte';
 	import { onDestroy } from 'svelte';
-	import { lazyImage, resetLazyImage } from '$lib/media/lazyImage';
+	import { lazyImage, resetLazyImage, swapEagerImage } from '$lib/media/lazyImage';
+	import { coverPreferenceEpoch, coverRefreshToken } from '$lib/media/coverRefresh.svelte';
 	import { API_SIZES } from '$lib/constants';
 	import { isValidMbid } from '$lib/utils/formatting';
 	import { appendAudioDBSizeSuffix } from '$lib/media/imageSuffix';
@@ -14,8 +15,6 @@
 		type CoverWarmUpdate
 	} from '$lib/media/coverWarmCoordinator';
 	import CoverPlaceholder from '$lib/ui/CoverPlaceholder.svelte';
-
-	const directRemoteImages = useDirectRemoteImages();
 
 	interface Props {
 		mbid: string;
@@ -70,6 +69,7 @@
 	let remoteError = $state(false);
 	let imgElement: HTMLImageElement | null = $state(null);
 	let currentSource = $state('');
+	let loadedBaseSource = $state('');
 	let warmResolvedUrl: string | null = $state(null);
 	let stopWatchingWarmCover: (() => void) | null = null;
 	let visualSettleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -120,10 +120,62 @@
 	let eager = $derived(priority || !lazy);
 	let fetchPriority: 'high' | undefined = $derived(priority ? 'high' : undefined);
 	let requestedPixels = $derived(requestSize ?? apiSizes[size]);
+	let hasValidMbid = $derived(isValidMbid(mbid));
+	let refreshToken = $derived(
+		imageType === 'album' && hasValidMbid ? coverRefreshToken(mbid) : null
+	);
+	let preferenceEpoch = $derived(imageType === 'album' ? coverPreferenceEpoch() : 0);
 	let remoteRequestSize = $derived(
 		requestSize === 250 ? 'md' : requestSize === 500 ? 'lg' : requestSize === 1200 ? 'full' : size
 	);
-	let useRemoteUrl = $derived(remoteUrl && directRemoteImages.current);
+	let resolvedCustomUrl = $derived(customUrl ? getApiUrl(customUrl) : null);
+
+	function isPreferredAlbumCoverPath(url: string | null | undefined): boolean {
+		if (!url) return false;
+		const path = url.split(/[?#]/, 1)[0];
+		return /(?:^|\/)api\/v3\/covers\/album\/[^/]+$/.test(path);
+	}
+
+	function isPreferenceAwareCoverPath(url: string | null | undefined): boolean {
+		if (!url) return false;
+		const path = url.split(/[?#]/, 1)[0];
+		return /(?:^|\/)api\/v3\/covers\/(?:album|release-group)\/[^/]+$/.test(path);
+	}
+
+	function withCoverParams(url: string, token: string | null, epoch: number): string {
+		if (!url || !isPreferenceAwareCoverPath(url)) return url;
+		let out = url;
+		if (token && !/[?&]_r=/.test(out)) {
+			out = `${out}${out.includes('?') ? '&' : '?'}_r=${encodeURIComponent(token)}`;
+		}
+		if (epoch > 0 && !/[?&]_p=/.test(out)) {
+			out = `${out}${out.includes('?') ? '&' : '?'}_p=${epoch}`;
+		}
+		return out;
+	}
+
+	function stripRefreshParam(url: string): string {
+		if (!url) return '';
+		const qIndex = url.indexOf('?');
+		if (qIndex === -1) return url;
+		const base = url.slice(0, qIndex);
+		const kept = url
+			.slice(qIndex + 1)
+			.split('&')
+			.filter((part) => part.length > 0 && !part.startsWith('_r=') && !part.startsWith('_p='));
+		return kept.length > 0 ? `${base}?${kept.join('&')}` : base;
+	}
+
+	let preferredCustomAlbumUrl = $derived(
+		imageType === 'album' && resolvedCustomUrl && isPreferredAlbumCoverPath(resolvedCustomUrl)
+			? withCoverParams(resolvedCustomUrl, refreshToken, preferenceEpoch)
+			: null
+	);
+	let mayUseRemoteUrl = $derived(Boolean(remoteUrl) && !refreshToken && !preferredCustomAlbumUrl);
+	let useRemoteUrl = $derived(mayUseRemoteUrl && directRemoteImages.current === true);
+	// Until the site's choice is known, an outside address waits: no outside
+	// request first, and no image loaded twice.
+	let remoteChoicePending = $derived(mayUseRemoteUrl && directRemoteImages.current === null);
 	let resolvedRemoteUrl = $derived(
 		remoteUrl ? appendAudioDBSizeSuffix(remoteUrl, remoteRequestSize) : null
 	);
@@ -132,25 +184,42 @@
 			? appendAudioDBSizeSuffix(remoteUrl, 'lg')
 			: null
 	);
-	let resolvedCustomUrl = $derived(customUrl ? getApiUrl(customUrl) : null);
-
-	let hasValidMbid = $derived(isValidMbid(mbid));
 	let canonicalAlbumCoverUrl = $derived(
-		imageType === 'album' && hasValidMbid ? coverSrc('release-group', mbid, requestedPixels) : null
+		imageType === 'album' && hasValidMbid
+			? withCoverParams(
+					coverSrc('release-group', mbid, requestedPixels),
+					refreshToken,
+					preferenceEpoch
+				)
+			: null
 	);
 	let apiEndpoint: CoverKind = $derived(imageType === 'album' ? 'release-group' : 'artist');
 	// Both release-group and artist cover routes serve MusicBrainz ids only:
 	// a remote or local library id belongs to its own cover route (customUrl).
 	let fallbackCoverUrl = $derived(
-		hasValidMbid ? coverSrc(apiEndpoint, mbid, requestedPixels) : null
+		hasValidMbid
+			? withCoverParams(
+					coverSrc(apiEndpoint, mbid, requestedPixels),
+					imageType === 'album' ? refreshToken : null,
+					imageType === 'album' ? preferenceEpoch : 0
+				)
+			: null
 	);
 	let coverUrl = $derived(
 		imageType === 'album'
-			? (canonicalAlbumCoverUrl ?? resolvedCustomUrl ?? fallbackCoverUrl ?? '')
+			? (preferredCustomAlbumUrl ??
+					canonicalAlbumCoverUrl ??
+					(resolvedCustomUrl
+						? withCoverParams(resolvedCustomUrl, refreshToken, preferenceEpoch)
+						: null) ??
+					fallbackCoverUrl ??
+					'')
 			: (resolvedCustomUrl ?? fallbackCoverUrl ?? '')
 	);
 	let hasSource = $derived(
-		available && ((useRemoteUrl && resolvedRemoteUrl && !remoteError) || Boolean(coverUrl))
+		available &&
+			!remoteChoicePending &&
+			((useRemoteUrl && resolvedRemoteUrl && !remoteError) || Boolean(coverUrl))
 	);
 	let displayCoverUrl = $derived(warmResolvedUrl ?? coverUrl);
 	let displayCoverSrcset = $derived.by(() => {
@@ -172,8 +241,19 @@
 	let sleeveClass = $derived(imageType === 'album' && rounded !== 'none' ? 'sleeve-shadow' : '');
 
 	$effect(() => {
+		if (!hasSource) {
+			imgLoaded = false;
+			loadedBaseSource = '';
+			currentSource = '';
+			retrySourceKey = '';
+		}
+	});
+
+	$effect(() => {
 		const newKey = visualSourceKey;
 		if (newKey !== retrySourceKey) {
+			const prevBase = stripRefreshParam(retrySourceKey);
+			const nextBase = stripRefreshParam(newKey);
 			retrySourceKey = newKey;
 			stopWatchingWarmCover?.();
 			stopWatchingWarmCover = null;
@@ -181,15 +261,27 @@
 			visualSettleTimer = null;
 			warmResolvedUrl = null;
 			visualSettled = false;
-			if (imgError) {
+			const sameRefreshTarget = priority && imgLoaded && prevBase !== '' && prevBase === nextBase;
+			if (imgError || !sameRefreshTarget) {
 				imgError = false;
 				imgLoaded = false;
+				loadedBaseSource = '';
 			}
 		}
 	});
 
-	$effect(() => {
+	// Eager images start loading on mount; lazy images wait until lazyImage assigns img.src.
+	const lazyImageOptions = { onLoadStart: handleLazyLoadStart };
+	const eagerImageOptions = { eager: true };
+
+	function handleLazyLoadStart() {
 		if (hasSource && showPlaceholder && !imgLoaded && !visualSettled) {
+			scheduleVisualSettlement();
+		}
+	}
+
+	$effect(() => {
+		if (eager && hasSource && showPlaceholder && !imgLoaded && !visualSettled) {
 			scheduleVisualSettlement();
 		}
 	});
@@ -202,28 +294,47 @@
 	});
 
 	$effect(() => {
-		const source = coverUrl;
+		const source = displayCoverUrl;
+		const srcset = displayCoverSrcset;
 		if (source && imgElement && source !== currentSource) {
+			const nextBase = stripRefreshParam(source);
 			currentSource = source;
 			imgError = false;
-			imgLoaded = false;
-			resetLazyImage(imgElement, displayCoverUrl, displayCoverSrcset);
+			if (eager) {
+				const sameRefreshTarget = priority && imgLoaded && loadedBaseSource === nextBase;
+				if (!sameRefreshTarget) {
+					imgLoaded = false;
+					loadedBaseSource = '';
+					imgElement.src = BLANK_GIF;
+					imgElement.removeAttribute('srcset');
+				}
+				swapEagerImage(imgElement, source, srcset);
+			} else {
+				imgLoaded = false;
+				loadedBaseSource = '';
+				resetLazyImage(imgElement, source, srcset);
+			}
 		}
 	});
 
 	$effect(() => {
 		remoteError = false;
-		if (remoteUrl) imgLoaded = false;
+		if (remoteUrl) {
+			imgLoaded = false;
+			loadedBaseSource = '';
+		}
 	});
 
 	function onRemoteError() {
 		remoteError = true;
 		imgLoaded = false;
+		loadedBaseSource = '';
 	}
 
 	function onImgError(event: Event) {
 		imgError = true;
 		imgLoaded = false;
+		loadedBaseSource = '';
 
 		const selected = (event.currentTarget as HTMLImageElement).currentSrc;
 		if (!retryOnError || warmResolvedUrl || coverAnsweredMissing(selected)) {
@@ -273,12 +384,14 @@
 		if (visualSettleTimer) clearTimeout(visualSettleTimer);
 		visualSettleTimer = null;
 		imgLoaded = true;
+		loadedBaseSource = stripRefreshParam(visualSourceKey);
 		el.classList.remove('opacity-0');
 		onload?.();
 	}
 
 	function bindImgElement(img: HTMLImageElement) {
 		imgElement = img;
+		currentSource = displayCoverUrl;
 		return {
 			destroy() {
 				if (imgElement === img) {
@@ -337,7 +450,7 @@
 					class:opacity-0={!imgLoaded}
 					referrerpolicy="no-referrer"
 					decoding="async"
-					use:lazyImage
+					use:lazyImage={lazyImageOptions}
 					onerror={onRemoteError}
 					onload={onImgLoad}
 				/>
@@ -353,30 +466,29 @@
 				{alt}
 				class="relative w-full h-full object-cover opacity-0 transition-opacity duration-300"
 				decoding="async"
-				use:lazyImage
+				use:lazyImage={lazyImageOptions}
 				use:bindImgElement
 				onerror={onImgError}
 				onload={onImgLoad}
 			/>
 		{:else}
 			<!-- A srcset waits for the box to be measured, so the src is not fetched first. -->
-			{#key displayCoverUrl}
-				<img
-					data-testid={testId}
-					src={displayCoverSrcset ? BLANK_GIF : displayCoverUrl}
-					data-src={displayCoverSrcset ? displayCoverUrl : undefined}
-					data-srcset={displayCoverSrcset}
-					{alt}
-					class="relative w-full h-full object-cover transition-opacity duration-300"
-					class:opacity-0={!imgLoaded}
-					loading="eager"
-					fetchpriority={fetchPriority}
-					decoding="async"
-					use:lazyImage={{ eager: true }}
-					onerror={onImgError}
-					onload={onImgLoad}
-				/>
-			{/key}
+			<img
+				data-testid={testId}
+				src={BLANK_GIF}
+				data-src={displayCoverUrl}
+				data-srcset={displayCoverSrcset}
+				{alt}
+				class="relative w-full h-full object-cover transition-opacity duration-300"
+				class:opacity-0={!imgLoaded}
+				loading="eager"
+				fetchpriority={fetchPriority}
+				decoding="async"
+				use:lazyImage={eagerImageOptions}
+				use:bindImgElement
+				onerror={onImgError}
+				onload={onImgLoad}
+			/>
 		{/if}
 	{/if}
 </div>

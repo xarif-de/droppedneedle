@@ -46,6 +46,26 @@ pub struct LocalArt {
     pub content_hash: Option<String>,
     /// Art version, bumped when the hash changes.
     pub version: i64,
+    /// For a folder image, the indexed track of the album that placed it in
+    /// its library folder (see [`LocalArt::stand_in`]).
+    pub stand_in_track: Option<PathBuf>,
+}
+
+impl LocalArt {
+    /// The embedded picture standing in for a folder image that cannot be
+    /// read, as when it was deleted after the scan recorded it: the
+    /// picture in the tags of [`Self::stand_in_track`]. One track is read,
+    /// not every one, so a stale row costs one file open until the scan
+    /// records the album again.
+    pub fn stand_in(&self) -> Option<LocalArt> {
+        Some(LocalArt {
+            source: "embedded".to_owned(),
+            path: self.stand_in_track.clone()?,
+            content_hash: None,
+            stand_in_track: None,
+            ..self.clone()
+        })
+    }
 }
 
 /// What an album knows about its art and identity.
@@ -57,18 +77,30 @@ pub struct AlbumArtContext {
     pub local: Option<LocalArt>,
 }
 
+/// A live local album's MusicBrainz identities and whether it has servable
+/// local art (folder image or embedded art on an indexed track).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlbumCoverIdentities {
+    /// Release MBID linked to the album, if any.
+    pub release_mbid: Option<String>,
+    /// Release-group MBID linked to the album, if any.
+    pub release_group_mbid: Option<String>,
+    /// Whether the album has servable local art.
+    pub has_local_art: bool,
+}
+
 /// Lookups over the catalog tables.
 #[derive(Debug, Clone)]
 pub struct LocalArtwork {
     db: Db,
 }
 
-/// The library folder `path` was scanned under: that of the first track in
-/// `tracks` (from [`art_tracks_column`]) whose folder holds it. A track's
-/// folder is its file less as many components as its relative path has,
-/// as the scan works it out: the two can be spelled in different Unicode
-/// forms, so their lengths say nothing.
-pub(crate) fn library_folder(path: &Path, tracks: Option<&str>) -> Option<PathBuf> {
+/// The library folder `path` was scanned under, with the track that says
+/// so: the first track in `tracks` (from [`art_tracks_column`]) whose
+/// folder holds it. A track's folder is its file less as many components
+/// as its relative path has, as the scan works it out: the two can be
+/// spelled in different Unicode forms, so their lengths say nothing.
+pub(crate) fn library_folder(path: &Path, tracks: Option<&str>) -> Option<(PathBuf, PathBuf)> {
     let tracks: Vec<(Option<String>, Option<String>)> =
         match serde_json::from_str(tracks.unwrap_or("[]")) {
             Ok(tracks) => tracks,
@@ -83,7 +115,8 @@ pub(crate) fn library_folder(path: &Path, tracks: Option<&str>) -> Option<PathBu
         };
         let depth = Path::new(&relative).components().count();
         let folder = Path::new(&file).ancestors().nth(depth)?;
-        (depth > 0 && path.starts_with(folder)).then(|| folder.to_path_buf())
+        (depth > 0 && path.starts_with(folder))
+            .then(|| (folder.to_path_buf(), PathBuf::from(&file)))
     })
 }
 
@@ -96,22 +129,51 @@ impl LocalArtwork {
     /// The album's identity and local art.
     pub async fn album(&self, album_id: &str) -> Result<Option<AlbumArtContext>, DbError> {
         let id = album_id.to_owned();
-        let group = self
+        let found = self
             .db
-            .read("album art identity", move |conn| {
+            .read("album art", move |conn| {
+                // Read identity and artwork on one snapshot so both agree on
+                // the same live album row and avoid a second pool checkout.
                 let group: Option<Option<String>> = conn
-                    .query_row(sql::ALBUM_GROUP.text(), params![id], |row| row.get(0))
+                    .query_row(sql::ALBUM_GROUP.text(), params![&id], |row| row.get(0))
                     .optional()?;
-                Ok::<_, DbError>(group)
+                let Some(release_group_mbid) = group else {
+                    return Ok::<_, DbError>(None);
+                };
+                let rows = conn
+                    .prepare(sql::ART_OF_ALBUM.text())?
+                    .query_map(params![&id], sql::ArtColumns::read)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(Some((release_group_mbid, rows)))
             })
             .await?;
-        let Some(release_group_mbid) = group else {
-            return Ok(None);
-        };
-        let local = self.first("album art", sql::ART_OF_ALBUM, album_id).await?;
-        Ok(Some(AlbumArtContext {
+        Ok(found.map(|(release_group_mbid, rows)| AlbumArtContext {
             release_group_mbid,
-            local,
+            local: servable_arts(rows).into_iter().next(),
+        }))
+    }
+
+    /// A live album's MusicBrainz identities and whether it has servable local
+    /// art. `Ok(None)` when the album does not exist or has been retired.
+    pub async fn album_cover_identities(
+        &self,
+        album_id: &str,
+    ) -> Result<Option<AlbumCoverIdentities>, DbError> {
+        let id = album_id.to_owned();
+        let row = self
+            .db
+            .read("album cover identities", move |conn| {
+                let row = conn
+                    .prepare(sql::ALBUM_COVER_IDENTITIES.text())?
+                    .query_row(params![id], sql::AlbumCoverIdentityRow::read)
+                    .optional()?;
+                Ok::<_, DbError>(row)
+            })
+            .await?;
+        Ok(row.map(|row| AlbumCoverIdentities {
+            release_mbid: row.release_mbid,
+            release_group_mbid: row.release_group_mbid,
+            has_local_art: row.has_local_art,
         }))
     }
 
@@ -176,24 +238,32 @@ impl LocalArtwork {
                 Ok::<_, DbError>(rows)
             })
             .await?;
-        let mut arts = Vec::new();
-        for row in rows {
-            let (true, Some(path)) = (row.source == "folder" || row.source == "embedded", row.path)
-            else {
-                continue;
-            };
-            let path = PathBuf::from(path);
-            arts.push(LocalArt {
-                album_id: row.album_id,
-                source: row.source,
-                root: library_folder(&path, row.tracks.as_deref()),
-                path,
-                content_hash: row.content_hash,
-                version: row.version,
-            });
-        }
-        Ok(arts)
+        Ok(servable_arts(rows))
     }
+}
+
+/// Filter SQL rows down to servable local art entries (`folder` or `embedded`
+/// with a path) and compute each row's library folder root.
+fn servable_arts(rows: Vec<sql::ArtColumns>) -> Vec<LocalArt> {
+    let mut arts = Vec::new();
+    for row in rows {
+        let (true, Some(path)) = (row.source == "folder" || row.source == "embedded", row.path)
+        else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let (root, track) = library_folder(&path, row.tracks.as_deref()).unzip();
+        arts.push(LocalArt {
+            album_id: row.album_id,
+            stand_in_track: track.filter(|_| row.source == "folder"),
+            source: row.source,
+            root,
+            path,
+            content_hash: row.content_hash,
+            version: row.version,
+        });
+    }
+    arts
 }
 
 /// Open the file behind a local art row beneath its library folder, which

@@ -139,6 +139,7 @@ async fn preview_local_cache_only_marks_will_fetch_on_apply_without_network() {
     use droppedneedle_kernel::runtime_config::sections::{
         FieldMode, GenreSource, ManagedField, ReplayGainMode,
     };
+    use droppedneedle_library::management::enrich::{COVER_UNANSWERED, LRCLIB_UNANSWERED};
     use droppedneedle_library::management::models::{Selection, SelectionKind};
     use droppedneedle_library::management::service::PreviewRequest;
     use droppedneedle_library::management::settings as lm;
@@ -208,6 +209,13 @@ async fn preview_local_cache_only_marks_will_fetch_on_apply_without_network() {
         "fetch_online=false must make zero live network/decode enrichment calls, got: {:?}",
         enrichment.live_calls.lock().expect("live_calls")
     );
+    assert!(
+        management
+            .detail(&handle.job_id)
+            .expect("cache-only detail")
+            .fills_in_on_apply,
+        "cache-only manual preview should report fills_in_on_apply=true"
+    );
     let page = management
         .albums(&handle.job_id, -1, 10, &Default::default())
         .expect("albums page");
@@ -219,8 +227,38 @@ async fn preview_local_cache_only_marks_will_fetch_on_apply_without_network() {
             "expected '{expected}' in will_fetch_on_apply, got {deferred:?}"
         );
     }
+    // Nothing was asked, so nothing is reported as unreachable (the missing
+    // AcoustID key is the one real warning here).
+    let reviewed = management
+        .items(&handle.job_id, -1, 50, &Default::default())
+        .expect("items")
+        .items;
+    for source in ["listenbrainz", "lrclib", "cover"] {
+        assert!(
+            reviewed[0]
+                .diff
+                .deferred_sources
+                .iter()
+                .any(|s| s == source),
+            "{source} stays deferred: {:?}",
+            reviewed[0].diff.deferred_sources
+        );
+    }
+    let unexplained: Vec<_> = reviewed[0]
+        .facts
+        .warnings
+        .iter()
+        .filter(|warning| !warning.starts_with("AcoustID"))
+        .collect();
+    assert!(unexplained.is_empty(), "{unexplained:?}");
 
-    // 2. Explicit fetch_online: true DOES perform live enrichment calls.
+    // 2. Explicit fetch_online: true DOES perform live enrichment calls, and
+    // a source asked that does not answer is reported as such.
+    enrichment
+        .down
+        .lock()
+        .expect("down")
+        .extend(["listenbrainz_genres", "lyrics", "front_cover"]);
     let live_handle = management
         .create_preview(
             PreviewRequest {
@@ -254,7 +292,30 @@ async fn preview_local_cache_only_marks_will_fetch_on_apply_without_network() {
         !enrichment.live_calls.lock().expect("live_calls").is_empty(),
         "fetch_online=true should invoke live enrichment"
     );
-    let _ = live_handle;
+    assert!(
+        !management
+            .detail(&live_handle.job_id)
+            .expect("live detail")
+            .fills_in_on_apply,
+        "live preview should report fills_in_on_apply=false"
+    );
+    let asked = management
+        .items(&live_handle.job_id, -1, 50, &Default::default())
+        .expect("items")
+        .items;
+    let warnings = &asked[0].facts.warnings;
+    for expected in [LRCLIB_UNANSWERED, COVER_UNANSWERED] {
+        assert!(
+            warnings.iter().any(|warning| warning == expected),
+            "{expected}: {warnings:?}"
+        );
+    }
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("ListenBrainz genres could not be read")),
+        "{warnings:?}"
+    );
 }
 
 #[tokio::test]
@@ -2050,22 +2111,92 @@ async fn preview_activity_mode_progress_and_stateless_preflight() {
 
 #[tokio::test]
 async fn stale_rules_only_preview_plans_only_stale_albums() {
-    use droppedneedle_kernel::runtime_config::sections::LibraryManagement;
-    use droppedneedle_library::management::models::{Selection, SelectionKind};
-    use droppedneedle_library::management::service::PreviewRequest;
+    use droppedneedle_kernel::runtime_config::sections::{FieldMode, LibraryManagement};
+    use droppedneedle_library::management::enrich::{CachePeek, Cover, LyricsFound, credit_asked};
+    use droppedneedle_library::management::models::{Eligibility, Selection, SelectionKind};
+    use droppedneedle_library::management::service::{DirectOrganizeRequest, PreviewRequest};
     use droppedneedle_library::management::settings as lm;
+    use droppedneedle_library::tags::save::save_tags;
+    use droppedneedle_library::tags::{TagEdit, TagField};
+    use droppedneedle_library::test_support::ScriptedEnrichment;
 
-    let managed = ManagedLibrary::start("stale-rules-only-preview", |_| {}).await;
-    let (stale_1, _) = managed.add_album("Stale Rules One", 1).await;
-    let (stale_2, _) = managed.add_album("Stale Rules Two", 1).await;
+    let mut cover = Vec::new();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([40, 120, 200]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut cover),
+            image::ImageFormat::Png,
+        )
+        .expect("png");
+    let synced = "[00:01.00] Stale words\n".to_owned();
+    let found = LyricsFound {
+        plain: None,
+        synced: Some(synced.clone()),
+    };
+    let scripted = Arc::new(ScriptedEnrichment {
+        cached_lyrics: Some(CachePeek::Hit(Some(found.clone()))),
+        lyrics: Some(found),
+        cached_cover: None,
+        cover: Some(Cover {
+            bytes: cover,
+            mime: "image/png".to_owned(),
+        }),
+        ..Default::default()
+    });
+    *scripted.relations.lock().expect("lock") =
+        Some(droppedneedle_library::matching::model::ReleaseRelations::default());
+
+    let managed = ManagedLibrary::scripted(
+        "stale-rules-loop",
+        |profile| {
+            profile.genres.enabled = false;
+            profile.artwork.embedded_enabled = false;
+            profile.artwork.external_enabled = false;
+            profile.artwork.use_edition_cover = false;
+            profile.enrichment.lyrics.enabled = false;
+            profile.enrichment.replaygain.enabled = false;
+            let credits: Vec<String> = profile
+                .metadata
+                .fields
+                .iter()
+                .filter(|field| credit_asked(profile, &field.field).is_some())
+                .map(|field| field.field.clone())
+                .collect();
+            for field in &mut profile.metadata.fields {
+                if credits.contains(&field.field)
+                    || matches!(field.field.as_str(), "acoustid_id" | "acoustid_fingerprint")
+                {
+                    field.mode = FieldMode::Preserve;
+                }
+            }
+        },
+        Arc::clone(&scripted),
+    )
+    .await;
+    managed.edit_settings(|settings: &mut LibraryManagement| {
+        settings.default_profile_id = lm::PICARD_ORGANIZER_PROFILE_ID.to_owned();
+    });
+
+    let (stale_1, stale_1_tracks) = managed.add_album("Stale Rules One", 1).await;
+    let (stale_2, stale_2_tracks) = managed.add_album("Stale Rules Two", 1).await;
+    let (stale_3, stale_3_tracks) = managed.add_album("Stale Rules Three", 1).await;
     let (waiting_album, _) = managed.add_album("Waiting Unorganized", 1).await;
     let (excluded_stale, _) = managed.add_album("Excluded Stale", 1).await;
 
-    // Organize stale_1, stale_2, and excluded_stale under the current profile.
+    save_tags(
+        &managed.path(&stale_3_tracks[0]),
+        &[TagEdit::verbatim(
+            TagField::Lyrics,
+            vec!["Kept words".to_owned()],
+        )],
+    )
+    .expect("seed lyrics tag");
+    rescan(&managed.library).await;
+
+    // Organize stale_1, stale_2, stale_3, and excluded_stale under the initial profile.
     let (org_handle, _) = managed
         .preview(
             SelectionKind::Albums,
-            &[&stale_1, &stale_2, &excluded_stale],
+            &[&stale_1, &stale_2, &stale_3, &excluded_stale],
             "stale-seed-organize",
         )
         .await;
@@ -2082,22 +2213,51 @@ async fn stale_rules_only_preview_plans_only_stale_albums() {
         )
         .expect("exclude album");
 
-    // Edit the assigned profile so stale_1 and stale_2 follow older rules.
+    let stale_1_audio = managed.path(&stale_1_tracks[0]);
+    let stale_2_audio = managed.path(&stale_2_tracks[0]);
+    let stale_3_audio = managed.path(&stale_3_tracks[0]);
+    std::fs::write(stale_1_audio.with_extension("lrc"), synced.as_bytes()).expect("stale_1 lrc");
+    std::fs::write(
+        stale_2_audio.with_extension("lrc"),
+        b"[00:02.00] Other words\n",
+    )
+    .expect("stale_2 lrc");
+    std::fs::write(
+        stale_3_audio.with_extension("lrc"),
+        b"[00:03.00] Other words\n",
+    )
+    .expect("stale_3 lrc");
+    for audio in [&stale_2_audio, &stale_3_audio] {
+        std::fs::write(
+            audio.parent().expect("album folder").join("cover.jpg"),
+            b"existing cover",
+        )
+        .expect("album cover");
+    }
+
+    // Enable lyrics and external covers while keeping genres, embedded art,
+    // and edition-cover replacement off.
     managed.edit_settings(|settings: &mut LibraryManagement| {
         if let Some(profile) = settings
             .profiles
             .iter_mut()
             .find(|p| p.id == lm::PICARD_ORGANIZER_PROFILE_ID)
         {
-            profile.metadata.scrub_unmanaged_tags = !profile.metadata.scrub_unmanaged_tags;
+            profile.enrichment.lyrics.enabled = true;
+            profile.enrichment.lyrics.write_plain = true;
+            profile.enrichment.lyrics.write_synced = true;
+            profile.enrichment.lyrics.preserve_existing = true;
+            profile.artwork.external_enabled = true;
+            profile.artwork.embedded_enabled = false;
+            profile.artwork.use_edition_cover = false;
+            profile.genres.enabled = false;
         }
     });
 
-    // Overview reports exactly 2 stale-rules albums globally and per root.
     let overview = managed.management().overview().expect("overview");
-    assert_eq!(overview.stale_rules_albums, 2);
+    assert_eq!(overview.stale_rules_albums, 3);
     assert_eq!(overview.roots.len(), 1);
-    assert_eq!(overview.roots[0].stale_rules_albums, 2);
+    assert_eq!(overview.roots[0].stale_rules_albums, 3);
 
     // Create a root-wide preview scoped strictly to stale_rules_only.
     let management = managed.management();
@@ -2119,7 +2279,7 @@ async fn stale_rules_only_preview_plans_only_stale_albums() {
                     ids: vec!["music".to_owned()],
                     catalog_filter: None,
                 },
-                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                profile_id: None,
                 expected_settings_revision: current.settings_revision.clone(),
                 expected_policy_revision: policy_rev,
                 idempotency_key: Some("stale-rules-only-run".to_owned()),
@@ -2136,7 +2296,12 @@ async fn stale_rules_only_preview_plans_only_stale_albums() {
     assert!(management_step(&managed.library).await);
     let detail = management.detail(&handle.job_id).expect("detail");
     assert_eq!(detail.job.state.as_str(), "ready");
-    assert_eq!(detail.summary.bundle_count, 2);
+    assert_eq!(detail.summary.bundle_count, 3);
+    assert_eq!(detail.summary.organized_bundle_count, 3);
+    assert_eq!(detail.summary.deferred_no_change_bundle_count, 1);
+    assert_eq!(detail.summary.deferred_bundle_count, 1);
+    assert_eq!(detail.summary.ready_bundle_count, 0);
+    assert_eq!(detail.summary.needs_call_bundle_count, 0);
 
     let page = management
         .items(&handle.job_id, -1, 50, &Default::default())
@@ -2148,25 +2313,176 @@ async fn stale_rules_only_preview_plans_only_stale_albums() {
         .collect();
     assert_eq!(
         planned_albums,
-        std::collections::BTreeSet::from([stale_1, stale_2]),
+        std::collections::BTreeSet::from([stale_1.clone(), stale_2.clone(), stale_3.clone()]),
         "stale_rules_only must plan only the non-excluded, non-taken-over stale albums"
     );
     assert!(!planned_albums.contains(&waiting_album));
     assert!(!planned_albums.contains(&excluded_stale));
+
+    let item = |album: &str| {
+        page.items
+            .iter()
+            .find(|item| item.album_id == album)
+            .expect("planned album item")
+    };
+    let stale_1_item = item(&stale_1);
+    assert_eq!(stale_1_item.diff.deferred_sources, vec!["cover".to_owned()]);
+    assert_eq!(
+        managed.outcome(&stale_1_tracks[0]).as_deref(),
+        Some("managed")
+    );
+    let stale_2_item = item(&stale_2);
+    assert!(
+        stale_2_item
+            .facts
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("already exists, so its lyrics are kept")),
+        "stale_2 kept .lrc warning: {:?}",
+        stale_2_item.facts.warnings
+    );
+    assert!(stale_2_item.diff.deferred_sources.is_empty());
+    assert_eq!(
+        managed.outcome(&stale_2_tracks[0]).as_deref(),
+        Some("succeeded")
+    );
+    let stale_3_item = item(&stale_3);
+    assert_eq!(stale_3_item.eligibility, Eligibility::Eligible);
+    assert!(stale_3_item.diff.deferred_sources.is_empty());
+    assert_eq!(
+        managed.outcome(&stale_3_tracks[0]).as_deref(),
+        Some("succeeded")
+    );
+
+    let asked = scripted.lyrics_asked.lock().expect("asked").clone();
+    assert_eq!(asked.len(), 2, "lyrics asked: {asked:?}");
+    assert!(
+        !asked.iter().any(|album| album == "Stale Rules Three"),
+        "stale_3 plain lyrics were already met: {asked:?}"
+    );
+    assert!(
+        scripted.live_calls.lock().expect("live").is_empty(),
+        "cache-only review made live calls"
+    );
+
+    let after = managed.management().overview().expect("overview after");
+    assert_eq!(after.stale_rules_albums, 0);
+    assert_eq!(after.organized_albums, 2);
+    assert_eq!(after.waiting_clean_albums, 2);
+
+    let direct = management
+        .direct_organize(
+            DirectOrganizeRequest {
+                selection: Selection {
+                    kind: SelectionKind::Albums,
+                    ids: vec![stale_1.clone()],
+                    catalog_filter: None,
+                },
+                profile_id: None,
+                limit: None,
+                idempotency_key: "stale-direct-1".to_owned(),
+                target_root_id: None,
+                overrides: None,
+            },
+            "admin",
+        )
+        .expect("direct organize stale_1");
+    assert_eq!(direct.selected_album_count, 1);
+    while management_step(&managed.library).await {}
+    let live = scripted.live_calls.lock().expect("live").clone();
+    assert!(
+        live.iter().any(|call| call == "front_cover"),
+        "live calls: {live:?}"
+    );
+    let cover_path = managed
+        .path(&stale_1_tracks[0])
+        .parent()
+        .expect("album folder")
+        .join("cover.png");
+    assert!(
+        cover_path.is_file(),
+        "cover.png written at {}",
+        cover_path.display()
+    );
+    assert_eq!(
+        managed.outcome(&stale_1_tracks[0]).as_deref(),
+        Some("succeeded")
+    );
 }
 
 #[tokio::test]
 async fn deferred_fingerprint_apply_safety_and_undo() {
+    use droppedneedle_kernel::runtime_config::sections::FieldMode;
+    use droppedneedle_library::management::enrich::{Cover, LyricsFound, credit_asked};
+    use droppedneedle_library::management::genre::Candidate;
     use droppedneedle_library::management::models::{
         Selection, SelectionKind, UndoMode, UndoOutcome, UndoRequest,
     };
     use droppedneedle_library::management::service::PreviewRequest;
     use droppedneedle_library::management::settings as lm;
     use droppedneedle_library::management::takeover;
+    use droppedneedle_library::tags::save::save_tags_with_pictures;
+    use droppedneedle_library::tags::{TagEdit, TagField, read_fields};
+    use droppedneedle_library::test_support::ScriptedEnrichment;
 
-    let managed = ManagedLibrary::start("deferred-fp-safety", |_| {}).await;
+    // The preview reads caches only; applying it looks up the genre, the
+    // lyrics and the cover it waited for.
+    let mut cover = Vec::new();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut cover),
+            image::ImageFormat::Png,
+        )
+        .expect("png");
+    // No credits are written, so the only warnings a file gets are those
+    // of the sources it waits for, and filling them in clears them.
+    let managed = ManagedLibrary::scripted(
+        "deferred-fp-safety",
+        |profile| {
+            profile.enrichment.lyrics.enabled = true;
+            let credits: Vec<String> = profile
+                .metadata
+                .fields
+                .iter()
+                .filter(|field| credit_asked(profile, &field.field).is_some())
+                .map(|field| field.field.clone())
+                .collect();
+            for field in &mut profile.metadata.fields {
+                if credits.contains(&field.field) {
+                    field.mode = FieldMode::Preserve;
+                }
+            }
+        },
+        Arc::new(ScriptedEnrichment {
+            listenbrainz: Some(vec![Candidate {
+                name: "Shoegaze".to_owned(),
+                count: Some(10),
+                curated: true,
+            }]),
+            lyrics: Some(LyricsFound {
+                plain: Some("Plain words".to_owned()),
+                synced: Some("[00:01.00]Plain words\n".to_owned()),
+            }),
+            cover: Some(Cover {
+                bytes: cover,
+                mime: "image/png".to_owned(),
+            }),
+            ..Default::default()
+        }),
+    )
+    .await;
     let (album_a, tracks_a) = managed.add_album("Deferred Clean Album", 1).await;
     let (album_b, tracks_b) = managed.add_album("Deferred Mutated Album", 1).await;
+    // Nothing to replace: a looked-up value only fills a gap.
+    for track in [&tracks_a[0], &tracks_b[0]] {
+        save_tags_with_pictures(
+            &managed.path(track),
+            &[TagEdit::verbatim(TagField::Genre, Vec::new())],
+            Some(&[]),
+        )
+        .expect("genre and art taken off");
+    }
+    rescan(&managed.library).await;
 
     // Record exact original SHA-256 of Album A before preview.
     let rel_a: String = managed
@@ -2225,9 +2541,24 @@ async fn deferred_fingerprint_apply_safety_and_undo() {
         let plan = item.desired.plan.as_ref().expect("plan");
         assert!(plan.fingerprint.sha256.is_empty());
         assert!(plan.fingerprint.stat.is_some(), "FileStat must be pinned");
+        assert!(
+            ["listenbrainz", "lrclib", "cover"].iter().all(|source| item
+                .diff
+                .deferred_sources
+                .iter()
+                .any(|s| s == source)),
+            "{:?}",
+            item.diff.deferred_sources
+        );
     }
 
-    // 2. Modify Album B on disk AFTER preview and BEFORE apply -> must be rejected!
+    // 2. Modify Album B on disk AFTER preview and BEFORE apply -> must be
+    // rejected, though its lookups would replan it. A tag no rule manages
+    // changes no planned field: only the pinned bytes tell.
+    let genre_before = read_fields(track_file(&managed.path(&tracks_a[0])))
+        .expect("tags read")
+        .get(&TagField::Genre)
+        .cloned();
     let rel_b: String = managed
         .db()
         .query_row(
@@ -2237,8 +2568,11 @@ async fn deferred_fingerprint_apply_safety_and_undo() {
         )
         .expect("rel_b");
     let path_b = managed.music.join(&rel_b);
-    droppedneedle_library::tags::save_tags(&path_b, &[title_edit("Tampered After Preview")])
-        .expect("tamper album b");
+    droppedneedle_library::tags::save_tags(
+        &path_b,
+        &[TagEdit::native("vorbis:MOOD", vec!["Tampered".to_owned()])],
+    )
+    .expect("tamper album b");
     let tampered_sha_b = droppedneedle_library::publish::paths::hash_regular_file(&path_b)
         .expect("hash tampered b")
         .sha256;
@@ -2279,6 +2613,23 @@ async fn deferred_fingerprint_apply_safety_and_undo() {
         )
         .expect("written_sha256");
     assert_eq!(written_sha_a.len(), 64);
+    let filled_a = managed.path(&tracks_a[0]);
+    let folder_a = filled_a.parent().expect("album folder").to_path_buf();
+    let lrc_a = filled_a.with_extension("lrc");
+    let genre = |path: &std::path::Path| {
+        read_fields(track_file(path))
+            .expect("tags read")
+            .get(&TagField::Genre)
+            .cloned()
+    };
+    assert!(has_cover(&folder_a), "the looked-up cover is written");
+    assert!(lrc_a.exists(), "the looked-up lyrics are written");
+    assert!(
+        genre(&filled_a).is_some_and(|genres| genres
+            .iter()
+            .any(|genre| genre.eq_ignore_ascii_case("shoegaze"))),
+        "the looked-up genre is written"
+    );
 
     // 3. Undo Album A works cleanly.
     let apply_detail = management.detail(&applied.job.id).expect("apply detail");
@@ -2300,6 +2651,15 @@ async fn deferred_fingerprint_apply_safety_and_undo() {
     assert!(
         managed.music.join(&rel_a).exists(),
         "undo must restore Album A back to its original path"
+    );
+    assert!(
+        !folder_a.exists() || (!lrc_a.exists() && !has_cover(&folder_a)),
+        "undo takes the looked-up cover and lyrics away"
+    );
+    assert_eq!(
+        genre(&managed.music.join(&rel_a)),
+        genre_before,
+        "undo puts the genre back"
     );
     let after_undo_detail = management
         .detail(&applied.job.id)
@@ -2357,6 +2717,260 @@ async fn deferred_fingerprint_apply_safety_and_undo() {
         Some(takeover::CHANGED_OUTSIDE),
         "externally edited managed track must trigger CHANGED_OUTSIDE"
     );
+}
+
+/// Whether `folder` holds a `cover.*` file.
+fn has_cover(folder: &std::path::Path) -> bool {
+    std::fs::read_dir(folder)
+        .expect("folder lists")
+        .any(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with("cover.")
+        })
+}
+
+/// Applying a person's cache-only preview on the default rules looks up
+/// the genres and cover it waited for and never asks MusicBrainz; writes
+/// the reviewed plan as shown when the genres would change the path or the
+/// cover would replace one the file holds; says what a lookup that failed
+/// left out, keeping the lookups that did answer; and writes nothing when
+/// Stop is pressed during the lookups.
+#[tokio::test]
+async fn applying_a_cache_only_preview_fills_in_only_what_it_waited_for() {
+    use droppedneedle_kernel::runtime_config::sections::{LibraryManagement, NamingScript};
+    use droppedneedle_library::management::enrich::Cover;
+    use droppedneedle_library::management::genre::Candidate;
+    use droppedneedle_library::management::models::{PlannedItem, PreviewHandle, SelectionKind};
+    use droppedneedle_library::management::service::ApplyRequest;
+    use droppedneedle_library::management::settings as lm;
+    use droppedneedle_library::publish::paths::hash_regular_file;
+    use droppedneedle_library::tags::save::save_tags_with_pictures;
+    use droppedneedle_library::tags::{TagEdit, TagField, read_fields};
+    use droppedneedle_library::test_support::ScriptedEnrichment;
+
+    async fn cache_only(
+        managed: &ManagedLibrary,
+        album: &str,
+        profile: &str,
+    ) -> (PreviewHandle, Vec<PlannedItem>) {
+        managed
+            .preview_as(SelectionKind::Albums, &[album], album, |request| {
+                request.profile_id = Some(profile.to_owned());
+                request.fetch_online = false;
+            })
+            .await
+    }
+    let genres = |path: &std::path::Path| {
+        read_fields(track_file(path))
+            .expect("tags read")
+            .get(&TagField::Genre)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut cover = Vec::new();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([30, 30, 200]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut cover),
+            image::ImageFormat::Png,
+        )
+        .expect("png");
+    let genre = |name: &str| Candidate {
+        name: name.to_owned(),
+        count: Some(10),
+        curated: true,
+    };
+    // MusicBrainz is down: a credits lookup would be recorded and fail.
+    let enrichment = Arc::new(ScriptedEnrichment {
+        listenbrainz: Some(vec![genre("Shoegaze"), genre("Dream Pop")]),
+        cover: Some(Cover {
+            bytes: cover,
+            mime: "image/png".to_owned(),
+        }),
+        ..Default::default()
+    });
+    let managed = ManagedLibrary::scripted("fill-in-default", |_| {}, enrichment.clone()).await;
+    let management = managed.management();
+    let left_out = |job_id: &str| -> Vec<Value> {
+        let results = management
+            .results(job_id, -1, 10, None, false)
+            .expect("results");
+        results.items[0].result["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (album, tracks) = managed.add_album("Fill In Album", 1).await;
+    let (path_album, path_tracks) = managed.add_album("Genre Path Album", 1).await;
+    let (stop_album, stop_tracks) = managed.add_album("Stopped Album", 1).await;
+    let (kept_album, kept_tracks) = managed.add_album("Kept Cover Album", 1).await;
+    let (down_album, down_tracks) = managed.add_album("Unanswered Album", 1).await;
+    let (partial_album, partial_tracks) = managed.add_album("Partly Answered Album", 1).await;
+    for (track, genre) in [
+        (&tracks[0], true),
+        (&path_tracks[0], true),
+        (&down_tracks[0], false),
+        (&partial_tracks[0], true),
+    ] {
+        let edits = [TagEdit::verbatim(TagField::Genre, Vec::new())];
+        save_tags_with_pictures(
+            &managed.path(track),
+            &edits[..usize::from(genre)],
+            Some(&[]),
+        )
+        .expect("genre and art taken off");
+    }
+    rescan(&managed.library).await;
+    // The default rules, filing albums under their first genre.
+    let genre_folders = "44444444-4444-4444-8444-444444444444";
+    managed.edit_settings(|settings: &mut LibraryManagement| {
+        settings.naming_scripts.push(NamingScript {
+            id: genre_folders.to_owned(),
+            name: "Genre folders".to_owned(),
+            source: "{default(primary_genre, \"No genre\")}/{album}/{track:02d} - {title}.{ext}"
+                .to_owned(),
+            ..NamingScript::default()
+        });
+        let mut profile = lm::names_folders_and_missing_tags_profile();
+        profile.id = genre_folders.to_owned();
+        profile.name = "Genre folders".to_owned();
+        profile.preset_origin = None;
+        profile.organization.naming_script_id = genre_folders.to_owned();
+        profile.organization.multi_disc_naming_script_id = None;
+        settings.profiles.push(profile);
+    });
+    let default_rules = lm::NAMES_FOLDERS_AND_MISSING_TAGS_PROFILE_ID;
+
+    // 1. Credits not cached: the album is organized with the genres and the
+    // cover, and MusicBrainz is never asked.
+    let (handle, reviewed) = cache_only(&managed, &album, default_rules).await;
+    let waited = &reviewed[0].diff.deferred_sources;
+    assert!(
+        ["musicbrainz", "listenbrainz", "cover"]
+            .iter()
+            .all(|source| waited.iter().any(|s| s == source)),
+        "{waited:?}"
+    );
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded");
+    let written = managed.path(&tracks[0]);
+    assert!(written.ends_with(reviewed[0].dest_rel.as_deref().expect("dest")));
+    assert_ne!(reviewed[0].dest_rel, Some(reviewed[0].source_rel.clone()));
+    assert!(
+        genres(&written)
+            .iter()
+            .any(|genre| genre.eq_ignore_ascii_case("shoegaze")),
+        "{:?}",
+        genres(&written)
+    );
+    assert!(has_cover(written.parent().expect("folder")));
+    assert!(
+        enrichment.lookups.lock().expect("lookups").is_empty(),
+        "MusicBrainz is never asked"
+    );
+    let stored = management
+        .items(&handle.job_id, -1, 50, &Default::default())
+        .expect("items")
+        .items;
+    assert_eq!(stored[0].ordinal, reviewed[0].ordinal);
+    let still = &stored[0].diff.deferred_sources;
+    assert!(
+        still.contains(&"musicbrainz".to_owned())
+            && !still.contains(&"listenbrainz".to_owned())
+            && !still.contains(&"cover".to_owned()),
+        "{still:?}"
+    );
+    assert!(
+        !left_out(&handle.job_id)
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.starts_with("Not added")))
+    );
+
+    // 2. A genre would change the path: the album is written as reviewed,
+    // and its result says what was left out.
+    let (handle, reviewed) = cache_only(&managed, &path_album, genre_folders).await;
+    let dest = reviewed[0].dest_rel.as_deref().expect("dest");
+    assert!(dest.starts_with("No genre/"), "{dest}");
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded");
+    let written = managed.path(&path_tracks[0]);
+    assert!(written.ends_with(dest));
+    assert!(genres(&written).is_empty(), "{:?}", genres(&written));
+    assert!(left_out(&handle.job_id).contains(&"Not added: genres and cover.".into()));
+
+    // 3. The file has a cover the preview kept: the archive's is not
+    // written over it.
+    let (handle, _) = cache_only(&managed, &kept_album, default_rules).await;
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded");
+    assert!(left_out(&handle.job_id).contains(&"Not added: cover.".into()));
+    assert!(!has_cover(
+        managed.path(&kept_tracks[0]).parent().expect("folder")
+    ));
+
+    // 4. The archive does not answer: the album is organized without the
+    // cover, and its result says so.
+    enrichment.down.lock().expect("down").push("front_cover");
+    let (handle, reviewed) = cache_only(&managed, &down_album, default_rules).await;
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded");
+    let written = managed.path(&down_tracks[0]);
+    assert!(written.ends_with(reviewed[0].dest_rel.as_deref().expect("dest")));
+    assert!(left_out(&handle.job_id).contains(&"Not added: cover.".into()));
+
+    // 4b. The archive still does not answer but ListenBrainz does: the
+    // genres are added and only the cover is left out.
+    let (handle, _) = cache_only(&managed, &partial_album, default_rules).await;
+    let applied = management_apply(&managed.library, &handle).await;
+    assert_eq!(applied.job.state.as_str(), "succeeded");
+    let written = managed.path(&partial_tracks[0]);
+    assert!(
+        genres(&written)
+            .iter()
+            .any(|genre| genre.eq_ignore_ascii_case("shoegaze")),
+        "{:?}",
+        genres(&written)
+    );
+    assert!(left_out(&handle.job_id).contains(&"Not added: cover.".into()));
+
+    // 5. Stop pressed during the lookups: nothing of the album is written.
+    let before = managed.path(&stop_tracks[0]);
+    let sha = hash_regular_file(&before).expect("hash").sha256;
+    let (handle, _) = cache_only(&managed, &stop_album, default_rules).await;
+    let db = managed.db();
+    let job_id = handle.job_id.clone();
+    enrichment
+        .on_live_call
+        .lock()
+        .expect("hooks")
+        .push(Box::new(move || {
+            db.execute(
+                "UPDATE library_operation_jobs SET control_request = 'stop' WHERE id = ?1",
+                [&job_id],
+            )
+            .expect("stop pressed");
+        }));
+    let detail = management.detail(&handle.job_id).expect("detail");
+    management
+        .apply(
+            &handle.job_id,
+            ApplyRequest {
+                preview_token: handle.preview_token.clone(),
+                expected_row_revision: detail.job.row_revision,
+                idempotency_key: "apply-fill-in-stop".to_owned(),
+                confirmation: true,
+                selection: None,
+            },
+            "admin",
+        )
+        .expect("apply queued");
+    management_step(&managed.library).await;
+    let detail = management.detail(&handle.job_id).expect("detail");
+    assert_eq!(detail.job.state.as_str(), "stopped");
+    assert_eq!(managed.path(&stop_tracks[0]), before);
+    assert_eq!(hash_regular_file(&before).expect("hash").sha256, sha);
 }
 
 #[tokio::test]
@@ -3621,5 +4235,1166 @@ async fn editing_folder_profile_or_overrides_stales_root_assigned_preview() {
         &p4.preview_token,
         "apply-populated-profile",
         "populated profile_id edit",
+    );
+}
+
+#[tokio::test]
+async fn direct_organize_converges_mixed_batch_reports_last_direct_run_and_replans_blocked() {
+    use droppedneedle_library::jobs::OperationState;
+    use droppedneedle_library::management::models::{Selection, SelectionKind};
+    use droppedneedle_library::management::service::DirectOrganizeRequest;
+    use droppedneedle_library::management::settings as lm;
+
+    let managed = ManagedLibrary::start("direct-mixed-converge", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.enrichment.lyrics.enabled = false;
+        profile.enrichment.replaygain.enabled = false;
+    })
+    .await;
+    managed.edit_settings(
+        |settings: &mut droppedneedle_kernel::runtime_config::sections::LibraryManagement| {
+            settings.default_profile_id = lm::PICARD_ORGANIZER_PROFILE_ID.to_owned();
+        },
+    );
+
+    let (album_writable, _) = managed.add_album("Writable Album", 1).await;
+    let (album_unchanged, unchanged_tracks) = managed.add_album("Unchanged Album", 1).await;
+    let (album_warn_unchanged, warn_tracks) = managed.add_album("Warn Unchanged Album", 1).await;
+    let (album_blocked, _) = managed.add_album("Blocked Album", 1).await;
+
+    // Pre-organize album_unchanged and album_warn_unchanged so their files on
+    // disk already match the profile, then wipe their management state so they
+    // look like pre-organized/imported albums waiting for Direct Organize.
+    for (album_id, key) in [
+        (&album_unchanged, "seed-unchanged"),
+        (&album_warn_unchanged, "seed-warn-unchanged"),
+    ] {
+        let (handle, _) = managed
+            .preview(SelectionKind::Albums, &[album_id.as_str()], key)
+            .await;
+        let applied = management_apply(&managed.library, &handle).await;
+        assert_eq!(applied.job.state.as_str(), "succeeded");
+    }
+    // Strip ONLY acoustid_id (keeping acoustid_fingerprint intact) so planning
+    // yields zero changes with a lasting Eligibility::Warning ("need an AcoustID
+    // key") and empty deferred_sources.
+    let warn_file = managed.path(&warn_tracks[0]);
+    droppedneedle_library::tags::save_tags(
+        &warn_file,
+        &[droppedneedle_library::tags::TagEdit::verbatim(
+            droppedneedle_library::tags::TagField::AcoustIdId,
+            Vec::new(),
+        )],
+    )
+    .expect("strip acoustid_id only");
+    rescan(&managed.library).await;
+    // Wipe management state on both unchanged albums so they enter Direct Organize.
+    for track_id in [&unchanged_tracks[0], &warn_tracks[0]] {
+        managed
+            .db()
+            .execute(
+                "DELETE FROM library_track_management_state WHERE local_track_id = ?1",
+                [track_id],
+            )
+            .expect("wipe management state");
+        managed
+            .db()
+            .execute(
+                "DELETE FROM library_track_management_identity WHERE local_track_id = ?1",
+                [track_id],
+            )
+            .expect("wipe management identity");
+    }
+
+    // Plant an unrelated occupying file at album_blocked's planned destination.
+    let (_, probe_items) = managed
+        .preview(
+            SelectionKind::Albums,
+            &[album_blocked.as_str()],
+            "probe-blocked-dest",
+        )
+        .await;
+    let blocked_dest_rel = probe_items[0]
+        .dest_rel
+        .clone()
+        .expect("planned blocked dest");
+    let occupier = managed.music.join(&blocked_dest_rel);
+    std::fs::create_dir_all(occupier.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&occupier, b"existing file in the way").expect("occupier");
+
+    let management = managed.management();
+    let before = management.overview().expect("overview before");
+    assert_eq!(before.waiting_clean_albums, 4);
+    assert_eq!(before.organized_albums, 0);
+
+    // Run Direct Organize across the whole root.
+    let direct = management
+        .direct_organize(
+            DirectOrganizeRequest {
+                selection: Selection {
+                    kind: SelectionKind::Roots,
+                    ids: vec!["music".to_owned()],
+                    catalog_filter: None,
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                limit: None,
+                idempotency_key: "direct-mixed-1".to_owned(),
+                target_root_id: None,
+                overrides: None,
+            },
+            "admin",
+        )
+        .expect("direct organize queued");
+    assert_eq!(direct.selected_album_count, 4);
+
+    // First step plans and atomically queues apply work without leaving a
+    // transient `state = 'ready'` window.
+    assert!(management_step(&managed.library).await);
+    let after_plan = management
+        .detail(&direct.job_id)
+        .expect("after plan detail");
+    assert_eq!(
+        after_plan.job.state,
+        OperationState::Queued,
+        "direct organize with writable bundles must transition atomically from planning to queued apply"
+    );
+    assert_eq!(
+        after_plan.phase,
+        droppedneedle_library::jobs::ManagementPhase::Applying
+    );
+
+    // Step until apply finishes.
+    while management_step(&managed.library).await {}
+
+    let detail = management.detail(&direct.job_id).expect("direct detail");
+    assert_eq!(detail.job.state, OperationState::Succeeded);
+    assert_eq!(detail.summary.ready_bundle_count, 1);
+    assert_eq!(detail.summary.organized_bundle_count, 2);
+    assert_eq!(detail.summary.needs_call_bundle_count, 1);
+    assert_eq!(detail.summary.deferred_bundle_count, 0);
+
+    // Both unchanged albums (clean and lasting-warning) must have converged!
+    let after = management.overview().expect("overview after");
+    assert_eq!(
+        after.organized_albums, 3,
+        "writable + unchanged + warning-unchanged must all converge to organized"
+    );
+    assert_eq!(
+        after.waiting_clean_albums, 1,
+        "only the blocked album remains waiting"
+    );
+    let last_run = after
+        .last_direct_run
+        .as_ref()
+        .expect("last_direct_run must surface blocked direct organize run");
+    assert_eq!(last_run.job_id, direct.job_id);
+    assert_eq!(last_run.written_albums, 1);
+    assert_eq!(last_run.organized_albums, 2);
+    assert_eq!(last_run.failed_albums, 0);
+    assert_eq!(last_run.blocked_albums, 1);
+    assert_eq!(last_run.deferred_albums, 0);
+    assert_eq!(last_run.stale_albums, 0);
+
+    // replan_blocked must build a fresh preview containing ONLY album_blocked.
+    let replanned = management
+        .replan_blocked(&direct.job_id, "replan-blocked-1", "admin")
+        .expect("replan_blocked queued");
+    assert!(!replanned.existing);
+    let replayed = management
+        .replan_blocked(&direct.job_id, "replan-blocked-1", "admin")
+        .expect("replan_blocked replay");
+    assert!(replayed.existing);
+    assert_eq!(replayed.job_id, replanned.job_id);
+    // Reusing the same idempotency key on replan_failed must be refused (409 Conflict).
+    let cross_endpoint = management.replan_failed(&direct.job_id, "replan-blocked-1", "admin");
+    assert!(
+        matches!(
+            cross_endpoint,
+            Err(droppedneedle_library::management::models::ManagementError::Conflict(_))
+        ),
+        "reusing replan-blocked idempotency key on replan-failed must return Conflict: {cross_endpoint:?}"
+    );
+
+    while management_step(&managed.library).await {}
+    let albums_page = management
+        .albums(&replanned.job_id, -1, 10, &Default::default())
+        .expect("replanned albums");
+    assert_eq!(
+        albums_page.albums.len(),
+        1,
+        "replan_blocked must contain ONLY the blocked album"
+    );
+    assert_eq!(
+        albums_page.albums[0].local_album_id.as_deref(),
+        Some(album_blocked.as_str())
+    );
+    assert!(
+        albums_page.albums[0].items[0]
+            .reason()
+            .is_some_and(|r| r.message.contains(&blocked_dest_rel)),
+        "blocked reason must name the exact colliding relative path: {:?}",
+        albums_page.albums[0].items[0].reason()
+    );
+
+    // A blocked-only direct_organize still parks in Ready for review.
+    let direct_blocked_only = management
+        .direct_organize(
+            DirectOrganizeRequest {
+                selection: Selection {
+                    kind: SelectionKind::Roots,
+                    ids: vec!["music".to_owned()],
+                    catalog_filter: None,
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                limit: None,
+                idempotency_key: "direct-blocked-only".to_owned(),
+                target_root_id: None,
+                overrides: None,
+            },
+            "admin",
+        )
+        .expect("blocked-only direct organize queued");
+    assert_eq!(direct_blocked_only.selected_album_count, 1);
+    assert!(management_step(&managed.library).await);
+    let blocked_only_detail = management
+        .detail(&direct_blocked_only.job_id)
+        .expect("blocked-only detail");
+    assert_eq!(blocked_only_detail.job.state, OperationState::Ready);
+    assert_eq!(
+        blocked_only_detail.phase,
+        droppedneedle_library::jobs::ManagementPhase::Ready
+    );
+    let parked_fresh = management
+        .overview()
+        .expect("parked overview")
+        .last_direct_run
+        .expect("parked last_direct_run");
+    assert!(!parked_fresh.stale, "fresh parked run is not stale");
+    managed.edit_settings(|settings| {
+        if let Some(profile) = settings
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == lm::PICARD_ORGANIZER_PROFILE_ID)
+        {
+            profile.organization.rename_enabled = false;
+        }
+    });
+    let parked_stale = management
+        .overview()
+        .expect("stale parked overview")
+        .last_direct_run
+        .expect("stale parked last_direct_run");
+    assert!(
+        parked_stale.stale,
+        "parked direct run reports stale=true once its profile changes"
+    );
+    managed.edit_settings(|settings| {
+        if let Some(profile) = settings
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == lm::PICARD_ORGANIZER_PROFILE_ID)
+        {
+            profile.organization.rename_enabled = true;
+        }
+    });
+
+    // Removing the occupier and running a clean direct_organize supersedes last_direct_run to None.
+    std::fs::remove_file(&occupier).expect("remove occupier");
+    let direct_clean = management
+        .direct_organize(
+            DirectOrganizeRequest {
+                selection: Selection {
+                    kind: SelectionKind::Roots,
+                    ids: vec!["music".to_owned()],
+                    catalog_filter: None,
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                limit: None,
+                idempotency_key: "direct-mixed-2".to_owned(),
+                target_root_id: None,
+                overrides: None,
+            },
+            "admin",
+        )
+        .expect("second direct organize queued");
+    assert_eq!(direct_clean.selected_album_count, 1);
+    while management_step(&managed.library).await {}
+
+    let final_ov = management.overview().expect("final overview");
+    assert_eq!(final_ov.organized_albums, 4);
+    assert_eq!(final_ov.waiting_clean_albums, 0);
+    assert!(
+        final_ov.last_direct_run.is_none(),
+        "a clean direct organize run supersedes last_direct_run to None: {:?}",
+        final_ov.last_direct_run
+    );
+
+    // Unchanged-only direct_organize completes atomically in one step (never parking in Ready).
+    managed
+        .db()
+        .execute(
+            "DELETE FROM library_track_management_state WHERE local_track_id = ?1",
+            [&unchanged_tracks[0]],
+        )
+        .expect("wipe unchanged state");
+    managed
+        .db()
+        .execute(
+            "DELETE FROM library_track_management_identity WHERE local_track_id = ?1",
+            [&unchanged_tracks[0]],
+        )
+        .expect("wipe unchanged identity");
+    let direct_unchanged = management
+        .direct_organize(
+            DirectOrganizeRequest {
+                selection: Selection {
+                    kind: SelectionKind::Roots,
+                    ids: vec!["music".to_owned()],
+                    catalog_filter: None,
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                limit: None,
+                idempotency_key: "direct-unchanged-atomic".to_owned(),
+                target_root_id: None,
+                overrides: None,
+            },
+            "admin",
+        )
+        .expect("unchanged direct organize queued");
+    assert_eq!(direct_unchanged.selected_album_count, 1);
+    assert!(management_step(&managed.library).await);
+    let unchanged_detail = management
+        .detail(&direct_unchanged.job_id)
+        .expect("unchanged detail");
+    assert_eq!(
+        unchanged_detail.job.state,
+        OperationState::Succeeded,
+        "unchanged direct organize must complete atomically without parking in Ready"
+    );
+    assert_eq!(
+        unchanged_detail.phase,
+        droppedneedle_library::jobs::ManagementPhase::Complete
+    );
+    let _ = album_writable;
+}
+
+#[tokio::test]
+async fn overview_direct_organize_parity_and_excluded_takeover_filtering() {
+    use droppedneedle_kernel::runtime_config::secret_sections::{
+        IdentificationPolicy, LibraryPathRule, TypedLibrary,
+    };
+    use droppedneedle_library::management::models::{Selection, SelectionKind};
+    use droppedneedle_library::management::service::DirectOrganizeRequest;
+    use droppedneedle_library::management::settings as lm;
+    use droppedneedle_library::scan::EffectivePolicy;
+
+    let managed = ManagedLibrary::start("parity-and-takeovers", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.enrichment.lyrics.enabled = false;
+        profile.enrichment.replaygain.enabled = false;
+    })
+    .await;
+    managed.edit_settings(
+        |settings: &mut droppedneedle_kernel::runtime_config::sections::LibraryManagement| {
+            settings.default_profile_id = lm::PICARD_ORGANIZER_PROFILE_ID.to_owned();
+        },
+    );
+
+    // Plant and identify all albums up front before mutating DB/held scopes/path rules.
+    let (album_custom, custom_tracks) = managed.add_album("Custom Album", 1).await;
+    let (album_held, held_tracks) = managed.add_album("Held Album", 1).await;
+    let (album_qerr, _) = managed.add_album("Queue Error Album", 1).await;
+    let (album_deferred_managed, deferred_tracks) =
+        managed.add_album("Deferred Managed Album", 1).await;
+    let (album_local_sub, _) = managed.add_album("LocalSub/SubAlbum", 1).await;
+    let (album_auto_sub_src, auto_sub_src_tracks) = managed.add_album("TempAutoSub", 1).await;
+    let (album_excl_tk, _) = managed.add_album("Excluded Takeover", 1).await;
+
+    // 1. Custom edition album with an UNMAPPED track (no track external identity).
+    {
+        let db = managed.db();
+        db.execute(
+            "UPDATE local_album_external_identities SET release_mbid = NULL, \
+             row_revision = row_revision + 1 WHERE local_album_id = ?1",
+            [&album_custom],
+        )
+        .expect("clear release_mbid");
+        db.execute(
+            "DELETE FROM local_track_external_identities WHERE local_track_id = ?1",
+            [&custom_tracks[0]],
+        )
+        .expect("unmap custom track");
+        db.execute(
+            "INSERT INTO library_custom_edition_manifests \
+             (id, local_album_id, version, release_group_mbid, album_title, album_artist_name, \
+              source_album_revision, input_revision, content_hash, sealed_by_user_id, sealed_at) \
+             VALUES ('custom-m1', ?1, 1, '11111111-1111-4111-8111-111111111111', \
+                     'Custom Album', 'Custom Artist', 1, 'in', 'h', 'admin', 0)",
+            [&album_custom],
+        )
+        .expect("manifest");
+        db.execute(
+            "INSERT INTO library_custom_edition_tracks \
+             (manifest_id, ordinal, local_track_id, source_track_revision, stat_revision, \
+              tag_revision, title, artist_name, album_title, album_artist_name, disc_number, track_number) \
+             VALUES ('custom-m1', 0, ?1, 1, 's', 't', 'Custom Track', 'Custom Artist', \
+                     'Custom Album', 'Custom Artist', 1, 1)",
+            [&custom_tracks[0]],
+        )
+        .expect("custom track");
+        db.execute(
+            "INSERT INTO library_custom_edition_active (local_album_id, manifest_id, activated_at) \
+             VALUES (?1, 'custom-m1', 0)",
+            [&album_custom],
+        )
+        .expect("activate custom");
+    }
+
+    // 2. Scan-held album (must be excluded from overview waiting_clean AND direct_organize).
+    managed
+        .db()
+        .execute(
+            "INSERT INTO library_scan_held_scopes (root_id, relative_path, held_at) \
+             VALUES ('music', '.', 0)",
+            [],
+        )
+        .expect("insert held scope");
+    managed
+        .db()
+        .execute(
+            "UPDATE local_tracks SET ingest_source = 'import' WHERE id <> ?1",
+            [&held_tracks[0]],
+        )
+        .expect("mark non-held");
+    managed
+        .db()
+        .execute(
+            "UPDATE local_tracks SET ingest_source = 'scan', imported_at = 1000 WHERE id = ?1",
+            [&held_tracks[0]],
+        )
+        .expect("mark held");
+
+    // 3. Queued-error album (PREVIEW_BLOCKED) -> excluded from waiting_clean AND direct_organize.
+    managed
+        .db()
+        .execute(
+            "INSERT OR REPLACE INTO library_management_automatic_queue \
+             (local_album_id, queued_at, not_before_at, attempts, last_reason_code) \
+             VALUES (?1, 1, 9999999999000, 1, 'PREVIEW_BLOCKED')",
+            [&album_qerr],
+        )
+        .expect("queue error row");
+
+    // 4. Already-managed album with SOURCES_DEFERRED retry -> excluded from BOTH.
+    let (h_def, _) = managed
+        .preview(
+            SelectionKind::Albums,
+            &[album_deferred_managed.as_str()],
+            "seed-deferred-managed",
+        )
+        .await;
+    let applied_def = management_apply(&managed.library, &h_def).await;
+    assert_eq!(applied_def.job.state.as_str(), "succeeded");
+    managed
+        .db()
+        .execute(
+            "UPDATE library_track_management_state SET last_outcome = 'managed' \
+             WHERE local_track_id = ?1",
+            [&deferred_tracks[0]],
+        )
+        .expect("set managed outcome");
+    managed
+        .db()
+        .execute(
+            "INSERT OR REPLACE INTO library_management_automatic_queue \
+             (local_album_id, queued_at, not_before_at, attempts, last_reason_code) \
+             VALUES (?1, 1, 9999999999000, 1, 'SOURCES_DEFERRED')",
+            [&album_deferred_managed],
+        )
+        .expect("insert SOURCES_DEFERRED");
+
+    // 5. Subfolder policy rules in BOTH directions:
+    //    - In Automatic root 'music': subfolder 'LocalSub' -> LocalMetadata (album there excluded).
+    //    - In LocalMetadata root 'local-root': subfolder 'AutoSub' -> Automatic (album there included!).
+    let local_root_dir = managed.scratch.to_path_buf().join("local-root");
+    std::fs::create_dir_all(local_root_dir.join("AutoSub")).expect("mkdir AutoSub");
+    managed
+        .library
+        .scans
+        .add_root(
+            Some("local-root".to_owned()),
+            local_root_dir.to_string_lossy().into_owned(),
+            EffectivePolicy::LocalMetadata,
+        )
+        .expect("add local-root");
+    let src_file = managed.path(&auto_sub_src_tracks[0]);
+    let dst_sub_file = local_root_dir.join("AutoSub/01.flac");
+    std::fs::copy(&src_file, &dst_sub_file).expect("copy to AutoSub");
+    std::fs::remove_file(&src_file).expect("remove temp src");
+    managed
+        .db()
+        .execute(
+            "UPDATE local_albums SET root_id = 'local-root' WHERE id = ?1",
+            [&album_auto_sub_src],
+        )
+        .expect("move album row");
+    managed
+        .db()
+        .execute(
+            "UPDATE local_tracks SET root_id = 'local-root', relative_path = 'AutoSub/01.flac', \
+             ingest_source = 'import' WHERE local_album_id = ?1",
+            [&album_auto_sub_src],
+        )
+        .expect("move track row");
+
+    // Save subfolder path rules on both roots.
+    managed
+        .library
+        .settings
+        .store()
+        .update_secret_blocking::<TypedLibrary, String, _>(|stored| {
+            let mut settings = stored.into_inner();
+            if let Some(root) = settings.library_roots.iter_mut().find(|r| r.id == "music") {
+                root.rules.push(LibraryPathRule {
+                    id: "rule-local-sub".to_owned(),
+                    relative_path: "LocalSub".to_owned(),
+                    policy: IdentificationPolicy::LocalMetadata,
+                });
+            }
+            if let Some(root) = settings
+                .library_roots
+                .iter_mut()
+                .find(|r| r.id == "local-root")
+            {
+                root.rules.push(LibraryPathRule {
+                    id: "rule-auto-sub".to_owned(),
+                    relative_path: "AutoSub".to_owned(),
+                    policy: IdentificationPolicy::Automatic,
+                });
+            }
+            Ok(settings)
+        })
+        .expect("rules saved");
+
+    // 6. Excluded takeover must be filtered from takeovers() and stamp_all().
+    managed
+        .db()
+        .execute(
+            "INSERT INTO library_management_exclusions (local_album_id, reason, excluded_at) \
+             VALUES (?1, 'manual', 1)",
+            [&album_excl_tk],
+        )
+        .expect("exclude");
+    managed
+        .db()
+        .execute(
+            "INSERT INTO library_album_takeovers (local_album_id, cause, noticed_at) \
+             VALUES (?1, 'files_changed', 1)",
+            [&album_excl_tk],
+        )
+        .expect("takeover on excluded");
+    let _ = album_local_sub;
+
+    let management = managed.management();
+    let tk_waiting = management.takeovers(100).expect("takeovers");
+    assert_eq!(
+        tk_waiting.total, 0,
+        "excluded album takeover must not appear in takeover counts"
+    );
+    assert!(tk_waiting.albums.is_empty());
+    let stamped = droppedneedle_library::removal::Mutations::new(&managed.library)
+        .hand_back_all("admin")
+        .expect("hand_back_all");
+    assert_eq!(
+        stamped, 0,
+        "hand_back_all (STAMP_ALL) must not stamp excluded album takeovers"
+    );
+
+    // Check overview <-> direct_organize parity:
+    // ONLY album_custom + album_auto_sub_src should be waiting_clean (2 albums total)!
+    let ov = management.overview().expect("overview");
+    assert_eq!(
+        ov.waiting_clean_albums, 2,
+        "only custom edition + Automatic subfolder under LocalMetadata root should be waiting_clean, got {ov:?}"
+    );
+    let direct = management
+        .direct_organize(
+            DirectOrganizeRequest {
+                selection: Selection {
+                    kind: SelectionKind::Roots,
+                    ids: vec!["music".to_owned(), "local-root".to_owned()],
+                    catalog_filter: None,
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                limit: None,
+                idempotency_key: "parity-direct-1".to_owned(),
+                target_root_id: None,
+                overrides: None,
+            },
+            "admin",
+        )
+        .expect("direct organize parity");
+    assert_eq!(
+        direct.selected_album_count, 2,
+        "direct_organize must select the exact same 2 albums as overview().waiting_clean_albums"
+    );
+    while management_step(&managed.library).await {}
+
+    // Custom edition with unmapped track must have applied_track_identity_revision = 0 and converge!
+    let custom_track_rev: Option<i64> = managed
+        .db()
+        .query_row(
+            "SELECT applied_track_identity_revision FROM library_track_management_identity \
+             WHERE local_track_id = ?1",
+            [&custom_tracks[0]],
+            |row| row.get(0),
+        )
+        .expect("custom track identity row");
+    assert_eq!(
+        custom_track_rev,
+        Some(0),
+        "custom edition unmapped track must record 0 instead of NULL"
+    );
+
+    let ov_after = management.overview().expect("overview after");
+    assert_eq!(ov_after.waiting_clean_albums, 0);
+    assert_eq!(ov_after.organized_albums, 2);
+
+    // Put the Automatic subfolder album back under AutoSub so it sits in an
+    // allowed subfolder of the LocalMetadata root before the rules change.
+    let auto_rel: String = managed
+        .db()
+        .query_row(
+            "SELECT relative_path FROM local_tracks WHERE id = ?1",
+            [&auto_sub_src_tracks[0]],
+            |row| row.get(0),
+        )
+        .expect("auto rel");
+    let auto_src = local_root_dir.join(&auto_rel);
+    let auto_dst = local_root_dir.join("AutoSub/01.flac");
+    if auto_src != auto_dst {
+        std::fs::create_dir_all(auto_dst.parent().expect("AutoSub")).expect("mkdir AutoSub");
+        std::fs::rename(&auto_src, &auto_dst).expect("move back under AutoSub");
+        managed
+            .db()
+            .execute(
+                "UPDATE local_tracks SET relative_path = 'AutoSub/01.flac' \
+                 WHERE local_album_id = ?1",
+                [&album_auto_sub_src],
+            )
+            .expect("move track row back");
+    }
+
+    // Flipping the assigned profile makes its organized albums follow older rules.
+    managed.edit_settings(
+        |settings: &mut droppedneedle_kernel::runtime_config::sections::LibraryManagement| {
+            if let Some(profile) = settings
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == lm::PICARD_ORGANIZER_PROFILE_ID)
+            {
+                profile.metadata.scrub_unmanaged_tags = !profile.metadata.scrub_unmanaged_tags;
+            }
+        },
+    );
+    let ov_flipped = management.overview().expect("overview after profile edit");
+    assert_eq!(ov_flipped.stale_rules_albums, 2, "{ov_flipped:?}");
+
+    // A queue error excludes an album from older-rules review, matching Waiting.
+    managed
+        .db()
+        .execute(
+            "INSERT OR REPLACE INTO library_management_automatic_queue \
+             (local_album_id, queued_at, not_before_at, attempts, last_reason_code) \
+             VALUES (?1, 1, 9999999999000, 1, 'PREVIEW_BLOCKED')",
+            [&album_custom],
+        )
+        .expect("insert queue error");
+    let ov_queue_error = management.overview().expect("overview after queue error");
+    assert_eq!(ov_queue_error.stale_rules_albums, 1);
+
+    // A stale-only preview over both roots selects only the remaining stale album.
+    let current = managed
+        .library
+        .management_settings
+        .get_settings()
+        .expect("get settings");
+    let policy_rev = managed
+        .library
+        .core
+        .policy_revision()
+        .expect("policy revision");
+    let stale_handle = management
+        .create_preview(
+            droppedneedle_library::management::service::PreviewRequest {
+                selection: Selection {
+                    kind: SelectionKind::Roots,
+                    ids: vec!["music".to_owned(), "local-root".to_owned()],
+                    catalog_filter: None,
+                },
+                profile_id: None,
+                expected_settings_revision: current.settings_revision.clone(),
+                expected_policy_revision: policy_rev,
+                idempotency_key: Some("parity-stale-only".to_owned()),
+                target_root_id: None,
+                overrides: None,
+                include_organized: false,
+                fetch_online: false,
+                stale_rules_only: true,
+            },
+            "admin",
+        )
+        .expect("create stale-only preview");
+    assert!(management_step(&managed.library).await);
+    let stale_detail = management
+        .detail(&stale_handle.job_id)
+        .expect("stale detail");
+    assert_eq!(stale_detail.summary.bundle_count, 1);
+    let stale_items = management
+        .items(&stale_handle.job_id, -1, 50, &Default::default())
+        .expect("stale items")
+        .items;
+    assert_eq!(stale_items.len(), 1);
+    assert_eq!(stale_items[0].album_id, album_auto_sub_src);
+
+    // 7. Re-running an already-succeeded album during a transient enrichment outage
+    //    must preserve 'succeeded' and NOT queue a SOURCES_DEFERRED retry (after_apply M1).
+    //    Also verify MusicBrainz credits outage records "musicbrainz" in deferred_sources.
+    let scripted = Arc::new(droppedneedle_library::test_support::ScriptedEnrichment::default());
+    *scripted.relations.lock().expect("lock") =
+        Some(droppedneedle_library::matching::model::ReleaseRelations::default());
+    *scripted.edition.lock().expect("lock") = Some(Ok(None));
+    let preserve_managed = ManagedLibrary::scripted(
+        "preserve-succeeded-on-outage",
+        |profile| {
+            profile.genres.enabled = false;
+            profile.artwork.embedded_enabled = false;
+            profile.artwork.external_enabled = true;
+            profile.artwork.use_edition_cover = true;
+            profile.enrichment.lyrics.enabled = false;
+            profile.enrichment.replaygain.enabled = false;
+        },
+        Arc::clone(&scripted),
+    )
+    .await;
+    let (album_pres, pres_tracks) = preserve_managed.add_album("Preserve Outage", 1).await;
+    let (album_pres_dirty, _) = preserve_managed.add_album("Preserve Dirty", 1).await;
+    std::fs::write(
+        preserve_managed
+            .path(&pres_tracks[0])
+            .parent()
+            .expect("dir")
+            .join("cover.png"),
+        b"existing cover bytes",
+    )
+    .expect("seed cover");
+    let (h_pres1, _) = preserve_managed
+        .preview(SelectionKind::Albums, &[&album_pres], "pres-1")
+        .await;
+    let applied_pres1 = management_apply(&preserve_managed.library, &h_pres1).await;
+    assert_eq!(applied_pres1.job.state.as_str(), "succeeded");
+    assert_eq!(
+        preserve_managed.outcome(&pres_tracks[0]).as_deref(),
+        Some("succeeded")
+    );
+
+    // Simulate cover archive outage and re-apply a batch containing both the already-succeeded
+    // album (zero changes, "cover" deferred, included explicitly via include_organized: true)
+    // and a writable album so apply runs `after_album` on both.
+    *scripted.edition.lock().expect("lock") = Some(Err("archive down".to_owned()));
+    let pres2_handle = preserve_managed
+        .management()
+        .create_preview(
+            droppedneedle_library::management::service::PreviewRequest {
+                selection: Selection {
+                    kind: SelectionKind::Albums,
+                    ids: vec![album_pres.clone(), album_pres_dirty.clone()],
+                    catalog_filter: None,
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                expected_settings_revision: preserve_managed.settings_revision(),
+                expected_policy_revision: preserve_managed
+                    .library
+                    .core
+                    .policy_revision()
+                    .expect("policy revision"),
+                idempotency_key: Some("pres-2".to_owned()),
+                target_root_id: None,
+                overrides: None,
+                include_organized: true,
+                stale_rules_only: false,
+                fetch_online: true,
+            },
+            "admin",
+        )
+        .expect("pres-2 queued");
+    while management_step(&preserve_managed.library).await {}
+    let pres2_items = preserve_managed
+        .management()
+        .items(&pres2_handle.job_id, -1, 50, &Default::default())
+        .expect("pres-2 items")
+        .items;
+    let pres_item = pres2_items
+        .iter()
+        .find(|i| i.album_id == album_pres)
+        .expect("pres item");
+    assert!(
+        pres_item.diff.deferred_sources.iter().any(|s| s == "cover"),
+        "cover outage must record cover in deferred_sources: {:?}",
+        pres_item.diff.deferred_sources
+    );
+    let applied_pres2 = management_apply(&preserve_managed.library, &pres2_handle).await;
+    assert_eq!(applied_pres2.job.state.as_str(), "succeeded");
+    assert_eq!(
+        preserve_managed.outcome(&pres_tracks[0]).as_deref(),
+        Some("succeeded"),
+        "already-succeeded track must not be downgraded to 'managed' on zero-change outage"
+    );
+    let queued_deferred: i64 = preserve_managed
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM library_management_automatic_queue \
+             WHERE local_album_id = ?1 AND last_reason_code = 'SOURCES_DEFERRED'",
+            [&album_pres],
+            |row| row.get(0),
+        )
+        .expect("count deferred queue");
+    assert_eq!(
+        queued_deferred, 0,
+        "preserved succeeded album must not queue a SOURCES_DEFERRED retry"
+    );
+    let _ = album_held;
+}
+
+#[tokio::test]
+async fn sidecars_and_file_errors_name_exact_paths_and_fix_lrc_bugs() {
+    use droppedneedle_library::http::management::ManagementPlanItemView;
+    use droppedneedle_library::management::enrich::LyricsFound;
+    use droppedneedle_library::management::models::{Eligibility, SelectionKind};
+    use droppedneedle_library::test_support::ScriptedEnrichment;
+
+    // 1. SIDECAR_COLLISION names exact .lrc destination path and does NOT falsely
+    //    report the audio file's dest_rel in ManagementPlanItemView.collisions.
+    let managed = ManagedLibrary::start("sidecar-exact-paths", |profile| {
+        profile.genres.enabled = false;
+        profile.artwork.embedded_enabled = false;
+        profile.artwork.external_enabled = false;
+        profile.enrichment.lyrics.enabled = false;
+        profile.enrichment.replaygain.enabled = false;
+        profile.organization.move_sidecars = true;
+        profile.organization.sidecar_patterns = vec!["*.lrc".to_owned(), "*.jpg".to_owned()];
+    })
+    .await;
+    let (album_col, col_tracks) = managed.add_album("lrc-col", 1).await;
+    let (_, probe) = managed
+        .preview(SelectionKind::Albums, &[&album_col], "probe-lrc-col")
+        .await;
+    let audio_dest = probe[0].dest_rel.clone().expect("audio dest");
+    let lrc_dest = std::path::Path::new(&audio_dest)
+        .with_extension("lrc")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let src_audio = managed.path(&col_tracks[0]);
+    std::fs::write(src_audio.with_extension("lrc"), b"[00:01.00] source").expect("src lrc");
+    let dst_lrc_abs = managed.music.join(&lrc_dest);
+    std::fs::create_dir_all(dst_lrc_abs.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&dst_lrc_abs, b"[00:01.00] existing").expect("dst lrc");
+
+    let (_, col_items) = managed
+        .preview(SelectionKind::Albums, &[&album_col], "check-lrc-col")
+        .await;
+    assert_eq!(col_items[0].eligibility, Eligibility::Blocked);
+    let reason = col_items[0].reason().expect("reason");
+    assert_eq!(reason.code, "SIDECAR_COLLISION");
+    assert!(
+        reason.message.contains(&lrc_dest),
+        "SIDECAR_COLLISION must name exact .lrc path {lrc_dest}, got: {}",
+        reason.message
+    );
+    assert!(
+        !reason
+            .message
+            .contains(managed.music.to_string_lossy().as_ref()),
+        "must never leak host path: {}",
+        reason.message
+    );
+    let view = ManagementPlanItemView::from(col_items[0].clone());
+    assert_eq!(view.collisions.len(), 1);
+    assert_eq!(
+        view.collisions[0]["destination_relative_path"].as_str(),
+        Some(lrc_dest.as_str()),
+        "collisions must report the colliding sidecar path, not audio dest_rel"
+    );
+    assert_ne!(
+        view.collisions[0]["destination_relative_path"].as_str(),
+        Some(audio_dest.as_str())
+    );
+
+    // 2. Destination symlink triggers SIDECAR_UNREADABLE (NEVER SIDECAR_COLLISION)
+    //    and names the exact relative destination path.
+    std::fs::remove_file(&dst_lrc_abs).expect("rm dst lrc");
+    std::os::unix::fs::symlink("/nonexistent-symlink-target", &dst_lrc_abs).expect("symlink lrc");
+    let (_, sym_items) = managed
+        .preview(SelectionKind::Albums, &[&album_col], "check-lrc-symlink")
+        .await;
+    assert_eq!(sym_items[0].eligibility, Eligibility::Blocked);
+    let sym_reason = sym_items[0].reason().expect("sym reason");
+    assert_eq!(
+        sym_reason.code, "SIDECAR_UNREADABLE",
+        "symlink destination must report SIDECAR_UNREADABLE, not SIDECAR_COLLISION: {sym_reason:?}"
+    );
+    assert!(
+        sym_reason.message.contains(&lrc_dest),
+        "SIDECAR_UNREADABLE must name {lrc_dest}: {}",
+        sym_reason.message
+    );
+    std::fs::remove_file(&dst_lrc_abs).expect("cleanup symlink");
+
+    // 3. in_same_dir rename ignores unrelated symlinked sidecar (e.g. cover.jpg -> /nonexistent).
+    let (album_inplace, inplace_tracks) = managed.add_album("inplace-sym", 1).await;
+    let (_, inplace_probe) = managed
+        .preview(SelectionKind::Albums, &[&album_inplace], "probe-inplace")
+        .await;
+    let inplace_dest = inplace_probe[0].dest_rel.clone().expect("inplace dest");
+    let inplace_dest_dir = std::path::Path::new(&inplace_dest)
+        .parent()
+        .expect("dest dir")
+        .to_string_lossy()
+        .replace('\\', "/");
+    // Move the source track into its destination directory with a different filename
+    // so source_dir == dest_dir while the file still renames.
+    let old_inplace_abs = managed.path(&inplace_tracks[0]);
+    let same_dir_rel = format!("{inplace_dest_dir}/old-name.flac");
+    let same_dir_abs = managed.music.join(&same_dir_rel);
+    std::fs::create_dir_all(same_dir_abs.parent().expect("dir")).expect("mkdir");
+    std::fs::rename(&old_inplace_abs, &same_dir_abs).expect("move into dest dir");
+    managed
+        .db()
+        .execute(
+            "UPDATE local_tracks SET relative_path = ?1 WHERE id = ?2",
+            rusqlite::params![&same_dir_rel, &inplace_tracks[0]],
+        )
+        .expect("update path");
+    std::os::unix::fs::symlink(
+        "/nonexistent-cover-target",
+        managed.music.join(&inplace_dest_dir).join("cover.jpg"),
+    )
+    .expect("plant unrelated symlinked cover");
+
+    let (_, inplace_items) = managed
+        .preview(
+            SelectionKind::Albums,
+            &[&album_inplace],
+            "check-inplace-sym",
+        )
+        .await;
+    assert_eq!(
+        inplace_items[0].eligibility,
+        Eligibility::Eligible,
+        "in_same_dir rename must ignore unrelated symlinked cover.jpg: {:?}",
+        inplace_items[0].reason()
+    );
+
+    // 4. Dual-format tracks (01.flac + 01.mp3) sharing 01.lrc move cleanly without
+    //    self-colliding on 01.lrc.
+    let (album_stay, stay_tracks) = managed.add_album("stay-lrc", 2).await;
+    let (album_dual, dual_tracks) = managed.add_album("dual-fmt", 1).await;
+    let flac_abs = managed.path(&dual_tracks[0]);
+    let mp3_abs = flac_abs.with_extension("mp3");
+    let fixture_mp3 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/library/management_full.mp3");
+    std::fs::copy(&fixture_mp3, &mp3_abs).expect("copy mp3 fixture");
+    droppedneedle_library::tags::save_tags(
+        &mp3_abs,
+        &[
+            droppedneedle_library::tags::TagEdit::verbatim(
+                droppedneedle_library::tags::TagField::Album,
+                vec!["dual-fmt".to_owned()],
+            ),
+            droppedneedle_library::tags::TagEdit::verbatim(
+                droppedneedle_library::tags::TagField::Title,
+                vec!["dual-fmt 1".to_owned()],
+            ),
+            droppedneedle_library::tags::TagEdit::verbatim(
+                droppedneedle_library::tags::TagField::MusicBrainzReleaseId,
+                Vec::new(),
+            ),
+            droppedneedle_library::tags::TagEdit::verbatim(
+                droppedneedle_library::tags::TagField::MusicBrainzReleaseGroupId,
+                Vec::new(),
+            ),
+        ],
+    )
+    .expect("tag mp3 sibling");
+    rescan(&managed.library).await;
+    let mp3_rel = flac_abs
+        .strip_prefix(&managed.music)
+        .expect("strip prefix")
+        .with_extension("mp3")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mp3_track_id = managed
+        .library
+        .scan_store
+        .track_at("music", &mp3_rel)
+        .expect("query mp3")
+        .expect("mp3 indexed");
+    {
+        let db = managed.db();
+        db.execute(
+            "UPDATE local_tracks SET local_album_id = ?1 WHERE id = ?2",
+            rusqlite::params![&album_dual, &mp3_track_id],
+        )
+        .expect("attach mp3 to album_dual");
+        db.execute(
+            "INSERT OR REPLACE INTO local_track_external_identities \
+             (local_track_id, provider, recording_mbid, release_mbid, release_track_mbid, \
+              medium_position, release_track_position, decision_source, attempt_id, selected_at, \
+              row_revision) \
+             SELECT ?1, provider, recording_mbid, release_mbid, release_track_mbid, \
+              medium_position, release_track_position, decision_source, attempt_id, selected_at, \
+              row_revision \
+             FROM local_track_external_identities WHERE local_track_id = ?2",
+            rusqlite::params![&mp3_track_id, &dual_tracks[0]],
+        )
+        .expect("insert mp3 identity");
+    }
+    std::fs::write(flac_abs.with_extension("lrc"), b"[00:01.00] shared").expect("shared lrc");
+    let (_, dual_items) = managed
+        .preview(SelectionKind::Albums, &[&album_dual], "check-dual-lrc")
+        .await;
+    assert_eq!(dual_items.len(), 2);
+    assert!(
+        dual_items.iter().all(|item| item.eligibility.writes()),
+        "dual-format tracks sharing 01.lrc must not self-collide: {:?}",
+        dual_items
+            .iter()
+            .map(|i| (&i.eligibility, i.reason()))
+            .collect::<Vec<_>>()
+    );
+    let sidecar_count: usize = dual_items.iter().map(|i| i.diff.sidecars.len()).sum();
+    assert_eq!(
+        sidecar_count, 1,
+        "shared 01.lrc must be claimed exactly once"
+    );
+
+    // 5. Case-folded lrc_at_dest: existing case-variant sibling `.LRC` with matching
+    //    bytes avoids generating a colliding `.lrc` and emits no warning.
+    let scripted = Arc::new(ScriptedEnrichment {
+        lyrics: Some(LyricsFound {
+            plain: None,
+            synced: Some("[00:01.00] hello\n".to_owned()),
+        }),
+        ..ScriptedEnrichment::default()
+    });
+    *scripted.relations.lock().expect("lock") =
+        Some(droppedneedle_library::matching::model::ReleaseRelations::default());
+    let lrc_managed = ManagedLibrary::scripted(
+        "case-folded-lrc",
+        |profile| {
+            profile.genres.enabled = false;
+            profile.artwork.embedded_enabled = false;
+            profile.artwork.external_enabled = false;
+            profile.enrichment.replaygain.enabled = false;
+            profile.enrichment.lyrics.enabled = true;
+            profile.enrichment.lyrics.write_plain = false;
+            profile.enrichment.lyrics.write_synced = true;
+            profile.organization.rename_enabled = false;
+            profile.organization.move_enabled = false;
+        },
+        scripted.clone(),
+    )
+    .await;
+    let (album_cf, cf_tracks) = lrc_managed.add_album("cf-lrc", 1).await;
+    let cf_audio = lrc_managed.path(&cf_tracks[0]);
+    std::fs::write(cf_audio.with_extension("LRC"), b"[00:01.00] hello\n").expect("upper LRC");
+    let (_, cf_items) = lrc_managed
+        .preview(SelectionKind::Albums, &[&album_cf], "check-cf-lrc")
+        .await;
+    assert!(
+        cf_items[0].eligibility.writes(),
+        "case-folded .LRC at destination must not cause collision block: {:?}",
+        cf_items[0].reason()
+    );
+    assert!(
+        cf_items[0].diff.generated.is_empty(),
+        "must not generate duplicate .lrc beside existing .LRC: {:?}",
+        cf_items[0].diff.generated
+    );
+    assert!(
+        !cf_items[0]
+            .facts
+            .warnings
+            .iter()
+            .any(|w| w.contains("lyrics") || w.contains(".lrc")),
+        "matching bytes in .LRC must emit no lyrics warning: {:?}",
+        cf_items[0].facts.warnings
+    );
+    assert!(
+        scripted.lyrics_asked.lock().expect("asked").is_empty(),
+        "matching .LRC already satisfies synced lyrics, so LRCLIB is not asked"
+    );
+
+    // 6. Staying-track .lrc protection (plan_folder_sidecars must not steal a
+    //    staying sibling track's direct-child .lrc when another track moves out).
+    //    Pin a naming script where track 2 keeps its exact current path inside
+    //    `stay-lrc` while track 1 moves to a subfolder.
+    let stay_t1_abs = managed.path(&stay_tracks[0]);
+    let stay_t2_abs = managed.path(&stay_tracks[1]);
+    let stay_t2_rel = stay_t2_abs
+        .strip_prefix(&managed.music)
+        .expect("t2 rel")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let stay_t2_stem = stay_t2_abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("t2 stem")
+        .to_owned();
+    std::fs::write(stay_t2_abs.with_extension("lrc"), b"[00:01.00] stay").expect("stay lrc");
+    std::fs::write(stay_t1_abs.with_extension("lrc"), b"[00:01.00] move").expect("move lrc");
+    managed.edit_settings(
+        |settings: &mut droppedneedle_kernel::runtime_config::sections::LibraryManagement| {
+            let script_id = settings
+                .profiles
+                .iter()
+                .find(|p| p.id == droppedneedle_library::management::settings::PICARD_ORGANIZER_PROFILE_ID)
+                .expect("picard")
+                .organization
+                .naming_script_id
+                .clone();
+            if let Some(script) = settings.naming_scripts.iter_mut().find(|s| s.id == script_id) {
+                // Track 2 keeps its exact current path in `stay-lrc/`; Track 1 moves into `moved-out/`.
+                script.source = format!(
+                    "{{conditional(eq(track, \"2\"), \"stay-lrc/{stay_t2_stem}\", \"moved-out/01 Track\")}}.{{ext}}"
+                );
+            }
+        },
+    );
+    let (_, stay_items) = managed
+        .preview(SelectionKind::Albums, &[&album_stay], "check-stay-lrc")
+        .await;
+    assert_eq!(stay_items.len(), 2);
+    let t2_lrc_rel = std::path::Path::new(&stay_t2_rel)
+        .with_extension("lrc")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let stolen = stay_items.iter().any(|item| {
+        item.diff
+            .sidecars
+            .iter()
+            .any(|s| s.source_relative_path == t2_lrc_rel)
+    });
+    assert!(
+        !stolen,
+        "plan_folder_sidecars must not steal staying track's .lrc ({t2_lrc_rel}): {:?}",
+        stay_items
+            .iter()
+            .map(|i| &i.diff.sidecars)
+            .collect::<Vec<_>>()
     );
 }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
+use droppedneedle_auth::LibrarySetting;
 use droppedneedle_auth::compat_auth::subsonic::md5_hex;
 use droppedneedle_auth::federated::FederatedError;
 use droppedneedle_auth::federated::users::{FederatedProfile, find_or_create_federated_user};
@@ -64,6 +65,7 @@ fn user_row(id: &str, username: &str, role: Role) -> UserRecord {
         role,
         created_at: TEST_NOW,
         last_login_at: None,
+        library: LibrarySetting::WHOLE,
     }
 }
 
@@ -766,6 +768,29 @@ async fn federated_tokens_are_sealed_at_rest() {
     );
     assert!(raw.starts_with("v3:") && !raw.contains("canary"), "{raw}");
     assert_eq!(fx.deps.crypto.decrypt(&raw).unwrap(), profile.token_json);
+}
+
+/// A new subject from the provider with the account's verified email joins
+/// that account, which still names the provider once.
+#[tokio::test]
+async fn a_second_sign_on_subject_names_its_provider_once() {
+    let fx = fixture("federated-two-subjects").await;
+    let profile = |uid: &str| FederatedProfile {
+        email: Some("ada@example.com".to_owned()),
+        email_verified: true,
+        ..federated_profile(uid)
+    };
+    let first = find_or_create_federated_user(&fx.auth.federated, "oidc", &profile("sub-1"))
+        .await
+        .unwrap();
+    let second = find_or_create_federated_user(&fx.auth.federated, "oidc", &profile("sub-2"))
+        .await
+        .unwrap();
+    assert_eq!(second.id, first.id);
+    assert_eq!(
+        fx.deps.users.provider_names(&first.id).await.unwrap(),
+        ["oidc"]
+    );
 }
 
 fn federated_profile(uid: &str) -> FederatedProfile {

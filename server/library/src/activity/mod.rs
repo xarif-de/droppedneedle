@@ -1,5 +1,4 @@
-//! Library activity: the activity feed and the identification pause
-//! switch.
+//! Library activity: the activity feed.
 //!
 //! [`feed`] builds what `GET /library/activity` answers from the scan
 //! runs and the identification queue. [`store`] holds the SQL. This file
@@ -14,35 +13,21 @@ pub mod store;
 use std::sync::Arc;
 
 use droppedneedle_kernel::clock::Clock;
-use droppedneedle_kernel::db::writer::Lane;
-use droppedneedle_kernel::db::{Db, DbError};
 
 use self::feed::{FeedInputs, LibraryActivity};
-use self::store::{ControlError, IdentificationControl};
 use super::scan::models::{Counters, ScanRun};
 use super::scan::sqlite_store::SqliteScanStore;
 use super::scan::store::ScanStoreError;
-use super::scan::watcher::WorkWakeups;
 use super::scans::store_error;
 use super::service::ServiceError;
 use super::wiring::ScanCoordinator;
 
-/// Answer to a pause or resume of identification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdentificationControlAnswer {
-    /// `running`, `pausing` (paused with a job still finishing) or
-    /// `paused`.
-    pub state: &'static str,
-    pub row_revision: u64,
-}
-
-/// The activity feed and the identification pause switch.
+/// The activity feed.
 #[derive(Clone)]
 pub struct Activity {
     pub(crate) coordinator: Arc<ScanCoordinator>,
     pub(crate) scan_store: Arc<SqliteScanStore>,
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) wakeups: WorkWakeups,
 }
 
 impl Activity {
@@ -101,65 +86,5 @@ impl Activity {
             provider_unavailable: false,
             now,
         }))
-    }
-
-    /// Pause (`paused = true`) or resume identification. A job already
-    /// running finishes; nothing new starts until resume. `expected` is
-    /// the switch revision the caller last saw. Blocking.
-    pub fn set_identification_paused(
-        &self,
-        paused: bool,
-        user_id: &str,
-        expected: Option<u64>,
-    ) -> Result<IdentificationControlAnswer, ServiceError> {
-        let now = self.clock.now_secs();
-        let (revision, snapshot) = self
-            .scan_store
-            .db()
-            .write_blocking(Lane::Foreground, "identification_pause", |tx| {
-                let requested_by = paused.then_some(user_id);
-                let revision =
-                    store::set_identification_paused(tx, paused, requested_by, now, expected)?;
-                let snapshot = store::identification_snapshot(tx, now)?;
-                Ok::<_, ControlError>((revision, snapshot))
-            })
-            .map_err(|error| match error {
-                ControlError::Stale => ServiceError::Conflict {
-                    message: if paused {
-                        "Identification controls changed before Pause was requested.".to_owned()
-                    } else {
-                        "Identification controls changed before Resume was requested.".to_owned()
-                    },
-                },
-                ControlError::Store(error) => store_error(error.into()),
-            })?;
-        if !paused {
-            self.wakeups.notify("identification");
-        }
-        let state = match (snapshot.paused, snapshot.running > 0) {
-            (true, true) => "pausing",
-            (true, false) => "paused",
-            (false, _) => "running",
-        };
-        Ok(IdentificationControlAnswer {
-            state,
-            row_revision: revision,
-        })
-    }
-}
-
-/// True while identification is paused. The identify loop checks this
-/// before each claim to stop early; the claim itself also refuses while
-/// paused, so this is only a fast path. An unreadable switch reads as
-/// running, with the error logged. Blocking.
-pub(crate) fn identification_paused(db: &Db) -> bool {
-    match db.read_blocking("identification_switch", |conn| {
-        Ok::<_, DbError>(store::identification_control(conn)?)
-    }) {
-        Ok(IdentificationControl { paused, .. }) => paused,
-        Err(error) => {
-            tracing::warn!(%error, "cannot read the identification pause switch");
-            false
-        }
     }
 }

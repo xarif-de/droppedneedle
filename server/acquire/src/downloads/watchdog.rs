@@ -57,8 +57,6 @@ pub enum WatchdogOutcome {
 /// Watchdog timing. Defaults are the production values.
 #[derive(Debug, Clone)]
 pub struct WatchdogConfig {
-    /// Poll cadence in seconds.
-    pub poll_interval_seconds: f64,
     /// Idle-with-active-transfer limit (default 30 minutes).
     pub stall_timeout_seconds: f64,
     /// Idle-in-remote-queue limit (default 2 hours, more generous than the
@@ -71,20 +69,16 @@ pub struct WatchdogConfig {
     pub deadline_seconds: f64,
     /// Fresh-enqueue materialization limit (default 90 seconds).
     pub materialize_seconds: f64,
-    /// Reap threshold for tasks with no live poller (default 30 minutes).
-    pub reap_threshold_seconds: f64,
 }
 
 impl Default for WatchdogConfig {
     fn default() -> Self {
         Self {
-            poll_interval_seconds: 2.0,
             stall_timeout_seconds: 30.0 * 60.0,
             queued_timeout_seconds: 120.0 * 60.0,
             preferred_quality_wait_seconds: 15.0 * 60.0,
             deadline_seconds: 6.0 * 3600.0,
             materialize_seconds: 90.0,
-            reap_threshold_seconds: 1800.0,
         }
     }
 }
@@ -142,7 +136,7 @@ impl Watchdog {
         {
             return WatchdogOutcome::GiveWay;
         }
-        if sample.has_active_transfer {
+        if sample.has_active_transfer || sample.downloaded_bytes > 0 {
             if sample.idle_seconds >= self.config.stall_timeout_seconds {
                 return WatchdogOutcome::Stalled;
             }
@@ -150,13 +144,6 @@ impl Watchdog {
             return WatchdogOutcome::QueuedTimeout;
         }
         WatchdogOutcome::Continue
-    }
-
-    /// Reap threshold: active this long with no poller at all means the
-    /// loop is dead. Callers must first skip tasks owned by a live loop
-    /// on this instance or a pre-rebuild registry entry.
-    pub fn reap_threshold_seconds(&self) -> f64 {
-        self.config.reap_threshold_seconds
     }
 }
 

@@ -12,6 +12,7 @@
 
 use axum::{Json, extract::State};
 
+use super::models::VerifyConnectionResponse;
 use super::wiring::SettingsSetup;
 use droppedneedle_auth::{Admin, User};
 use droppedneedle_kernel::error::ApiError;
@@ -23,9 +24,10 @@ use droppedneedle_kernel::runtime_config::secret_sections::{
     YouTubeConnection,
 };
 use droppedneedle_kernel::runtime_config::sections::{
-    AppConnect, Backups, ConnectApps, DeemixConnection, EditionPreferences, FilesystemWatcher,
-    GetIt, ImportFolder, ListenBrainzSettings, LyricsSettings, PlainSection, PublicAddress,
-    SecuritySettings, SoundAnalysisSettings, UserPreferences, WantedWatcher,
+    AppConnect, Backups, ConnectApps, CustomCards, DeemixConnection, EditionPreferences,
+    FilesystemWatcher, GetIt, ImportFolder, ListenBrainzSettings, LyricsSettings, NewAccounts,
+    Personalization, PlainSection, PublicAddress, SecuritySettings, SoundAnalysisSettings,
+    UserPreferences, WantedWatcher,
 };
 use droppedneedle_kernel::runtime_config::settings_error::SettingsError;
 use droppedneedle_kernel::runtime_config::{Masked, SecretSection, Section};
@@ -163,7 +165,7 @@ macro_rules! section_routes {
         )*
 
         /// Every registry route, each in the group its row names.
-        pub fn routes() -> Routes<SettingsSetup> {
+        fn section_routes() -> Routes<SettingsSetup> {
             Routes::new()
                 $(
                     .$read(routes!($get))
@@ -226,10 +228,11 @@ section_routes! {
             => "Saved switch";
     }
     plain LyricsSettings at "/api/v3/settings/lyrics", read admin, write admin {
-        get get_lyrics_settings: "Read the online lyrics lookup switch."
-            => "Lyrics lookup switch";
-        put put_lyrics_settings: "Save the online lyrics lookup switch."
-            => "Saved switch";
+        get get_lyrics_settings: "Read the online lyrics lookup switch and optional server address."
+            => "Lyrics lookup settings";
+        put put_lyrics_settings: "Save the online lyrics lookup switch and optional server address."
+            => "Saved settings",
+            (status = 400, description = "Invalid or blocked LRCLIB server address");
     }
     plain PublicAddress at "/api/v3/settings/public-address", read admin, write admin {
         get get_public_address: "Read the addresses stated as this server's own."
@@ -243,6 +246,12 @@ section_routes! {
             => "Security settings";
         put put_security: "Save the security posture settings."
             => "Saved settings";
+    }
+    plain NewAccounts at "/api/v3/settings/new-accounts", read admin, write admin {
+        get get_new_accounts: "Read what a new account starts with: its library and whether its adds\nwait for approval."
+            => "New account defaults";
+        put put_new_accounts: "Save what a new account starts with. Applies when an account is made;\nexisting accounts keep their own setting."
+            => "Saved defaults";
     }
     // Any signed-in user reads it: the Profile page shows which protocols
     // are on. Nothing in it is secret.
@@ -282,6 +291,18 @@ section_routes! {
             => "Deemix connection";
         put put_deemix: "Save the Deemix connection."
             => "Saved connection";
+    }
+    plain Personalization at "/api/v3/settings/personalization", read admin, write admin {
+        get get_personalization: "Read the page personalization policy."
+            => "Personalization policy";
+        put put_personalization: "Save the page personalization policy and notify connected tabs."
+            => "Saved personalization policy";
+    }
+    plain CustomCards at "/api/v3/settings/custom-cards", read admin, write admin {
+        get get_custom_cards_settings: "Read the custom cards policy."
+            => "Custom cards policy";
+        put put_custom_cards_settings: "Save the custom cards policy and notify connected tabs."
+            => "Saved custom cards policy";
     }
     secret AdvancedSettings at "/api/v3/settings/advanced", read admin, write admin {
         get get_advanced: "Read the advanced tunables (AudioDB key masked unless unset)."
@@ -350,6 +371,36 @@ section_routes! {
         put put_youtube: "Save the YouTube connection (a masked key keeps the stored one)."
             => "Saved connection";
     }
+}
+
+/// Test the submitted LRCLIB server address (blank checks lrclib.net).
+#[utoipa::path(
+    post,
+    tag = "settings",
+    path = "/api/v3/settings/lyrics/test",
+    request_body = LyricsSettings,
+    responses(
+        (status = 200, description = "Verify verdict", body = VerifyConnectionResponse),
+        (status = 400, description = "Invalid or blocked LRCLIB server address")
+    )
+)]
+async fn test_lyrics_settings(
+    State(settings): State<SettingsSetup>,
+    _caller: Admin,
+    ValidJson(body): ValidJson<LyricsSettings>,
+) -> JsonResult<VerifyConnectionResponse> {
+    settings
+        .service()
+        .verify_lyrics(body)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Every registry route, each in the group its row names, plus the LRCLIB
+/// connection test.
+pub fn routes() -> Routes<SettingsSetup> {
+    section_routes().admin(routes!(test_lyrics_settings))
 }
 
 #[cfg(test)]

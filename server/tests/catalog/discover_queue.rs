@@ -20,12 +20,13 @@ use droppedneedle_catalog::discover::facts::KeptFacts;
 use droppedneedle_catalog::discover::listening::band_links::BandLink;
 use droppedneedle_catalog::discover::listening::{
     AlbumRow, ArtistRow, Ask, FreshRow, JellyfinList, ListenedAlbum, ListeningData, ListeningError,
-    ListeningNetwork, LovedTrack, PlayedArtist, RankedAlbum, Read, ReleaseGroupFacts, ScoredArtist,
-    SourceContext, StatsRange, TagAlbum, UserMusic, WeeklyPlaylist,
+    ListeningNetwork, LovedTrack, PlayedArtist, RankedAlbum, Read, ScoredArtist, SourceContext,
+    StatsRange, TagAlbum, UserMusic, WeeklyPlaylist,
 };
 use droppedneedle_catalog::discover::ports::BoxFuture;
 use droppedneedle_catalog::discover::services::DiscoverDeps;
 use droppedneedle_catalog::discover::wiring::{DiscoverInputs, deps_over, live_network};
+use droppedneedle_catalog::local::store::LocalCatalog;
 use droppedneedle_catalog::metadata::artist::ReleaseGroupItem;
 use droppedneedle_kernel::clock::Clock as _;
 use droppedneedle_kernel::db::{Db, Lane};
@@ -47,9 +48,8 @@ fn group(n: u8) -> String {
 }
 
 /// Scripted listening answers, the network behind the listening data.
-/// Each read answers its field (empty by default). Release-group facts
-/// fail while `musicbrainz_down` is set, the sitewide fresh releases
-/// (counted) while `fresh_down` is, the weekly playlist while
+/// Each read answers its field (empty by default). The sitewide fresh releases
+/// (counted) fail while `fresh_down` is set, the weekly playlist while
 /// `weekly_down` is, similar artists while `similar_down` is and an
 /// artist's discography while `albums_down` is. ListenBrainz's similar list
 /// answers `similar`, each row's score as its co-listening score, and
@@ -74,7 +74,9 @@ pub(crate) struct Script {
     pub user_artist_reads: AtomicUsize,
     pub user_albums: Vec<ListenedAlbum>,
     pub sitewide_artists: Vec<ArtistRow>,
+    pub sitewide_artist_reads: AtomicUsize,
     pub sitewide_albums: Vec<ListenedAlbum>,
+    pub sitewide_album_reads: AtomicUsize,
     pub similar: HashMap<String, Vec<ScoredArtist>>,
     /// ListenBrainz's listener counts, by artist MBID.
     pub listeners: HashMap<String, ArtistPopularity>,
@@ -99,6 +101,7 @@ pub(crate) struct Script {
     /// The user's Jellyfin artists.
     pub jellyfin_artists: Vec<ArtistRow>,
     pub genres: Vec<(String, i64)>,
+    pub genre_reads: AtomicUsize,
     /// ListenBrainz's sitewide fresh releases.
     pub fresh: Vec<FreshRow>,
     /// Sitewide fresh-release reads made so far.
@@ -108,14 +111,13 @@ pub(crate) struct Script {
     pub tag_artists: Vec<ArtistRow>,
     pub tag_artists_reads: AtomicUsize,
     pub tag_albums: Vec<TagAlbum>,
-    pub release_group: Option<ReleaseGroupFacts>,
     /// The user's ListenBrainz weekly exploration playlist.
     pub weekly: Option<WeeklyPlaylist>,
+    pub weekly_reads: AtomicUsize,
     /// Release groups of recordings, by recording MBID.
     pub recording_groups: HashMap<String, String>,
     /// When set, MusicBrainz release lookups never answer.
     pub release_lookups_hang: bool,
-    pub musicbrainz_down: AtomicBool,
     pub fresh_down: AtomicBool,
     /// When set, the sitewide fresh releases answer an empty list.
     pub fresh_empty: AtomicBool,
@@ -162,6 +164,7 @@ impl ListeningNetwork for Script {
         _o: u32,
         _p: RequestPriority,
     ) -> Answer<'_, Vec<ArtistRow>> {
+        self.sitewide_artist_reads.fetch_add(1, Ordering::SeqCst);
         if self.sitewide_down.load(Ordering::SeqCst) {
             return Box::pin(async {
                 Err(ListeningError::Provider(ProviderError::Unavailable {
@@ -179,6 +182,7 @@ impl ListeningNetwork for Script {
         _o: u32,
         _p: RequestPriority,
     ) -> Answer<'_, Vec<ListenedAlbum>> {
+        self.sitewide_album_reads.fetch_add(1, Ordering::SeqCst);
         ok(self.sitewide_albums.clone())
     }
     fn user_artists<'a>(
@@ -325,6 +329,7 @@ impl ListeningNetwork for Script {
             .collect())
     }
     fn genres<'a>(&'a self, _u: &'a str, _p: RequestPriority) -> Answer<'a, Vec<(String, i64)>> {
+        self.genre_reads.fetch_add(1, Ordering::SeqCst);
         ok(self.genres.clone())
     }
     fn sitewide_fresh_releases(&self, _d: u32, _p: RequestPriority) -> Answer<'_, Vec<FreshRow>> {
@@ -356,6 +361,7 @@ impl ListeningNetwork for Script {
         _u: &'a str,
         _p: RequestPriority,
     ) -> Answer<'a, Option<WeeklyPlaylist>> {
+        self.weekly_reads.fetch_add(1, Ordering::SeqCst);
         if self.weekly_down.load(Ordering::SeqCst) {
             return down("weekly playlist down");
         }
@@ -403,21 +409,6 @@ impl ListeningNetwork for Script {
             return Box::pin(std::future::pending());
         }
         ok(None)
-    }
-    fn release_group<'a>(
-        &'a self,
-        _m: &'a str,
-        _p: RequestPriority,
-    ) -> Answer<'a, Option<ReleaseGroupFacts>> {
-        if self.musicbrainz_down.load(Ordering::SeqCst) {
-            return Box::pin(async {
-                Err(ListeningError::Provider(ProviderError::Unavailable {
-                    provider: "musicbrainz",
-                    retry_after: None,
-                }))
-            });
-        }
-        ok(self.release_group.clone())
     }
     fn jellyfin_artists<'a>(
         &'a self,
@@ -492,15 +483,6 @@ fn queue_script() -> Script {
                 }
             })
             .collect(),
-        release_group: Some(ReleaseGroupFacts {
-            title: "Album".to_owned(),
-            artist_mbid: Some(SIMILAR.to_owned()),
-            artist_name: Some("Similar".to_owned()),
-            tags: vec!["shoegaze".to_owned()],
-            youtube_url: Some("https://youtu.be/dQw4w9WgXcQ".to_owned()),
-            first_release_id: None,
-            first_release_date: Some("1991-11-04".to_owned()),
-        }),
         ..Script::default()
     }
 }
@@ -511,6 +493,7 @@ pub(crate) fn discover_inputs(rig: &AuthRig, dir: &Path, providers: Providers) -
     let platform = &rig.platform;
     DiscoverInputs {
         db: platform.db.clone(),
+        catalog: LocalCatalog::new(platform.db.clone()),
         http: platform.http.shared().clone(),
         providers: Arc::new(providers),
         listening: crate::common::listening_store(platform),
@@ -518,6 +501,7 @@ pub(crate) fn discover_inputs(rig: &AuthRig, dir: &Path, providers: Providers) -
         discover_warmer: false,
         clock: platform.clock.clone(),
         warm: crate::common::bundles::cover_warm_at(&platform.db, platform.clock.clone()),
+        covers: crate::common::bundles::covers_at(platform),
         jobs: droppedneedle_kernel::jobs::queue::JobQueue::new(
             platform.db.clone(),
             platform.clock.clone(),

@@ -15,9 +15,8 @@ use std::sync::{
 use std::time::Duration;
 
 use droppedneedle_media::stream::engine::{
-    AudioSource, MediaBody, StreamEngine as _, StreamFault, StreamMedia, StreamOpen, StreamParams,
+    AudioSource, MediaBody, StreamEngine as _, StreamOpen, StreamParams,
 };
-use droppedneedle_media::stream::gateway::RemoteReader;
 use droppedneedle_media::stream::leases::{DirectGate, TranscodeGate};
 use futures_util::StreamExt as _;
 use transcode::{
@@ -121,20 +120,7 @@ impl FfmpegSpawner for FakeSpawner {
     }
 }
 
-/// Remote reader for a local-only gateway.
-struct NoRemote;
-
-impl RemoteReader for NoRemote {
-    async fn open_stream(
-        &self,
-        _source: AudioSource,
-        _key: &str,
-        _user_id: &str,
-        _head_only: bool,
-    ) -> Result<StreamMedia, StreamFault> {
-        Err(StreamFault::NotFound)
-    }
-}
+use crate::common::bundles::NoRemote;
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -465,9 +451,17 @@ fn ffmpeg_argv_per_format() {
     assert_eq!(argv[seek + 1], "12.500", "flac");
     assert!(!argv.iter().any(|arg| arg == "-b:a"), "flac: {argv:?}");
     assert_eq!(
-        &argv[argv.len() - 5..],
-        &["-c:a", "flac", "-f", "flac", "pipe:1"],
-        "flac"
+        &argv[argv.len() - 7..],
+        &[
+            "-c:a",
+            "flac",
+            "-frame_size",
+            "4096",
+            "-f",
+            "flac",
+            "pipe:1"
+        ],
+        "flac: a block size of its own, not what the seek left of the source's"
     );
     assert_eq!(out_media_type(&OutFormat::Flac), "audio/flac");
 
@@ -598,10 +592,12 @@ async fn a_dropped_transcode_stops_ffmpeg_and_frees_both_slots() {
                 source: AudioSource::Local,
                 key: "song.flac".to_owned(),
                 user_id: "alice".to_owned(),
+                restricted: false,
                 params: StreamParams {
                     format: Some("mp3".to_owned()),
                     ..StreamParams::default()
                 },
+                head_checks_slots: false,
             },
             false,
         )

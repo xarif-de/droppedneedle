@@ -13,94 +13,15 @@ use super::facts::{FactKind, FactSource};
 use super::feedback::{FeedbackKind, FeedbackTarget};
 use super::listening::band_links::{BandLinkKind, LinkDirection};
 use super::models::MixTrackKind;
+use super::ownership::sql::OLDEST_OWNERS;
 
-use crate::artwork::local::art_tracks_column;
-use crate::local::sql::{OPEN_REQUEST, musicbrainz, owned_album, owned_artist, track_codec};
-use droppedneedle_library::identity::asked_groups;
-use droppedneedle_library::{all_owners, not_yet_identified, owns_group, recording_mbid};
+use crate::local::sql::{OPEN_REQUEST, musicbrainz, owned_artist, track_codec};
+use crate::local::view::sql::{MineRule, owned_artist_kept};
+use droppedneedle_library::{not_yet_identified, owns_group, recording_mbid};
 
 droppedneedle_kernel::sql! {
-    // -- ownership -----------------------------------------------------------
-
-    /// Each asked release group's oldest owned album.
-    fragment OLDEST_OWNERS = (concat!(
-        "SELECT mbid, local_id FROM (SELECT o.group_mbid AS mbid, o.album_id AS local_id, \
-         ROW_NUMBER() OVER (PARTITION BY o.group_mbid ORDER BY a.created_at, a.id) AS pick \
-         FROM (",
-        owns_group!("IN (SELECT g FROM asked)"),
-        ") o JOIN local_albums a ON a.id = o.album_id) WHERE pick = 1"
-    ));
-    /// The owned local artist carrying an MBID, up to the id list.
-    fragment OWNED_ARTISTS_START = "SELECT lower(ai.provider_artist_id) AS mbid, \
-         MIN(ai.local_artist_id) AS local_id \
-         FROM local_artist_external_identities ai \
-         JOIN local_artists r ON r.id = ai.local_artist_id \
-         WHERE lower(ai.provider_artist_id) IN (";
-    /// What follows the id list.
-    fragment OWNED_ARTISTS_END = (concat!(
-        ") AND ",
-        musicbrainz!("ai"),
-        " AND ",
-        owned_artist!("r"),
-        " GROUP BY lower(ai.provider_artist_id)"
-    ));
-    /// Owned albums by release group.
-    family OWNED_ALBUMS = owned_albums;
-    /// Owned artists by MBID.
-    family OWNED_ARTISTS = owned_artists;
-    pub(super) row OwnedRow for family [owned_albums, owned_artists] {
-        mbid: String,
-        local_id: String,
-    }
-
     // -- the discover page's library reads ------------------------------------
 
-    /// Every album that owns a release group, by [`all_owners!`], the rule
-    /// the serve's hide reads, with its album artist's MBID.
-    pub(super) LIBRARY_ALBUMS = (concat!(
-        "SELECT o.group_mbid AS release_group_mbid, \
-         lower(aie.provider_artist_id) AS artist_mbid \
-         FROM (",
-        all_owners!(),
-        ") o JOIN local_albums a ON a.id = o.album_id \
-         LEFT JOIN local_artist_external_identities aie \
-           ON aie.local_artist_id = a.album_artist_id AND ",
-        musicbrainz!("aie")
-    ));
-    pub(super) row LibraryAlbumColumns for [LIBRARY_ALBUMS] {
-        release_group_mbid: String,
-        artist_mbid: Option<String>,
-    }
-    /// Indexed tracks per genre, up to the place a filter on the genre goes.
-    fragment GENRE_CREDITS_START = "WITH genre_tracks AS (SELECT track.id, track.local_album_id, \
-         genre.folded_name AS genre_folded FROM local_tracks track \
-         JOIN local_track_genres genre ON genre.local_track_id = track.id \
-         WHERE +track.availability = 'indexed' ";
-    /// Credits those tracks to every artist that appears on them.
-    fragment GENRE_CREDITS_END = "), \
-         genre_credits(genre_folded, local_artist_id) AS (\
-         SELECT gt.genre_folded, lta.local_artist_id FROM genre_tracks gt \
-         JOIN local_track_artists lta ON lta.local_track_id = gt.id UNION \
-         SELECT gt.genre_folded, laa.local_artist_id FROM genre_tracks gt \
-         JOIN local_album_artists laa ON laa.local_album_id = gt.local_album_id UNION \
-         SELECT gt.genre_folded, a.album_artist_id FROM genre_tracks gt \
-         JOIN local_albums a ON a.id = gt.local_album_id) ";
-    /// Credited artists per genre.
-    fragment GENRE_COUNTS = "SELECT genre_folded, COUNT(DISTINCT local_artist_id) AS cnt \
-         FROM genre_credits GROUP BY genre_folded";
-    /// The genres with the most credited artists.
-    pub(super) TOP_GENRES = GENRE_CREDITS_START + GENRE_CREDITS_END + GENRE_COUNTS
-        + " ORDER BY cnt DESC, genre_folded LIMIT ?";
-    pub(super) row GenreCount for [TOP_GENRES] {
-        genre_folded: String,
-        cnt: i64,
-    }
-    /// Lowercased artist MBIDs of some genres.
-    family ARTISTS_FOR_GENRES = artists_for_genres;
-    pub(super) row GenreArtist for family [artists_for_genres] {
-        genre_folded: String,
-        artist_mbid: String,
-    }
     /// Library artists' names by MBID, up to the id list.
     fragment LIBRARY_ARTIST_NAMES_START = "SELECT lower(aie.provider_artist_id) AS mbid, \
          a.display_name AS name FROM local_artist_external_identities aie \
@@ -142,38 +63,13 @@ droppedneedle_kernel::sql! {
         folded: String,
         name: String,
     }
-    /// A library album on a shelf.
-    fragment SHELF_SELECT = (concat!(
-        "SELECT a.id AS id, MIN(ae.release_group_mbid) AS release_group_mbid, a.title AS title, \
-         a.album_artist_name AS album_artist_name, MIN(aie.provider_artist_id) AS artist_mbid, \
-         a.year AS year FROM local_albums a \
-         LEFT JOIN local_album_external_identities ae ON ae.local_album_id = a.id AND ",
-        musicbrainz!("ae"),
-        " LEFT JOIN local_artist_external_identities aie \
-           ON aie.local_artist_id = a.album_artist_id AND ",
-        musicbrainz!("aie")
-    ));
-    pub(super) row ShelfAlbumColumns for family [anniversary_albums] {
-        id: String,
-        release_group_mbid: Option<String>,
-        title: String,
-        album_artist_name: Option<String>,
-        artist_mbid: Option<String>,
-        year: Option<i64>,
-    }
-    /// Owned albums of some years, up to the list of years.
-    fragment ANNIVERSARY_ALBUMS_START = SHELF_SELECT + " WHERE " + (owned_album!("a"))
-        + " AND a.year IN (";
-    /// Owned albums of some years, oldest first, in `ShelfAlbumColumns`'
-    /// columns.
-    family ANNIVERSARY_ALBUMS = anniversary_albums;
     // -- new from your artists -----------------------------------------------
 
     /// Person ?1's artists, lowercased, one row for each way they are theirs:
     /// played (their taste rows), owned (a library artist with an owned
     /// album), followed, or among the ?2 strongest artists of their pool,
     /// with the name of the artist of theirs it is closest to.
-    pub(super) NEW_RELEASE_ARTISTS = (concat!(
+    fragment NEW_RELEASE_ARTISTS_HEAD = (concat!(
         "SELECT artist_mbid_lower AS mbid, name AS name, 'played' AS tie, NULL AS near \
          FROM catalog_taste_artists WHERE user_id = ?1 \
          UNION ALL \
@@ -181,9 +77,10 @@ droppedneedle_kernel::sql! {
          FROM local_artist_external_identities ai \
          JOIN local_artists r ON r.id = ai.local_artist_id WHERE ",
         musicbrainz!("ai"),
-        " AND ",
-        owned_artist!("r"),
-        " GROUP BY lower(ai.provider_artist_id) \
+        " AND "
+    ));
+    /// The rest after the owned artist's test.
+    fragment NEW_RELEASE_ARTISTS_TAIL = " GROUP BY lower(ai.provider_artist_id) \
          UNION ALL \
          SELECT artist_mbid_lower, artist_name, 'followed', NULL \
          FROM acquire_followed_artists WHERE user_id = ?1 \
@@ -200,9 +97,10 @@ droppedneedle_kernel::sql! {
                ORDER BY c.support DESC, c.rank) AS pick \
              FROM catalog_discover_candidates c \
              WHERE c.user_id = ?1 AND c.kind = 'new_artist') \
-           WHERE pick = 1 ORDER BY support DESC, mbid LIMIT ?2)"
-    ));
-    pub(super) row NewReleaseArtist for [NEW_RELEASE_ARTISTS] {
+           WHERE pick = 1 ORDER BY support DESC, mbid LIMIT ?2)";
+    /// Person ?1's artists: owned is an artist of their library.
+    family NEW_RELEASE_ARTISTS = new_release_artists;
+    pub(super) row NewReleaseArtist for family [new_release_artists] {
         mbid: String,
         name: String,
         tie: String,
@@ -241,211 +139,8 @@ droppedneedle_kernel::sql! {
         requested: bool,
     }
 
-    // -- home and genre pages -------------------------------------------------
-
-    /// An album `a` with its identities and own art, its artist `an`.
-    fragment HOME_ALBUM_COLUMNS = "SELECT a.id AS id, a.title AS title, \
-         COALESCE(an.display_name, a.album_artist_name) AS artist_name, \
-         (SELECT ae.release_group_mbid FROM local_album_external_identities ae \
-          WHERE ae.local_album_id = a.id AND ae.provider = 'musicbrainz' \
-          AND ae.release_group_mbid IS NOT NULL ORDER BY ae.release_group_mbid LIMIT 1) AS rg, \
-         (SELECT aie.provider_artist_id FROM local_artist_external_identities aie \
-          WHERE aie.local_artist_id = a.album_artist_id AND aie.provider = 'musicbrainz' \
-          ORDER BY aie.provider_artist_id LIMIT 1) AS artist_mbid, \
-         a.year AS year, \
-         (SELECT w.version FROM local_album_artwork w WHERE w.local_album_id = a.id \
-          AND w.source IN ('folder','embedded')) AS art_version ";
-    /// A live album with its identities and own art.
-    fragment HOME_ALBUM_SELECT = HOME_ALBUM_COLUMNS
-        + "FROM local_albums a LEFT JOIN local_artists an ON an.id = a.album_artist_id \
-         WHERE a.retired_into_album_id IS NULL";
-    /// The newest albums with an indexed track.
-    pub(super) RECENT_ALBUMS = HOME_ALBUM_SELECT
-        + " AND EXISTS (SELECT 1 FROM local_tracks t \
-         WHERE t.local_album_id = a.id AND t.availability = 'indexed') \
-         ORDER BY a.created_at DESC, a.id LIMIT ?1";
-    /// Library albums with a release year and an indexed track, newest release
-    /// year first.
-    pub(super) LATEST_RELEASE_ALBUMS = HOME_ALBUM_SELECT
-        + " AND EXISTS (SELECT 1 FROM local_tracks t \
-         WHERE t.local_album_id = a.id AND t.availability = 'indexed') \
-         AND a.year IS NOT NULL \
-         ORDER BY a.year DESC, a.created_at DESC, a.id LIMIT ?1";
-    /// Albums with tracks tagged with one genre, recently changed first.
-    pub(super) GENRE_ALBUMS = HOME_ALBUM_SELECT
-        + " AND EXISTS (SELECT 1 FROM local_tracks t \
-         WHERE t.local_album_id = a.id AND +t.availability = 'indexed' \
-         AND EXISTS (SELECT 1 FROM local_track_genres g \
-         WHERE g.local_track_id = t.id AND g.folded_name = ?1)) \
-         ORDER BY a.updated_at DESC, a.title COLLATE NOCASE, a.id LIMIT ?2";
-    pub(super) row HomeAlbumColumns for [RECENT_ALBUMS, LATEST_RELEASE_ALBUMS, GENRE_ALBUMS] {
-        id: String,
-        title: String,
-        artist_name: Option<String>,
-        rg: Option<String>,
-        artist_mbid: Option<String>,
-        year: Option<i64>,
-        art_version: Option<i64>,
-    }
-    /// The albums a user played most since a time, with their plays: only
-    /// albums the lists show, most played first, then the latest played.
-    pub(super) PLAYED_ALBUMS = "WITH played AS (SELECT local_album_id AS album_id, \
-         COUNT(*) AS plays, MAX(played_at) AS last_at FROM library_play_history \
-         WHERE user_id = ?1 AND played_at >= ?2 AND local_album_id IS NOT NULL \
-         GROUP BY local_album_id) "
-        + HOME_ALBUM_COLUMNS
-        + ", p.plays AS plays FROM played p JOIN local_albums a ON a.id = p.album_id \
-         LEFT JOIN local_artists an ON an.id = a.album_artist_id WHERE "
-        + (owned_album!("a"))
-        + " ORDER BY p.plays DESC, p.last_at DESC, a.id LIMIT ?3";
-    pub(super) row PlayedAlbumColumns for [PLAYED_ALBUMS] {
-        id: String,
-        title: String,
-        artist_name: Option<String>,
-        rg: Option<String>,
-        artist_mbid: Option<String>,
-        year: Option<i64>,
-        art_version: Option<i64>,
-        plays: i64,
-    }
-    /// The artists with the most albums. No placeholder ranks: not the
-    /// sentinel rows (by kind), and not a row tags keyed for one of the
-    /// names they go by, folded as the scan folds a display name.
-    pub(super) TOP_ARTISTS = "SELECT ar.id AS id, ar.display_name AS display_name, \
-         (SELECT aie.provider_artist_id FROM local_artist_external_identities aie \
-          WHERE aie.local_artist_id = ar.id AND aie.provider = 'musicbrainz' \
-          ORDER BY aie.provider_artist_id LIMIT 1) AS mbid, \
-         COUNT(DISTINCT credit.local_album_id) AS album_count \
-         FROM local_album_artists credit \
-         JOIN local_albums album ON album.id = credit.local_album_id \
-           AND album.retired_into_album_id IS NULL \
-         JOIN local_artists ar ON ar.id = credit.local_artist_id \
-           AND ar.retired_into_artist_id IS NULL \
-           AND ar.kind NOT IN ('various_artists', 'unknown') \
-           AND ar.folded_name NOT IN ('various artists', 'various', 'va', \
-             'unknown artist', 'unknown artists') \
-         WHERE EXISTS (SELECT 1 FROM local_tracks t WHERE t.local_album_id = album.id \
-           AND t.availability = 'indexed') \
-         GROUP BY ar.id \
-         ORDER BY album_count DESC, ar.display_name COLLATE NOCASE, ar.id LIMIT ?1";
-    /// Artists credited (track, album or album artist) on the albums of
-    /// indexed tracks tagged with one genre, by name.
-    pub(super) GENRE_ARTISTS = "WITH genre_tracks AS (SELECT track.id, track.local_album_id \
-         FROM local_tracks track JOIN local_track_genres genre ON genre.local_track_id = track.id \
-         WHERE +track.availability = 'indexed' AND genre.folded_name = ?1), \
-         genre_credits(local_artist_id, local_album_id) AS (\
-         SELECT lta.local_artist_id, gt.local_album_id FROM genre_tracks gt \
-         JOIN local_track_artists lta ON lta.local_track_id = gt.id UNION \
-         SELECT laa.local_artist_id, gt.local_album_id FROM genre_tracks gt \
-         JOIN local_album_artists laa ON laa.local_album_id = gt.local_album_id UNION \
-         SELECT a.album_artist_id, gt.local_album_id FROM genre_tracks gt \
-         JOIN local_albums a ON a.id = gt.local_album_id) \
-         SELECT ar.id AS id, ar.display_name AS display_name, \
-         (SELECT aie.provider_artist_id FROM local_artist_external_identities aie \
-          WHERE aie.local_artist_id = ar.id AND aie.provider = 'musicbrainz' \
-          ORDER BY aie.provider_artist_id LIMIT 1) AS mbid, \
-         COUNT(DISTINCT gc.local_album_id) AS album_count \
-         FROM genre_credits gc JOIN local_artists ar ON ar.id = gc.local_artist_id \
-         WHERE ar.retired_into_artist_id IS NULL \
-         GROUP BY ar.id ORDER BY ar.display_name COLLATE NOCASE, ar.id LIMIT ?2";
-    pub(super) row HomeArtistColumns for [TOP_ARTISTS, GENRE_ARTISTS] {
-        id: String,
-        display_name: String,
-        mbid: Option<String>,
-        album_count: i64,
-    }
-    /// A user's latest plays.
-    pub(super) RECENT_PLAYS = "SELECT track_name, artist_name, album_name, recording_mbid, \
-         release_group_mbid, played_at FROM library_play_history WHERE user_id = ?1 \
-         ORDER BY played_at DESC, id LIMIT ?2";
-    pub(super) row PlayColumns for [RECENT_PLAYS] {
-        track_name: String,
-        artist_name: String,
-        album_name: Option<String>,
-        recording_mbid: Option<String>,
-        release_group_mbid: Option<String>,
-        played_at: Millis,
-    }
-    /// The artwork revision of some folded genres.
-    family GENRE_REVISIONS = genre_revisions;
-    pub(super) row GenreRevision for family [genre_revisions] {
-        genre_folded: String,
-        value: i64,
-    }
-    /// Collage candidates for some genres; a genre with none still answers
-    /// one row, for its revision.
-    family ART_CANDIDATES = art_candidates;
-    pub(super) row ArtCandidateColumns for family [art_candidates] {
-        genre_folded: String,
-        revision: i64,
-        album_id: Option<String>,
-        album_title: Option<String>,
-        album_artist_name: Option<String>,
-        album_artist_id: Option<String>,
-        match_count: Option<i64>,
-        cover_version: Option<i64>,
-        content_hash: Option<String>,
-        source: Option<String>,
-        path: Option<String>,
-        tracks: Option<String>,
-    }
-
     // -- radio ------------------------------------------------------------------
 
-    /// The columns radio reads from [`RADIO_TRACK_SELECT`].
-    fragment RADIO_TRACK_COLUMNS = "SELECT id, title, artist_name, album_title, file_format, \
-         duration_seconds, recording_mbid, artist_mbid, album_artist_mbid, release_group_mbid, \
-         local_album_id ";
-    /// Owned, indexed tracks with their MusicBrainz ids. The artist and
-    /// album columns prefer the identified ids over the embedded tags.
-    fragment RADIO_TRACK_SELECT = "SELECT t.id AS id, t.title AS title, \
-         COALESCE(NULLIF(t.artist_name, ''), t.album_artist_name, '') AS artist_name, \
-         t.album_title AS album_title, "
-         + (track_codec!("t"))
-         + " AS file_format, \
-         t.duration_seconds AS duration_seconds, t.disc_number AS disc_number, \
-         t.track_number AS track_number, "
-         + (recording_mbid!("te", "t"))
-         + " AS recording_mbid, \
-         lower(COALESCE(tae.provider_artist_id, t.embedded_artist_mbid, '')) AS artist_mbid, \
-         lower(COALESCE(aae.provider_artist_id, t.embedded_album_artist_mbid, '')) \
-             AS album_artist_mbid, \
-         lower(COALESCE(ae.release_group_mbid, CASE WHEN "
-         + (not_yet_identified!("a"))
-         + " THEN t.embedded_release_group_mbid END)) AS release_group_mbid, \
-         t.local_album_id AS local_album_id \
-         FROM local_tracks t \
-         JOIN local_albums a ON a.id = t.local_album_id \
-         LEFT JOIN local_track_artists ta ON ta.local_track_id = t.id AND ta.position = 0 \
-         LEFT JOIN local_track_external_identities te ON te.local_track_id = t.id \
-             AND te.provider = 'musicbrainz' \
-         LEFT JOIN local_artist_external_identities tae ON tae.local_artist_id = ta.local_artist_id \
-             AND tae.provider = 'musicbrainz' \
-         LEFT JOIN local_artist_external_identities aae ON aae.local_artist_id = a.album_artist_id \
-             AND aae.provider = 'musicbrainz' \
-         LEFT JOIN local_album_external_identities ae ON ae.local_album_id = a.id \
-             AND ae.provider = 'musicbrainz' \
-         WHERE t.availability = 'indexed' AND a.retired_into_album_id IS NULL";
-    /// Radio's tracks by track or album artist, in random order.
-    family RADIO_TRACKS_BY_ARTISTS = radio_tracks_by_artists;
-    /// Radio's tracks of some albums, in disc and track order.
-    family RADIO_TRACKS_OF_ALBUMS = radio_tracks_of_albums;
-    /// Radio's tracks by their ids, identified or not.
-    family RADIO_TRACKS_BY_IDS = radio_tracks_by_ids;
-    pub(super) row RadioTrackColumns for family
-        [radio_tracks_by_artists, radio_tracks_of_albums, radio_tracks_by_ids] {
-        id: String,
-        title: String,
-        artist_name: String,
-        album_title: Option<String>,
-        file_format: Option<String>,
-        duration_seconds: Option<f64>,
-        recording_mbid: Option<String>,
-        artist_mbid: String,
-        album_artist_mbid: String,
-        release_group_mbid: Option<String>,
-        local_album_id: String,
-    }
     /// A playlist the caller may read: their own, a public one, or one
     /// shared with them.
     pub(super) VISIBLE_PLAYLIST = "SELECT id FROM catalog_playlists p \
@@ -507,7 +202,8 @@ droppedneedle_kernel::sql! {
             AND t.id IN (SELECT local_track_id FROM local_track_external_identities \
                 WHERE lower(recording_mbid) = lower(p.recording_mbid) \
               UNION ALL SELECT id FROM local_tracks \
-                WHERE lower(COALESCE(embedded_recording_mbid, '')) = lower(p.recording_mbid)) \
+                WHERE embedded_recording_mbid IS NOT NULL \
+                  AND lower(embedded_recording_mbid) = lower(p.recording_mbid)) \
             AND lower(COALESCE("
          + (recording_mbid!("ti", "t"))
          + ", '')) = lower(p.recording_mbid) \
@@ -573,16 +269,22 @@ droppedneedle_kernel::sql! {
         tracks: i64,
     }
     /// A user's ratings per artist, reached as hearts are: how many fives,
-    /// fours, and ones or twos.
-    pub(super) SEED_RATINGS = "WITH s(rating, artist_id) AS (\
+    /// fours, and ones or twos. Copies of one verified recording count once
+    /// per artist, at the latest rating (SQLite takes the bare `rating`
+    /// from the row `MAX` picks).
+    pub(crate) SEED_RATINGS = "WITH s(rating, artist_id) AS (\
          SELECT rating, item_id FROM catalog_user_ratings \
            WHERE user_id = ?1 AND item_kind = 'artist' \
          UNION ALL SELECT f.rating, a.album_artist_id FROM catalog_user_ratings f \
            JOIN local_albums a ON a.id = f.item_id \
            WHERE f.user_id = ?1 AND f.item_kind = 'album' \
-         UNION ALL SELECT f.rating, ta.local_artist_id FROM catalog_user_ratings f \
+         UNION ALL SELECT rating, artist_id FROM (\
+           SELECT f.rating AS rating, ta.local_artist_id AS artist_id, MAX(f.rated_at) \
+           FROM catalog_user_ratings f \
            JOIN local_track_artists ta ON ta.local_track_id = f.item_id AND ta.position = 0 \
-           WHERE f.user_id = ?1 AND f.item_kind = 'track') \
+           LEFT JOIN library_track_recordings m ON m.local_track_id = f.item_id \
+           WHERE f.user_id = ?1 AND f.item_kind = 'track' \
+           GROUP BY ta.local_artist_id, COALESCE(m.recording_mbid, f.item_id))) \
          SELECT lower(ai.provider_artist_id) AS mbid, MIN(r.display_name) AS name, \
          SUM(s.rating = 5) AS fives, SUM(s.rating = 4) AS fours, \
          SUM(s.rating <= 2) AS lows FROM s"
@@ -639,6 +341,15 @@ droppedneedle_kernel::sql! {
     /// The sections of a page a user switched off.
     pub(super) SECTIONS_SWITCHED_OFF = "SELECT section_key FROM app_section_prefs \
          WHERE user_id = ?1 AND page = ?2 AND enabled = 0";
+    /// A user's personal Home layout document and the shared house Home layout
+    /// document, read together in one query.
+    pub(super) HOME_EFFECTIVE_LAYOUT = "SELECT \
+         (SELECT document_json FROM app_page_layouts WHERE user_id = ?1 AND page = 'home') AS personal_json, \
+         (SELECT document_json FROM app_shared_page_layouts WHERE page = 'home') AS shared_json";
+    pub(super) row HomeEffectiveLayoutRow for [HOME_EFFECTIVE_LAYOUT] {
+        personal_json: Option<String>,
+        shared_json: Option<String>,
+    }
     /// Whether local files back playback.
     pub(super) HAS_LOCAL_FILES = "SELECT EXISTS(SELECT 1 FROM local_tracks \
          WHERE availability = 'indexed')";
@@ -780,76 +491,14 @@ droppedneedle_kernel::sql! {
     /// Take back one of a person's answers.
     pub(super) UNDO_FEEDBACK = "DELETE FROM catalog_discover_feedback \
          WHERE user_id = ?1 AND target = ?2 AND target_mbid_lower = ?3";
-    /// Drop answers past their expiry (?1), and carried hides (?3, with an
-    /// expiry) made before the retention's start (?2).
-    pub(super) PRUNE_FEEDBACK = "DELETE FROM catalog_discover_feedback \
-         WHERE expires_at <= ?1 \
-            OR (kind = ?3 AND expires_at IS NOT NULL AND created_at < ?2)";
-
-    // -- the Later pile ----------------------------------------------------------
-
-    /// Put album ?2 (as sent; keyed lowercased) on person ?1's pile at ?6,
-    /// while they exist. An album already there keeps its row.
-    pub(super) LATER_MARK = "INSERT INTO catalog_later_albums (user_id, \
-             release_group_mbid_lower, release_group_mbid, title, artist_mbid, artist_name, \
-             added_at) \
-         SELECT ?1, lower(?2), ?2, ?3, ?4, ?5, ?6 \
-         WHERE EXISTS (SELECT 1 FROM auth_users WHERE id = ?1) \
-         ON CONFLICT(user_id, release_group_mbid_lower) DO NOTHING";
-    /// Take album ?2 (lowercased) off person ?1's pile.
-    pub(super) LATER_REMOVE = "DELETE FROM catalog_later_albums \
-         WHERE user_id = ?1 AND release_group_mbid_lower = ?2";
-    /// Take every album the library now owns off person ?1's pile.
-    pub(super) LATER_DROP_OWNED = "DELETE FROM catalog_later_albums \
-         WHERE user_id = ?1 AND EXISTS ("
-        + (owns_group!("= +catalog_later_albums.release_group_mbid_lower"))
-        + ")";
-    /// Person ?1's pile as listed: the albums the library does not own.
-    fragment LATER_LISTED = " FROM catalog_later_albums l WHERE l.user_id = ?1 \
-         AND NOT EXISTS ("
-        + (owns_group!("= +l.release_group_mbid_lower"))
-        + ")";
-    /// One page of person ?1's pile, newest first, starting after the row
-    /// added at ?2 with key ?3 (none: the first page), ?4 rows, only album
-    /// ?5 (lowercased) when one is named; each with whether an album request
-    /// for it is open.
-    pub(super) LATER_PAGE = "SELECT l.release_group_mbid_lower AS release_group_mbid_lower, \
-         l.release_group_mbid AS release_group_mbid, l.title AS title, \
-         l.artist_mbid AS artist_mbid, l.artist_name AS artist_name, l.added_at AS added_at, \
-         EXISTS (SELECT 1 FROM request_history \
-             WHERE musicbrainz_id_lower = l.release_group_mbid_lower AND "
-        + OPEN_REQUEST
-        + ") AS requested"
-        + LATER_LISTED
-        + " AND (?5 IS NULL OR l.release_group_mbid_lower = ?5) \
-         AND (?2 IS NULL OR l.added_at < ?2 \
-             OR (l.added_at = ?2 AND l.release_group_mbid_lower < ?3)) \
-         ORDER BY l.added_at DESC, l.release_group_mbid_lower DESC LIMIT ?4";
-    pub(super) row LaterRow for [LATER_PAGE] {
-        release_group_mbid_lower: String,
-        release_group_mbid: String,
-        title: String,
-        artist_mbid: Option<String>,
-        artist_name: String,
-        added_at: Millis,
-        requested: bool,
-    }
-    /// How many albums person ?1's pile lists, only album ?2 (lowercased)
-    /// when one is named.
-    pub(super) LATER_COUNT = "SELECT COUNT(*)"
-        + LATER_LISTED
-        + " AND (?2 IS NULL OR l.release_group_mbid_lower = ?2)";
-    /// Every album on person ?1's pile, lowercased.
-    pub(super) LATER_GROUPS = "SELECT release_group_mbid_lower FROM catalog_later_albums \
-         WHERE user_id = ?1";
-    /// The artists of the albums person ?1's pile lists, one row an artist.
-    pub(super) SEED_LATER = "SELECT lower(l.artist_mbid) AS mbid, MIN(l.artist_name) AS name"
-        + LATER_LISTED
-        + " AND l.artist_mbid IS NOT NULL GROUP BY lower(l.artist_mbid)";
-    pub(super) row SeedLater for [SEED_LATER] {
-        mbid: String,
-        name: String,
-    }
+    /// Drop answers past their expiry (?1), using
+    /// `idx_catalog_discover_feedback_expires`.
+    pub(super) PRUNE_EXPIRED_FEEDBACK = "DELETE FROM catalog_discover_feedback \
+         WHERE expires_at <= ?1";
+    /// Drop carried hides (?3, with an expiry still past ?1) made before the
+    /// retention's start (?2), using `idx_catalog_discover_feedback_expires`.
+    pub(super) PRUNE_CARRIED_FEEDBACK = "DELETE FROM catalog_discover_feedback \
+         WHERE expires_at > ?1 AND kind = ?3 AND created_at < ?2";
 
     // -- artists a person named as ones they love ------------------------------
 
@@ -1348,15 +997,13 @@ droppedneedle_kernel::sql! {
          LEFT JOIN library_loudness_measurements m ON m.local_track_id = t.id \
              AND m.stat_revision = t.stat_revision \
          WHERE t.availability = 'indexed' AND a.retired_into_album_id IS NULL";
-    /// The owned tracks whose track or album artist is in the JSON list
+    /// The owned tracks of the person's library whose track or album artist
+    /// is in the JSON list `?1`, by id.
+    family MIX_ARTIST_TRACKS = mix_artist_tracks;
+    /// The owned tracks of the person's library whose id is in the JSON list
     /// `?1`, by id.
-    pub(super) MIX_ARTIST_TRACKS = "SELECT * FROM (" + MIX_TRACK_SELECT
-         + ") WHERE artist_mbid IN (SELECT value FROM json_each(?1)) \
-         OR album_artist_mbid IN (SELECT value FROM json_each(?1)) ORDER BY id";
-    /// The owned tracks whose id is in the JSON list `?1`, by id.
-    pub(super) MIX_TRACKS_BY_ID = "SELECT * FROM (" + MIX_TRACK_SELECT
-         + ") WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id";
-    pub(super) row MixLibraryTrack for [MIX_ARTIST_TRACKS, MIX_TRACKS_BY_ID] {
+    family MIX_TRACKS_BY_ID = mix_tracks_by_id;
+    pub(super) row MixLibraryTrack for family [mix_artist_tracks, mix_tracks_by_id] {
         id: String,
         title: String,
         artist_name: String,
@@ -1445,32 +1092,32 @@ fn marks(len: ListLen) -> String {
     vec!["?"; len.get()].join(",")
 }
 
-/// `OWNED_ALBUMS`.
-pub(super) fn owned_albums(ids: ListLen) -> String {
-    format!("{}{OLDEST_OWNERS}", asked_groups(ids))
+/// `NEW_RELEASE_ARTISTS`: binds the person and how many pool artists.
+pub(super) fn new_release_artists(rule: MineRule) -> String {
+    let owned = match rule {
+        MineRule::Everything => owned_artist!("r").to_owned(),
+        _ => owned_artist_kept("r", rule),
+    };
+    rule.text(format!(
+        "{NEW_RELEASE_ARTISTS_HEAD}{owned}{NEW_RELEASE_ARTISTS_TAIL}"
+    ))
 }
 
-/// `OWNED_ARTISTS`.
-pub(super) fn owned_artists(ids: ListLen) -> String {
-    format!("{OWNED_ARTISTS_START}{}{OWNED_ARTISTS_END}", marks(ids))
+/// `MIX_ARTIST_TRACKS`: binds the JSON list of artists.
+pub(super) fn mix_artist_tracks(rule: MineRule) -> String {
+    rule.text(format!(
+        "SELECT * FROM ({MIX_TRACK_SELECT}{}) WHERE artist_mbid IN (SELECT value FROM json_each(?1)) \
+         OR album_artist_mbid IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        rule.on("a", "id")
+    ))
 }
 
-/// The genre filter for the genre credits.
-fn genre_filter(genres: ListLen) -> String {
-    format!("AND genre.folded_name IN ({})", marks(genres))
-}
-
-/// `ARTISTS_FOR_GENRES`.
-pub(super) fn artists_for_genres(genres: ListLen) -> String {
-    format!(
-        "{GENRE_CREDITS_START}{}{GENRE_CREDITS_END}\
-         SELECT DISTINCT gc.genre_folded AS genre_folded, \
-         lower(aie.provider_artist_id) AS artist_mbid \
-         FROM genre_credits gc JOIN local_artist_external_identities aie \
-         ON aie.local_artist_id = gc.local_artist_id AND aie.provider = 'musicbrainz' \
-         ORDER BY gc.genre_folded, artist_mbid",
-        genre_filter(genres)
-    )
+/// `MIX_TRACKS_BY_ID`: binds the JSON list of tracks.
+pub(super) fn mix_tracks_by_id(rule: MineRule) -> String {
+    rule.text(format!(
+        "SELECT * FROM ({MIX_TRACK_SELECT}{}) WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        rule.on("a", "id")
+    ))
 }
 
 /// `LIBRARY_ARTIST_NAMES`.
@@ -1502,122 +1149,6 @@ pub(super) fn learned_artist_genres(artists: ListLen) -> String {
     )
 }
 
-/// `ANNIVERSARY_ALBUMS`.
-pub(super) fn anniversary_albums(years: ListLen) -> String {
-    format!(
-        "{ANNIVERSARY_ALBUMS_START}{}) \
-         GROUP BY a.id ORDER BY a.year ASC, a.title COLLATE NOCASE, a.id LIMIT ?",
-        marks(years)
-    )
-}
-
-/// `GENRE_REVISIONS`.
-pub(super) fn genre_revisions(genres: ListLen) -> String {
-    format!(
-        "SELECT genre_folded, value FROM catalog_genre_artwork_revisions \
-         WHERE genre_folded IN ({})",
-        marks(genres)
-    )
-}
-
-/// `ART_CANDIDATES`: binds a folded genre and its ordinal for each genre.
-pub(super) fn art_candidates(genres: ListLen) -> String {
-    let values = vec!["(?,?)"; genres.get()].join(",");
-    format!(
-        "WITH requested(genre_folded, ordinal) AS (VALUES {values}), \
-         candidates AS (SELECT r.genre_folded, a.id AS album_id, a.title AS album_title, \
-           a.album_artist_name, a.album_artist_id, COUNT(*) AS match_count, \
-           w.version AS cover_version, w.content_hash, w.source, \
-           CASE WHEN w.source = 'embedded' THEN emb.file_path ELSE w.source_locator END AS path, \
-           {tracks} AS tracks \
-         FROM requested r JOIN local_track_genres g ON g.folded_name = r.genre_folded \
-         JOIN local_tracks t ON t.id = g.local_track_id AND +t.availability = 'indexed' \
-         JOIN local_albums a ON a.id = t.local_album_id AND a.retired_into_album_id IS NULL \
-         JOIN local_album_artwork w ON w.local_album_id = a.id \
-           AND w.source IN ('folder','embedded') \
-         LEFT JOIN local_tracks emb ON emb.id = w.source_locator AND w.source = 'embedded' \
-           AND emb.availability = 'indexed' \
-         GROUP BY r.genre_folded, a.id) \
-         SELECT r.genre_folded AS genre_folded, COALESCE(rev.value, 0) AS revision, \
-           c.album_id AS album_id, c.album_title AS album_title, \
-           c.album_artist_name AS album_artist_name, c.album_artist_id AS album_artist_id, \
-           c.match_count AS match_count, c.cover_version AS cover_version, \
-           c.content_hash AS content_hash, c.source AS source, c.path AS path, c.tracks AS tracks \
-         FROM requested r \
-         LEFT JOIN catalog_genre_artwork_revisions rev ON rev.genre_folded = r.genre_folded \
-         LEFT JOIN candidates c ON c.genre_folded = r.genre_folded \
-         ORDER BY r.ordinal, c.match_count DESC, c.album_id",
-        tracks = art_tracks_column("emb")
-    )
-}
-
-/// `RADIO_TRACKS_BY_ARTISTS`: binds the artists twice, then the limit.
-pub(super) fn radio_tracks_by_artists(artists: ListLen) -> String {
-    let rows = vec!["(?)"; artists.get()].join(",");
-    format!(
-        "WITH wanted(mbid) AS (VALUES {rows} UNION VALUES {rows}), \
-         candidates(id) AS ( \
-           SELECT t.id FROM local_artist_external_identities ae \
-           JOIN local_track_artists ta ON ta.local_artist_id = ae.local_artist_id AND ta.position = 0 \
-           JOIN local_tracks t ON t.id = ta.local_track_id \
-           WHERE ae.provider = 'musicbrainz' \
-             AND lower(ae.provider_artist_id) IN (SELECT mbid FROM wanted) \
-             AND t.availability = 'indexed' \
-           UNION \
-           SELECT t.id FROM local_artist_external_identities ae \
-           JOIN local_albums a ON a.album_artist_id = ae.local_artist_id \
-           JOIN local_tracks t ON t.local_album_id = a.id \
-           WHERE ae.provider = 'musicbrainz' \
-             AND lower(ae.provider_artist_id) IN (SELECT mbid FROM wanted) \
-             AND a.retired_into_album_id IS NULL \
-             AND t.availability = 'indexed' \
-           UNION \
-           SELECT t.id FROM local_tracks t \
-           WHERE t.availability = 'indexed' \
-             AND ((t.embedded_artist_mbid IS NOT NULL \
-                   AND lower(t.embedded_artist_mbid) IN (SELECT mbid FROM wanted)) \
-               OR (t.embedded_album_artist_mbid IS NOT NULL \
-                   AND lower(t.embedded_album_artist_mbid) IN (SELECT mbid FROM wanted))) \
-         ) \
-         {RADIO_TRACK_COLUMNS}FROM ({RADIO_TRACK_SELECT} AND t.id IN (SELECT id FROM candidates)) \
-         WHERE release_group_mbid IS NOT NULL \
-           AND (artist_mbid IN (SELECT mbid FROM wanted) \
-                OR album_artist_mbid IN (SELECT mbid FROM wanted)) \
-         ORDER BY RANDOM() LIMIT ?"
-    )
-}
-
-/// `RADIO_TRACKS_BY_IDS`: binds the ids.
-pub(super) fn radio_tracks_by_ids(ids: ListLen) -> String {
-    format!(
-        "{RADIO_TRACK_COLUMNS}FROM ({RADIO_TRACK_SELECT}) WHERE id IN ({})",
-        marks(ids)
-    )
-}
-
-/// `RADIO_TRACKS_OF_ALBUMS`: binds the albums, then the limit.
-pub(super) fn radio_tracks_of_albums(albums: ListLen) -> String {
-    let rows = vec!["(?)"; albums.get()].join(",");
-    format!(
-        "WITH wanted(mbid) AS (VALUES {rows}), \
-         candidates(id) AS ( \
-           SELECT t.id FROM local_album_external_identities ae \
-           JOIN local_tracks t ON t.local_album_id = ae.local_album_id \
-           WHERE ae.provider = 'musicbrainz' \
-             AND lower(ae.release_group_mbid) IN (SELECT mbid FROM wanted) \
-             AND t.availability = 'indexed' \
-           UNION \
-           SELECT t.id FROM local_tracks t \
-           WHERE t.embedded_release_group_mbid IS NOT NULL \
-             AND lower(t.embedded_release_group_mbid) IN (SELECT mbid FROM wanted) \
-             AND t.availability = 'indexed' \
-         ) \
-         {RADIO_TRACK_COLUMNS}FROM ({RADIO_TRACK_SELECT} AND t.id IN (SELECT id FROM candidates)) \
-         WHERE release_group_mbid IN (SELECT mbid FROM wanted) \
-         ORDER BY disc_number, track_number, id LIMIT ?"
-    )
-}
-
 /// `RESOLUTIONS`.
 pub(super) fn resolutions(ids: ListLen) -> String {
     format!(
@@ -1625,50 +1156,4 @@ pub(super) fn resolutions(ids: ListLen) -> String {
          WHERE source_mbid_lower IN ({})",
         marks(ids)
     )
-}
-
-#[cfg(test)]
-mod plan_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn radio_tracks_of_albums_uses_indexes_without_scanning_local_tracks() {
-        let dir = std::env::temp_dir().join(format!("dn-radio-plan-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("radio-plan.db");
-        droppedneedle_kernel::db::migrate::migrate_file(
-            &path,
-            &droppedneedle_kernel::schema::CHAIN,
-        )
-        .unwrap();
-        let runtime = droppedneedle_kernel::db::factory::open_runtime(
-            &droppedneedle_kernel::db::factory::DbConfig::new(
-                &path,
-                std::sync::Arc::new(droppedneedle_kernel::clock::SystemClock),
-            ),
-        )
-        .await
-        .unwrap();
-        let sql = format!(
-            "EXPLAIN QUERY PLAN {}",
-            radio_tracks_of_albums(ListLen::new(2))
-        );
-        let plan: String = runtime
-            .db()
-            .read("test.plan.radio_albums", move |conn| {
-                let mut stmt = conn.prepare(&sql)?;
-                let details: Vec<String> = stmt
-                    .query_map(rusqlite::params!["rg-1", "rg-2", 25_i64], |row| row.get(3))?
-                    .collect::<Result<_, _>>()?;
-                Ok::<_, droppedneedle_kernel::db::DbError>(details.join("\n"))
-            })
-            .await
-            .unwrap();
-        assert!(
-            !plan.contains("SCAN t"),
-            "RADIO_TRACKS_OF_ALBUMS must not full-scan local_tracks:\n{plan}"
-        );
-        runtime.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

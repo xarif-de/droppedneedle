@@ -39,8 +39,8 @@ use crate::subsonic::value::{
 use crate::subsonic::{
     Credentials, Ctx, Settings, classify, endpoint, failure, normalize_endpoint,
 };
-use crate::subsonic::{picture, share};
-use droppedneedle_auth::compat_auth::jellyfin::extract_token;
+use crate::subsonic::{picture, share, share_page};
+use droppedneedle_auth::compat_auth::jellyfin::{MAX_AUTH_VALUE_LENGTH, extract_token};
 use droppedneedle_auth::compat_auth::prod::{CompatPasswords, SecretMatch};
 use droppedneedle_auth::compat_auth::subsonic::decode_subsonic_password;
 use droppedneedle_auth::session::client_ip::ClientIp;
@@ -52,13 +52,9 @@ use droppedneedle_kernel::mount::CompatRoutes;
 /// answer on a compat path, so native 404/405s there are indistinguishable
 /// from disabled-protocol 404s (no enablement enumeration via CORS).
 pub fn stamp_cors(response: &mut Response) {
+    let headers = response.headers_mut();
     for (name, value) in cors::HEADERS {
-        if let (Ok(name), Ok(value)) = (
-            axum::http::HeaderName::from_bytes(name.as_bytes()),
-            axum::http::HeaderValue::from_str(value),
-        ) {
-            response.headers_mut().insert(name, value);
-        }
+        headers.insert(name, value);
     }
 }
 
@@ -96,13 +92,11 @@ pub fn canonicalize_case(templates: &[&str], request: &mut Request) {
     }
 }
 
-/// CORS layer: every compat response carries `*` with creds off.
-/// Preflights never reach this layer: [`preflight`] answers them.
-pub async fn cors_layer(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    stamp_cors(&mut response);
-    response
-}
+/// Jellyfin token resolution stashed by [`limits_layer`] so
+/// `jellyfin::router::sign_in` reuses the already-resolved [`SecretMatch`]
+/// instead of running a second SQLite + SHA-256 lookup.
+#[derive(Clone)]
+pub(crate) struct ResolvedToken(pub SecretMatch);
 
 /// Rate-limit layer state: the shared buckets, a monotonic clock origin,
 /// the app passwords for principal labeling, and the Subsonic settings for
@@ -145,17 +139,6 @@ impl CompatLimits {
         self.started.elapsed().as_secs_f64()
     }
 
-    /// The bucket a Jellyfin token takes: its user's, or its own for a
-    /// revoked app password. `None` when the token is unknown or the store
-    /// fails (the request then signs in or fails on its own).
-    async fn token_principal(&self, token: &str, ip: &str) -> Option<String> {
-        match self.passwords.match_secret(token).await.ok()? {
-            SecretMatch::Live(user) => Some(auth::principal_label(Some(&user.id), ip)),
-            SecretMatch::Revoked(app_password_id) => Some(auth::revoked_label(&app_password_id)),
-            SecretMatch::Unknown => None,
-        }
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, ratelimit::CompatRateLimits> {
         self.limits
             .lock()
@@ -195,16 +178,15 @@ fn sniff_query(raw_query: Option<&str>) -> (SubsonicFormat, Option<String>) {
     sniff_format(&values("f"), &values("callback"))
 }
 
-/// Protocol-shaped limit reject with `Retry-After`. The open picture
-/// address answers an empty 429: a picture loader would keep an envelope
-/// as a broken picture.
+/// Protocol-shaped limit reject with `Retry-After` and compat CORS headers.
+/// The open picture address answers an empty 429: a picture loader would keep
+/// an envelope as a broken picture.
 fn limit_reject(
-    path: &str,
+    low: &str,
     raw_query: Option<&str>,
     retry_after: u64,
     settings: &Settings,
 ) -> Response {
-    let low = path.to_lowercase();
     let mut response = if low.starts_with("/subsonic") && low != picture::PATH {
         let (format, callback) = sniff_query(raw_query);
         let rendered = render_error(
@@ -224,6 +206,7 @@ fn limit_reject(
             .headers_mut()
             .insert(axum::http::header::RETRY_AFTER, value);
     }
+    stamp_cors(&mut response);
     response
 }
 
@@ -263,15 +246,23 @@ pub fn server_error_response(
             .headers_mut()
             .insert(axum::http::header::RETRY_AFTER, value);
     }
+    if low.starts_with("/share/jam/") {
+        crate::jam_guests::stamp_guest_headers(response.headers_mut());
+    }
     stamp_cors(&mut response);
     response
 }
 
-/// Rate-limit layer. Every request first takes the auth-failure lockout
-/// pre-check (else `stream`/`download` would be a brute-force bypass around
-/// backoff). Media and artwork then skip the token buckets. The public-IP
-/// bucket applies only to unauthenticated routes: the Subsonic public
-/// endpoint and the public rows of the Jellyfin route table. Signed-in
+/// Rate-limit layer. Every request except `/share/` pages first takes the
+/// auth-failure lockout pre-check (no `/share/` page takes a password, so
+/// wrong app passwords on the same address do not close them;
+/// `stream`/`download` still take it so they are not a brute-force bypass
+/// around backoff). Media and artwork then skip the token buckets, and
+/// `/share/jam/` skips the layer's public-IP bucket because its own `gate`
+/// verifies the link signature first and then charges at most one bucket
+/// from the dedicated guest table. The public-IP bucket applies only to
+/// unauthenticated routes: the Subsonic public endpoint, share links under
+/// `/share/`, and the public rows of the Jellyfin route table. Signed-in
 /// Jellyfin callers take their principal bucket here (labeled by a token
 /// lookup with no use stamp), and a revoked app password takes a bucket of
 /// its own; Subsonic principal buckets run post-verify in the adapter.
@@ -287,9 +278,9 @@ pub async fn limits_layer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path().to_owned();
-    let method = request.method().to_string();
-    let exempt = ratelimit::skips_buckets(&path);
+    let path_low = request.uri().path().to_lowercase();
+    let method = request.method().clone();
+    let exempt = ratelimit::skips_buckets_lower(&path_low);
     let client = limit_ip(&request, &state.trusted_proxies);
     // The Subsonic adapter keys its post-verify buckets on the same value.
     if let Some(client) = client {
@@ -297,43 +288,53 @@ pub async fn limits_layer(
     }
     let ip = ratelimit::client_key(client);
     let now = state.now();
-    let raw_query = request.uri().query().map(str::to_owned);
-    let reject = |retry_after: u64| {
-        limit_reject(
-            &path,
-            raw_query.as_deref(),
+    let is_share = path_low.starts_with("/share/");
+    let is_jam_guest = path_low.starts_with("/share/jam/");
+    if !is_share && let Some(retry_after) = auth::auth_locked_out(&mut state.lock(), &ip, now) {
+        return limit_reject(
+            &path_low,
+            request.uri().query(),
             retry_after,
             &state.settings.subsonic(),
-        )
-    };
-    if let Some(retry_after) = auth::auth_locked_out(&mut state.lock(), &ip, now) {
-        return reject(retry_after);
+        );
     }
-    let is_jellyfin = path.to_lowercase().starts_with("/jellyfin");
+    let is_jellyfin = path_low.starts_with("/jellyfin");
     let anonymous = if is_jellyfin {
         // The template axum matched, so the route table and the router
         // never disagree on which route this is.
         request
             .extensions()
             .get::<MatchedPath>()
-            .is_some_and(|matched| auth::jellyfin_is_anonymous(&method, matched.as_str()))
-    } else if crate::subsonic::share::is_share_path(&path) {
+            .is_some_and(|matched| auth::jellyfin_is_anonymous(method.as_str(), matched.as_str()))
+    } else if is_share {
         true
     } else {
-        auth::subsonic_is_public(path.rsplit('/').next().unwrap_or(""))
+        auth::subsonic_is_public(path_low.rsplit('/').next().unwrap_or(""))
     };
     if !exempt
+        && !is_jam_guest
         && anonymous
         && let Some(retry_after) = state.lock().public_retry_after(&ip, now)
     {
-        return reject(retry_after);
+        return limit_reject(
+            &path_low,
+            request.uri().query(),
+            retry_after,
+            &state.settings.subsonic(),
+        );
     }
     // What a Jellyfin caller presented, as the keyed hash that folds
     // repeats of one refused credential: the sign-in body, read only once
     // the public bucket let it through, or the token.
+    let sign_in_req = is_jellyfin && is_sign_in(&request);
+    let jellyfin_token = if is_jellyfin && !sign_in_req {
+        label_token(&request)
+    } else {
+        None
+    };
     let presented = if !is_jellyfin {
         None
-    } else if is_sign_in(&request) {
+    } else if sign_in_req {
         let (parts, body) = request.into_parts();
         let body = sign_in_body(body).await;
         let fingerprint = state
@@ -342,7 +343,7 @@ pub async fn limits_layer(
         request = Request::from_parts(parts, Body::from(body));
         Some(fingerprint)
     } else {
-        label_token(&request).map(|token| {
+        jellyfin_token.as_deref().map(|token| {
             state
                 .lock()
                 .fingerprint(&[b"jellyfin:token".as_slice(), token.as_bytes()])
@@ -356,23 +357,41 @@ pub async fn limits_layer(
         _ => None,
     };
     if let Some(retry_after) = repeat {
-        return reject(retry_after);
+        return limit_reject(
+            &path_low,
+            request.uri().query(),
+            retry_after,
+            &state.settings.subsonic(),
+        );
     }
     if !exempt
         && !anonymous
-        && is_jellyfin
-        && let Some(token) = label_token(&request)
-        && let Some(principal) = state.token_principal(&token, &ip).await
+        && let Some(token) = jellyfin_token.as_deref()
+        && token.len() <= MAX_AUTH_VALUE_LENGTH
+        && let Ok(matched) = state.passwords.match_secret(token).await
     {
-        let mutation = ratelimit::is_mutation_request(&method, &path);
-        if let Some(retry_after) = state
-            .lock()
-            .principal_retry_after(&principal, mutation, now)
-        {
-            return reject(retry_after);
+        let principal = match &matched {
+            SecretMatch::Live(user) => Some(auth::principal_label(Some(&user.id), &ip)),
+            SecretMatch::Revoked(app_password_id) => Some(auth::revoked_label(app_password_id)),
+            SecretMatch::Unknown => None,
+        };
+        request.extensions_mut().insert(ResolvedToken(matched));
+        if let Some(principal) = principal {
+            let mutation = ratelimit::is_mutation_request_lower(method.as_str(), &path_low);
+            if let Some(retry_after) = state
+                .lock()
+                .principal_retry_after(&principal, mutation, now)
+            {
+                return limit_reject(
+                    &path_low,
+                    request.uri().query(),
+                    retry_after,
+                    &state.settings.subsonic(),
+                );
+            }
         }
     }
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
     if is_jellyfin
         && response.status() == StatusCode::UNAUTHORIZED
         && response
@@ -386,6 +405,7 @@ pub async fn limits_layer(
             None => auth::record_auth_denial(&mut limits, &ip, now),
         };
     }
+    stamp_cors(&mut response);
     response
 }
 
@@ -531,6 +551,7 @@ pub fn subsonic_routes(state: SubsonicState) -> CompatRoutes {
                 .head(subsonic_dispatch),
         )
         .at(picture::PATH, get(subsonic_picture).head(subsonic_picture))
+        .at("/share/fonts/{file}", get(share_font).head(share_font))
         .at("/share/{token}", get(share_page).head(share_page))
         .at("/share/{token}/{index}", get(share_song).head(share_song))
         .at(
@@ -627,9 +648,44 @@ async fn share_page(
     };
     let settings = state.settings.subsonic();
     share_response(
-        share::page(&state.store, &settings, &id, &sig, head).await,
+        share::page(
+            &state.store,
+            &settings,
+            &id,
+            &sig,
+            head,
+            share_address(&state.settings, &state.listener, None).as_deref(),
+        )
+        .await,
         head,
     )
+}
+
+/// A font the share pages use, so they need nothing outside `/share/`.
+/// Like every `/share/` address it is the empty 404 while share links are
+/// off.
+async fn share_font(
+    State(state): State<SubsonicState>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+) -> Response {
+    use axum::http::header;
+    let font = path
+        .ok()
+        .filter(|_| state.settings.subsonic().shares_enabled)
+        .and_then(|Path(file)| share_page::font(&file));
+    match font {
+        Some(bytes) => (
+            [
+                (header::CONTENT_TYPE, "font/woff2"),
+                (header::CACHE_CONTROL, "public, max-age=604800"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CONTENT_SECURITY_POLICY, share::MEDIA_POLICY),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// One of a share's songs, with ranges.
@@ -674,7 +730,15 @@ async fn share_cover(
     };
     let settings = state.settings.subsonic();
     share_response(
-        share::cover(&state.store, &settings, &id, &sig, index).await,
+        share::cover(
+            &state.store,
+            &settings,
+            &id,
+            &sig,
+            index,
+            share::cover_size(raw_query.as_deref()),
+        )
+        .await,
         head,
     )
 }
@@ -883,10 +947,12 @@ async fn subsonic_dispatch(
     };
     let scoped_store = principal
         .as_ref()
-        .map(|principal| state.store.for_caller(principal.user_id()));
-    let scoped_audio = principal
-        .as_ref()
-        .map(|principal| state.audio.for_caller(principal.user_id()));
+        .map(|principal| state.store.for_caller(&principal.profile));
+    let scoped_audio = principal.as_ref().map(|principal| {
+        state
+            .audio
+            .for_caller(principal.user_id(), principal.profile.restricted())
+    });
     let conditions =
         droppedneedle_media::stream::framing::StreamConditions::from_headers(&parts.headers);
     let ctx = Ctx {

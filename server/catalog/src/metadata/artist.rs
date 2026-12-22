@@ -9,6 +9,7 @@ use droppedneedle_providers::degradation::scoped;
 use droppedneedle_providers::musicbrainz::{
     Criticality, MAX_PAGE_LIMIT, MbArtist, ReleaseGroupRef,
 };
+use droppedneedle_providers::wikidata::ArtistPictureIds;
 use droppedneedle_providers::{CacheKey, Fetched, Policy, ProviderError, RequestPriority, Source};
 
 use super::error::CatalogError;
@@ -16,7 +17,7 @@ use super::mapping;
 use super::models::{
     ArtistExtendedInfo, ArtistImages, ArtistInfo, ArtistPurchaseOptionsResponse, ArtistReleases,
     CatalogSource, ExternalLink, LifeSpan, OwnedRelease, OwnedReleases, PluginDetails,
-    PurchaseLink, ReleaseItem,
+    PurchaseLink, ReleaseItem, ReleaseType,
 };
 use super::{Answer, BIOGRAPHY, Catalog, is_mbid, mb_error, mb_search_error, record_mb_down};
 use crate::artwork::ArtistImageCandidate;
@@ -24,6 +25,8 @@ use crate::artwork::cache::ImageCredit;
 use crate::artwork::warm::WarmTargets;
 use crate::collections::state::AutoDownloadState;
 use crate::discover::facts::MeteredSource;
+use crate::local::models::LibraryPlace;
+use crate::local::view::LibraryView;
 use droppedneedle_kernel::runtime_config::sections::MbSourceMode;
 
 /// Most discography pages fetched per artist.
@@ -32,6 +35,10 @@ const MAX_RELEASE_GROUP_PAGES: u32 = 10;
 const BIO_LANGUAGE: &str = "en";
 /// Most tags and most aliases shown on the header.
 const MAX_TAGS: usize = 10;
+/// How long a failed discography walk keeps serving page 0 before retrying.
+const WARMING_FAILURE_COOLDOWN_MS: i64 = 30_000;
+/// Most in-memory warming or cooling-down discographies held at once.
+const MAX_WARMING_DISCOGRAPHIES: usize = 64;
 
 /// The cached projection of one MusicBrainz artist lookup. `None` is a
 /// definitive miss.
@@ -178,18 +185,87 @@ pub struct ReleaseGroupList {
     /// Release groups MusicBrainz lists for the artist, before filtering.
     #[serde(default)]
     pub total: u64,
-    /// Whether the walker is still fetching the rest. Such a list is never
-    /// stored.
+    /// Whether the walker is still fetching the rest (or cooling down after a
+    /// failure). True for in-memory warming page 0, which is never stored.
     #[serde(skip)]
     pub walking: bool,
 }
 
+/// In-memory page 0 held while a large discography walks or cools down after a
+/// failure. Both variants carry `complete: false, walking: true` so
+/// `complete_release_groups` returns `Ok(None)` and Discover never stores a
+/// partial page-0 list as complete.
+pub(super) enum WarmingDiscography {
+    Running(ReleaseGroupList),
+    Failed {
+        list: ReleaseGroupList,
+        until_ms: i64,
+    },
+}
+
+/// Removes a discography's `Running` entry if the walker panics or is dropped
+/// before polling to completion.
+struct WarmingGuard {
+    catalog: Catalog,
+    key: String,
+    armed: bool,
+}
+
+impl WarmingGuard {
+    /// Clear the entry after `walk_discography` has already queued the
+    /// complete row in `CacheDb`.
+    fn complete(mut self) {
+        self.armed = false;
+        self.catalog
+            .inner
+            .warming_discographies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&self.key);
+    }
+
+    /// Transition `Running(list)` to a cooldown `Failed` entry in place so
+    /// polls keep reusing page 0 until `until_ms`.
+    fn fail(mut self, now_ms: i64) {
+        self.armed = false;
+        let until_ms = now_ms.saturating_add(WARMING_FAILURE_COOLDOWN_MS);
+        let mut warming = self
+            .catalog
+            .inner
+            .warming_discographies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entry) = warming.get_mut(&self.key)
+            && let WarmingDiscography::Running(list) = entry
+        {
+            let list = std::mem::take(list);
+            *entry = WarmingDiscography::Failed { list, until_ms };
+        }
+    }
+}
+
+impl Drop for WarmingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.catalog
+                .inner
+                .warming_discographies
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&self.key);
+        }
+    }
+}
+
 /// A discography split into the three sections the pages show, each
 /// newest first, filtered by the release-type preferences and flagged
-/// against the library.
+/// against the library. `albums` is the album-like section: every kept
+/// primary type but EP and Single lands there, Broadcast and Other
+/// included.
 #[derive(Debug, Clone, Default)]
 pub struct Discography {
-    /// Albums.
+    /// Albums, and every other kept primary type but EP and Single
+    /// (Broadcast, Other).
     pub albums: Vec<ReleaseItem>,
     /// EPs.
     pub eps: Vec<ReleaseItem>,
@@ -241,13 +317,74 @@ impl Catalog {
     /// Cache key of the MusicBrainz artist detail.
     pub(super) fn artist_detail_key(&self, mbid: &str) -> CacheKey {
         let (_, namespace) = self.upstream().musicbrainz(RequestPriority::UserInitiated);
-        CacheKey::new(Source::MusicBrainz, &[&namespace, "artist", mbid])
+        CacheKey::new(
+            Source::MusicBrainz,
+            &[&namespace, "artist", &mbid.to_ascii_lowercase()],
+        )
     }
 
     /// Cache key of the artist's release-group list.
     pub(super) fn release_groups_key(&self, mbid: &str) -> CacheKey {
         let (_, namespace) = self.upstream().musicbrainz(RequestPriority::UserInitiated);
-        CacheKey::new(Source::MusicBrainz, &[&namespace, "artist_rgs", mbid])
+        CacheKey::new(
+            Source::MusicBrainz,
+            &[&namespace, "artist_rgs", &mbid.to_ascii_lowercase()],
+        )
+    }
+
+    /// Cache key for Wikidata artist ids (`P18` + `P2850`).
+    pub(super) fn artist_picture_ids_key(qid: &str) -> CacheKey {
+        CacheKey::new(Source::Wikidata, &["artist_wikidata_ids", qid])
+    }
+
+    /// Cached Wikidata `P18` (Commons filename) and `P2850` (Apple Music
+    /// artist id) for `qid`, shared between biography, top-songs, and artwork
+    /// lookup.
+    pub(super) async fn wikidata_picture_ids(
+        &self,
+        qid: &str,
+        priority: RequestPriority,
+    ) -> Result<Option<ArtistPictureIds>, CatalogError> {
+        let key = Self::artist_picture_ids_key(qid);
+        let catalog = self.clone();
+        let qid = qid.to_owned();
+        self.cached(&key, BIOGRAPHY, priority, move |priority| async move {
+            let ids = catalog
+                .upstream()
+                .wikidata()
+                .artist_picture_ids(&qid, priority)
+                .await
+                .map_err(CatalogError::Unavailable)?;
+            Ok(match ids {
+                Some(ids) => Fetched::Found(ids),
+                None => Fetched::Missing,
+            })
+        })
+        .await
+    }
+
+    /// Cached Wikidata item id (`Q...`) matched by MusicBrainz artist id (`P434`).
+    pub(super) async fn wikidata_item_for_mbid(
+        &self,
+        mbid: &str,
+        priority: RequestPriority,
+    ) -> Result<Option<String>, CatalogError> {
+        let normalized = mbid.to_ascii_lowercase();
+        let key = CacheKey::new(Source::Wikidata, &["p434_item", &normalized]);
+        let catalog = self.clone();
+        self.cached(&key, BIOGRAPHY, priority, move |priority| async move {
+            let item = catalog
+                .upstream()
+                .wikidata()
+                .item_for_musicbrainz_artist(&normalized, priority)
+                .await
+                .map_err(CatalogError::Unavailable)?;
+            Ok(match item {
+                Some(qid) => Fetched::Found(qid),
+                None => Fetched::Missing,
+            })
+        })
+        .await
     }
 
     /// Cache key of TheAudioDB's artist art.
@@ -321,14 +458,26 @@ impl Catalog {
     /// `GET /artists/{artist_mbid}`: the header, the discography in three
     /// sections, and the caller's follow state.
     /// A dead MusicBrainz falls back to the library's own rows.
-    pub async fn artist(&self, user_id: &str, raw_mbid: &str) -> Result<ArtistInfo, CatalogError> {
+    pub async fn artist(
+        &self,
+        view: &LibraryView,
+        raw_mbid: &str,
+    ) -> Result<ArtistInfo, CatalogError> {
         let mbid = checked_mbid(raw_mbid, "artist")?;
         let (result, context) =
             scoped(self.build_artist(&mbid, RequestPriority::UserInitiated)).await;
         let mut info = result?;
         self.warm_covers("artist", artist_targets(&info));
         info.service_status = mapping::service_status(&context);
-        if let Some(follow) = self.follows().status(user_id, &info.musicbrainz_id).await {
+        (info.in_library, info.appears_in_library, info.place) =
+            self.artist_relationship(view, &info.musicbrainz_id).await;
+        let sections = [&mut info.albums, &mut info.singles, &mut info.eps];
+        self.flag_releases(view, sections).await;
+        if let Some(follow) = self
+            .follows()
+            .status(view.user_id(), &info.musicbrainz_id)
+            .await
+        {
             info.followed = follow.followed;
             info.auto_download = follow.auto_download;
             info.auto_download_state = follow.auto_download_state;
@@ -336,6 +485,8 @@ impl Catalog {
         Ok(info)
     }
 
+    /// The artist page as MusicBrainz or the library has it, with no
+    /// library marks: [`Self::artist`] adds the reader's.
     pub(super) async fn build_artist(
         &self,
         mbid: &str,
@@ -358,7 +509,6 @@ impl Catalog {
             Answer::Library(local) => {
                 tracing::warn!(artist = %mbid, "musicbrainz unavailable; artist page from the library");
                 let discography = self.local_discography(mbid).await?.unwrap_or_default();
-                let (in_library, appears_in_library) = self.artist_relationship(mbid).await;
                 return Ok(ArtistInfo {
                     name: local.name,
                     musicbrainz_id: mbid.to_owned(),
@@ -370,8 +520,9 @@ impl Catalog {
                     aliases: Vec::new(),
                     external_links: Vec::new(),
                     images: self.cached_artist_images(mbid).await.unwrap_or_default(),
-                    in_library,
-                    appears_in_library,
+                    in_library: false,
+                    appears_in_library: false,
+                    place: LibraryPlace::NotHeld,
                     release_group_count: discography.albums.len() as u64,
                     albums: discography.albums,
                     singles: discography.singles,
@@ -384,7 +535,6 @@ impl Catalog {
                 });
             }
         };
-        let (in_library, appears_in_library) = self.artist_relationship(&detail.mbid).await;
         let images = self
             .cached_artist_images(&detail.mbid)
             .await
@@ -392,7 +542,7 @@ impl Catalog {
         // The discography decorates the header; a failed browse leaves the
         // sections empty with the outage noted, never fails the header.
         let (discography, release_group_count) = match list {
-            Ok(list) => (self.discography(&list).await, list.total),
+            Ok(list) => (self.discography(&list), list.total),
             Err(error) => {
                 record_mb_down(&error);
                 tracing::warn!(artist = %mbid, %error, "artist discography unavailable");
@@ -410,8 +560,9 @@ impl Catalog {
             aliases: detail.aliases,
             external_links: detail.external_links,
             images,
-            in_library,
-            appears_in_library,
+            in_library: false,
+            appears_in_library: false,
+            place: LibraryPlace::NotHeld,
             albums: discography.albums,
             singles: discography.singles,
             eps: discography.eps,
@@ -425,9 +576,18 @@ impl Catalog {
     }
 
     /// The artist's library relationship: (leads an album, appears on an
-    /// album led by someone else). A failed read logs and reads as neither.
-    async fn artist_relationship(&self, mbid: &str) -> (bool, bool) {
-        let owned = !self.artist_flags(&[mbid.to_owned()]).await.is_empty();
+    /// album led by someone else, where they stand for `view`). A failed
+    /// read logs and reads as neither.
+    async fn artist_relationship(
+        &self,
+        view: &LibraryView,
+        mbid: &str,
+    ) -> (bool, bool, LibraryPlace) {
+        let place = self
+            .artist_flags(view, &[mbid.to_owned()])
+            .await
+            .into_values()
+            .next();
         let appears = self
             .local()
             .artist_appears(mbid)
@@ -436,7 +596,7 @@ impl Catalog {
                 tracing::warn!(%error, "library appearance read failed; showing none");
                 false
             });
-        (owned, appears)
+        (place.is_some(), appears, place.unwrap_or_default())
     }
 
     /// TheAudioDB images already in the cache; never dials out, so the
@@ -483,21 +643,25 @@ impl Catalog {
     }
 
     /// Whether background MusicBrainz reads still have room under today's
-    /// ceiling. Only official MusicBrainz is metered; mirrors/BrainzMash
-    /// always have room.
+    /// ceiling. Unreadable MusicBrainz settings fail closed; mirrors and
+    /// BrainzMash always have room; only official MusicBrainz is metered.
     pub(super) async fn has_background_mb_budget(&self) -> bool {
-        let official = self
-            .upstream()
-            .settings()
-            .musicbrainz()
-            .is_some_and(|settings| settings.source_mode == MbSourceMode::Official);
-        if !official {
+        let Some(settings) = self.upstream().settings().musicbrainz() else {
+            return false;
+        };
+        if settings.source_mode != MbSourceMode::Official {
             return true;
         }
-        crate::discover::facts::plan::room(self.facts())
-            .await
-            .unwrap_or(0)
-            > 0
+        match crate::discover::facts::plan::room(self.facts()).await {
+            Ok(room) => room > 0,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the day's reads unreadable; skipping background MusicBrainz read"
+                );
+                false
+            }
+        }
     }
 
     /// TheAudioDB images as a settled answer: `Some(None)` when AudioDB has
@@ -637,15 +801,18 @@ impl Catalog {
             return Biography::default();
         }
         let (_, namespace) = self.upstream().musicbrainz(RequestPriority::UserInitiated);
-        let key = CacheKey::new(Source::Wikidata, &[&namespace, "bio", &detail.mbid]);
+        let key = CacheKey::new(
+            Source::Wikidata,
+            &[&namespace, "bio", &detail.mbid.to_ascii_lowercase()],
+        );
         let catalog = self.clone();
         let detail = detail.clone();
         let fetched = self
             .cached(&key, BIOGRAPHY, priority, move |priority| async move {
                 let wiki = catalog.upstream().wikidata();
                 // When wiki_url points at the same Wikidata entity as wikidata_id,
-                // read sitelink and P18 claim in one EntityData round-trip instead
-                // of making a second wbgetclaims call.
+                // read sitelink, P18 and P2850 in one EntityData round-trip instead
+                // of making separate wbgetclaims calls.
                 let shared_qid = detail
                     .wiki_url
                     .as_deref()
@@ -656,18 +823,27 @@ impl Catalog {
                         .entity_sitelink_and_image(&qid, BIO_LANGUAGE, priority)
                         .await
                     {
-                        Ok((title, maybe_p18)) => {
+                        Ok((title, maybe_ids)) => {
                             let description = match title {
                                 Some(title) => {
                                     wiki.wikipedia_extract(&title, BIO_LANGUAGE, priority).await
                                 }
                                 None => Ok(None),
                             };
-                            let image = match maybe_p18 {
-                                Some(Some(filename)) => {
-                                    wiki.commons_image(&filename, priority).await
+                            let image = match maybe_ids {
+                                Some(ids) => {
+                                    catalog.upstream().cache().keep(
+                                        &Self::artist_picture_ids_key(&qid),
+                                        BIOGRAPHY,
+                                        &Fetched::Found(ids.clone()),
+                                    );
+                                    match ids.commons_file {
+                                        Some(filename) => {
+                                            wiki.commons_image(&filename, priority).await
+                                        }
+                                        None => Ok(None),
+                                    }
                                 }
-                                Some(None) => Ok(None),
                                 None => wiki.get_artist_image(&qid, priority).await,
                             };
                             (description, image)
@@ -726,6 +902,16 @@ impl Catalog {
             Policy::DISCOGRAPHY,
             priority,
             move |priority| async move {
+                if let Some(list) = catalog.warming_discography(&store_key) {
+                    return Ok(Fetched::Partial(list));
+                }
+                // A walker may finish and queue the complete row between
+                // `get_or_fetch`'s cache read and this spawned flight running.
+                if let Some(bytes) = catalog.upstream().cache().get_bytes(&store_key).await
+                    && let Ok(list) = serde_json::from_slice::<ReleaseGroupList>(&bytes)
+                {
+                    return Ok(Fetched::Found(list));
+                }
                 let (client, _) = catalog.upstream().musicbrainz(priority);
                 let page = client
                     .browse_artist_release_groups(
@@ -758,13 +944,14 @@ impl Catalog {
                 }
                 // The first page stands in, unstored, until the walker
                 // stores the whole list.
-                catalog.spawn_discography_walker(artist, store_key, items.clone(), total);
-                Ok(Fetched::Partial(ReleaseGroupList {
+                let page0 = ReleaseGroupList {
                     items,
                     complete: false,
                     total,
                     walking: true,
-                }))
+                };
+                catalog.spawn_discography_walker(artist, store_key, page0.clone());
+                Ok(Fetched::Partial(page0))
             },
         )
         .await
@@ -827,10 +1014,10 @@ impl Catalog {
         Ok(Fetched::Found(list))
     }
 
-    /// Count one discography page read at `priority` against Discover's
+    /// Count one background MusicBrainz read at `priority` against Discover's
     /// daily ceiling on background reads, while the official MusicBrainz
     /// service answers them. A page a person waits on is not counted.
-    async fn count_page(&self, priority: RequestPriority) {
+    pub(super) async fn count_page(&self, priority: RequestPriority) {
         let official = self
             .upstream()
             .settings()
@@ -841,39 +1028,83 @@ impl Catalog {
         }
     }
 
+    /// In-memory page 0 for an active walk or unexpired failure cooldown.
+    /// Expired `Failed` entries are removed on sight.
+    fn warming_discography(&self, key: &CacheKey) -> Option<ReleaseGroupList> {
+        let now_ms = self.upstream().cache().clock().now_ms();
+        let mut warming = self
+            .inner
+            .warming_discographies
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match warming.get(key.as_str()) {
+            Some(WarmingDiscography::Running(list)) => Some(list.clone()),
+            Some(WarmingDiscography::Failed { list, until_ms }) if now_ms < *until_ms => {
+                Some(list.clone())
+            }
+            Some(WarmingDiscography::Failed { .. }) => {
+                warming.remove(key.as_str());
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Fetch the rest of a large discography at background priority and
-    /// cache the whole list. One walker per artist; a failure logs and
-    /// stores nothing, so the next visit tries again. Each page is counted
-    /// against Discover's daily ceiling.
-    fn spawn_discography_walker(
-        &self,
-        artist: String,
-        key: CacheKey,
-        seed: Vec<ReleaseGroupItem>,
-        total: u64,
-    ) {
-        {
+    /// cache the whole list. One walker per artist; page 0 stays in memory
+    /// for the life of the walk and across a short cooldown after failure.
+    /// Each page is counted against Discover's daily ceiling.
+    fn spawn_discography_walker(&self, artist: String, key: CacheKey, page0: ReleaseGroupList) {
+        let now_ms = self.upstream().cache().clock().now_ms();
+        let (seed, total) = {
             let mut warming = self
                 .inner
-                .warming
+                .warming_discographies
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            if !warming.insert(key.as_str().to_owned()) {
-                return;
+            match warming.get(key.as_str()) {
+                Some(WarmingDiscography::Running(_)) => return,
+                Some(WarmingDiscography::Failed { until_ms, .. }) if now_ms < *until_ms => return,
+                Some(WarmingDiscography::Failed { .. }) | None => {}
             }
-        }
+            warming.retain(|_, entry| {
+                !matches!(entry, WarmingDiscography::Failed { until_ms, .. } if *until_ms <= now_ms)
+            });
+            if warming.len() >= MAX_WARMING_DISCOGRAPHIES {
+                let oldest_failed = warming
+                    .iter()
+                    .filter_map(|(entry_key, entry)| match entry {
+                        WarmingDiscography::Failed { until_ms, .. } => Some((*until_ms, entry_key)),
+                        WarmingDiscography::Running(_) => None,
+                    })
+                    .min_by_key(|(until_ms, _)| *until_ms)
+                    .map(|(_, entry_key)| entry_key.clone());
+                if let Some(evicted) = oldest_failed {
+                    warming.remove(&evicted);
+                } else {
+                    tracing::debug!(artist = %artist, "warming discographies full; skipping walk");
+                    return;
+                }
+            }
+            let seed = page0.items.clone();
+            let total = page0.total;
+            warming.insert(key.as_str().to_owned(), WarmingDiscography::Running(page0));
+            (seed, total)
+        };
+        let guard = WarmingGuard {
+            catalog: self.clone(),
+            key: key.as_str().to_owned(),
+            armed: true,
+        };
         let catalog = self.clone();
         tokio::spawn(async move {
-            let outcome = catalog.walk_discography(&artist, &key, seed, total).await;
-            if let Err(error) = outcome {
-                tracing::warn!(artist = %artist, %error, "discography walk failed; nothing stored");
+            match catalog.walk_discography(&artist, &key, seed, total).await {
+                Ok(()) => guard.complete(),
+                Err(error) => {
+                    tracing::warn!(artist = %artist, %error, "discography walk failed; nothing stored");
+                    guard.fail(catalog.upstream().cache().clock().now_ms());
+                }
             }
-            catalog
-                .inner
-                .warming
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(key.as_str());
         });
     }
 
@@ -933,16 +1164,18 @@ impl Catalog {
     /// discography. A dead MusicBrainz falls back to the library's albums.
     pub async fn artist_releases(
         &self,
+        view: &LibraryView,
         raw_mbid: &str,
         offset: u32,
         limit: u32,
     ) -> Result<ArtistReleases, CatalogError> {
         let mbid = checked_mbid(raw_mbid, "artist")?;
         let (result, context) = scoped(self.build_releases(&mbid, offset, limit)).await;
-        result.map(|mut page| {
-            page.service_status = mapping::service_status(&context);
-            page
-        })
+        let mut page = result?;
+        page.service_status = mapping::service_status(&context);
+        let sections = [&mut page.albums, &mut page.singles, &mut page.eps];
+        self.flag_releases(view, sections).await;
+        Ok(page)
     }
 
     async fn build_releases(
@@ -965,7 +1198,7 @@ impl Catalog {
                 return Ok(paged(local, offset, limit, true, CatalogSource::Library));
             }
         };
-        let discography = self.discography(&list).await;
+        let discography = self.discography(&list);
         Ok(paged(
             discography,
             offset,
@@ -979,7 +1212,11 @@ impl Catalog {
     /// the whole discography that the library holds, unfiltered by the
     /// release-type preferences. Without MusicBrainz the list is empty and
     /// not complete.
-    pub async fn owned_releases(&self, raw_mbid: &str) -> Result<OwnedReleases, CatalogError> {
+    pub async fn owned_releases(
+        &self,
+        view: &LibraryView,
+        raw_mbid: &str,
+    ) -> Result<OwnedReleases, CatalogError> {
         let mbid = checked_mbid(raw_mbid, "artist")?;
         let (listed, context) =
             scoped(self.release_groups(&mbid, RequestPriority::UserInitiated)).await;
@@ -991,17 +1228,21 @@ impl Catalog {
             });
         };
         let ids: Vec<String> = list.items.iter().map(|item| item.id.clone()).collect();
-        let (owned, _) = self.album_flags(&ids).await;
+        let (owned, _) = self.album_flags(view, &ids).await;
         let mut items: Vec<OwnedRelease> = list
             .items
             .iter()
-            .filter(|item| owned.contains(&item.id.to_ascii_lowercase()))
-            .map(|item| OwnedRelease {
-                id: item.id.clone(),
-                title: item.title.clone(),
-                primary_type: item.primary_type.clone(),
-                secondary_types: item.secondary_types.clone(),
-                year: mapping::year_of(item.first_release_date.as_deref()),
+            .filter_map(|item| {
+                let held = owned.get(&item.id.to_ascii_lowercase())?;
+                Some(OwnedRelease {
+                    local_album_id: held.local_id.clone(),
+                    id: item.id.clone(),
+                    title: item.title.clone(),
+                    primary_type: item.primary_type.clone(),
+                    secondary_types: item.secondary_types.clone(),
+                    year: mapping::year_of(item.first_release_date.as_deref()),
+                    place: held.place,
+                })
             })
             .collect();
         items.sort_by_key(|item| (item.year.is_none(), std::cmp::Reverse(item.year)));
@@ -1013,9 +1254,10 @@ impl Catalog {
     }
 
     /// Split a release-group list into sections, filtered by the
-    /// release-type preferences and flagged against the library and the
-    /// request list.
-    pub(super) async fn discography(&self, list: &ReleaseGroupList) -> Discography {
+    /// release-type preferences; [`Self::flag_releases`] marks them. Only
+    /// EP and Single have a section of their own; every other kept primary
+    /// type is album-like.
+    pub(super) fn discography(&self, list: &ReleaseGroupList) -> Discography {
         let preferences = self.upstream().settings().preferences();
         let primary = mapping::type_set(&preferences.primary_types);
         let secondary = mapping::type_set(&preferences.secondary_types);
@@ -1035,31 +1277,29 @@ impl Catalog {
                 )
             })
             .collect();
-        let ids: Vec<String> = kept.iter().map(|item| item.id.clone()).collect();
-        let (owned, requested) = self.album_flags(&ids).await;
         let mut sections = Discography::default();
         for item in kept {
-            let id = item.id.to_ascii_lowercase();
-            let in_library = owned.contains(&id);
             let release = ReleaseItem {
                 id: item.id.clone(),
                 title: item.title.clone(),
                 release_type: item.primary_type.clone(),
                 first_release_date: item.first_release_date.clone(),
                 year: mapping::year_of(item.first_release_date.as_deref()),
-                in_library,
-                requested: !in_library && requested.contains(&id),
+                in_library: false,
+                place: LibraryPlace::NotHeld,
+                local_album_id: None,
+                requested: false,
             };
-            match item
-                .primary_type
-                .as_deref()
-                .map(str::to_lowercase)
-                .as_deref()
-            {
-                Some("album") => sections.albums.push(release),
-                Some("ep") => sections.eps.push(release),
-                Some("single") => sections.singles.push(release),
-                _ => {}
+            match ReleaseType::from_primary_type(item.primary_type.as_deref()) {
+                Some(ReleaseType::Ep) => sections.eps.push(release),
+                Some(ReleaseType::Single) => sections.singles.push(release),
+                // Everything else the preference filter kept is album-like:
+                // Album, and Broadcast/Other (both selectable in Settings),
+                // which have no section of their own. The item keeps its real
+                // MusicBrainz type.
+                Some(ReleaseType::Album | ReleaseType::Other) | None => {
+                    sections.albums.push(release)
+                }
             }
         }
         for section in [
@@ -1093,6 +1333,8 @@ impl Catalog {
                     first_release_date: None,
                     year: album.year,
                     in_library: true,
+                    place: LibraryPlace::NotHeld,
+                    local_album_id: None,
                     requested: false,
                 })
                 .collect(),

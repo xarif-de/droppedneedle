@@ -5,12 +5,12 @@
 	ListenBrainz recommendations turned off, says so.
 -->
 <script lang="ts">
+	import { profileHref, settingsHref } from '$lib/features/settings/state/settingsPages';
 	import { Plug } from 'lucide-svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
 	import VinylRecord from '$lib/ui/VinylRecord.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
-	import { withBasePath } from '$lib/utils/basePath';
 
 	interface Props {
 		artistName: string;
@@ -49,16 +49,12 @@
 				variant="primary"
 				icon={Plug}
 				class="dn-more__cta"
-				href={withBasePath('/profile#scrobbling')}
+				href={profileHref('my-listenbrainz')}
 			>
 				Connect a service
 			</Button>
 		{:else if authStore.isAdmin}
-			<Button
-				variant="primary"
-				class="dn-more__cta"
-				href={withBasePath('/settings?tab=listenbrainz')}
-			>
+			<Button variant="primary" class="dn-more__cta" href={settingsHref('listenbrainz')}>
 				Settings
 			</Button>
 		{/if}

@@ -39,7 +39,7 @@ use publish::snapshots::{BaselineStore, BlobOwner, BlobStore, SnapshotStore, sha
 use publish::tags_seam::{TagDocument, TagTarget, TagUpdates};
 use publish::undo::{
     BaselineBlock, BaselineInput, BeforeState, UndoBlock, UndoInput, UndoLive,
-    confirm_baseline_purge, plan_baseline_restore, plan_undo,
+    plan_baseline_restore, plan_undo,
 };
 use publish::{
     ArchiveEntry, ArchivePolicy, CrashPoint, JournalState, JournalStore, PublishError,
@@ -4955,18 +4955,6 @@ fn baseline_restore_blocks_missing_changed_and_occupied() {
     assert_eq!(plan.blocked[0].1, BaselineBlock::FormatMismatch);
 }
 
-#[test]
-fn baseline_purge_requires_phrase_token_and_quiet_journals() {
-    assert!(confirm_baseline_purge("purge", "tok", "tok", 3, 0).is_err());
-    assert!(confirm_baseline_purge("PURGE BASELINES", "wrong", "tok", 3, 0).is_err());
-    assert!(confirm_baseline_purge("PURGE BASELINES", "tok", "tok", 3, 1).is_err());
-    assert!(confirm_baseline_purge("PURGE BASELINES", "tok", "tok", 0, 0).is_err());
-    assert_eq!(
-        confirm_baseline_purge("PURGE BASELINES", "tok", "tok", 3, 0).unwrap(),
-        3
-    );
-}
-
 // --- Snapshot briefs: expiry GC, immutable baselines, dedup. ---
 
 #[test]
@@ -7773,13 +7761,18 @@ fn case_only_sidecar_and_ancestor_fold_sibling_checks() {
         .expect("ancestor fold-sibling allowed when old ancestor is completely emptied");
     // Now add an unrelated staying file under `artist/other/02.flac` -> MUST refuse!
     write_source(&fix2, "music", "artist/other/02.flac", b"staying");
-    assert!(
-        matches!(
-            CollisionGate::check_bundle(&fix2.sandbox, &move_bundle),
-            Err(PublishError::Collision(_))
+    match CollisionGate::check_bundle(&fix2.sandbox, &move_bundle) {
+        Err(PublishError::Collision(detail)) => assert_eq!(
+            detail.folder_case.as_deref(),
+            Some(&publish::FolderCase {
+                wanted: "Artist".to_owned(),
+                existing: "artist".to_owned(),
+            })
         ),
-        "ancestor fold-sibling must refuse when unrelated files stay under old ancestor"
-    );
+        _ => {
+            panic!("ancestor fold-sibling must refuse when unrelated files stay under old ancestor")
+        }
+    }
 
     // 3. Folded ancestor sibling must ALSO refuse when the incoming track comes
     //    from an unrelated folder (`beta/01.flac -> Artist/album/01.flac` while
@@ -10605,7 +10598,15 @@ fn normalize_tags_heals_flac_and_undo_and_baseline_restore_exact_bytes() {
         commit_as_undone: false,
     };
     let mut docs = BTreeMap::new();
-    docs.insert("track-a".to_owned(), TagDocument::empty());
+    docs.insert(
+        "track-a".to_owned(),
+        publish::staging::document_for_write(
+            track_file(&file_path),
+            &bundle.items[0].managed_updates,
+            true,
+        )
+        .unwrap(),
+    );
     let (sealed, live) = seal(&bundle);
     let publisher = open_publisher(&fix);
     publisher.publish(&sealed, &live, &docs).unwrap();
@@ -10732,8 +10733,17 @@ fn normalize_tags_heals_flac_and_undo_and_baseline_restore_exact_bytes() {
         from_match: false,
         commit_as_undone: false,
     };
+    let docs2 = BTreeMap::from([(
+        "track-a".to_owned(),
+        publish::staging::document_for_write(
+            track_file(&file_path),
+            &bundle2.items[0].managed_updates,
+            true,
+        )
+        .unwrap(),
+    )]);
     let (sealed2, live2) = seal(&bundle2);
-    publisher.publish(&sealed2, &live2, &docs).unwrap();
+    publisher.publish(&sealed2, &live2, &docs2).unwrap();
     let healed2_bytes = std::fs::read(&file_path).unwrap();
     assert!(healed2_bytes.starts_with(b"fLaC"));
 
@@ -10802,6 +10812,184 @@ fn normalize_tags_heals_flac_and_undo_and_baseline_restore_exact_bytes() {
     );
 }
 
+/// Editing an existing library FLAC to replace a non-UTF-8 Vorbis field with
+/// `normalize_tags: false` captures a raw header Undo blob so Undo restores
+/// the exact original bytes instead of deleting the replaced tag.
+#[test]
+fn undo_restores_exact_bytes_for_non_utf8_vorbis_edit() {
+    let fix = fixture("undo-non-utf8-vorbis");
+    let raw_flac = std::fs::read(fixtures_dir().join("management_full.flac")).unwrap();
+    let mut blocks: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut offset = 4;
+    loop {
+        let header = raw_flac[offset];
+        let len = u32::from_be_bytes([
+            0,
+            raw_flac[offset + 1],
+            raw_flac[offset + 2],
+            raw_flac[offset + 3],
+        ]) as usize;
+        blocks.push((
+            header & 0x7F,
+            raw_flac[offset + 4..offset + 4 + len].to_vec(),
+        ));
+        offset += 4 + len;
+        if header & 0x80 != 0 {
+            break;
+        }
+    }
+    let audio = &raw_flac[offset..];
+    let comments = blocks.iter_mut().find(|(kind, _)| *kind == 4).unwrap();
+    let mut rebuilt = Vec::new();
+    let vendor = b"libFLAC test";
+    let pairs: &[&[u8]] = &[b"TITLE=Coca\xEFne", b"CUSTOM_KEEP=StayPut"];
+    rebuilt.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    rebuilt.extend_from_slice(vendor);
+    rebuilt.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    for pair in pairs {
+        rebuilt.extend_from_slice(&(pair.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(pair);
+    }
+    comments.1 = rebuilt;
+    let mut original_bytes = b"fLaC".to_vec();
+    for (index, (kind, payload)) in blocks.iter().enumerate() {
+        let last = index + 1 == blocks.len();
+        original_bytes.push(kind | if last { 0x80 } else { 0 });
+        let len = payload.len() as u32;
+        original_bytes.extend_from_slice(&len.to_be_bytes()[1..]);
+        original_bytes.extend_from_slice(payload);
+    }
+    original_bytes.extend_from_slice(audio);
+    let orig_sha = sha256_hex(&original_bytes);
+
+    let fp = write_source(&fix, "music", "staging/a.flac", &original_bytes);
+    let file_path = fix.sandbox.resolve("music", "staging/a.flac").unwrap();
+    let mut item = plan_item(
+        "track-a",
+        "staging/a.flac",
+        "staging/a.flac",
+        fp,
+        PlanKind::SamePath,
+    );
+    item.normalize_tags = false;
+    item.managed_updates = TagUpdates::from_fields(BTreeMap::from([(
+        "title".to_owned(),
+        vec!["Cocaïne".to_owned()],
+    )]))
+    .unwrap();
+    let bundle = PlanBundle {
+        id: "bundle-non-utf8-1".to_owned(),
+        items: vec![item],
+        profile_revision: 7,
+        naming_revision: 3,
+        policy_revision: 5,
+        put_back: None,
+        added: None,
+        removal: None,
+        from_match: false,
+        commit_as_undone: false,
+    };
+    let docs = BTreeMap::from([(
+        "track-a".to_owned(),
+        publish::staging::document_for_write(
+            track_file(&file_path),
+            &bundle.items[0].managed_updates,
+            false,
+        )
+        .unwrap(),
+    )]);
+    let (sealed, live) = seal(&bundle);
+    let publisher = open_publisher(&fix);
+    publisher.publish(&sealed, &live, &docs).unwrap();
+
+    let edited_bytes = std::fs::read(&file_path).unwrap();
+    assert_ne!(sha256_hex(&edited_bytes), orig_sha);
+    let edited_doc = tags::read_document(track_file(&file_path)).unwrap();
+    assert_eq!(
+        edited_doc.values.get(&TagField::Title),
+        Some(&vec!["Cocaïne".to_owned()])
+    );
+
+    let conn = open_db(&fix);
+    let snap = SnapshotStore::new(&conn)
+        .get("bundle-non-utf8-1-track-a")
+        .unwrap()
+        .expect("snapshot recorded");
+    let before_bytes = blobs(&fix).get(&conn, &snap.1).unwrap();
+    let before: BeforeState = serde_json::from_slice(&before_bytes).unwrap();
+    assert!(
+        before.raw_header_blob.is_some(),
+        "raw header blob must be captured when replacing a non-UTF-8 Vorbis field on an existing library file"
+    );
+
+    let edited_fp = FileFingerprint {
+        size: edited_bytes.len() as u64,
+        sha256: sha256_hex(&edited_bytes),
+        stat: None,
+    };
+    let undo_plan = plan_undo(
+        "bundle-non-utf8-1",
+        &[UndoInput {
+            track_id: "track-a".to_owned(),
+            before,
+            published: edited_fp.clone(),
+            published_root: "music".to_owned(),
+            published_rel: "staging/a.flac".to_owned(),
+            identity: test_identity(),
+            override_revision: 2,
+            expires_day: 140,
+        }],
+        &UndoLive {
+            fingerprints: BTreeMap::from([("track-a".to_owned(), edited_fp.clone())]),
+            locations: BTreeMap::from([(
+                "track-a".to_owned(),
+                ("music".to_owned(), "staging/a.flac".to_owned()),
+            )]),
+            identities: BTreeMap::from([("track-a".to_owned(), test_identity())]),
+            overrides: BTreeMap::from([("track-a".to_owned(), 2)]),
+            today_day: 50,
+        },
+        &|_, _| false,
+    );
+    assert!(undo_plan.writable(), "{:?}", undo_plan.blocked);
+    let undo_raw = undo_plan.eligible[0]
+        .raw_header_blob
+        .clone()
+        .expect("undo item carries raw_header_blob");
+    let mut undo_item = plan_item(
+        "track-a",
+        "staging/a.flac",
+        "staging/a.flac",
+        edited_fp,
+        PlanKind::SamePath,
+    );
+    undo_item.managed_updates = TagUpdates::new();
+    undo_item.raw_header_restore = Some(publish::planner::RawHeaderRestore {
+        snapshot: undo_raw,
+        expected_source_sha256: undo_plan.eligible[0].source_sha256.clone(),
+    });
+    let undo_bundle = PlanBundle {
+        id: "bundle-non-utf8-undo".to_owned(),
+        items: vec![undo_item],
+        profile_revision: 7,
+        naming_revision: 3,
+        policy_revision: 5,
+        put_back: None,
+        added: None,
+        removal: None,
+        from_match: false,
+        commit_as_undone: false,
+    };
+    let (sealed_undo, live_undo) = seal(&undo_bundle);
+    publisher.publish(&sealed_undo, &live_undo, &docs).unwrap();
+    let after_undo_bytes = std::fs::read(&file_path).unwrap();
+    assert_eq!(
+        sha256_hex(&after_undo_bytes),
+        orig_sha,
+        "Undo must reconstruct the exact original bytes bit-for-bit"
+    );
+}
+
 /// Publishing a mixed ID3v2.3 MP3 with `normalize_tags: true` and empty
 /// `managed_updates` upgrades it to ID3v2.4 (ending the healing loop), and raw
 /// header restore verifies `expected_source_sha256` fail-closed before restoring
@@ -10848,7 +11036,15 @@ fn normalize_tags_on_mixed_v23_mp3_with_empty_updates_upgrades_and_restores_exac
         from_match: false,
         commit_as_undone: false,
     };
-    let docs = BTreeMap::from([("track-a".to_owned(), TagDocument::empty())]);
+    let docs = BTreeMap::from([(
+        "track-a".to_owned(),
+        publish::staging::document_for_write(
+            track_file(&file_path),
+            &bundle.items[0].managed_updates,
+            true,
+        )
+        .unwrap(),
+    )]);
     let (sealed, live) = seal(&bundle);
     let publisher = open_publisher(&fix);
     publisher.publish(&sealed, &live, &docs).unwrap();
@@ -10940,5 +11136,552 @@ fn normalize_tags_on_mixed_v23_mp3_with_empty_updates_upgrades_and_restores_exac
         sha256_hex(&restored_bytes),
         orig_sha,
         "Undo must reconstruct exact original mixed v2.3 MP3 bytes bit-for-bit"
+    );
+}
+
+struct AncestorImportHarness {
+    _scratch: ScratchDir,
+    setup: droppedneedle_library::wiring::LibrarySetup,
+    music: PathBuf,
+    incoming: PathBuf,
+}
+
+impl AncestorImportHarness {
+    async fn start(tag: &str) -> Self {
+        use crate::common::library::{TestSql as _, library_with};
+        use droppedneedle_kernel::runtime_config::{ConfigStore, Crypto};
+        use droppedneedle_library::management::settings as lm;
+        use std::sync::Arc;
+
+        let scratch = ScratchDir::new(tag);
+        let root = scratch.to_path_buf();
+        let db_path = root.join("app.db");
+        crate::common::migrated_db(&db_path);
+        let config_store = Arc::new(
+            ConfigStore::scratch(&root, Crypto::from_key_bytes(&[7u8; 32]).unwrap()).unwrap(),
+        );
+        let db = Db::open_for_tests(&db_path).unwrap();
+        let mut app_config = droppedneedle_kernel::config::AppConfig::with_root(0, &root);
+        app_config.library_db_path = db_path;
+        let platform = crate::common::TestPlatform::on(&db, &root)
+            .settings(config_store)
+            .config(app_config)
+            .build()
+            .await;
+        let setup = library_with(
+            &platform,
+            Arc::new(droppedneedle_library::test_support::FakeProviders::default()),
+            None,
+        );
+        let music = root.join("music");
+        let incoming = root.join("incoming");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(&incoming).unwrap();
+        setup
+            .scans
+            .add_root(
+                Some("music".to_owned()),
+                music.to_string_lossy().into_owned(),
+                droppedneedle_library::scan::EffectivePolicy::Automatic,
+            )
+            .unwrap();
+        Self::drain_scans(&setup).await;
+        setup
+            .scan_store
+            .db()
+            .run_sql(
+                "INSERT INTO auth_users (id, display_name, role, created_at) \
+                 VALUES ('admin', 'Admin', 'admin', 0)",
+            )
+            .unwrap();
+        let mut lm_settings = lm::initial_settings();
+        lm_settings
+            .profiles
+            .push(lm::picard_style_organizer_profile());
+        setup.settings.store().save_blocking(lm_settings).unwrap();
+        lm::service::LibraryManagementService::new(Arc::new(setup.settings.store().clone()))
+            .get_settings()
+            .unwrap();
+        Self {
+            _scratch: scratch,
+            setup,
+            music,
+            incoming,
+        }
+    }
+
+    async fn drain_scans(setup: &droppedneedle_library::wiring::LibrarySetup) {
+        setup.scans.scan_startup_recovery().await;
+        for _ in 0..100 {
+            setup.scans.supervisor_tick().await;
+            if setup.coordinator.current().is_empty() {
+                break;
+            }
+        }
+        assert!(
+            setup.coordinator.current().is_empty(),
+            "scans drain to idle"
+        );
+    }
+
+    async fn rescan(&self) {
+        use droppedneedle_library::scan::{ScanKind, ScanRequest, ScanTrigger};
+        let registry = self.setup.core.live_registry();
+        self.setup
+            .coordinator
+            .request_run(&ScanRequest {
+                kind: ScanKind::Incremental,
+                trigger: ScanTrigger::Manual,
+                scopes: registry.scheduled_root_scopes(),
+                requested_by_user_id: None,
+                policy_revision: registry.fingerprint().to_owned(),
+            })
+            .unwrap();
+        Self::drain_scans(&self.setup).await;
+    }
+
+    fn seed_music_fixture(&self, rel: &str, fixture_name: &str) -> PathBuf {
+        let dest = self.music.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::copy(fixtures_dir().join(fixture_name), &dest).unwrap();
+        dest
+    }
+
+    fn stage_incoming_fixture(&self, rel: &str, fixture_name: &str) -> PathBuf {
+        let dest = self.incoming.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::copy(fixtures_dir().join(fixture_name), &dest).unwrap();
+        dest
+    }
+
+    fn release(
+        id: &str,
+        group_id: &str,
+        artist: &str,
+        title: &str,
+        date: &str,
+        tracks: &[(&str, &str, &str)],
+    ) -> droppedneedle_library::matching::Release {
+        use droppedneedle_library::matching::{
+            CreditedArtist, Release, ReleaseMedium, ReleaseTrack,
+        };
+        let credit = CreditedArtist {
+            id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            name: artist.to_owned(),
+            sort_name: Some(artist.to_owned()),
+            join: String::new(),
+            disambiguation: None,
+        };
+        Release {
+            id: id.to_owned(),
+            release_group_id: group_id.to_owned(),
+            title: title.to_owned(),
+            artists: vec![credit.clone()],
+            date: Some(date.to_owned()),
+            media: vec![ReleaseMedium {
+                position: 1,
+                format: Some("Digital Media".to_owned()),
+                title: None,
+                track_count: tracks.len() as u32,
+            }],
+            tracks: tracks
+                .iter()
+                .enumerate()
+                .map(|(idx, (rt_id, rec_id, track_title))| ReleaseTrack {
+                    id: (*rt_id).to_owned(),
+                    recording_id: (*rec_id).to_owned(),
+                    title: (*track_title).to_owned(),
+                    artists: vec![credit.clone()],
+                    disc: 1,
+                    position: (idx + 1) as u32,
+                    absolute_position: (idx + 1) as u32,
+                    length_ms: Some(180_000),
+                    ..ReleaseTrack::default()
+                })
+                .collect(),
+            ..Release::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn import_adopts_existing_artist_folder_casing_and_management_stays_clean() {
+    use droppedneedle_library::import::{DownloadImport, ImportOrigin, ImportSource};
+    use droppedneedle_library::management::models::{Eligibility, Selection, SelectionKind};
+    use droppedneedle_library::management::service::{Management, PreviewRequest};
+    use droppedneedle_library::management::settings as lm;
+
+    let h = AncestorImportHarness::start("ancestor-adopt-loveworm").await;
+    h.seed_music_fixture(
+        "beabadoobee/Fake It Flowers (2020)/01 Care.flac",
+        "flac_full_01.flac",
+    );
+    h.rescan().await;
+
+    let incoming = h.stage_incoming_fixture("loveworm/01 Disappear.flac", "flac_full_01.flac");
+    let release = AncestorImportHarness::release(
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+        "Beabadoobee",
+        "Loveworm",
+        "2019-04-26",
+        &[(
+            "44444444-4444-4444-8444-444444444441",
+            "55555555-5555-4555-8555-555555555551",
+            "Disappear",
+        )],
+    );
+    let imports = h.setup.imports.clone();
+    let import_req = DownloadImport {
+        task_id: "t-loveworm".to_owned(),
+        origin: ImportOrigin::Download,
+        staging: None,
+        release,
+        files: vec![ImportSource {
+            path: incoming,
+            track: 0,
+            replaces: Vec::new(),
+            set_aside: false,
+        }],
+        extras: Vec::new(),
+        actor: Some("admin".to_owned()),
+        holders: Vec::new(),
+        require_tag_write: false,
+    };
+    let receipt = tokio::task::spawn_blocking(move || imports.import_download(&import_req))
+        .await
+        .unwrap()
+        .expect("import under existing lowercase artist folder must succeed on first try");
+
+    assert!(receipt.skipped.is_empty(), "skipped: {:?}", receipt.skipped);
+    assert!(receipt.blocked.is_empty(), "blocked: {:?}", receipt.blocked);
+    assert_eq!(receipt.paths.len(), 1);
+    let rel = receipt.paths[0]
+        .strip_prefix(&h.music)
+        .expect("inside music root")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        rel.starts_with("beabadoobee/"),
+        "expected adopted lowercase ancestor `beabadoobee/`, got `{rel}`"
+    );
+    assert!(
+        !h.music.join("Beabadoobee").exists()
+            || publish::paths::same_file(
+                &h.music.join("beabadoobee"),
+                &h.music.join("Beabadoobee")
+            ),
+        "must not create duplicate capitalized `Beabadoobee/` folder"
+    );
+
+    // Run Library Management preview for the newly imported album: zero
+    // PATH_COLLISION_DIFFERENT blockers, destination stays under `beabadoobee/`.
+    let management = Management::new(&h.setup);
+    let settings_rev = lm::settings_revision(
+        &h.setup
+            .settings
+            .store()
+            .get::<droppedneedle_kernel::runtime_config::sections::LibraryManagement>()
+            .unwrap(),
+    );
+    let handle = management
+        .create_preview(
+            PreviewRequest {
+                selection: Selection {
+                    kind: SelectionKind::Albums,
+                    ids: vec![receipt.album_id.clone()],
+                    catalog_filter: None,
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                expected_settings_revision: settings_rev,
+                expected_policy_revision: h.setup.core.policy_revision().unwrap(),
+                idempotency_key: Some("loveworm-preview".to_owned()),
+                target_root_id: None,
+                overrides: None,
+                include_organized: true,
+                fetch_online: false,
+                stale_rules_only: false,
+            },
+            "admin",
+        )
+        .unwrap();
+    let worker_mgmt = Management::new(&h.setup);
+    let stepped = tokio::task::spawn_blocking(move || worker_mgmt.run_next("test-worker"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stepped, "management preview step runs");
+    let items = management
+        .items(&handle.job_id, -1, 50, &Default::default())
+        .unwrap()
+        .items;
+    assert_eq!(items.len(), 1);
+    assert_ne!(
+        items[0].eligibility,
+        Eligibility::Blocked,
+        "management must not block with collision: {:?}",
+        items[0].reason()
+    );
+    let dest_rel = items[0].dest_rel.as_deref().unwrap_or("");
+    assert!(
+        dest_rel.starts_with("beabadoobee/"),
+        "management destination must stay under `beabadoobee/`, got `{dest_rel}`"
+    );
+}
+
+#[tokio::test]
+async fn import_multitrack_upgrade_adopts_existing_artist_casing() {
+    use droppedneedle_kernel::runtime_config::sections::LibraryManagement;
+    use droppedneedle_library::import::{
+        DownloadImport, ImportOrigin, ImportSource, SidecarSource,
+    };
+    use droppedneedle_library::management::settings as lm;
+
+    let h = AncestorImportHarness::start("ancestor-multitrack-upgrade").await;
+    // Allow `scans/*.jpg` sidecars in the root's profile so `Scans/front.jpg`
+    // is moved during import and adopts the existing lowercase `scans/` folder.
+    let mut lm_settings = h.setup.settings.store().get::<LibraryManagement>().unwrap();
+    lm_settings.default_profile_id = lm::PICARD_ORGANIZER_PROFILE_ID.to_owned();
+    for profile in &mut lm_settings.profiles {
+        if profile.id == lm::PICARD_ORGANIZER_PROFILE_ID {
+            profile
+                .organization
+                .sidecar_patterns
+                .push("scans/*.jpg".to_owned());
+        }
+    }
+    h.setup.settings.store().save_blocking(lm_settings).unwrap();
+
+    h.seed_music_fixture("beabadoobee/Loveworm/01 Disappear.mp3", "mp3_full_01.mp3");
+    h.seed_music_fixture("beabadoobee/Loveworm/02 1999.mp3", "mp3_full_01.mp3");
+    std::fs::create_dir_all(h.music.join("beabadoobee/Loveworm/scans")).unwrap();
+    h.rescan().await;
+
+    let old_ids: Vec<String> = h
+        .setup
+        .db
+        .read_blocking("test.old_ids", |conn| {
+            let mut stmt =
+                conn.prepare("SELECT id FROM local_tracks ORDER BY relative_path ASC")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, droppedneedle_kernel::db::DbError>(rows)
+        })
+        .unwrap();
+    assert_eq!(old_ids.len(), 2);
+
+    let in1 = h.stage_incoming_fixture("upgrade/01 Disappear.flac", "flac_full_01.flac");
+    let in2 = h.stage_incoming_fixture("upgrade/02 1999.flac", "flac_full_02.flac");
+    let sidecar_path = h.incoming.join("upgrade/Scans/front.jpg");
+    std::fs::create_dir_all(sidecar_path.parent().unwrap()).unwrap();
+    std::fs::write(&sidecar_path, b"jpg-bytes").unwrap();
+
+    let mut release = AncestorImportHarness::release(
+        "22222222-2222-4222-8222-222222222223",
+        "33333333-3333-4333-8333-333333333334",
+        "Beabadoobee",
+        "Loveworm",
+        "2019-04-26",
+        &[
+            (
+                "44444444-4444-4444-8444-444444444451",
+                "55555555-5555-4555-8555-555555555561",
+                "Disappear",
+            ),
+            (
+                "44444444-4444-4444-8444-444444444452",
+                "55555555-5555-4555-8555-555555555562",
+                "1999",
+            ),
+        ],
+    );
+    release.date = None;
+    let imports = h.setup.imports.clone();
+    let import_req = DownloadImport {
+        task_id: "t-upgrade".to_owned(),
+        origin: ImportOrigin::Download,
+        staging: None,
+        release,
+        files: vec![
+            ImportSource {
+                path: in1,
+                track: 0,
+                replaces: vec![old_ids[0].clone()],
+                set_aside: false,
+            },
+            ImportSource {
+                path: in2,
+                track: 1,
+                replaces: vec![old_ids[1].clone()],
+                set_aside: false,
+            },
+        ],
+        extras: Vec::new(),
+        actor: Some("admin".to_owned()),
+        holders: Vec::new(),
+        require_tag_write: false,
+    };
+    let sidecars = vec![SidecarSource {
+        path: sidecar_path,
+        rel: "Scans/front.jpg".to_owned(),
+    }];
+    let receipt = tokio::task::spawn_blocking(move || {
+        imports.import_with_sidecars(
+            &import_req,
+            None,
+            &|path| std::fs::File::open(path),
+            &sidecars,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("in-place multi-track upgrade must adopt existing lowercase artist folder");
+
+    assert!(receipt.skipped.is_empty(), "skipped: {:?}", receipt.skipped);
+    assert!(receipt.blocked.is_empty(), "blocked: {:?}", receipt.blocked);
+    assert_eq!(receipt.paths.len(), 2);
+    for path in &receipt.paths {
+        let rel = path
+            .strip_prefix(&h.music)
+            .expect("inside music root")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            rel.starts_with("beabadoobee/Loveworm/"),
+            "upgraded track must adopt `beabadoobee/Loveworm/`, got `{rel}`"
+        );
+    }
+    let adopted_sidecar = h.music.join("beabadoobee/Loveworm/scans/front.jpg");
+    assert!(
+        adopted_sidecar.is_file(),
+        "sidecar must adopt existing lowercase `scans/` folder at {}",
+        adopted_sidecar.display()
+    );
+    assert!(
+        !h.music.join("beabadoobee/Loveworm/Scans").exists()
+            || publish::paths::same_file(
+                &h.music.join("beabadoobee/Loveworm/scans"),
+                &h.music.join("beabadoobee/Loveworm/Scans"),
+            ),
+        "must not create duplicate capitalized `Scans/` folder"
+    );
+}
+
+#[tokio::test]
+async fn import_new_nested_artist_and_album_folders_succeed() {
+    use droppedneedle_library::import::{DownloadImport, ImportOrigin, ImportSource};
+
+    let h = AncestorImportHarness::start("ancestor-new-nested").await;
+    let incoming = h.stage_incoming_fixture("fresh/01 First.flac", "flac_full_01.flac");
+    let release = AncestorImportHarness::release(
+        "22222222-2222-4222-8222-222222222224",
+        "33333333-3333-4333-8333-333333333335",
+        "BrandNewArtist",
+        "BrandNewAlbum",
+        "2024-01-01",
+        &[(
+            "44444444-4444-4444-8444-444444444461",
+            "55555555-5555-4555-8555-555555555571",
+            "First",
+        )],
+    );
+    let imports = h.setup.imports.clone();
+    let import_req = DownloadImport {
+        task_id: "t-fresh".to_owned(),
+        origin: ImportOrigin::Download,
+        staging: None,
+        release,
+        files: vec![ImportSource {
+            path: incoming,
+            track: 0,
+            replaces: Vec::new(),
+            set_aside: false,
+        }],
+        extras: Vec::new(),
+        actor: Some("admin".to_owned()),
+        holders: Vec::new(),
+        require_tag_write: false,
+    };
+    let receipt = tokio::task::spawn_blocking(move || imports.import_download(&import_req))
+        .await
+        .unwrap()
+        .expect("brand-new nested folders must import cleanly");
+
+    assert!(receipt.skipped.is_empty(), "skipped: {:?}", receipt.skipped);
+    assert_eq!(receipt.paths.len(), 1);
+    let rel = receipt.paths[0]
+        .strip_prefix(&h.music)
+        .expect("inside music root")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        rel.starts_with("BrandNewArtist/"),
+        "expected `BrandNewArtist/`, got `{rel}`"
+    );
+}
+
+#[tokio::test]
+async fn import_with_ambiguous_twin_ancestors_is_held_occupied_before_staging() {
+    use droppedneedle_library::import::{DownloadImport, ImportOrigin, ImportSource};
+
+    let h = AncestorImportHarness::start("ancestor-ambiguous-twins").await;
+    let lower = h.music.join("beabadoobee");
+    let upper = h.music.join("BEABADOOBEE");
+    std::fs::create_dir_all(&lower).unwrap();
+    std::fs::create_dir_all(&upper).unwrap();
+    if publish::paths::same_file(&lower, &upper) {
+        return;
+    }
+
+    let incoming = h.stage_incoming_fixture("twins/01 Disappear.flac", "flac_full_01.flac");
+    let release = AncestorImportHarness::release(
+        "22222222-2222-4222-8222-222222222225",
+        "33333333-3333-4333-8333-333333333336",
+        "Beabadoobee",
+        "Loveworm",
+        "2019-04-26",
+        &[(
+            "44444444-4444-4444-8444-444444444471",
+            "55555555-5555-4555-8555-555555555581",
+            "Disappear",
+        )],
+    );
+    let imports = h.setup.imports.clone();
+    let import_req = DownloadImport {
+        task_id: "t-twins".to_owned(),
+        origin: ImportOrigin::Download,
+        staging: None,
+        release,
+        files: vec![ImportSource {
+            path: incoming,
+            track: 0,
+            replaces: Vec::new(),
+            set_aside: false,
+        }],
+        extras: Vec::new(),
+        actor: Some("admin".to_owned()),
+        holders: Vec::new(),
+        require_tag_write: false,
+    };
+    let receipt = tokio::task::spawn_blocking(move || imports.import_download(&import_req))
+        .await
+        .unwrap()
+        .expect("ambiguous twins must be caught before staging as skipped, not Err(Occupied/LibraryChanged)");
+
+    assert!(receipt.paths.is_empty(), "nothing should be placed");
+    assert!(
+        receipt.bundle_id.is_empty(),
+        "must stop before staging/publishing a bundle"
+    );
+    assert_eq!(
+        receipt.skipped.len(),
+        1,
+        "track must be reported as skipped (TargetOccupied): {:?}",
+        receipt.skipped
     );
 }

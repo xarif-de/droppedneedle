@@ -3,7 +3,7 @@
 pub(super) use crate::common::Probe;
 pub(super) use crate::common::library::TestSql as _;
 pub(super) use crate::common::library::{
-    ScriptedContrib, ScriptedIdentify, library_asking, library_with,
+    ScriptedContrib, ScriptedIdentify, libraries_holding, library_asking, library_with,
 };
 pub(super) use crate::common::{ScratchDir, TestApp, closed_outbound, track_file};
 pub(super) use axum::http::StatusCode;
@@ -98,44 +98,38 @@ impl Rig {
         }
     }
 
-    /// Pause identification as the owner. Returns the switch's revision.
-    pub(super) async fn pause_identification(&self) -> u64 {
-        let auth = self.app.login_admin().await;
-        let headers = [("authorization", auth.as_str())];
-        let (status, body) = self
-            .app
-            .call("GET", "/api/v3/library/activity", &headers, None)
+    /// Hold identification still: its loop stops, so a job a scan queues
+    /// and the artist and release lookups it makes when idle wait until
+    /// [`Rig::release_identification`] or a restart.
+    pub(super) async fn hold_identification(&self) {
+        self.app
+            .state()
+            .jobs
+            .supervisor()
+            .cancel("library-identify", std::time::Duration::from_secs(10))
             .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let control = control_revision(&body);
-        let (status, body) = self
-            .app
-            .call(
-                "POST",
-                "/api/v3/library/identification/pause",
-                &headers,
-                Some(json!({"expected_revision": control})),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body["row_revision"].as_u64().expect("revision")
     }
 
-    /// Let identification run again; the loop wakes at once. Returns the
-    /// switch's revision.
-    pub(super) async fn resume_identification(&self, paused_at: u64) -> u64 {
-        let auth = self.app.login_admin().await;
-        let (status, body) = self
-            .app
-            .call(
-                "POST",
-                "/api/v3/library/identification/resume",
-                &[("authorization", auth.as_str())],
-                Some(json!({"expected_revision": paused_at})),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body["row_revision"].as_u64().expect("revision")
+    /// Start identification's loop again as the library starts it; it
+    /// takes the jobs that waited at once.
+    pub(super) fn release_identification(&self) {
+        let state = self.app.state();
+        state
+            .library_services
+            .start_identification(state.jobs.supervisor())
+            .expect("identification starts again");
+    }
+
+    /// Answer every recall with the release the first album asked about
+    /// names in its tags. Set before a scan, it is in place whenever
+    /// identification gets to the album, and later looks get the same
+    /// answer whatever the files say by then.
+    pub(super) fn recall_tagged(&self) {
+        let first = std::sync::OnceLock::new();
+        self.identify.recall_from(move |facts| RecallResult {
+            releases: vec![first.get_or_init(|| tagged_from(facts)).clone()],
+            ..RecallResult::default()
+        });
     }
 
     /// Queue the album for identification again, as the owner. No route
@@ -505,14 +499,6 @@ pub(super) fn identification_card(activity: &Value) -> Option<&Value> {
         .find(|item| item["kind"] == json!("identification"))
 }
 
-/// The revision the identification switch expects: the card's, or that of
-/// a switch nobody has touched while there is no card.
-pub(super) fn control_revision(activity: &Value) -> u64 {
-    identification_card(activity).map_or(1, |card| {
-        card["control_revision"].as_u64().expect("control revision")
-    })
-}
-
 /// A library test's scratch folder, the MusicBrainz answers its library
 /// identifies with, and the outside sources Library Management plans with
 /// (none unless the test scripts them). Derefs to the folder.
@@ -832,16 +818,11 @@ pub(super) fn active_manifest(db: &rusqlite::Connection, album: &str) -> Option<
 }
 
 /// A two-file album in `music`, identified as the release its tags name.
-/// Returns the album, that release and the identification switch's
-/// revision.
-pub(super) async fn identified_album(
-    rig: &Rig,
-    music: &Path,
-    folder: &str,
-) -> (String, Release, u64) {
+/// Returns the album and that release.
+pub(super) async fn identified_album(rig: &Rig, music: &Path, folder: &str) -> (String, Release) {
     plant(music, &format!("{folder}/01.flac"), "flac_full_01.flac");
     plant(music, &format!("{folder}/02.flac"), "flac_full_02.flac");
-    let paused_at = rig.pause_identification().await;
+    rig.recall_tagged();
     rig.app.add_library_folder("music", music).await;
     let track_id = rig
         .scan_store
@@ -854,13 +835,8 @@ pub(super) async fn identified_album(
         .unwrap()
         .expect("album");
     let fit = tagged_release(&rig.identify_store, &album);
-    rig.identify.set_recall(RecallResult {
-        releases: vec![fit.clone()],
-        ..RecallResult::default()
-    });
-    let control = rig.resume_identification(paused_at).await;
     rig.identified(&album, 1).await;
-    (album, fit, control)
+    (album, fit)
 }
 
 pub(super) async fn edition_status(
@@ -1066,7 +1042,7 @@ pub(super) async fn management_apply(
         }
         if !management_step(library).await {
             let results = management
-                .results(&handle.job_id, -1, 50, None)
+                .results(&handle.job_id, -1, 50, None, false)
                 .expect("results");
             panic!(
                 "apply stuck at {state}: {:?}",
@@ -1584,36 +1560,51 @@ impl ManagedLibrary {
         droppedneedle_library::management::models::PreviewHandle,
         Vec<droppedneedle_library::management::models::PlannedItem>,
     ) {
+        self.preview_as(kind, ids, key, |request| {
+            request.include_organized = include_organized;
+        })
+        .await
+    }
+
+    /// [`Self::preview`], with the request changed by `change` first.
+    pub(super) async fn preview_as(
+        &self,
+        kind: droppedneedle_library::management::models::SelectionKind,
+        ids: &[&str],
+        key: &str,
+        change: impl FnOnce(&mut droppedneedle_library::management::service::PreviewRequest),
+    ) -> (
+        droppedneedle_library::management::models::PreviewHandle,
+        Vec<droppedneedle_library::management::models::PlannedItem>,
+    ) {
         use droppedneedle_library::management::models::Selection;
         use droppedneedle_library::management::service::PreviewRequest;
         let management = self.management();
+        let mut request = PreviewRequest {
+            selection: Selection {
+                kind,
+                ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+                catalog_filter: None,
+            },
+            profile_id: Some(
+                droppedneedle_library::management::settings::PICARD_ORGANIZER_PROFILE_ID.to_owned(),
+            ),
+            expected_settings_revision: self.settings_revision(),
+            expected_policy_revision: self
+                .library
+                .core
+                .policy_revision()
+                .expect("policy revision"),
+            idempotency_key: Some(key.to_owned()),
+            target_root_id: None,
+            overrides: None,
+            include_organized: false,
+            fetch_online: true,
+            stale_rules_only: false,
+        };
+        change(&mut request);
         let handle = management
-            .create_preview(
-                PreviewRequest {
-                    selection: Selection {
-                        kind,
-                        ids: ids.iter().map(|id| (*id).to_owned()).collect(),
-                        catalog_filter: None,
-                    },
-                    profile_id: Some(
-                        droppedneedle_library::management::settings::PICARD_ORGANIZER_PROFILE_ID
-                            .to_owned(),
-                    ),
-                    expected_settings_revision: self.settings_revision(),
-                    expected_policy_revision: self
-                        .library
-                        .core
-                        .policy_revision()
-                        .expect("policy revision"),
-                    idempotency_key: Some(key.to_owned()),
-                    target_root_id: None,
-                    overrides: None,
-                    include_organized,
-                    fetch_online: true,
-                    stale_rules_only: false,
-                },
-                "admin",
-            )
+            .create_preview(request, "admin")
             .expect("preview queued");
         assert!(management_step(&self.library).await, "planning runs");
         let items = management
@@ -2201,6 +2192,18 @@ pub(super) fn indexed_at(library: &LibrarySetup, relative: &str) -> String {
         .track_at("music", relative)
         .unwrap()
         .expect("track indexed")
+}
+
+/// People with these ids, so their library rows have accounts.
+pub(super) fn people(ids: &[&str]) -> String {
+    ids.iter()
+        .map(|id| {
+            format!(
+                "INSERT OR IGNORE INTO auth_users (id, display_name, role, created_at) \
+                 VALUES ('{id}', '{id}', 'user', 1);"
+            )
+        })
+        .collect()
 }
 
 /// What people made on one track: plays, stars, playlist entries,

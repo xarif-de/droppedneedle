@@ -113,12 +113,16 @@ async fn library_journey_scan_identify_review() {
         );
     }
     {
-        assert!(
-            rig.identify_store
-                .pending_for_album(album_key)
-                .unwrap()
-                .is_empty()
-        );
+        let (status, body) = app
+            .call(
+                "GET",
+                &format!("/api/v3/library/reviews?album_id={album_key}"),
+                &headers,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["items"].as_array().expect("reviews").is_empty());
     }
     // A correction that drops the album's editions leaves a review.
     file_edition_review(&rig.identify_store, album_key);
@@ -773,7 +777,7 @@ async fn an_editions_tags_are_written_as_the_folders_profile_says() {
     let tris = [("authorization", curators[0].as_str())];
     let kit = [("authorization", curators[1].as_str())];
     let music = app.config.root_app_dir.join("music");
-    let (album, fit, _) = identified_album(&rig, &music, "album-e").await;
+    let (album, fit) = identified_album(&rig, &music, "album-e").await;
     let edition = format!("/api/v3/library/albums/{album}/edition");
     let tags = format!("{edition}/tags");
     let (status, body) = app
@@ -1163,7 +1167,7 @@ async fn a_tagging_script_reads_the_files_values_and_writes_the_label() {
         &[TagEdit::native("vorbis:MOOD", vec!["Restless".to_owned()])],
     )
     .expect("the mood is set");
-    let paused_at = rig.pause_identification().await;
+    rig.recall_tagged();
     app.add_library_folder("music", &music).await;
     let track = rig
         .scan_store
@@ -1176,11 +1180,6 @@ async fn a_tagging_script_reads_the_files_values_and_writes_the_label() {
         .unwrap()
         .expect("album");
     let fit = tagged_release(&rig.identify_store, &album);
-    rig.identify.set_recall(RecallResult {
-        releases: vec![fit.clone()],
-        ..RecallResult::default()
-    });
-    rig.resume_identification(paused_at).await;
     rig.identified(&album, 1).await;
     let edition = format!("/api/v3/library/albums/{album}/edition");
     let (status, body) = app
@@ -1492,7 +1491,7 @@ async fn library_roots_survive_a_restart() {
 }
 
 /// Scan controls and the activity feed through the HTTP API: the policy
-/// guard, scan kinds, history, estimates, and pausing identification. The
+/// guard, scan kinds, history, estimates, and the identification card. The
 /// app scans as soon as it is asked, so a run is never caught waiting. It
 /// clears a finished run's file list on its next pass and keeps the list
 /// of files the run could not read.
@@ -1512,20 +1511,9 @@ async fn library_journey_scan_controls_and_activity() {
     };
     let get = |uri: String| async move { app.call("GET", &uri, &headers, None).await };
 
-    // Identification is paused before there is anything to identify, so
+    // Identification is held before there is anything to identify, so
     // what the scans queue is still waiting when the journey looks.
-    let (status, body) = get("/api/v3/library/activity".into()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let control = control_revision(&body);
-    let (status, body) = post(
-        "/api/v3/library/identification/pause".into(),
-        json!({"expected_revision": control}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["state"], json!("paused"));
-    let paused_at = body["row_revision"].as_u64().expect("revision");
-
+    rig.hold_identification().await;
     let first_scan = app.add_library_folder("music", &music).await;
     // The revision the settings page shows is the one requests carry.
     let (status, body) = get("/api/v3/settings/library".into()).await;
@@ -1563,9 +1551,6 @@ async fn library_journey_scan_controls_and_activity() {
     assert_eq!(body["queued"], Value::Null, "{body}");
 
     // A full rescan runs to the end and lands in history.
-    let (status, body) = get("/api/v3/library/scan/runs/estimate".into()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["estimated_file_count"], json!(2));
     let (status, body) = post(
         "/api/v3/library/scan/runs".into(),
         json!({"kind": "rescan_files", "scope_ids": ["music"], "expected_policy_revision": revision}),
@@ -1618,9 +1603,15 @@ async fn library_journey_scan_controls_and_activity() {
     // it could not read is still listed with its code, a plain reason and
     // an action.
     app.until("the finished scan's file list is cleared", || async {
-        let (status, body) = get(format!("/api/v3/library/scan/runs/{run_id}")).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body["files"].as_array()?.is_empty().then_some(())
+        let left: i64 = app
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM library_scan_inventory WHERE run_id = ?1",
+                [&run_id],
+                |row| row.get(0),
+            )
+            .expect("inventory counts");
+        (left == 0).then_some(())
     })
     .await;
     let (status, body) = get(format!("/api/v3/library/scan/runs/{run_id}/failures")).await;
@@ -1641,11 +1632,8 @@ async fn library_journey_scan_controls_and_activity() {
     );
     let (status, _) = get("/api/v3/library/scan/runs/nope/failures".into()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, body) = get("/api/v3/library/scan/runs/estimate?scope_ids=music".into()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["estimated_file_count"], json!(2));
 
-    // The scan queued the album for identification; pausing holds it.
+    // The scan queued the album for identification; the hold keeps it.
     let (status, body) = get("/api/v3/library/activity".into()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     for stream in ["scan", "identification", "operation", "catalog"] {
@@ -1653,19 +1641,7 @@ async fn library_journey_scan_controls_and_activity() {
     }
     let card = identification_card(&body).expect("identification card");
     assert_eq!(card["waiting_count"], json!(1));
-    let (status, _) = post(
-        "/api/v3/library/identification/resume".into(),
-        json!({"expected_revision": control}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "a stale switch is refused");
-    let (status, body) = post(
-        "/api/v3/library/identification/resume".into(),
-        json!({"expected_revision": paused_at}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["state"], json!("running"));
+    rig.release_identification();
     let track = rig
         .scan_store
         .track_at("music", "album-a/01.flac")
@@ -1995,6 +1971,7 @@ async fn automatic_write_keeps_a_manual_identity() {
             local_track_id: track.clone(),
             provider: "musicbrainz".to_owned(),
             recording_mbid: Some("rec-download".to_owned()),
+            release_mbid: None,
             release_track_mbid: None,
             decision_source: DecisionSource::Automatic,
             row_revision: 1,
@@ -2028,6 +2005,7 @@ async fn automatic_write_keeps_a_manual_identity() {
             local_track_id: track.clone(),
             provider: "musicbrainz".to_owned(),
             recording_mbid: Some("rec-download".to_owned()),
+            release_mbid: None,
             release_track_mbid: None,
             decision_source: DecisionSource::Automatic,
             row_revision: 4,
@@ -2063,9 +2041,16 @@ async fn failed_approval_leaves_the_review_pending() {
         .identify
         .set_recall(ambiguous_recall(&library.identify_store, &album));
     assert_eq!(library.identification.identify_tick().await, 1);
-    file_edition_review(&library.identify_store, &album);
-    let review = library.identification.pending_reviews(&album).unwrap();
-    assert_eq!(review.len(), 1);
+    let review_id = file_edition_review(&library.identify_store, &album);
+    assert_eq!(
+        library
+            .identify_store
+            .get(&review_id)
+            .unwrap()
+            .expect("review")
+            .state,
+        droppedneedle_library::identify::models::ReviewState::Pending
+    );
     library
         .scan_store
         .db()
@@ -2076,7 +2061,7 @@ async fn failed_approval_leaves_the_review_pending() {
         .expect("trigger installs");
 
     let refused = crate::common::library::operations(&library).approve_review(
-        &review[0].id,
+        &review_id,
         1,
         &format!("rg-1:{REL_1}"),
         "curator",
@@ -2087,11 +2072,12 @@ async fn failed_approval_leaves_the_review_pending() {
     );
     assert_eq!(
         library
-            .identification
-            .pending_reviews(&album)
+            .identify_store
+            .get(&review_id)
             .unwrap()
-            .len(),
-        1,
+            .expect("review")
+            .state,
+        droppedneedle_library::identify::models::ReviewState::Pending,
         "review stays pending"
     );
 }
@@ -2164,8 +2150,8 @@ async fn identification_survives_restarts() {
 
     let rig = Rig::start("lib-identify-restart").await;
     rig.identify.recall_from(ambiguous_from);
-    // Paused, so the job the scan queues is still waiting at the restart.
-    let paused_at = rig.pause_identification().await;
+    // Held, so the job the scan queues is still waiting at the restart.
+    rig.hold_identification().await;
     let music = rig.app.config.root_app_dir.join("music");
     plant(&music, "album/01.flac", "flac_full_01.flac");
     rig.app.add_library_folder("music", &music).await;
@@ -2180,19 +2166,24 @@ async fn identification_survives_restarts() {
         .unwrap()
         .expect("album");
 
-    // The scan-queued job is still there after a restart.
-    let rig = rig.restart().await;
-    let waiting: i64 = rig
+    // The scan-queued job is still there for the restart, read before the
+    // restarted loop can claim it.
+    let (app, waiting) = rig
         .app
-        .db()
-        .query_row(
-            "SELECT COUNT(*) FROM library_identify_jobs WHERE state = 'queued' AND attempts = 0",
-            [],
-            |row| row.get(0),
-        )
-        .expect("queue reads");
+        .while_stopped(|config| {
+            droppedneedle_kernel::db::open_connection(&config.library_db_path)
+                .expect("database opens")
+                .query_row(
+                    "SELECT COUNT(*) FROM library_identify_jobs \
+                     WHERE state = 'queued' AND attempts = 0",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("queue reads")
+        })
+        .await;
+    let rig = Rig { app, ..rig };
     assert_eq!(waiting, 1, "queued job survives");
-    rig.resume_identification(paused_at).await;
     rig.identified(&album, 1).await;
     rig.choose_first_edition(&album).await;
 
@@ -3097,9 +3088,10 @@ async fn each_track_is_analysed_once_when_sound_analysis_is_on() {
         min_rest: std::time::Duration::ZERO,
         rest_per_spent: 0.0,
     };
+    let mut engine = droppedneedle_sound::MusicnnEngine::new();
     let mut pass = |busy: &dyn Fn() -> bool, rest: &dyn Fn(std::time::Duration) -> bool| {
         sound
-            .pass(&mut sweep, &unpaced, &|| false, busy, rest)
+            .pass(&mut sweep, &mut engine, &unpaced, &|| false, busy, rest)
             .expect("pass runs")
     };
     let idle = || false;
@@ -3184,6 +3176,7 @@ async fn each_track_is_analysed_once_when_sound_analysis_is_on() {
         .sound
         .pass(
             &mut Sweep::default(),
+            &mut droppedneedle_sound::MusicnnEngine::new(),
             &droppedneedle_library::sound::PACE,
             &|| false,
             &idle,
@@ -3320,9 +3313,17 @@ async fn old_sound_rows_answer_until_the_new_version_covers_the_library() {
         min_rest: std::time::Duration::ZERO,
         rest_per_spent: 0.0,
     };
+    let mut engine = droppedneedle_sound::MusicnnEngine::new();
     let mut pass = |rest: &dyn Fn(std::time::Duration) -> bool| {
         sound
-            .pass(&mut sweep, &unpaced, &|| false, &|| false, rest)
+            .pass(
+                &mut sweep,
+                &mut engine,
+                &unpaced,
+                &|| false,
+                &|| false,
+                rest,
+            )
             .expect("pass runs")
     };
     assert_eq!(pass(&|_: std::time::Duration| true).kept, 3);
@@ -3439,10 +3440,17 @@ async fn sound_analysis_stops_inside_a_file() {
     };
     let report = library
         .sound
-        .pass(&mut Sweep::default(), &unpaced, &|| false, &busy, &|_| {
-            asked_since_rest.set(Some(0));
-            true
-        })
+        .pass(
+            &mut Sweep::default(),
+            &mut droppedneedle_sound::MusicnnEngine::new(),
+            &unpaced,
+            &|| false,
+            &busy,
+            &|_| {
+                asked_since_rest.set(Some(0));
+                true
+            },
+        )
         .expect("pass runs");
     assert_eq!((report.read, report.kept), (1, 1));
     assert!(
@@ -3918,9 +3926,9 @@ async fn library_journey_undo_automatic_edition() {
     let music = app.config.root_app_dir.join("music");
     plant(&music, "album-r/01.flac", "flac_full_01.flac");
     plant(&music, "album-r/02.flac", "flac_full_02.flac");
-    // Identification waits until the journey has scripted MusicBrainz for
-    // the album the scan finds.
-    let paused_at = rig.pause_identification().await;
+    // Identification waits until the journey has seeded the album's
+    // track rows and scripted MusicBrainz for it.
+    rig.hold_identification().await;
     app.add_library_folder("music", &music).await;
     let track_id = {
         rig.scan_store
@@ -3971,14 +3979,13 @@ async fn library_journey_undo_automatic_edition() {
             .await;
         }
     }
-    let scripted = &rig.identify;
-    scripted.set_recall(RecallResult {
+    rig.identify.set_recall(RecallResult {
         releases: vec![release.clone()],
         ..RecallResult::default()
     });
 
     // The scan-queued attempt seals the exact edition automatically.
-    rig.resume_identification(paused_at).await;
+    rig.release_identification();
     rig.identified(&album, 1).await;
     let sealed = rig
         .identify_store
@@ -3995,6 +4002,29 @@ async fn library_journey_undo_automatic_edition() {
             .1
             .as_deref(),
         Some(release.id.as_str())
+    );
+
+    // A restart's scan places files by their own ids at its end, but never
+    // over the curator's row on an album the app matched.
+    let rig = rig.restart().await;
+    let app = &rig.app;
+    let scripted = &rig.identify;
+    app.until("the restart's scan ends", || async {
+        let ended: i64 = app
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM library_scan_runs WHERE trigger = 'startup_resume' \
+                 AND terminal_at IS NOT NULL AND next_end_pass IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("runs read");
+        (ended > 0).then_some(())
+    })
+    .await;
+    assert_eq!(
+        track_row(&app.config.library_db_path, &manual_track),
+        manual_row
     );
 
     // Undo needs the revisions the acceptance left; stale ones are refused.
@@ -4269,7 +4299,7 @@ async fn unconfigured_local_metadata_folder_allows_one_off_reidentification() {
     let headers = [("authorization", auth.as_str())];
     let music = app.config.root_app_dir.join("music");
     plant(&music, "album-local/01.flac", "flac_full_01.flac");
-    let _paused_at = rig.pause_identification().await;
+    rig.hold_identification().await;
     app.add_library_folder("music", &music).await;
     let track_id = rig
         .scan_store
@@ -4451,7 +4481,7 @@ async fn namesakes_musicbrainz_tells_apart_stay_two() {
     let app = &rig.app;
     let auth = app.login_admin().await;
     let headers = [("authorization", auth.as_str())];
-    let paused = rig.pause_identification().await;
+    rig.hold_identification().await;
     let music = app.config.root_app_dir.join("music");
     for (folder, album, name, id) in [
         ("x", "Album X", "Poppy", X),
@@ -4501,7 +4531,7 @@ async fn namesakes_musicbrainz_tells_apart_stay_two() {
     };
     rig.identify.set_artist(X, note("US singer"));
     rig.identify.set_artist(Y, note("Japanese singer"));
-    rig.resume_identification(paused).await;
+    rig.release_identification();
     app.until("MusicBrainz answered both ids", || {
         let done = texts(
             &db,

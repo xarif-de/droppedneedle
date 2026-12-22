@@ -31,13 +31,31 @@ use crate::requests::settle::announce_fulfilled;
 pub struct Journal {
     db: AcquireDb,
     ticks: Arc<dyn TickSink>,
+    /// Wakes the download worker when its queue changes.
+    wake: tokio::sync::watch::Sender<u64>,
 }
 
 impl Journal {
     /// Journal over the application database, announcing fulfilled
     /// requests on `ticks`.
     pub fn new(db: AcquireDb, ticks: Arc<dyn TickSink>) -> Self {
-        Self { db, ticks }
+        Self {
+            db,
+            ticks,
+            wake: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    /// Run the download worker's next pass now. A pass under way reads the
+    /// queue again before its next lookup.
+    pub(crate) fn wake_worker(&self) {
+        self.wake
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Follow the worker wakes from now on.
+    pub(crate) fn worker_wakes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake.subscribe()
     }
 
     /// The database, for the stores beside the journal that share it.
@@ -174,6 +192,55 @@ impl Journal {
         let (task_id, source) = (task_id.to_owned(), source.to_string());
         self.read("downloads.source_handles", move |store| {
             store.source_handles(&task_id, &source)
+        })
+        .await
+    }
+
+    /// Stored handles of active or preserved Soulseek attempts excluding
+    /// `exclude_job_name` (when non-empty).
+    pub async fn read_active_slskd_handles(
+        &self,
+        exclude_job_name: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let exclude = exclude_job_name.to_owned();
+        self.read("downloads.active_slskd_handles", move |store| {
+            store.active_slskd_handles(&exclude)
+        })
+        .await
+    }
+
+    /// Wait-spending deferred landing decision count for one attempt.
+    pub async fn read_deferred_decision_count(
+        &self,
+        task_id: &str,
+        attempt_id: &str,
+    ) -> Result<u32, StoreError> {
+        let (task_id, attempt_id) = (task_id.to_owned(), attempt_id.to_owned());
+        self.read("downloads.deferred_decisions", move |store| {
+            store.deferred_decision_count(&task_id, &attempt_id)
+        })
+        .await
+    }
+
+    /// Stored handles of Soulseek copies a landing turned down as the wrong
+    /// album for one album (see [`DownloadStore::album_wrong_album_copies`]).
+    pub async fn read_wrong_album_copies(
+        &self,
+        release_group_mbid: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let group = release_group_mbid.to_owned();
+        self.read("downloads.wrong_album_copies", move |store| {
+            store.album_wrong_album_copies(&group)
+        })
+        .await
+    }
+
+    /// Stored handles of Soulseek copies one task's landings held as a weak
+    /// match (see [`DownloadStore::task_weak_match_copies`]).
+    pub async fn read_weak_match_copies(&self, task_id: &str) -> Result<Vec<String>, StoreError> {
+        let task_id = task_id.to_owned();
+        self.read("downloads.weak_match_copies", move |store| {
+            store.task_weak_match_copies(&task_id)
         })
         .await
     }
@@ -360,14 +427,17 @@ impl Journal {
         .await
     }
 
-    /// One page of quarantine entries, newest first.
+    /// One page of live quarantine groups, newest first, after keyset cursor
+    /// `(quarantined_at_ms, id)`, plus the total count of live groups (both
+    /// read on one WAL snapshot so page and total agree).
     pub async fn read_quarantine_page(
         &self,
-        page: i64,
-        page_size: i64,
-    ) -> Result<Vec<QuarantineRow>, StoreError> {
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<(Vec<QuarantineRow>, u64), StoreError> {
+        let now = self.db.now_unix_f64();
         self.read("downloads.quarantine_page", move |store| {
-            store.quarantine_page(page, page_size)
+            store.quarantine_page(now, after, limit)
         })
         .await
     }

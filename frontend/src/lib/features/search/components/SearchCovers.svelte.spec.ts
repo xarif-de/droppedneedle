@@ -5,6 +5,7 @@ import {
 	toV1Artist,
 	type SearchResultItemV3
 } from '$lib/features/search/queries/SearchV3Adapters';
+import { bumpCoverRefresh, clearCoverRefresh } from '$lib/media/coverRefresh.svelte';
 import { fakeApi } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
 
@@ -32,6 +33,7 @@ const linkedAlbum: SearchResultItemV3 = {
 	artist: 'Radiohead',
 	year: 1997,
 	in_library: true,
+	place: 'yours',
 	requested: false,
 	score: 100,
 	art_missing: false
@@ -41,6 +43,7 @@ const unlinkedAlbum: SearchResultItemV3 = {
 	kind: 'album',
 	title: 'Home Demos',
 	in_library: true,
+	place: 'yours',
 	requested: false,
 	score: 100,
 	art_missing: false
@@ -51,6 +54,7 @@ const linkedArtist: SearchResultItemV3 = {
 	kind: 'artist',
 	title: 'Radiohead',
 	in_library: true,
+	place: 'yours',
 	requested: false,
 	score: 100,
 	art_missing: false
@@ -60,6 +64,7 @@ const unlinkedArtist: SearchResultItemV3 = {
 	kind: 'artist',
 	title: 'Home Band',
 	in_library: true,
+	place: 'yours',
 	requested: false,
 	score: 100,
 	art_missing: false
@@ -86,17 +91,16 @@ describe('search covers', () => {
 		await renderWithQuery(SearchAlbumCard, { album: toV1Album(linkedAlbum) });
 		await expect
 			.element(page.getByRole('img', { name: 'OK Computer' }))
-			.toHaveAttribute(
-				'data-src',
-				expect.stringContaining(`/covers/release-group/${LINKED_ALBUM_MBID}`)
-			);
+			.toHaveAttribute('data-src', expect.stringContaining(`/covers/album/${linkedAlbum.id}`));
+		bumpCoverRefresh([LINKED_ALBUM_MBID], 'refreshed');
+		await expect
+			.element(page.getByRole('img', { name: 'OK Computer' }))
+			.toHaveAttribute('data-src', `/api/v3/covers/album/${linkedAlbum.id}?size=250&_r=refreshed`);
+		clearCoverRefresh();
 
 		await renderWithQuery(SearchAlbumCard, { album: toV1Album(unlinkedAlbum) });
 		await expect
 			.element(page.getByRole('img', { name: 'Home Demos' }))
-			.toHaveAttribute(
-				'data-src',
-				expect.stringContaining(`/library/albums/${UNLINKED_ALBUM_ID}/artwork`)
-			);
+			.toHaveAttribute('data-src', expect.stringContaining(`/covers/album/${UNLINKED_ALBUM_ID}`));
 	});
 });

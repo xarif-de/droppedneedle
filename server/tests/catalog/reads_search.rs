@@ -21,12 +21,7 @@ use droppedneedle_auth::session::middleware::require_session;
 use droppedneedle_auth::users::roles::Role;
 use droppedneedle_catalog::metadata::Catalog;
 use droppedneedle_catalog::metadata::library::LocalCatalog;
-use droppedneedle_catalog::metadata::upstream::{CatalogSettings, Upstream};
-use droppedneedle_kernel::runtime_config::Secret;
-use droppedneedle_kernel::runtime_config::secret_sections::{AdvancedSettings, SpotifySettings};
-use droppedneedle_kernel::runtime_config::sections::{
-    MbSourceMode, MusicBrainzSettings, UserPreferences,
-};
+use droppedneedle_catalog::metadata::upstream::Upstream;
 use droppedneedle_providers::Providers;
 use droppedneedle_providers::Wire;
 use droppedneedle_providers::executor::{Body as WireBody, Prepared, WireAnswer, WireError};
@@ -138,7 +133,7 @@ fn search_deps(
     enrichment: Arc<dyn EnrichmentPort>,
     users: droppedneedle_auth::users::UsersDeps,
     wire: Option<Arc<dyn Wire>>,
-    settings: OfficialMusicBrainz,
+    settings: crate::common::bundles::TestCatalogSettings,
 ) -> SearchDeps {
     let db = droppedneedle_kernel::db::Db::open_for_tests(&app_db).expect("search database opens");
     let remote = match wire {
@@ -155,7 +150,7 @@ fn scripted_catalog(
     db: &droppedneedle_kernel::db::Db,
     users: droppedneedle_auth::users::UsersDeps,
     wire: Arc<dyn Wire>,
-    settings: OfficialMusicBrainz,
+    settings: crate::common::bundles::TestCatalogSettings,
 ) -> Catalog {
     scripted_catalog_over(db, users, Arc::new(Providers::unpaced(wire)), settings)
 }
@@ -165,7 +160,7 @@ fn scripted_catalog_over(
     db: &droppedneedle_kernel::db::Db,
     users: droppedneedle_auth::users::UsersDeps,
     providers: Arc<Providers>,
-    settings: OfficialMusicBrainz,
+    settings: crate::common::bundles::TestCatalogSettings,
 ) -> Catalog {
     Catalog::new(
         Upstream::new(
@@ -191,53 +186,13 @@ const MUSICBRAINZ: &str = "http://127.0.0.1:9/musicbrainz/ws/2";
 /// Where ListenBrainz answers in [`scripted_catalog`].
 const LISTENBRAINZ: &str = "http://127.0.0.1:9/listenbrainz/1";
 
-/// Catalog settings on the official MusicBrainz, everything else at its
-/// default, with ListenBrainz reads on or off, and a Spotify app and
-/// YouTube on or off (`links`).
-struct OfficialMusicBrainz {
+fn official_musicbrainz(
     listenbrainz: bool,
     links: bool,
-}
-
-impl CatalogSettings for OfficialMusicBrainz {
-    fn musicbrainz(&self) -> Option<MusicBrainzSettings> {
-        // A fixed source id, as stored settings have: the default mints a
-        // new one each time, which would give every search its own cache.
-        Some(MusicBrainzSettings {
-            source_mode: MbSourceMode::Official,
-            source_id: "official-test".to_owned(),
-            ..MusicBrainzSettings::default()
-        })
-    }
-
-    fn preferences(&self) -> UserPreferences {
-        UserPreferences::default()
-    }
-
-    fn advanced(&self) -> AdvancedSettings {
-        AdvancedSettings::default()
-    }
-
-    fn listenbrainz_enabled(&self) -> bool {
-        self.listenbrainz
-    }
-
-    fn store_region(&self) -> Option<String> {
-        None
-    }
-
-    fn spotify_app(&self) -> Option<SpotifySettings> {
-        self.links.then(|| SpotifySettings {
-            client_id: "test-client".to_owned(),
-            client_secret: Secret::new("test-secret"),
-            enabled: true,
-            spotify_redirect_origin: String::new(),
-        })
-    }
-
-    fn youtube_on(&self) -> bool {
-        self.links
-    }
+) -> crate::common::bundles::TestCatalogSettings {
+    crate::common::bundles::TestCatalogSettings::official()
+        .with_listenbrainz(listenbrainz)
+        .with_song_links(links)
 }
 
 /// What a test's router needs alive: the rig its session lives in and the
@@ -269,11 +224,29 @@ async fn app_listening(
     wire: Option<Arc<dyn Wire>>,
     listenbrainz: bool,
 ) -> (axum::Router, Held) {
-    let settings = OfficialMusicBrainz {
-        listenbrainz,
-        links: true,
-    };
+    if listenbrainz {
+        seed_seen_session(&app_db);
+    }
+    let settings = official_musicbrainz(listenbrainz, true);
     app_with(app_db, enrichment, wire, settings).await
+}
+
+/// Seed an active session in `app_db` so background ListenBrainz budget checks
+/// (`plan::room`) see the signed-in test user on the search database.
+fn seed_seen_session(app_db: &Path) {
+    let now_ms =
+        droppedneedle_kernel::clock::Clock::now_ms(&droppedneedle_kernel::clock::SystemClock);
+    app_db.exec(
+        "INSERT OR IGNORE INTO auth_users (id, display_name, role, created_at) \
+         VALUES ('user-ada', 'ada', 'user', 0)",
+        [],
+    );
+    app_db.exec(
+        "INSERT OR IGNORE INTO auth_tokens \
+         (id, user_id, token_hash, issued_at, expires_at, last_seen_at, revoked) \
+         VALUES ('sess-reads-search', 'user-ada', 'hash-reads-search', 0, ?1, ?1, 0)",
+        rusqlite::params![now_ms],
+    );
 }
 
 /// [`app_on`] with these catalog settings.
@@ -281,7 +254,7 @@ async fn app_with(
     app_db: PathBuf,
     enrichment: Arc<dyn EnrichmentPort>,
     wire: Option<Arc<dyn Wire>>,
-    settings: OfficialMusicBrainz,
+    settings: crate::common::bundles::TestCatalogSettings,
 ) -> (axum::Router, Held) {
     let rig = AuthRig::new("reads-search").await;
     let user = rig.seed_user("ada", Role::User).await;
@@ -312,6 +285,7 @@ async fn app_with(
 /// counts the web UI's enrichment asks for, both over one set of providers
 /// on `wire`, so what enrichment keeps is what search ranks by.
 async fn app_counting(app_db: PathBuf, wire: Arc<dyn Wire>) -> (axum::Router, Held) {
+    seed_seen_session(&app_db);
     let rig = AuthRig::new("reads-search").await;
     let user = rig.seed_user("ada", Role::User).await;
     rig.sign_in(&user.id, TEST_TOKEN).await;
@@ -326,10 +300,7 @@ async fn app_counting(app_db: PathBuf, wire: Arc<dyn Wire>) -> (axum::Router, He
             rig.deps.clock.clone(),
         ),
     );
-    let settings = OfficialMusicBrainz {
-        listenbrainz: true,
-        links: true,
-    };
+    let settings = official_musicbrainz(true, true);
     let catalog = scripted_catalog_over(&db, rig.deps.clone(), providers, settings);
     let scope = TestApp::start("reads-search").await;
     let app = scope
@@ -2261,6 +2232,250 @@ async fn a_new_search_asks_listenbrainz_once_per_kind() {
     );
 }
 
+/// Background search listen-count fills meter actual chunked outbound
+/// ListenBrainz calls in `catalog_background_read_days`, never burn budget on
+/// cache hits, stop at the daily ceiling without overshooting, and never fail
+/// search when the budget is exhausted.
+#[tokio::test]
+async fn fill_listen_counts_meters_chunked_calls_and_stops_at_daily_budget() {
+    use droppedneedle_catalog::discover::facts::plan;
+    use droppedneedle_kernel::clock::Clock as _;
+    use droppedneedle_providers::executor::Method as WireMethod;
+    use droppedneedle_providers::listenbrainz;
+
+    let day_of = |now_ms: i64| now_ms.div_euclid(86_400_000);
+    let lb_reads_today = |db: &Path, day: i64| -> i64 {
+        db.connect()
+            .query_row(
+                "SELECT COALESCE(SUM(reads), 0) FROM catalog_background_read_days \
+                 WHERE day = ?1 AND source = 'listenbrainz'",
+                [day],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let set_reads_today = |db: &Path, day: i64, reads: i64| {
+        db.exec(
+            "INSERT INTO catalog_background_read_days (day, source, reads) \
+             VALUES (?1, 'listenbrainz', ?2) \
+             ON CONFLICT (day, source) DO UPDATE SET reads = excluded.reads",
+            rusqlite::params![day, reads],
+        );
+    };
+
+    let wire = Arc::new(ScriptedWire::new());
+    wire.answer(
+        &format!("{MUSICBRAINZ}/artist"),
+        200,
+        &[],
+        search_answer("artists", Vec::new()),
+    );
+    wire.answer(
+        &format!("{MUSICBRAINZ}/release-group"),
+        200,
+        &[],
+        search_answer(
+            "release-groups",
+            vec![group_hit((
+                "rg-budget-1",
+                "Budget Album",
+                "Budget Artist",
+                "Album",
+                100,
+                1,
+            ))],
+        ),
+    );
+    wire.answer(
+        &format!("{MUSICBRAINZ}/recording"),
+        200,
+        &[],
+        search_answer("recordings", Vec::new()),
+    );
+    let batch_plus_one: Vec<String> = (1..=(listenbrainz::RECORDING_POPULARITY_BATCH + 1))
+        .map(|n| format!("{n:08x}-0000-4000-8000-000000000000"))
+        .collect();
+    let first_rec = batch_plus_one[0].clone();
+    let last_rec = batch_plus_one[batch_plus_one.len() - 1].clone();
+    wire.on(
+        WireMethod::Post,
+        &format!("{LISTENBRAINZ}/popularity/release-group"),
+        popularity_answer("release_group_mbid", &[("rg-budget-1", Some(1234))]),
+    );
+    wire.on(
+        WireMethod::Post,
+        &format!("{LISTENBRAINZ}/popularity/recording"),
+        Scripted::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&serde_json::json!([
+                {
+                    "recording_mbid": first_rec,
+                    "total_listen_count": 500,
+                    "total_user_count": 50
+                },
+                {
+                    "recording_mbid": last_rec,
+                    "total_listen_count": 750,
+                    "total_user_count": 75
+                }
+            ]))
+            .unwrap(),
+        },
+    );
+
+    let (app_db, _dir) = crate::common::migrated_file("reads-search-lb-budget");
+    let today = day_of(droppedneedle_kernel::clock::SystemClock.now_ms());
+    let ceiling = i64::try_from(plan::ceiling(1)).unwrap();
+
+    // 1) Budget exhausted: search still succeeds (200) and dials ListenBrainz 0 times.
+    set_reads_today(&app_db, today, ceiling);
+    let (app, _held) = app_listening(
+        app_db.clone(),
+        Arc::new(droppedneedle_catalog::test_support::UnconfiguredEnrichment),
+        Some(wire.clone()),
+        true,
+    )
+    .await;
+    let uri = format!("/api/v3/search?{}", urlencode_query("budget album"));
+    let (status, _, bytes) = call(app.clone(), Method::GET, &uri, Some(TEST_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json(&bytes);
+    assert_eq!(body["albums"][0]["musicbrainz_id"], "rg-budget-1");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        listens_asked(&wire).is_empty(),
+        "exhausted budget must skip ListenBrainz calls: {:?}",
+        listens_asked(&wire)
+    );
+    assert_eq!(lb_reads_today(&app_db, today), ceiling);
+
+    // 2) Positive-budget release_groups metering: 1 outbound POST increments
+    //    catalog_background_read_days by 1; repeating cached group burns 0.
+    let db = droppedneedle_kernel::db::Db::open_for_tests(&app_db).unwrap();
+    let providers = Arc::new(Providers::unpaced(wire.clone()));
+    let catalog = scripted_catalog_over(
+        &db,
+        _held.0.deps.clone(),
+        providers.clone(),
+        official_musicbrainz(true, false),
+    );
+    let rg_ids = vec!["rg-budget-1".to_owned()];
+    set_reads_today(&app_db, today, 0);
+    catalog.cached_listen_counts(&rg_ids, &[], true).await;
+    let started = std::time::Instant::now();
+    loop {
+        providers.cache.forget(&[]).await;
+        let (groups, _) = catalog.cached_listen_counts(&rg_ids, &[], false).await;
+        if groups.get("rg-budget-1") == Some(&1234) && lb_reads_today(&app_db, today) >= 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out waiting for release_group listen count fill"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(listens_asked(&wire).len(), 1);
+    assert_eq!(lb_reads_today(&app_db, today), 1);
+
+    catalog.cached_listen_counts(&rg_ids, &[], true).await;
+    providers.cache.forget(&[]).await;
+    assert_eq!(
+        listens_asked(&wire).len(),
+        1,
+        "cached release group must not dial ListenBrainz"
+    );
+    assert_eq!(
+        lb_reads_today(&app_db, today),
+        1,
+        "cached release group must not burn ListenBrainz budget"
+    );
+
+    // 3) Chunked batch metering with room == 1: 348 uncached recordings (2 chunks)
+    //    must stop after 1 outbound HTTP call and never overshoot ceiling.
+    set_reads_today(&app_db, today, ceiling - 1);
+    let before = listens_asked(&wire).len();
+    catalog
+        .cached_listen_counts(&[], &batch_plus_one, true)
+        .await;
+    let started = std::time::Instant::now();
+    loop {
+        providers.cache.forget(&[]).await;
+        let (_, tracks) = catalog
+            .cached_listen_counts(&[], std::slice::from_ref(&first_rec), false)
+            .await;
+        if tracks.get(&first_rec) == Some(&500) && lb_reads_today(&app_db, today) >= ceiling {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out waiting for first recording chunk"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        listens_asked(&wire).len() - before,
+        1,
+        "room == 1 must send only the first chunk of a 2-chunk batch"
+    );
+    assert_eq!(
+        lb_reads_today(&app_db, today),
+        ceiling,
+        "only the 1 sent chunk is counted"
+    );
+
+    // 4) Reset budget with room for 2+ chunks: remaining uncached chunk (1 call)
+    //    goes out and is counted; repeating cached IDs burns 0 budget.
+    set_reads_today(&app_db, today, 0);
+    let before = listens_asked(&wire).len();
+    let started = std::time::Instant::now();
+    loop {
+        catalog
+            .cached_listen_counts(&[], &batch_plus_one, true)
+            .await;
+        providers.cache.forget(&[]).await;
+        let (_, tracks) = catalog
+            .cached_listen_counts(&[], std::slice::from_ref(&last_rec), false)
+            .await;
+        if tracks.get(&last_rec) == Some(&750) && lb_reads_today(&app_db, today) >= 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out waiting for second recording chunk"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        listens_asked(&wire).len() - before,
+        1,
+        "only the remaining uncached second chunk must be sent"
+    );
+    assert_eq!(
+        lb_reads_today(&app_db, today),
+        1,
+        "only the 1 newly sent chunk is counted; cached chunk 1 burns 0"
+    );
+
+    // Repeat with all IDs cached: 0 outbound calls, 0 budget burned.
+    let before = listens_asked(&wire).len();
+    catalog
+        .cached_listen_counts(&[], &batch_plus_one, true)
+        .await;
+    providers.cache.forget(&[]).await;
+    assert_eq!(
+        listens_asked(&wire).len(),
+        before,
+        "cached recordings must not dial ListenBrainz"
+    );
+    assert_eq!(
+        lb_reads_today(&app_db, today),
+        1,
+        "cache hits must not burn ListenBrainz budget"
+    );
+}
+
 /// One query's first pages share one MusicBrainz answer per endpoint:
 /// typing it, then the All tab, then the first page of Albums, Songs and
 /// Artists ask MusicBrainz three times in all.
@@ -2332,12 +2547,10 @@ async fn a_query_asks_musicbrainz_once_per_endpoint() {
     );
 }
 
-/// Where Deezer, iTunes and Spotify answer in [`scripted_catalog`].
-const DEEZER: &str = "http://127.0.0.1:9/deezer";
+/// Where iTunes and Spotify answer in [`scripted_catalog`].
 const ITUNES_LOOKUP: &str = "http://127.0.0.1:9/itunes/lookup";
 const SPOTIFY_TOKEN: &str = "http://127.0.0.1:9/spotify-accounts/api/token";
 const SPOTIFY_API: &str = "http://127.0.0.1:9/spotify";
-const DEEZER_LINKS: &str = "http://127.0.0.1:9/deezer-links";
 const YOUTUBE_OEMBED: &str = "http://127.0.0.1:9/youtube-oembed";
 
 /// A full search for `query` on `app`, with the answer's body.
@@ -2364,18 +2577,35 @@ fn musicbrainz_queries(wire: &ScriptedWire) -> Vec<String> {
         .collect()
 }
 
-/// A Deezer song link is read for its ISRC, and the search shows the
+/// A Spotify song link is read for its ISRC, and the search shows the
 /// songs MusicBrainz files under it: the library's copy where it holds
 /// one, the others to request. Nothing else is searched, and the
 /// dropdown stays quiet.
 #[tokio::test]
-async fn a_deezer_link_shows_the_songs_its_isrc_names() {
+async fn a_spotify_link_shows_the_songs_its_isrc_names() {
     let wire = Arc::new(ScriptedWire::new());
+    wire.on(
+        droppedneedle_providers::executor::Method::Post,
+        SPOTIFY_TOKEN,
+        Scripted::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"access_token":"app-token","token_type":"Bearer","expires_in":3600}"#
+                .to_vec(),
+        },
+    );
     wire.answer(
-        &format!("{DEEZER}/track/13791930"),
+        &format!("{SPOTIFY_API}/tracks/1a2B3c4D5e6F7g8H9i0JkL"),
         200,
         &[],
-        include_str!("../fixtures/deezer/track.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "id": "1a2B3c4D5e6F7g8H9i0JkL",
+            "name": "Opener",
+            "artists": [{"name": "Aurora"}],
+            "duration_ms": 248_000,
+            "external_ids": {"isrc": "USGF19942501"},
+        }))
+        .unwrap(),
     );
     wire.answer(
         &format!("{MUSICBRAINZ}/recording"),
@@ -2401,7 +2631,7 @@ async fn a_deezer_link_shows_the_songs_its_isrc_names() {
             ],
         ),
     );
-    let (app_db, _dir) = crate::common::migrated_file("reads-search-deezer-link");
+    let (app_db, _dir) = crate::common::migrated_file("reads-search-spotify-link");
     seed_catalog(&app_db);
     seed_track(
         &app_db,
@@ -2425,7 +2655,7 @@ async fn a_deezer_link_shows_the_songs_its_isrc_names() {
 
     let body = search_for(
         app.clone(),
-        "https://www.deezer.com/en/track/13791930?utm_source=deezer",
+        "https://open.spotify.com/track/1a2B3c4D5e6F7g8H9i0JkL?si=abc",
     )
     .await;
     assert_eq!(body["link"], "read", "{body}");
@@ -2445,17 +2675,22 @@ async fn a_deezer_link_shows_the_songs_its_isrc_names() {
     assert!(body["albums"].as_array().unwrap().is_empty());
     assert_eq!(musicbrainz_queries(&wire), vec!["isrc:USGF19942501"]);
 
+    let sent_before_suggest = wire.sent().len();
     let (status, _, bytes) = call(
         app,
         Method::GET,
-        "/api/v3/search/suggest?q=https%3A%2F%2Fwww.deezer.com%2Ftrack%2F13791930",
+        "/api/v3/search/suggest?q=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F1a2B3c4D5e6F7g8H9i0JkL",
         Some(TEST_TOKEN),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(json(&bytes)["results"].as_array().unwrap().is_empty());
-    assert_eq!(wire.sent().len(), 2, "the dropdown sends nothing");
+    assert_eq!(
+        wire.sent().len(),
+        sent_before_suggest,
+        "the dropdown sends nothing"
+    );
 }
 
 /// An Apple Music link carries no ISRC, so its song is found by title and
@@ -2610,47 +2845,194 @@ async fn a_spotify_link_is_read_with_the_servers_app() {
     );
 }
 
-/// A link whose service does not hold the song is unreadable, and one
-/// MusicBrainz has nothing for is no match. Neither falls back to a text
-/// search.
+/// A link whose service does not hold the song is unreadable. A song
+/// whose ISRC MusicBrainz files under nothing is looked for by title and
+/// artist, and shows when a close match turns up; when none does, it is no
+/// match. A fallback match stays cached past ten minutes even during a
+/// MusicBrainz outage, and a failed ISRC search stops without guessing by
+/// name. None of them falls back to a text search.
 #[tokio::test]
 async fn a_link_that_finds_nothing_says_why() {
     let wire = Arc::new(ScriptedWire::new());
-    wire.answer(
-        &format!("{DEEZER}/track/99999999999"),
-        200,
-        &[],
-        include_str!("../fixtures/deezer/track_not_found.json"),
+    wire.on(
+        droppedneedle_providers::executor::Method::Post,
+        SPOTIFY_TOKEN,
+        Scripted::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"access_token":"app-token","token_type":"Bearer","expires_in":3600}"#
+                .to_vec(),
+        },
     );
     wire.answer(
-        &format!("{DEEZER}/track/13791930"),
-        200,
+        &format!("{SPOTIFY_API}/tracks/0000000000000000000000"),
+        404,
         &[],
-        include_str!("../fixtures/deezer/track.json"),
+        "{}",
     );
     wire.answer(
-        &format!("{MUSICBRAINZ}/recording"),
+        &format!("{SPOTIFY_API}/tracks/1111111111111111111111"),
         200,
         &[],
-        search_answer("recordings", Vec::new()),
+        serde_json::to_vec(&serde_json::json!({
+            "id": "1111111111111111111111",
+            "name": "Smells Like Teen Spirit",
+            "artists": [{"name": "Nirvana"}],
+            "duration_ms": 301_000,
+            "external_ids": {"isrc": "USGF19942501"},
+        }))
+        .unwrap(),
     );
+    wire.answer(
+        &format!("{SPOTIFY_API}/tracks/2222222222222222222222"),
+        200,
+        &[],
+        serde_json::to_vec(&serde_json::json!({
+            "id": "2222222222222222222222",
+            "name": "Opener",
+            "artists": [{"name": "Aurora"}],
+            "duration_ms": 248_000,
+            "external_ids": {"isrc": "QZAAA2600002"},
+        }))
+        .unwrap(),
+    );
+    wire.answer(
+        &format!("{SPOTIFY_API}/tracks/3333333333333333333333"),
+        200,
+        &[],
+        serde_json::to_vec(&serde_json::json!({
+            "id": "3333333333333333333333",
+            "name": "Third",
+            "artists": [{"name": "Aurora"}],
+            "duration_ms": 248_000,
+            "external_ids": {"isrc": "QZAAA2600003"},
+        }))
+        .unwrap(),
+    );
+    // Each link's ISRC finds nothing; by name, the first link's song runs
+    // too long to count, and the second's matches. After those, MusicBrainz
+    // answers 503.
+    let none = search_answer("recordings", Vec::new());
+    let named = |title: &str, artist: &str| {
+        search_answer(
+            "recordings",
+            vec![recording_hit(
+                "rec-named",
+                title,
+                artist,
+                100,
+                &[("rel-named", title, "Official", "rg-named")],
+            )],
+        )
+    };
+    for answer in [
+        none.clone(),
+        named("Smells Like Teen Spirit", "Nirvana"),
+        none,
+        named("Opener", "Aurora"),
+    ] {
+        wire.answer(&format!("{MUSICBRAINZ}/recording"), 200, &[], answer);
+    }
+    wire.answer(&format!("{MUSICBRAINZ}/recording"), 503, &[], Vec::new());
+    let clock = Arc::new(droppedneedle_kernel::test_support::ManualClock::at(
+        1_790_000_000_000,
+    ));
     let (app_db, _dir) = crate::common::migrated_file("reads-search-link-nothing");
-    let (app, _held) = app_on(
-        app_db,
+    let rig = AuthRig::new("reads-search").await;
+    let user = rig.seed_user("ada", Role::User).await;
+    rig.sign_in(&user.id, TEST_TOKEN).await;
+    let db = droppedneedle_kernel::db::Db::open_for_tests(&app_db).expect("search database opens");
+    let providers = Arc::new(Providers::unpaced_on(
+        wire.clone(),
+        clock.clone(),
+        droppedneedle_providers::ProviderEndpoints::closed(),
+    ));
+    let remote = scripted_catalog_over(
+        &db,
+        rig.deps.clone(),
+        providers,
+        official_musicbrainz(false, true),
+    );
+    let deps = SearchDeps::new(
+        SearchService::new(db, remote),
         Arc::new(droppedneedle_catalog::test_support::UnconfiguredEnrichment),
-        Some(wire.clone()),
+    );
+    let scope = TestApp::start("reads-search").await;
+    let app = scope
+        .request_scope(search::routes().with_state(deps).into_router().layer(
+            middleware::from_fn_with_state(rig.session_gate(), require_session),
+        ))
+        .fallback(droppedneedle::handlers::fallback_404)
+        .method_not_allowed_fallback(droppedneedle::handlers::fallback_405);
+
+    let body = search_for(
+        app.clone(),
+        "https://open.spotify.com/track/0000000000000000000000",
     )
     .await;
-
-    let body = search_for(app.clone(), "https://www.deezer.com/track/99999999999").await;
     assert_eq!(body["link"], "unreadable", "{body}");
     assert!(body["tracks"].as_array().unwrap().is_empty());
     assert!(musicbrainz_queries(&wire).is_empty());
 
-    let body = search_for(app, "https://www.deezer.com/track/13791930").await;
+    let body = search_for(
+        app.clone(),
+        "https://open.spotify.com/track/1111111111111111111111",
+    )
+    .await;
     assert_eq!(body["link"], "no_match", "{body}");
     assert!(body["tracks"].as_array().unwrap().is_empty());
-    assert_eq!(musicbrainz_queries(&wire), vec!["isrc:USGF19942501"]);
+    assert_eq!(
+        musicbrainz_queries(&wire),
+        vec![
+            "isrc:USGF19942501",
+            r#"recording:"Smells Like Teen Spirit" AND artist:"Nirvana""#
+        ]
+    );
+
+    let body = search_for(
+        app.clone(),
+        "https://open.spotify.com/track/2222222222222222222222",
+    )
+    .await;
+    assert_eq!(body["link"], "read", "{body}");
+    assert_eq!(body["top_track"]["musicbrainz_id"], "rec-named", "{body}");
+    assert_eq!(
+        musicbrainz_queries(&wire)[2..],
+        [
+            "isrc:QZAAA2600002",
+            r#"recording:"Opener" AND artist:"Aurora""#
+        ]
+    );
+
+    // Past Policy::SEARCH's 10-minute miss TTL but within a day, repeating
+    // the fallback-matched link sends zero MusicBrainz requests and keeps
+    // its cached match even while MusicBrainz answers 503.
+    clock.advance(11 * 60 * 1_000);
+    let body = search_for(
+        app.clone(),
+        "https://open.spotify.com/track/2222222222222222222222",
+    )
+    .await;
+    assert_eq!(body["link"], "read", "{body}");
+    assert_eq!(body["top_track"]["musicbrainz_id"], "rec-named", "{body}");
+    assert_eq!(
+        musicbrainz_queries(&wire).len(),
+        4,
+        "{:?}",
+        musicbrainz_queries(&wire)
+    );
+
+    // A fresh ISRC search that fails with 503 stops without guessing by name.
+    let body = search_for(app, "https://open.spotify.com/track/3333333333333333333333").await;
+    assert_eq!(body["link"], "read", "{body}");
+    assert_eq!(body["track_status"], "error", "{body}");
+    assert!(body["tracks"].as_array().unwrap().is_empty(), "{body}");
+    let after = &musicbrainz_queries(&wire)[4..];
+    assert!(!after.is_empty(), "{body}");
+    assert!(
+        after.iter().all(|q| q == "isrc:QZAAA2600003"),
+        "expected only ISRC query after 503, got {after:?}"
+    );
 }
 
 /// What a link's service said is kept a day, so the same link again asks
@@ -2741,7 +3123,9 @@ async fn a_link_search_without_songs_sends_nothing() {
         let (status, _, bytes) = call(
             app.clone(),
             Method::GET,
-            &format!("/api/v3/search?q=https%3A%2F%2Fwww.deezer.com%2Ftrack%2F13791930&{filter}"),
+            &format!(
+                "/api/v3/search?q=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2F1440783625&{filter}"
+            ),
             Some(TEST_TOKEN),
             None,
         )
@@ -2809,60 +3193,6 @@ async fn a_youtube_link_is_searched_by_its_video_title() {
     );
 }
 
-/// A Deezer short link is followed one hop, read from its redirect, never
-/// fetched further; it counts only when it lands on a Deezer track.
-#[tokio::test]
-async fn a_deezer_short_link_is_read_from_its_redirect() {
-    let wire = Arc::new(ScriptedWire::new());
-    let dest = "https://link.deezer.com/?dest=https%3A%2F%2Fwww.deezer.com%2Ftrack%2F13791930%3Fhost%3D1&gwf=x";
-    wire.answer(
-        &format!("{DEEZER_LINKS}/s/TrackCode1"),
-        301,
-        &[("location", dest)],
-        Vec::new(),
-    );
-    let artist = "https://link.deezer.com/?dest=https%3A%2F%2Fwww.deezer.com%2Fartist%2F415";
-    wire.answer(
-        &format!("{DEEZER_LINKS}/s/ArtistCode1"),
-        301,
-        &[("location", artist)],
-        Vec::new(),
-    );
-    wire.answer(
-        &format!("{DEEZER}/track/13791930"),
-        200,
-        &[],
-        include_str!("../fixtures/deezer/track.json"),
-    );
-    wire.answer(
-        &format!("{MUSICBRAINZ}/recording"),
-        200,
-        &[],
-        teen_spirit_answer(),
-    );
-    let (app_db, _dir) = crate::common::migrated_file("reads-search-deezer-short-link");
-    let (app, _held) = app_on(
-        app_db,
-        Arc::new(droppedneedle_catalog::test_support::UnconfiguredEnrichment),
-        Some(wire.clone()),
-    )
-    .await;
-
-    let body = search_for(app.clone(), "https://link.deezer.com/s/TrackCode1").await;
-    assert_eq!(body["link"], "read", "{body}");
-    assert_eq!(musicbrainz_queries(&wire), vec!["isrc:USGF19942501"]);
-
-    let body = search_for(app, "https://link.deezer.com/s/ArtistCode1").await;
-    assert_eq!(body["link"], "unreadable", "{body}");
-    assert!(
-        wire.sent()
-            .iter()
-            .all(|sent| !sent.url.as_str().contains("link.deezer.com")
-                && !sent.url.path().contains("/artist/")),
-        "nothing past the redirect is fetched"
-    );
-}
-
 /// With Spotify and YouTube switched off, their links are not read: a
 /// Spotify link says Spotify needs setting up, a YouTube link can't be
 /// read, and nothing is sent.
@@ -2870,10 +3200,7 @@ async fn a_deezer_short_link_is_read_from_its_redirect() {
 async fn links_to_services_switched_off_send_nothing() {
     let wire = Arc::new(ScriptedWire::new());
     let (app_db, _dir) = crate::common::migrated_file("reads-search-links-off");
-    let settings = OfficialMusicBrainz {
-        listenbrainz: false,
-        links: false,
-    };
+    let settings = official_musicbrainz(false, false);
     let (app, _held) = app_with(
         app_db,
         Arc::new(droppedneedle_catalog::test_support::UnconfiguredEnrichment),

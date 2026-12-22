@@ -7,6 +7,8 @@
 	widens automatic writes goes through the 5-album Sample Check.
 -->
 <script lang="ts">
+	import { settingsHref } from '$lib/features/settings/state/settingsPages';
+	import { decideImport, importRulesLine } from './importDecider';
 	import {
 		ChevronDown,
 		Copy,
@@ -96,7 +98,7 @@
 
 	let { roots, policyRevision }: Props = $props();
 
-	const settings = createManagementSettings();
+	const settings = createManagementSettings(() => roots.map((root) => root.id));
 	const section = settings.section;
 
 	const overviewQuery = getLibraryManagementOverviewQuery(
@@ -571,6 +573,23 @@
 		return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 	}
 
+	// Who decides how albums land, from what is saved: one line when every
+	// folder has the same answer. Shown while automatic organizing is off too,
+	// since that is when the import switches in Settings decide.
+	const importLines = $derived.by(() => {
+		const saved = section.saved;
+		if (!saved || activationHealthQuery.isLoading || roots.length === 0) return [];
+		const stale = activationHealthQuery.data?.stale_root_ids ?? [];
+		const lines = roots.map((root) => ({
+			id: root.id,
+			who: root.label,
+			text: importRulesLine(decideImport(root, saved, stale))
+		}));
+		return lines.every((line) => line.text === lines[0].text)
+			? [{ ...lines[0], id: 'every', who: lines.length === 1 ? lines[0].who : 'Every folder' }]
+			: lines;
+	});
+
 	const managedRoots = $derived(roots.filter((root) => settings.assignmentFor(root.id).enabled));
 	const handsOffRoots = $derived(roots.filter((root) => !settings.assignmentFor(root.id).enabled));
 	const automaticRoots = $derived(
@@ -790,7 +809,9 @@
 			backendRequiresPreview = impact.preview_required;
 			impactAffectedActive = impact.affected_root_ids.filter((rootId) => {
 				const assignment = proposed.root_assignments.find((item) => item.root_id === rootId);
-				return Boolean(assignment && writesAutomatically(assignment));
+				return Boolean(
+					assignment && writesAutomatically(assignment) && roots.some((root) => root.id === rootId)
+				);
 			});
 		} catch (error) {
 			settings.error = checkFailure(error);
@@ -813,7 +834,8 @@
 			if (isActivationRefusal(section.lastError)) {
 				const activeRoots = proposed.root_assignments
 					.filter(writesAutomatically)
-					.map((item) => item.root_id);
+					.map((item) => item.root_id)
+					.filter((rootId) => roots.some((root) => root.id === rootId));
 				if (activeRoots.length > 0) {
 					settings.error = '';
 					openSampleSheetFor(proposed, activeRoots);
@@ -1033,7 +1055,7 @@
 				{#if roots.length === 0}
 					<p class="text-sm text-muted">
 						No library folders yet. Add one in
-						<a class="link link-primary" href={withBasePath('/settings?tab=library')}>
+						<a class="link link-primary" href={settingsHref('library-folders')}>
 							Settings &gt; Library
 						</a>.
 					</p>
@@ -1063,7 +1085,7 @@
 										{rootSummary.organized_albums.toLocaleString()} organized ·
 										{rootSummary.waiting_clean_albums.toLocaleString()} to go ·
 									{/if}
-									<a class="link" href={withBasePath('/settings?tab=library')}>
+									<a class="link" href={settingsHref('library-folders')}>
 										Folders are set in Settings
 									</a>
 								</p>
@@ -1260,13 +1282,15 @@
 								Left alone: {listNames(handsOffRoots.map((root) => root.label))}
 							</p>
 						{/if}
-						<p class="text-xs text-muted">
-							New downloads use your import naming in
-							<a class="link link-primary" href={withBasePath('/settings?tab=library')}>
-								Settings &gt; Library
-							</a>.
-						</p>
 					</ToggleSection>
+					{#if importLines.length > 0}
+						<div class="mt-2 space-y-0.5 text-xs text-muted">
+							{#each importLines as line (line.id)}
+								<p>{line.who}: {line.text}</p>
+							{/each}
+							<a class="link link-primary" href={settingsHref('on-import')}>Import switches</a>
+						</div>
+					{/if}
 				</div>
 			</section>
 
@@ -1748,7 +1772,7 @@
 					description={refreshDescription}
 					disabled={noMediaServer}
 					disabledReason="Connect a media server first"
-					fix={{ label: 'Settings', href: withBasePath('/settings?tab=jellyfin') }}
+					fix={{ label: 'Settings', href: settingsHref('jellyfin') }}
 					bind:checked={draft.external_refresh.enabled}
 				>
 					<div class="grid gap-2 sm:grid-cols-3">

@@ -23,7 +23,6 @@ pub mod approvals;
 pub mod cursors;
 pub mod http;
 pub mod models;
-pub mod rows;
 pub(crate) mod sql;
 
 use std::collections::HashSet;
@@ -666,7 +665,7 @@ fn end_waiting_follows(
         .collect::<rusqlite::Result<_>>()?;
     // As with any cancel, the album's watch stops too.
     for key in ended {
-        tx.execute(crate::requests::sql::STOP_ROW_WATCH.text(), params![key])?;
+        crate::requests::waits::end_request(tx, &key)?;
     }
     Ok(())
 }

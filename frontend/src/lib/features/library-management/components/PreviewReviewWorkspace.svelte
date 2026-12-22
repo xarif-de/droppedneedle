@@ -46,6 +46,8 @@
 	import {
 		albumWarnings,
 		changeKindsSentence,
+		lookedUpOnApplySentence,
+		managementScopeCounts,
 		profileChangeKinds,
 		sharedWarnings,
 		undoUntilDate
@@ -77,6 +79,7 @@
 
 	let bucket = $derived<AlbumBucket>(initialBucket);
 	let searchText = $state('');
+	let debouncedSearchText = $state('');
 	let rootFilter = $state('');
 	let changeKindFilter = $state<ManagementChangeKind | ''>('');
 	let worthOpen = $state(true);
@@ -114,6 +117,15 @@
 	);
 	const policyQuery = getTargetLibrarySettingsQuery(() => authStore.isAdmin);
 
+	// Debounce filter typing so each keystroke does not fire a preview albums request.
+	$effect(() => {
+		const next = searchText;
+		const handle = setTimeout(() => {
+			debouncedSearchText = next.trim();
+		}, 250);
+		return () => clearTimeout(handle);
+	});
+
 	const albumsQuery = getLibraryManagementPreviewAlbumsQuery(
 		() => authStore.user?.id,
 		() => jobId,
@@ -121,7 +133,7 @@
 			bucket,
 			rootId: rootFilter || undefined,
 			changeKind: changeKindFilter || undefined,
-			search: searchText || undefined,
+			search: debouncedSearchText || undefined,
 			limit: 60
 		})
 	);
@@ -185,6 +197,9 @@
 		)
 	);
 
+	// A run that already wrote its files is only looked at: nothing to select, re-plan or refresh.
+	const settledRun = $derived(preview?.mode === 'apply' || preview?.mode === 'automatic_apply');
+
 	const readyTotalCount = $derived(Math.max(0, preview?.summary?.ready_bundle_count ?? 0));
 	const planAlbumCount = $derived(Math.max(0, preview?.summary?.bundle_count ?? 0));
 	const needsCallCount = $derived(Math.max(0, preview?.summary?.needs_call_bundle_count ?? 0));
@@ -218,6 +233,11 @@
 		if (needsCallCount > 0) bucket = 'needs_call';
 		else if (organizedCount > 0) bucket = 'organized';
 	});
+
+	// A cache-only review defers what its caches lack; applying it looks that up.
+	const lookedUpLine = $derived(
+		preview?.fills_in_on_apply ? lookedUpOnApplySentence(preview.summary?.deferred_sources) : null
+	);
 
 	// A warning every listed album carries is said once above the list.
 	const warningsByAlbum = $derived(albums.map((album) => albumWarnings(album.items)));
@@ -273,7 +293,7 @@
 				.reduce((sum, album) => sum + album.items.length, 0);
 		}
 		if (selectedAlbumCount === readyTotalCount && preview?.summary) {
-			const total = preview.summary.eligible_count + preview.summary.warning_count;
+			const total = managementScopeCounts(preview.summary).changing;
 			if (total > 0) return total;
 		}
 		return null;
@@ -457,6 +477,7 @@
 				guess_contradicted: false,
 				is_compilation: false,
 				favorite: false,
+				place: 'on_server',
 				cover_available: album.has_cover,
 				art_missing: !album.has_cover,
 				format: null,
@@ -583,7 +604,7 @@
 			{#if isPlanning}
 				{@render planningCard(true)}
 			{:else}
-				{#if loadedPreview.stale || loadedPreview.expired}
+				{#if !settledRun && (loadedPreview.stale || loadedPreview.expired)}
 					{@const canRebuild = loadedPreview.mode === 'preview' && Boolean(onrefresh)}
 					{@const staleMessage =
 						loadedPreview.mode === 'undo'
@@ -619,6 +640,10 @@
 							</Button>
 						{/if}
 					</div>
+				{/if}
+
+				{#if lookedUpLine}
+					<p class="text-sm text-muted" role="note">{lookedUpLine}</p>
 				{/if}
 
 				<Tabs
@@ -721,7 +746,7 @@
 										<p class="mt-0.5 text-xs text-muted">{readyBreakdownNote}</p>
 									{/if}
 								</div>
-								{#if readyTotalCount > 0}
+								{#if readyTotalCount > 0 && !settledRun}
 									<label
 										class="flex cursor-pointer items-center gap-2 text-xs font-medium text-title"
 									>
@@ -822,7 +847,9 @@
 												checked={isAlbumSelected(album.bundle_ordinal)}
 												hiddenWarnings={listWarnings}
 												expanded={expandedBundle === album.bundle_ordinal}
-												ontogglecheck={() => toggleAlbumSelection(album.bundle_ordinal)}
+												ontogglecheck={settledRun
+													? undefined
+													: () => toggleAlbumSelection(album.bundle_ordinal)}
 												ontoggleexpand={() =>
 													(expandedBundle =
 														expandedBundle === album.bundle_ordinal ? null : album.bundle_ordinal)}
@@ -862,7 +889,9 @@
 												checked={isAlbumSelected(album.bundle_ordinal)}
 												hiddenWarnings={listWarnings}
 												expanded={expandedBundle === album.bundle_ordinal}
-												ontogglecheck={() => toggleAlbumSelection(album.bundle_ordinal)}
+												ontogglecheck={settledRun
+													? undefined
+													: () => toggleAlbumSelection(album.bundle_ordinal)}
 												ontoggleexpand={() =>
 													(expandedBundle =
 														expandedBundle === album.bundle_ordinal ? null : album.bundle_ordinal)}
@@ -885,8 +914,10 @@
 											(expandedBundle =
 												expandedBundle === album.bundle_ordinal ? null : album.bundle_ordinal)}
 										onselecttrack={(item) => openTrackDrawer(album, item)}
-										onresolveedition={bucket === 'needs_call' ? openResolveEdition : undefined}
-										onreplan={bucket === 'needs_call' ? handleReplan : undefined}
+										onresolveedition={bucket === 'needs_call' && !settledRun
+											? openResolveEdition
+											: undefined}
+										onreplan={bucket === 'needs_call' && !settledRun ? handleReplan : undefined}
 									/>
 								{/each}
 							{/if}

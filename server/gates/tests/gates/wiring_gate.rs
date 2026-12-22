@@ -90,6 +90,10 @@ const RULES: &[Rule] = &[
                 "library/src/tags/picard.rs",
                 "a compiled regular expression",
             ),
+            (
+                "compat/src/subsonic/share_page.rs",
+                "the share page's policy, hashed once from its compiled-in stylesheet and script",
+            ),
         ],
     },
     Rule {
@@ -268,16 +272,6 @@ const LATE_ALLOWED: &[(&str, &str, &str)] = &[
         "the same report, passed on to the page copy",
     ),
     (
-        "kernel/src/db/checkpoint.rs",
-        "with_analyze",
-        "added in the one build after the relief thread's copy is taken, so that thread holds no Db",
-    ),
-    (
-        "kernel/src/db/checkpoint.rs",
-        "analyze",
-        "the field with_analyze fills; the relief thread's copy has none",
-    ),
-    (
         "kernel/src/db/writer.rs",
         "connection",
         "the write connection while no turn holds it, taken by each turn and closed at shutdown",
@@ -328,7 +322,7 @@ const LATE_ALLOWED: &[(&str, &str, &str)] = &[
         "the open session's sandbox, none once it closes",
     ),
     (
-        "library/src/sound/analyse.rs",
+        "sound/src/analyse.rs",
         "analyser",
         "one file's analyser, made at its first block, once the stream's rate is known",
     ),

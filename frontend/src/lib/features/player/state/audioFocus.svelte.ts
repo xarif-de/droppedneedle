@@ -19,7 +19,10 @@ let current: FocusHolder | null = null;
 export const audioFocus = {
 	/** Claim audio focus. Pauses the global player and stops any other holder. */
 	claim(id: string, stop: () => void): void {
-		if (playerStore.isPlaying) {
+		// A song still loading, waiting for the server, or next after one that failed
+		// or ended would burst in.
+		const { isPlaying, isBuffering, playbackState } = playerStore;
+		if (isPlaying || isBuffering || playbackState === 'error' || playbackState === 'ended') {
 			playerStore.pause();
 		}
 		if (current && current.id !== id) {

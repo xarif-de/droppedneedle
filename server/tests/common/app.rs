@@ -3,9 +3,12 @@
 
 use std::{
     future::Future,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,7 +28,6 @@ use droppedneedle_library::scan::models::FailureCode;
 use droppedneedle_testkit::{
     remotes::{MockServer, serve_plex},
     slskd::MockSlskd,
-    usenet::{SabnzbdMock, serve_loopback},
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -58,8 +60,8 @@ pub struct Login {
 ///
 /// Every outside service with an address fixed in code sits on a closed
 /// port, and no download client or media server is configured: a journey
-/// that wants one saves the address of `slskd`, `sabnzbd` or `plex` in
-/// Settings, as an admin would. The data directory is
+/// that wants one saves the address of [`TestApp::slskd`] or
+/// [`TestApp::plex`] in Settings, as an admin would. The data directory is
 /// `config.root_app_dir`. The background loops run as they do in
 /// production, so a journey waits on something it can observe (a row, a
 /// response, a call a mock recorded).
@@ -69,18 +71,8 @@ pub struct Login {
 pub struct TestApp {
     /// Deployment config, with every path under the scratch directory.
     pub config: AppConfig,
-    /// The mock slskd. Nothing calls it until Settings point at it.
-    // No journey configures a download client yet.
-    #[allow(dead_code)]
-    pub slskd: MockSlskd,
-    /// The mock SABnzbd behind `sabnzbd_url`.
-    #[allow(dead_code)]
-    pub sabnzbd: SabnzbdMock,
-    /// Where the mock SABnzbd listens.
-    #[allow(dead_code)]
-    pub sabnzbd_url: String,
-    /// The mock Plex server, at `plex.base_url`.
-    pub plex: MockServer,
+    slskd: tokio::sync::OnceCell<MockSlskd>,
+    plex: tokio::sync::OnceCell<MockServer>,
     outbound: bootstrap::Outbound,
     router: Option<Router>,
     // Boxed, as is the build below: the state is about 10 KB, and every
@@ -92,7 +84,6 @@ pub struct TestApp {
     server: Option<JoinHandle<bootstrap::Stopped>>,
     /// What the serving task logged at warning level and above.
     shutdown_log: Arc<Mutex<Vec<u8>>>,
-    sabnzbd_server: droppedneedle_testkit::usenet::ServerGuard,
     // Last, so the directory goes after everything that writes to it.
     _dir: ScratchDir,
 }
@@ -158,44 +149,52 @@ impl TestApp {
         configure: impl FnOnce(AppConfig) -> AppConfig,
         place: impl FnOnce(&AppConfig),
     ) -> Self {
-        let dir = ScratchDir::new(tag);
-        let mut config = AppConfig::with_root(0, &dir);
-        config.shutdown_grace = SHUTDOWN_GRACE;
-        let config = configure(config);
-        std::fs::create_dir_all(&config.cache_dir).expect("cache dir creates");
-        std::fs::create_dir_all(config.config_dir()).expect("config dir creates");
-        // A database that holds data comes with its key, as the server's
-        // first start leaves them.
-        migrated_db(&config.library_db_path);
-        droppedneedle_kernel::runtime_config::Crypto::load_or_generate(&config.config_dir())
-            .expect("key file writes");
-        place(&config);
+        Box::pin(async move {
+            let dir = ScratchDir::new(tag);
+            let mut config = AppConfig::with_root(0, &dir);
+            config.shutdown_grace = SHUTDOWN_GRACE;
+            let config = configure(config);
+            std::fs::create_dir_all(&config.cache_dir).expect("cache dir creates");
+            std::fs::create_dir_all(config.config_dir()).expect("config dir creates");
+            // A database that holds data comes with its key, as the server's
+            // first start leaves them.
+            migrated_db(&config.library_db_path);
+            droppedneedle_kernel::runtime_config::Crypto::load_or_generate(&config.config_dir())
+                .expect("key file writes");
+            place(&config);
 
-        let slskd = MockSlskd::start().await.expect("mock slskd starts");
-        let sabnzbd = SabnzbdMock::new();
-        let (sabnzbd_url, sabnzbd_server) = serve_loopback(sabnzbd.router())
-            .await
-            .expect("mock SABnzbd starts");
-        let plex = serve_plex().await.expect("mock Plex starts");
-
-        let mut app = Self {
-            config,
-            slskd,
-            sabnzbd,
-            sabnzbd_url,
-            plex,
-            outbound,
-            router: None,
-            state: None,
-            admin: tokio::sync::OnceCell::new(),
-            stop: None,
-            server: None,
-            shutdown_log: Arc::default(),
-            sabnzbd_server,
-            _dir: dir,
-        };
-        app.boot().await;
-        app
+            let mut app = Self {
+                config,
+                slskd: tokio::sync::OnceCell::new(),
+                plex: tokio::sync::OnceCell::new(),
+                outbound,
+                router: None,
+                state: None,
+                admin: tokio::sync::OnceCell::new(),
+                stop: None,
+                server: None,
+                shutdown_log: Arc::default(),
+                _dir: dir,
+            };
+            app.boot().await;
+            // The apps' accounts see the whole library, as accounts made
+            // before libraries were per person do; a test of the default
+            // saves its own.
+            app.state()
+                .settings
+                .service()
+                .save(
+                    droppedneedle_kernel::runtime_config::sections::NewAccounts {
+                        library_mode:
+                            droppedneedle_kernel::runtime_config::sections::LibraryMode::Whole,
+                        adds_need_approval: false,
+                    },
+                )
+                .await
+                .expect("new account defaults save");
+            app
+        })
+        .await
     }
 
     /// Build the app on the data directory and serve it.
@@ -232,9 +231,6 @@ impl TestApp {
                 Err(error) => panic!("the app builds: {error:?}"),
             }
         };
-        // Boxed before the next await, so the boot future does not carry
-        // the state and neither does every journey future holding it.
-        let state = Box::new(state);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback binds");
@@ -262,6 +258,21 @@ impl TestApp {
         self.halt().await;
         self.boot().await;
         self
+    }
+
+    /// The mock slskd, started on first use. Nothing calls it until Settings
+    /// point at it.
+    pub async fn slskd(&self) -> &MockSlskd {
+        self.slskd
+            .get_or_init(|| async { MockSlskd::start().await.expect("mock slskd starts") })
+            .await
+    }
+
+    /// The mock Plex server, started on first use, at `plex.base_url`.
+    pub async fn plex(&self) -> &MockServer {
+        self.plex
+            .get_or_init(|| async { serve_plex().await.expect("mock Plex starts") })
+            .await
     }
 
     /// The running app's state, for a test that reaches a bundle directly.
@@ -401,20 +412,11 @@ impl TestApp {
     /// Wait for something the app does in its own time. `check` is asked
     /// again and again until it answers, for up to [`PATIENCE`]; `what`
     /// names the wait if it never does.
-    pub async fn until<T, F>(&self, what: &str, mut check: impl FnMut() -> F) -> T
+    pub async fn until<T, F>(&self, what: &str, check: impl FnMut() -> F) -> T
     where
         F: Future<Output = Option<T>>,
     {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            if let Some(found) = check().await {
-                return found;
-            }
-            assert!(Instant::now() < deadline, "never happened: {what}");
-            // Slower than the request limiter refills, so a check may ask
-            // the app each time round.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        super::until(what, check).await
     }
 
     /// Add a library folder as the owner and wait for the scan the app gives
@@ -674,8 +676,11 @@ impl TestApp {
             .clone()
     }
 
-    /// Create a plain user as the owner and sign them in.
+    /// Create a plain user as the owner and sign them in, each from an
+    /// address of their own: the app limits how fast one client signs in.
     pub async fn login_user(&self, username: &str) -> Login {
+        static CLIENTS: AtomicU32 = AtomicU32::new(0x0a00_0001);
+        let client = Ipv4Addr::from(CLIENTS.fetch_add(1, Ordering::Relaxed)).to_string();
         let admin = self.login_admin().await;
         let password = format!("{username}-password-1234");
         let (status, body) = self
@@ -692,7 +697,7 @@ impl TestApp {
             .call_through_busy(
                 "POST",
                 "/api/v3/auth/login",
-                &[],
+                &[("x-forwarded-for", client.as_str())],
                 Some(json!({
                     "username": username,
                     "password": password,
@@ -765,7 +770,6 @@ impl Drop for TestApp {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        self.sabnzbd_server.abort();
     }
 }
 

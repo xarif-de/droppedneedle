@@ -6,12 +6,14 @@ import { renderWithQuery } from '$lib/test/render';
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 // Keep the image on its first source: the test has no server to answer it.
 // An eager image with a srcset is handed its src here, as the real module does.
-vi.mock('$lib/media/lazyImage', () => ({
+vi.mock('$lib/media/lazyImage', async (importOriginal) => ({
+	...(await importOriginal<typeof import('$lib/media/lazyImage')>()),
 	lazyImage: (img: HTMLImageElement, options: { eager?: boolean } = {}) => {
 		if (options.eager && img.dataset.src) img.src = img.dataset.src;
 		return { destroy() {} };
 	},
-	resetLazyImage: () => {}
+	resetLazyImage: () => {},
+	swapEagerImage: () => {}
 }));
 
 import SearchPage from './+page.svelte';
@@ -65,6 +67,7 @@ const withAlbums: SearchResponse = {
 			year: 2020,
 			musicbrainz_id: null,
 			in_library: true,
+			place: 'yours',
 			requested: false,
 			score: 70,
 			disambiguation: null,
@@ -80,6 +83,7 @@ const withAlbums: SearchResponse = {
 			year: 2021,
 			musicbrainz_id: null,
 			in_library: true,
+			place: 'yours',
 			requested: false,
 			score: 70,
 			disambiguation: null,
@@ -112,8 +116,8 @@ describe('search page album covers', () => {
 		await expect.element(page.getByRole('img', { name: 'Home Demos' })).not.toBeInTheDocument();
 		await expect
 			.poll(() => asked)
-			.toContainEqual(expect.stringContaining('/library/albums/album-art/artwork'));
-		expect(asked).not.toContainEqual(expect.stringContaining('/library/albums/album-bare/'));
+			.toContainEqual(expect.stringContaining('/covers/album/album-art'));
+		expect(asked).not.toContainEqual(expect.stringContaining('/covers/album/album-bare'));
 	});
 });
 
@@ -121,7 +125,7 @@ describe('search page song links', () => {
 	it('says why a link found nothing, and searches no artists or albums', async () => {
 		fakeApi({ 'GET /api/v3/search': { ...empty, link: 'unreadable' } });
 		await renderWithQuery(SearchPage, {
-			data: { query: 'https://www.deezer.com/track/1' }
+			data: { query: 'https://music.apple.com/us/song/1' }
 		});
 
 		await expect.element(page.getByText("Couldn't read this link")).toBeInTheDocument();
@@ -146,7 +150,7 @@ describe('search page song links', () => {
 	it('says when MusicBrainz has no song for a link', async () => {
 		fakeApi({ 'GET /api/v3/search': { ...empty, link: 'no_match' } });
 		await renderWithQuery(SearchPage, {
-			data: { query: 'https://www.deezer.com/track/1' }
+			data: { query: 'https://music.apple.com/us/song/1' }
 		});
 
 		await expect

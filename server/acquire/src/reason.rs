@@ -77,6 +77,7 @@ pub enum Reason {
     Deadline,
     SourceFailed,
     NoSource,
+    SourceUnanswered,
     DownloadFailed,
     AlbumLookupUnavailable,
     RecordingUnknown,
@@ -127,7 +128,7 @@ pub enum ReasonKind {
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 77] = [
+    pub const ALL: [Reason; 78] = [
         Self::WeakMatch,
         Self::NoArtistEvidence,
         Self::MostlyUnmatched,
@@ -181,6 +182,7 @@ impl Reason {
         Self::Deadline,
         Self::SourceFailed,
         Self::NoSource,
+        Self::SourceUnanswered,
         Self::DownloadFailed,
         Self::AlbumLookupUnavailable,
         Self::RecordingUnknown,
@@ -319,6 +321,7 @@ impl Reason {
             Self::Deadline => "deadline",
             Self::SourceFailed => "source_failed",
             Self::NoSource => "no_source",
+            Self::SourceUnanswered => "source_unanswered",
             Self::DownloadFailed => "download_failed",
             Self::AlbumLookupUnavailable => "album_lookup_unavailable",
             Self::RecordingUnknown => "recording_unknown",
@@ -481,6 +484,9 @@ impl Reason {
             Self::Deadline => "The download took longer than the time allowed for one source.",
             Self::SourceFailed => "The source stopped sending before every file arrived.",
             Self::NoSource => "No download source had this release.",
+            Self::SourceUnanswered => {
+                "A download source didn't answer, so this release may still be out there."
+            }
             Self::DownloadFailed => "The download did not finish.",
             Self::AlbumLookupUnavailable => {
                 "MusicBrainz could not be reached to find the album this track is on."
@@ -493,7 +499,7 @@ impl Reason {
                 "Every release of the album was tried and none delivered this track."
             }
             Self::NothingAllowed => {
-                "Copies were found, but none that your download settings allow."
+                "Copies were found, but all are outside your download settings or too large for the album."
             }
             Self::TrackNotFound => {
                 "Nobody shares this track, either as part of its album or on its own."
@@ -529,7 +535,7 @@ impl Reason {
                 "Review the held files: import the right ones where Import is offered, discard the rest."
             }
             Self::NoArtistEvidence => {
-                "Listen to the held files and import the right ones. With an AcoustID key (Settings > Library), untagged files are checked by their sound."
+                "Listen to the held files and import the right ones. With an AcoustID key (Settings > Metadata), untagged files are checked by their sound."
             }
             Self::MostlyUnmatched => {
                 "Review the held files: import the ones that are right, discard the rest."
@@ -582,7 +588,7 @@ impl Reason {
                 "Compare it with the one in your library: discard it if it is the same, otherwise move yours and try again."
             }
             Self::UpgradeBlocked => {
-                "Nothing to do: DroppedNeedle tries again by itself. If it keeps happening, check the recycle bin folder in Settings, Library."
+                "Nothing to do: DroppedNeedle tries again by itself. If it keeps happening, check the recycle bin folder in Library Management, Rules."
             }
             Self::AlbumNeedsCheck => {
                 "Discard it, or choose Import: it replaces yours only if it is better, and yours then goes to the recycle bin."
@@ -643,6 +649,9 @@ impl Reason {
             Self::NoSource => {
                 "DroppedNeedle retries later. You can also search by hand or pick another edition."
             }
+            Self::SourceUnanswered => {
+                "DroppedNeedle retries later. If it keeps happening, check your download sources in Settings."
+            }
             Self::AlbumLookupUnavailable => {
                 "It tries again on its own. If it keeps happening, check the MusicBrainz settings."
             }
@@ -664,10 +673,10 @@ impl Reason {
             Self::AccountRefused => "Nothing to do: DroppedNeedle tries another copy.",
             Self::ClientDropped => "Nothing to do: DroppedNeedle tries again.",
             Self::NoDownloadSource => {
-                "Turn on slskd, SABnzbd, NZBGet, Deemix or a plugin source in Settings, Download Client. It starts by itself."
+                "Turn on slskd, SABnzbd, NZBGet, Deemix or a plugin source in Settings, Sources. It starts by itself."
             }
             Self::SettingsUnreadable => {
-                "Save Settings, Download Client again. The import then goes ahead by itself."
+                "Save Settings, Sources again. The import then goes ahead by itself."
             }
             Self::JournalUnreadable => "Nothing to do: DroppedNeedle tries again by itself.",
             Self::MusicbrainzUnavailable => {
@@ -746,6 +755,7 @@ impl Reason {
             | Self::Deadline
             | Self::SourceFailed
             | Self::NoSource
+            | Self::SourceUnanswered
             | Self::DownloadFailed
             | Self::AlbumLookupUnavailable
             | Self::RecordingUnknown
@@ -800,12 +810,12 @@ impl Reason {
             | Self::WrongTrack
             | Self::Stalled
             | Self::QueueTimeout
-            | Self::NeverStarted
             | Self::Deadline
             | Self::SourceFailed
             | Self::DownloadFailed
             | Self::TracksMissing => true,
-            Self::FingerprintUnconfirmed
+            Self::NeverStarted
+            | Self::FingerprintUnconfirmed
             | Self::VersionLowerQuality
             | Self::NoBetterThanYours
             | Self::OwnedElsewhere
@@ -835,6 +845,7 @@ impl Reason {
             | Self::SizeMismatch
             | Self::QueueGaveWay
             | Self::NoSource
+            | Self::SourceUnanswered
             | Self::AlbumLookupUnavailable
             | Self::RecordingUnknown
             | Self::NoAlbumForRecording
@@ -1054,7 +1065,7 @@ mod tests {
             (Reason::OutsideDownloadsFolder, Rejected(LocalFault)),
             (Reason::Stalled, FailedOver { blocklisted: true }),
             (Reason::QueueTimeout, FailedOver { blocklisted: true }),
-            (Reason::NeverStarted, FailedOver { blocklisted: true }),
+            (Reason::NeverStarted, FailedOver { blocklisted: false }),
             (Reason::Deadline, FailedOver { blocklisted: true }),
             (Reason::SourceFailed, FailedOver { blocklisted: true }),
             (Reason::DownloadFailed, FailedOver { blocklisted: true }),
@@ -1072,6 +1083,7 @@ mod tests {
             (Reason::ClientDropped, FailedOver { blocklisted: false }),
             (Reason::FilesUnlisted, Waited),
             (Reason::NoSource, Unserved),
+            (Reason::SourceUnanswered, Unserved),
             (Reason::AlbumLookupUnavailable, Unserved),
             (Reason::RecordingUnknown, Unserved),
             (Reason::NoAlbumForRecording, Unserved),

@@ -10,7 +10,7 @@ import type { NowPlayingSession } from '$lib/features/player/state/nowPlayingSes
 // local overlay also covers it and we de-dupe the echo below.
 const LOCAL_SOURCES = new Set(['jellyfin', 'navidrome', 'plex', 'local', 'youtube']);
 
-function buildLocalSession(): NowPlayingSession | null {
+function buildLocalSessionBase(): NowPlayingSession | null {
 	const state = playerStore.playbackState;
 	if (state === 'idle' || state === 'error') return null;
 	const np = playerStore.nowPlaying;
@@ -20,35 +20,42 @@ function buildLocalSession(): NowPlayingSession | null {
 	if (!LOCAL_SOURCES.has(src)) return null;
 
 	return {
-		id: `local-${src}-${np.trackSourceId ?? np.albumId}`,
+		// One local card, kept across songs so it updates in place.
+		id: 'local',
 		user_name: authStore.user?.display_name ?? '',
 		track_name: np.trackName ?? '',
 		artist_name: np.artistName,
 		album_name: np.albumName,
 		cover_url: np.coverUrl ?? '',
 		device_name: '',
-		is_paused: state === 'paused' || state === 'buffering' || state === 'loading',
+		// Loading or buffering the next song still reads as playing.
+		is_paused: state === 'paused' || state === 'ended',
 		source: src,
-		progress_ms: playerStore.progress * 1000,
-		duration_ms: playerStore.duration * 1000,
 		_isLocal: true
 	};
 }
 
 function createMergedStore() {
-	const mergedSessions = $derived.by(() =>
-		mergeNowPlayingSessions(buildLocalSession(), nowPlayingStore.sessions, authStore.user?.id)
+	// Split out of progress/duration so source-playing indicators do not re-run at 4 Hz.
+	const localBase = $derived.by(() => buildLocalSessionBase());
+	const mergedBase = $derived.by(() =>
+		mergeNowPlayingSessions(localBase, nowPlayingStore.sessions, authStore.user?.id)
 	);
 
-	const activeSessions = $derived(mergedSessions.filter((s) => !s.is_paused));
-	const primarySession = $derived(activeSessions[0] ?? mergedSessions[0] ?? null);
+	const mergedSessions = $derived.by(() => {
+		if (!localBase) return mergedBase;
+		const localWithProgress: NowPlayingSession = {
+			...localBase,
+			progress_ms: playerStore.progress * 1000,
+			duration_ms: playerStore.duration * 1000
+		};
+		return [localWithProgress, ...mergedBase.slice(1)];
+	});
+
+	const primarySession = $derived(mergedBase.find((s) => !s.is_paused) ?? mergedBase[0] ?? null);
 
 	function isSourcePlaying(src: string): boolean {
-		return mergedSessions.some((s) => s.source === src && !s.is_paused);
-	}
-
-	function sourceHasSessions(src: string): boolean {
-		return mergedSessions.some((s) => s.source === src);
+		return mergedBase.some((s) => s.source === src && !s.is_paused);
 	}
 
 	function sessionsForSource(src: string): NowPlayingSession[] {
@@ -59,18 +66,11 @@ function createMergedStore() {
 		get sessions() {
 			return mergedSessions;
 		},
-		get activeSessions() {
-			return activeSessions;
-		},
 		get primarySession() {
 			return primarySession;
 		},
 		isSourcePlaying,
-		sourceHasSessions,
-		sessionsForSource,
-		start: nowPlayingStore.start,
-		stop: nowPlayingStore.stop,
-		refresh: nowPlayingStore.refresh
+		sessionsForSource
 	};
 }
 

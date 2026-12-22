@@ -65,7 +65,8 @@ const favorites = (hearted: boolean): TrackPage => ({
 					date_added: 1,
 					cover_available: true,
 					art_missing: false,
-					favorite: true
+					favorite: true,
+					place: 'yours'
 				}
 			]
 		: []
@@ -103,7 +104,7 @@ describe('the player heart and stars', () => {
 			},
 			'PUT /api/v3/ratings/{kind}/{item_id}': () => {
 				rating = 4;
-				return { kind: 'track', item_id: 'track-1', rating: 4 };
+				return { kind: 'track', item_id: 'track-1', rating: 4, recording_copy_ids: [] };
 			}
 		});
 		await renderWithQuery(PlayerTrackMarks, {}, { client: queryClient });

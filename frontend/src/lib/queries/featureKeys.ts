@@ -16,6 +16,13 @@ export const AppearanceQueryKeyFactory = {
 	feature: 'appearance',
 	mine: (userId: UserId) => key(userScope(userId), 'appearance', 'mine'),
 	cssSaves: (userId: UserId) => key(userScope(userId), 'appearance', 'mine', 'css-saves'),
+	cssThemes: (userId: UserId) => key(userScope(userId), 'appearance', 'css-themes'),
+	// Shared themes are other people's, so the list differs per caller and
+	// is the caller's; an admin's moderation list and reviews are the admins'.
+	sharedCssThemes: (userId: UserId) => key(userScope(userId), 'appearance', 'shared-css-themes'),
+	adminCssThemes: () => key(ADMIN, 'appearance', 'css-themes'),
+	adminCssTheme: (themeId: string) =>
+		[...AppearanceQueryKeyFactory.adminCssThemes(), themeId] as const,
 	site: () => key(ADMIN, 'appearance', 'site'),
 	userCustomCss: (accountId: string) => key(ADMIN, 'appearance', 'user-custom-css', accountId)
 };
@@ -47,6 +54,13 @@ export const DropImportQueryKeyFactory = {
 	feature: 'drop-import',
 	jobs: (userId: string | null | undefined, all: boolean) =>
 		key(userScope(userId), 'drop-import', 'jobs', { all })
+};
+
+// The caller's Jam, invites, and (only while the host's sheet is open) its guest link.
+export const JamQueryKeyFactory = {
+	feature: 'jam',
+	mine: (userId: UserId) => key(userScope(userId), 'jam', 'mine'),
+	guests: (userId: UserId, stamp: string) => key(userScope(userId), 'jam', 'guests', stamp)
 };
 
 export const LyricsQueryKeyFactory = {
@@ -89,7 +103,9 @@ export const RatingQueryKeyFactory = {
 			keyIds(albumIds),
 			keyIds(trackIds),
 			keyIds(artistIds)
-		] as const
+		] as const,
+	// Its own root, so a star click's sweep of the ratings leaves it alone.
+	sharing: (userId: RatingUserId) => key(userScope(userId), 'rating-sharing')
 };
 
 export const WantedQueryKeyFactory = {
@@ -147,6 +163,10 @@ export const ProfileQueryKeyFactory = {
 export const ScrobblePreferencesQueryKeyFactory = {
 	get: (userId: string | null | undefined) => key(userScope(userId), 'me', 'scrobble-preferences'),
 	status: (userId: string | null | undefined) => key(userScope(userId), 'me', 'scrobble-status'),
+	// The caller's admin-listed scrobble server roster.
+	servers: (userId: string | null | undefined) => key(userScope(userId), 'me', 'scrobble-servers'),
+	// The admin-configured scrobble server list, the same for every admin.
+	adminServers: () => key(ADMIN, 'admin', 'scrobble-servers'),
 	// The admin queue, the same for every admin.
 	personalMixApprovals: () => key(ADMIN, 'me', 'scrobble-preferences', 'personal-mix-approvals')
 };
@@ -162,7 +182,42 @@ export const ListeningHistoryQueryKeyFactory = {
 	get: (userId: UserId) => key(userScope(userId), 'me', 'listening-history')
 };
 
-// Which Home, Discover and sidebar sections the caller shows.
+// A page's board as the caller sees it (their own layout, the house layout
+// or the default), the house layout admins edit, and the admins'
+// personalization mode.
+export const LayoutQueryKeyFactory = {
+	feature: 'layouts',
+	me: (userId: UserId, page: string) => key(userScope(userId), 'layouts', page),
+	// What the caller's board falls back to once their own is dropped.
+	inherited: (userId: UserId, page: string) => key(userScope(userId), 'layouts', page, 'inherited'),
+	shared: (page: string) => key(ADMIN, 'layouts', 'house', page),
+	personalization: () => key(ADMIN, 'layouts', 'personalization')
+};
+
+// Reusable custom cards (personal and house), card-private per-user KV state,
+// and the admins' code cards policy and usage summary.
+export const CardQueryKeyFactory = {
+	feature: 'cards',
+	user: (userId: UserId) => key(userScope(userId), 'cards'),
+	lists: (userId: UserId) => key(userScope(userId), 'cards', 'list'),
+	list: (userId: UserId, scope: string) => key(userScope(userId), 'cards', 'list', scope),
+	detail: (userId: UserId, cardId: string, hash: string) =>
+		key(userScope(userId), 'cards', 'detail', cardId, hash),
+	state: (userId: UserId, cardId: string) => key(userScope(userId), 'cards', 'state', cardId),
+	reads: (userId: UserId) => key(userScope(userId), 'cards', 'read'),
+	read: (userId: UserId, feed: string, params?: unknown) =>
+		params === undefined
+			? key(userScope(userId), 'cards', 'read', feed)
+			: key(userScope(userId), 'cards', 'read', feed, params),
+	pluginRoutes: (userId: UserId) => key(userScope(userId), 'cards', 'plugin-routes'),
+	viewerFeeds: (userId: UserId) => key(userScope(userId), 'cards', 'feeds'),
+	feedData: (userId: UserId, slug: string) => key(userScope(userId), 'cards', 'feed-data', slug),
+	adminFeeds: () => key(ADMIN, 'cards', 'admin-feeds'),
+	settings: () => key(ADMIN, 'cards', 'settings'),
+	usage: () => key(ADMIN, 'cards', 'usage')
+};
+
+// Which Discover and sidebar sections the caller shows.
 export const SectionPrefsQueryKeyFactory = {
 	prefs: (userId: UserId) => key(userScope(userId), 'section-prefs')
 };

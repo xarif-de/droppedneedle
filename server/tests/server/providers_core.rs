@@ -8,7 +8,8 @@ use std::time::Duration;
 use droppedneedle_kernel::clock::SystemClock;
 use droppedneedle_providers::coverart::{self, DownloadSize, EntityKind};
 use droppedneedle_providers::executor::{
-    Backoff, Executor, Method, RedirectRule, Redirects, Request, Spec, Url, standard_classify,
+    Backoff, DownloadError, Executor, Method, RedirectRule, Redirects, Request, Spec, Url,
+    standard_classify,
 };
 use droppedneedle_providers::health::ServiceHealth;
 use droppedneedle_providers::musicbrainz::{self, Criticality, MbSource};
@@ -581,6 +582,172 @@ async fn musicbrainz_hooks() {
         "{error:?}"
     );
     assert!(wire.sent().is_empty(), "nothing sent");
+
+    // Browser check / web-page answers: 2xx HTML rests the source's own row
+    // for 30 s on official, BrainzMash, and a person's mirror; 4xx HTML
+    // (excluding 404 and 429) counts as the page on the official service only,
+    // while BrainzMash and mirrors keep their HTTP refusals.
+    const PAGE: &[(&str, &str)] = &[("content-type", "text/html; charset=utf-8")];
+    let custom_base = "https://mb.example/ws/2";
+    let custom_release = format!("{custom_base}/release/{RELEASE}");
+    let custom_mirror = MbSource::Mirror {
+        base_url: custom_base.to_owned(),
+        rate_per_sec: 0.0,
+    };
+
+    for (name, source, url, status, body, row, rest, expect_unavailable) in [
+        (
+            "official 200 page",
+            MbSource::official(),
+            official.as_str(),
+            200,
+            "<title>Verifying your browser</title>",
+            "musicbrainz",
+            Duration::from_secs(30),
+            true,
+        ),
+        (
+            "official 403 page",
+            MbSource::official(),
+            official.as_str(),
+            403,
+            "<title>Verifying your browser</title>",
+            "musicbrainz",
+            Duration::from_secs(30),
+            true,
+        ),
+        (
+            "official 404 HTML",
+            MbSource::official(),
+            official.as_str(),
+            404,
+            "<html>not found</html>",
+            "musicbrainz",
+            Duration::ZERO,
+            false,
+        ),
+        (
+            "BrainzMash 200 page",
+            brainzmash(),
+            mirror.as_str(),
+            200,
+            "<title>Verifying your browser</title>",
+            "brainzmash",
+            Duration::from_secs(30),
+            true,
+        ),
+        (
+            "BrainzMash 403 HTML",
+            brainzmash(),
+            mirror.as_str(),
+            403,
+            "<html>forbidden</html>",
+            "brainzmash",
+            Duration::ZERO,
+            false,
+        ),
+        (
+            "mirror 401 HTML",
+            custom_mirror.clone(),
+            custom_release.as_str(),
+            401,
+            "<html>login</html>",
+            "musicbrainz-mirror",
+            Duration::ZERO,
+            false,
+        ),
+    ] {
+        let wire = Arc::new(ScriptedWire::new());
+        wire.answer(url, status, PAGE, body);
+        let providers = providers_over(&wire);
+        let result = providers
+            .musicbrainz
+            .fixed(source, RequestPriority::UserInitiated)
+            .lookup_release(RELEASE, &[], Criticality::IdentityCritical)
+            .await;
+        if expect_unavailable {
+            assert!(
+                matches!(
+                    result,
+                    Err(ProviderError::Unavailable {
+                        retry_after: Some(wait),
+                        ..
+                    }) if wait == Duration::from_secs(30)
+                ),
+                "{name}: got {result:?}"
+            );
+        } else if status == 404 {
+            assert!(matches!(result, Ok(None)), "{name}: got {result:?}");
+        } else if status == 403 {
+            assert!(
+                matches!(result, Err(ProviderError::Forbidden { .. })),
+                "{name}: got {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ProviderError::Unauthorized { .. })),
+                "{name}: got {result:?}"
+            );
+        }
+        assert_eq!(wire.sent().len(), 1, "{name}: one call");
+        let cooling = providers.limiter(row).unwrap().cooling_for();
+        assert!(
+            cooling <= rest && cooling + Duration::from_millis(600) >= rest,
+            "{name}: {row} rests {cooling:?}, want {rest:?}"
+        );
+        for other in [
+            "musicbrainz",
+            "brainzmash",
+            "musicbrainz-mirror",
+            "listenbrainz",
+            "coverartarchive",
+        ] {
+            if other != row {
+                assert!(
+                    providers.limiter(other).unwrap().cooling_for().is_zero(),
+                    "{name}: {other} must not rest"
+                );
+            }
+        }
+    }
+
+    // Unpaced mirror answering 200 HTML rests its own row for 30 s, so a
+    // second user call sends nothing.
+    let wire = Arc::new(ScriptedWire::new());
+    wire.answer(&custom_release, 200, PAGE, "<html>login</html>");
+    let providers = providers_over(&wire);
+    let mirror_reads = providers
+        .musicbrainz
+        .fixed(custom_mirror, RequestPriority::UserInitiated);
+    let first = mirror_reads
+        .lookup_release(RELEASE, &[], Criticality::IdentityCritical)
+        .await
+        .expect_err("mirror 200 page");
+    assert!(
+        matches!(
+            first,
+            ProviderError::Unavailable {
+                retry_after: Some(wait),
+                ..
+            } if wait == Duration::from_secs(30)
+        ),
+        "mirror 200 page: {first:?}"
+    );
+    let second = mirror_reads
+        .lookup_release(RELEASE, &[], Criticality::IdentityCritical)
+        .await
+        .expect_err("second user call declined while resting");
+    assert!(
+        matches!(
+            second,
+            ProviderError::RateLimited {
+                retry_after: Some(wait),
+                ..
+            } if wait > Duration::from_millis(2500)
+        ),
+        "mirror follow-up: {second:?}"
+    );
+    assert_eq!(wire.sent().len(), 1, "second user call sends nothing");
 }
 
 /// The Cover Art Archive rules: a redirect to the archive hosts is
@@ -656,6 +823,30 @@ async fn cover_art_archive_hooks() {
                 (cdn, answer(404, &[], "")),
             ],
             |result| matches!(result, Ok(None)),
+            2,
+        ),
+        (
+            "404 HTML at the end of the redirects",
+            vec![
+                (front.as_str(), to_cdn.clone()),
+                (
+                    cdn,
+                    answer(404, &[("content-type", "text/html")], "<html>404</html>"),
+                ),
+            ],
+            |result| matches!(result, Ok(None)),
+            2,
+        ),
+        (
+            "403 HTML at the end of the redirects",
+            vec![
+                (front.as_str(), to_cdn.clone()),
+                (
+                    cdn,
+                    answer(403, &[("content-type", "text/html")], "<html>dark</html>"),
+                ),
+            ],
+            |result| matches!(result, Err(ProviderError::Forbidden { .. })),
             2,
         ),
     ];
@@ -748,16 +939,69 @@ async fn cover_art_archive_hooks() {
         providers.limiter("coverartarchive").unwrap().cooling_for() > Duration::from_secs(10),
         "storage node busy: the wait the node named cools the row"
     );
+
+    // A 200 HTML page where an image belongs is an outage resting CAA alone
+    // for 30 s.
+    let wire = Arc::new(ScriptedWire::new());
+    wire.on(
+        Method::Get,
+        &front,
+        answer(
+            200,
+            &[("content-type", "text/html; charset=utf-8")],
+            "<title>Verifying your browser</title>",
+        ),
+    );
+    let providers = providers_over(&wire);
+    let page = providers
+        .coverart
+        .fetch_front(
+            EntityKind::ReleaseGroup,
+            RELEASE,
+            DownloadSize::Size500,
+            64,
+            RequestPriority::ImageFetch,
+        )
+        .await
+        .expect_err("200 HTML page");
+    assert!(
+        matches!(
+            page,
+            ProviderError::Unavailable {
+                retry_after: Some(wait),
+                ..
+            } if wait == Duration::from_secs(30)
+        ),
+        "CAA 200 page: {page:?}"
+    );
+    assert_eq!(wire.sent().len(), 1, "CAA 200 page: one call");
+    let cooling = providers.limiter("coverartarchive").unwrap().cooling_for();
+    assert!(
+        cooling <= Duration::from_secs(30)
+            && cooling + Duration::from_millis(600) >= Duration::from_secs(30),
+        "CAA 200 page: rests {cooling:?}, want 30 s"
+    );
+    assert!(
+        providers
+            .limiter("musicbrainz")
+            .unwrap()
+            .cooling_for()
+            .is_zero(),
+        "CAA 200 page must not rest musicbrainz"
+    );
 }
 
 /// The ListenBrainz rules: the popularity 500 "currently disabled" is a
 /// deliberate switch-off and the anti-scraper 401 an account the read
 /// needs, neither retried nor resting the bucket; a 429 rests it for
 /// `X-RateLimit-Reset-In`, else `Retry-After`, else from a minute (jittered
-/// down by at most half), without a second try; and an answer that says
-/// the window is spent rests it until the window resets.
+/// down by at most half), without a second try; an answer that says the
+/// window is spent rests it until the window resets; and a success or
+/// a refusal that is a web page is an outage resting ListenBrainz alone for
+/// a minute, for an export's file too, while a 204 and the ZIP itself pass.
 #[tokio::test(start_paused = true)]
 async fn listenbrainz_hooks() {
+    const PAGE: &[(&str, &str)] = &[("content-type", "text/html; charset=utf-8")];
     type Check = fn(&Result<Vec<listenbrainz::stats::ArtistStat>, ProviderError>) -> bool;
     let artists = format!(
         "{}/1/stats/sitewide/artists",
@@ -840,6 +1084,27 @@ async fn listenbrainz_hooks() {
             1,
             Duration::from_secs(9),
         ),
+        (
+            "browser check page",
+            answer(200, PAGE, "<title>Verifying your browser</title>"),
+            |result| matches!(result, Err(ProviderError::Unavailable { retry_after: Some(wait), .. }) if *wait == Duration::from_secs(60)),
+            1,
+            Duration::from_secs(60),
+        ),
+        (
+            "browser check page as a 403",
+            answer(403, PAGE, "<title>Verifying your browser</title>"),
+            |result| matches!(result, Err(ProviderError::Unavailable { retry_after: Some(wait), .. }) if *wait == Duration::from_secs(60)),
+            1,
+            Duration::from_secs(60),
+        ),
+        (
+            "no content",
+            answer(204, PAGE, ""),
+            |result| matches!(result, Ok(rows) if rows.is_empty()),
+            1,
+            Duration::ZERO,
+        ),
     ];
     for (name, scripted, check, sends, rest) in rows {
         let wire = Arc::new(ScriptedWire::new());
@@ -861,7 +1126,48 @@ async fn listenbrainz_hooks() {
             cooling <= rest && cooling + jitter >= rest,
             "{name}: rests {cooling:?}, expected {rest:?}"
         );
+        if name.contains("page") {
+            let shared = providers.limiter("musicbrainz").unwrap().cooling_for();
+            assert!(shared.is_zero(), "{name}: nobody asked MusicBrainz to wait");
+        }
     }
+
+    let file = format!("{}/1/export/7/download", listenbrainz::DEFAULT_BASE_URL);
+    let dir = crate::common::ScratchDir::new("listenbrainz-export-page");
+    let wire = Arc::new(ScriptedWire::new());
+    let zip = [("content-type", "application/zip")];
+    wire.answer(&file, 200, &zip, "PK");
+    wire.answer(&file, 200, PAGE, "<title>Verifying your browser</title>");
+    let providers = providers_over(&wire);
+    let creds = listenbrainz::ListenBrainzCredentials {
+        username: None,
+        user_token: Some("token".to_owned()),
+    };
+    let download = async || {
+        providers
+            .listenbrainz
+            .download_export(
+                7,
+                &creds,
+                RequestPriority::BackgroundSync,
+                &dir.join("export.zip"),
+                (1024, Duration::from_secs(60)),
+            )
+            .await
+    };
+    assert!(matches!(download().await, Ok(2)), "the ZIP passes");
+    let page = download().await;
+    assert!(
+        matches!(
+            page,
+            Err(DownloadError::Provider(ProviderError::Unavailable {
+                retry_after: Some(_),
+                ..
+            }))
+        ),
+        "got {page:?}"
+    );
+    assert!(providers.listenbrainz.resting());
 }
 
 /// An artist's top release groups and top recordings, which ListenBrainz

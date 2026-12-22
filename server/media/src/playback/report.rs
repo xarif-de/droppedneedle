@@ -117,7 +117,14 @@ pub fn submit_session_scrobble(
         source: source.map(str::to_owned),
         played_at: Some(played_at),
     };
-    let response = submit_counted_play(deps, user_id, &report, Some(&track.track_id), now);
+    let response = submit_counted_play(
+        deps,
+        user_id,
+        &report,
+        Some(&track.track_id),
+        played_at.min(now),
+        now,
+    );
     deps.presence.remove(presence);
     response
 }
@@ -183,8 +190,10 @@ fn submit_named(
     request: &ScrobbleSubmitRequest,
     track_id: Option<&str>,
 ) -> Result<ScrobbleResponse, ServiceError> {
-    let now = deps.clock.now_unix();
-    validate_timestamp(request.timestamp, now)?;
+    let now_ms = deps.clock.now_ms();
+    let now = now_ms.div_euclid(1000);
+    let played_at = start_by_our_clock(request.timestamp, request.sent_at_ms, now_ms);
+    validate_timestamp(played_at, now)?;
     let duration_ms = request.duration_ms.unwrap_or(0);
     if duration_ms < 0 {
         return Err(ServiceError::InvalidInput(
@@ -199,9 +208,39 @@ fn submit_named(
         mbid: request.mbid.clone(),
         release_group_mbid: request.release_group_mbid.clone(),
         source: normalize_client(request.source.as_deref()),
-        played_at: Some(request.timestamp),
+        played_at: Some(played_at),
     };
-    Ok(submit_counted_play(deps, user_id, &report, track_id, now))
+    // Each try of a play names the same start, while the difference between
+    // the two clocks is read anew.
+    let named_at = request
+        .sent_at_ms
+        .map_or(played_at.min(now), |_| request.timestamp);
+    Ok(submit_counted_play(
+        deps, user_id, &report, track_id, named_at, now,
+    ))
+}
+
+/// When a play started by this server's clock, unix seconds, for a sender
+/// whose clock put it at `started_at` and said `sent_at_ms` as it sent the
+/// report. That is never ahead of now, also when the sender's clock was set
+/// in between. A sender that does not say its time is taken at its word.
+///
+/// A report on its way for a while reads as a clock that is slow, so up to
+/// the skew allowed the start stays as sent, and that much stays off any
+/// more: a clock slower than that files its plays a minute early. Putting
+/// those right in full would let two plays in a row, either side of the
+/// limit, change places.
+pub(super) fn start_by_our_clock(started_at: i64, sent_at_ms: Option<i64>, now_ms: i64) -> i64 {
+    let Some(sent_at_ms) = sent_at_ms else {
+        return started_at;
+    };
+    let late = now_ms.saturating_sub(sent_at_ms);
+    let off = late
+        .saturating_sub(SCROBBLE_FUTURE_SKEW_SECS * 1000)
+        .max(late.min(0));
+    started_at
+        .saturating_add(off.saturating_add(500).div_euclid(1000))
+        .min(now_ms.div_euclid(1000))
 }
 
 /// Forward one native now-playing report: Navidrome delegation first, then
@@ -256,6 +295,7 @@ fn targets(prefs: &ScrobblePrefs) -> ScrobbleTargets {
     ScrobbleTargets {
         lastfm: prefs.scrobble_to_lastfm,
         listenbrainz: prefs.scrobble_to_listenbrainz,
+        servers: prefs.any_server,
     }
 }
 
@@ -263,18 +303,20 @@ fn targets(prefs: &ScrobblePrefs) -> ScrobbleTargets {
 /// delegation and the services the play goes to, then one write of the
 /// play with a scrobble job per service, then the plugin event.
 /// `played_at` is always set on this path. `track_id` is the library track
-/// when the caller resolved one. A play that could not be saved is not
-/// accepted, and nothing waits to be sent for it.
+/// when the caller resolved one, and `named_at` the start as its sender gives
+/// it, which tells a play sent again from another. A play that could not be
+/// saved is not accepted, and nothing waits to be sent for it.
 fn submit_counted_play(
     deps: &PlaybackDeps,
     user_id: &str,
     report: &ReportTrack,
     track_id: Option<&str>,
+    named_at: i64,
     now: i64,
 ) -> ScrobbleResponse {
     // A client's clock can run ahead; a play has not happened in the future.
     let played_at = report.played_at.map_or(now, |at| at.min(now));
-    let dedup_key = ScrobbleDedup::key(user_id, &report.artist_name, &report.track_name, played_at);
+    let dedup_key = ScrobbleDedup::key(user_id, &report.artist_name, &report.track_name, named_at);
     if deps.dedup.is_duplicate(&dedup_key, now) {
         return ScrobbleResponse {
             accepted: true,
@@ -296,6 +338,7 @@ fn submit_counted_play(
         targets(&prefs).and(ScrobbleTargets {
             lastfm: links.lastfm && lastfm_on,
             listenbrainz: links.listenbrainz,
+            servers: true,
         })
     } else {
         ScrobbleTargets::default()
@@ -341,10 +384,12 @@ fn forwarding(deps: &PlaybackDeps, user_id: &str) -> (ScrobblePrefs, ScrobbleTar
         let both = ScrobbleTargets {
             lastfm: true,
             listenbrainz: true,
+            servers: true,
         };
         let prefs = ScrobblePrefs {
             scrobble_to_lastfm: true,
             scrobble_to_listenbrainz: true,
+            any_server: true,
             ..ScrobblePrefs::default()
         };
         (prefs, both)

@@ -1,4 +1,4 @@
-import { page } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fakeApi, type RouteData } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
@@ -29,6 +29,8 @@ function makeStats(overrides: Partial<Stats> = {}): Stats {
 		total_tracks: 80,
 		total_size_bytes: 1024,
 		format_breakdown: { FLAC: 80 },
+		lossless_tracks: 80,
+		your_plays: 0,
 		favorite_albums: 2,
 		favorite_artists: 1,
 		favorite_tracks: 3,
@@ -62,6 +64,7 @@ function makeAlbum(id: string, title: string): AlbumPage['items'][number] {
 		cover_available: false,
 		art_missing: true,
 		favorite: true,
+		place: 'yours',
 		date_added: 1,
 		contribution_id: null,
 		contribution_state: null
@@ -110,7 +113,8 @@ function makeTrack(id: string, title: string): TrackPage['items'][number] {
 		date_added: 1,
 		cover_available: false,
 		art_missing: true,
-		favorite: true
+		favorite: true,
+		place: 'yours'
 	};
 }
 
@@ -164,6 +168,7 @@ describe('library favourites routes', () => {
 
 	it('renders Albums tab with deferred stats counts, Recently Favourited sort, and isolated filters', async () => {
 		localStorage.setItem('library.filters.user-1.albums', JSON.stringify({ rating: '5' }));
+		localStorage.setItem('library.filters.user-1.album-sort', JSON.stringify({ sort: 'title' }));
 
 		let resolveStats!: (value: Stats) => void;
 		const statsPending = new Promise<Stats>((resolve) => {
@@ -177,7 +182,8 @@ describe('library favourites routes', () => {
 				total: 1,
 				next: null
 			},
-			'GET /api/v3/library/albums/formats': { items: [{ format: 'flac', album_count: 1 }] }
+			'GET /api/v3/library/albums/formats': { items: [{ format: 'flac', album_count: 1 }] },
+			'GET /api/v3/library/albums/letters': { letters: [] }
 		});
 
 		testPage.url = new URL('http://localhost/library/favorites/albums');
@@ -214,12 +220,28 @@ describe('library favourites routes', () => {
 		expect(sent?.get('rating')).toBeNull();
 		expect(sent?.get('sort')).toBeNull();
 
+		// The tab keeps its own sort, apart from All Albums'.
+		await userEvent.selectOptions(
+			page.getByRole('combobox', { name: 'Sort albums' }),
+			'title_desc'
+		);
+		await expect
+			.poll(() => localStorage.getItem('library.filters.user-1.favorite-album-sort'))
+			.toBe(JSON.stringify({ sort: 'title_desc' }));
+		expect(localStorage.getItem('library.filters.user-1.album-sort')).toBe(
+			JSON.stringify({ sort: 'title' })
+		);
+
 		// Favourites tab never exposes the redundant "Favourites only" switch inside Filters.
 		await page.getByRole('button', { name: /All formats/ }).click();
 		expect(page.getByRole('checkbox', { name: 'Favourites only' }).elements()).toHaveLength(0);
 	});
 
-	it('renders Artists tab with favorites=true and shows filter-mismatch empty state when filtered', async () => {
+	it('renders Artists tab with favorites=true, its kept sort, and the filter-mismatch empty state', async () => {
+		localStorage.setItem(
+			'library.filters.user-1.favorite-artist-sort',
+			JSON.stringify({ sort: 'name', order: 'desc' })
+		);
 		const api = fakeApi({
 			'GET /api/v3/library/stats': makeStats({
 				favorite_albums: 0,
@@ -241,7 +263,8 @@ describe('library favourites routes', () => {
 							album_artist_total: 1,
 							contributor_total: 0,
 							next: null
-						}
+						},
+			'GET /api/v3/library/artists/letters': { letters: [] }
 		});
 
 		testPage.url = new URL('http://localhost/library/favorites/artists?rating=5');
@@ -258,11 +281,12 @@ describe('library favourites routes', () => {
 			.toHaveAttribute('aria-current', 'page');
 		await expect
 			.element(page.getByRole('combobox', { name: 'Sort artists' }))
-			.toHaveValue('hearted:asc');
+			.toHaveValue('name:desc');
 
 		const sent = api.calls('GET /api/v3/library/artists').at(-1)?.query;
 		expect(sent?.get('favorites')).toBe('true');
 		expect(sent?.get('rating')).toBe('5');
+		expect([sent?.get('sort'), sent?.get('order')]).toEqual(['name', 'desc']);
 	});
 
 	it('refreshes Tracks tab counts and rows live when favourites change', async () => {
@@ -295,6 +319,7 @@ describe('library favourites routes', () => {
 			.element(page.getByRole('combobox', { name: 'Sort tracks' }))
 			.toHaveValue('hearted');
 		expect(api.calls('GET /api/v3/library/tracks').at(-1)?.query.get('favorites')).toBe('true');
+		expect(api.calls('GET /api/v3/library/tracks').at(-1)?.query.has('sort')).toBe(false);
 
 		// Simulate unhearting t2 from the player bar while viewing Favourite Tracks.
 		tracks = [makeTrack('t1', 'First Song')];

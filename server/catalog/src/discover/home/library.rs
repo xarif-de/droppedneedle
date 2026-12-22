@@ -7,17 +7,23 @@
 //! Only albums with at least one indexed track count, and retired albums
 //! and artists never show.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use droppedneedle_auth::times::{ms_to_secs, to_iso};
-use droppedneedle_kernel::db::Db;
 use droppedneedle_kernel::db::statement::ListLen;
+use droppedneedle_kernel::db::{Db, DbError};
+use rusqlite::Connection;
 use rusqlite::types::Value;
 
+use super::sql;
 use crate::artwork::local::library_folder;
 use crate::discover::page::library::fold;
-use crate::discover::{read_all, sql};
+use crate::discover::read_all;
+use crate::local::models::LibraryPlace;
+use crate::local::store::rows;
+use crate::local::view::kept::{kept_rows, read_mine};
+use crate::local::view::{LibraryView, Seen, album_places_on_conn};
 
 /// One library album on a shelf.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +65,8 @@ pub struct PlayedAlbum {
     pub album: HomeAlbum,
     /// The user's plays of it in the window read.
     pub plays: i64,
+    /// Where it stands in their library.
+    pub place: LibraryPlace,
 }
 
 /// One play from the user's history.
@@ -76,6 +84,14 @@ pub struct Play {
     pub release_group_mbid: Option<String>,
     /// When it played (RFC 3339).
     pub played_at: String,
+    /// Live local library album id, when known.
+    pub local_album_id: Option<String>,
+    /// Live local library artist id, when known.
+    pub local_artist_id: Option<String>,
+    /// Linked artist MusicBrainz id, when known.
+    pub artist_mbid: Option<String>,
+    /// Version of the local album's own art (folder or embedded), when present.
+    pub art_version: Option<i64>,
 }
 
 /// One album whose art could stand for a genre.
@@ -147,13 +163,18 @@ impl HomeLibrary {
         Self { db }
     }
 
-    /// The newest albums in the library.
-    pub async fn recent_albums(&self, limit: i64) -> Result<Vec<HomeAlbum>, String> {
-        let rows = read_all(
+    /// The newest albums in `view`'s library.
+    pub async fn recent_albums(
+        &self,
+        view: &LibraryView,
+        limit: i64,
+    ) -> Result<Vec<HomeAlbum>, String> {
+        let rows = read_mine(
             &self.db,
             "discover.home.recent_albums",
-            sql::RECENT_ALBUMS.text(),
-            (limit.max(1),),
+            view,
+            sql::recent_albums,
+            vec![Value::Integer(limit.max(1))],
             sql::HomeAlbumColumns::read,
         )
         .await
@@ -161,13 +182,18 @@ impl HomeLibrary {
         Ok(rows.into_iter().map(album).collect())
     }
 
-    /// Library albums with a release year, newest release year first.
-    pub async fn latest_release_albums(&self, limit: i64) -> Result<Vec<HomeAlbum>, String> {
-        let rows = read_all(
+    /// Dated albums of `view`'s library, newest original release first.
+    pub async fn latest_release_albums(
+        &self,
+        view: &LibraryView,
+        limit: i64,
+    ) -> Result<Vec<HomeAlbum>, String> {
+        let rows = read_mine(
             &self.db,
             "discover.home.latest_release_albums",
-            sql::LATEST_RELEASE_ALBUMS.text(),
-            (limit.max(1),),
+            view,
+            sql::latest_release_albums,
+            vec![Value::Integer(limit.max(1))],
             sql::HomeAlbumColumns::read,
         )
         .await
@@ -175,10 +201,11 @@ impl HomeLibrary {
         Ok(rows.into_iter().map(album).collect())
     }
 
-    /// Library albums released exactly one of `ages` years before
-    /// `this_year`, oldest first.
+    /// Albums of `view`'s library released exactly one of `ages` years
+    /// before `this_year`, oldest first.
     pub async fn anniversary_albums(
         &self,
+        view: &LibraryView,
         this_year: i64,
         ages: &[i64],
         limit: i64,
@@ -186,16 +213,19 @@ impl HomeLibrary {
         if ages.is_empty() {
             return Ok(Vec::new());
         }
-        let binds: Vec<i64> = ages
+        let binds: Vec<Value> = ages
             .iter()
             .map(|age| this_year - age)
             .chain([limit.max(1)])
+            .map(Value::Integer)
             .collect();
-        let rows = read_all(
+        let years = ListLen::new(ages.len());
+        let rows = read_mine(
             &self.db,
             "discover.home.anniversary_albums",
-            sql::anniversary_albums(ListLen::new(ages.len())),
-            rusqlite::params_from_iter(binds),
+            view,
+            move |rule| sql::anniversary_albums(years, rule),
+            binds,
             sql::ShelfAlbumColumns::read,
         )
         .await
@@ -214,13 +244,18 @@ impl HomeLibrary {
             .collect())
     }
 
-    /// The artists with the most albums in the library.
-    pub async fn top_artists(&self, limit: i64) -> Result<Vec<HomeArtist>, String> {
-        let rows = read_all(
+    /// The artists with the most albums in `view`'s library.
+    pub async fn top_artists(
+        &self,
+        view: &LibraryView,
+        limit: i64,
+    ) -> Result<Vec<HomeArtist>, String> {
+        let rows = read_mine(
             &self.db,
             "discover.home.top_artists",
-            sql::TOP_ARTISTS.text(),
-            (limit.max(1),),
+            view,
+            sql::top_artists,
+            vec![Value::Integer(limit.max(1))],
             sql::HomeArtistColumns::read,
         )
         .await
@@ -248,31 +283,50 @@ impl HomeLibrary {
                 recording_mbid: row.recording_mbid,
                 release_group_mbid: row.release_group_mbid,
                 played_at: to_iso(ms_to_secs(row.played_at.0)),
+                local_album_id: row.local_album_id,
+                local_artist_id: row.local_artist_id,
+                artist_mbid: row.artist_mbid,
+                art_version: row.art_version,
             })
             .collect())
     }
 
-    /// The albums the user played most since `since_ms` (unix ms), most
-    /// played first: only albums the library lists.
+    /// The albums `view`'s person played most since `since_ms` (unix ms),
+    /// most played first: only albums the library lists, each with where it
+    /// stands in their library, read in the same snapshot.
     pub async fn played_albums(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         since_ms: i64,
         limit: i64,
     ) -> Result<Vec<PlayedAlbum>, String> {
-        let rows = read_all(
-            &self.db,
-            "discover.home.played_albums",
-            sql::PLAYED_ALBUMS.text(),
-            (user_id.to_owned(), since_ms, limit.max(1)),
-            sql::PlayedAlbumColumns::read,
-        )
-        .await
-        .map_err(|error| format!("played albums read: {error}"))?;
+        let view = view.clone();
+        let (rows, places) = self
+            .db
+            .read("discover.home.played_albums", move |conn| {
+                let rows = rows(
+                    conn,
+                    sql::PLAYED_ALBUMS.text(),
+                    &[
+                        Value::Text(view.user_id().to_owned()),
+                        Value::Integer(since_ms),
+                        Value::Integer(limit.max(1)),
+                    ],
+                    sql::PlayedAlbumColumns::read,
+                )?;
+                let mut ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let places = album_places_on_conn(conn, &view, &ids)?;
+                Ok((rows, places))
+            })
+            .await
+            .map_err(|error: DbError| format!("played albums read: {error}"))?;
         Ok(rows
             .into_iter()
             .map(|row| PlayedAlbum {
                 plays: row.plays,
+                place: places.get(&row.id).copied().unwrap_or_default(),
                 album: HomeAlbum {
                     local_id: row.id,
                     title: row.title,
@@ -286,17 +340,23 @@ impl HomeLibrary {
             .collect())
     }
 
-    /// Owned artists credited on a genre's tracks, by name.
-    pub async fn genre_artists(&self, genre: &str, limit: i64) -> Result<Vec<HomeArtist>, String> {
+    /// Artists credited on a genre's tracks in `view`'s library, by name.
+    pub async fn genre_artists(
+        &self,
+        view: &LibraryView,
+        genre: &str,
+        limit: i64,
+    ) -> Result<Vec<HomeArtist>, String> {
         let folded = fold(genre);
         if folded.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = read_all(
+        let rows = read_mine(
             &self.db,
             "discover.home.genre_artists",
-            sql::GENRE_ARTISTS.text(),
-            (folded, limit.max(1)),
+            view,
+            sql::genre_artists,
+            vec![Value::Text(folded), Value::Integer(limit.max(1))],
             sql::HomeArtistColumns::read,
         )
         .await
@@ -304,18 +364,24 @@ impl HomeLibrary {
         Ok(rows.into_iter().map(artist).collect())
     }
 
-    /// Owned albums with tracks tagged with one genre, recently changed
-    /// first.
-    pub async fn genre_albums(&self, genre: &str, limit: i64) -> Result<Vec<HomeAlbum>, String> {
+    /// Albums of `view`'s library with tracks tagged with one genre,
+    /// recently changed first.
+    pub async fn genre_albums(
+        &self,
+        view: &LibraryView,
+        genre: &str,
+        limit: i64,
+    ) -> Result<Vec<HomeAlbum>, String> {
         let folded = fold(genre);
         if folded.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = read_all(
+        let rows = read_mine(
             &self.db,
             "discover.home.genre_albums",
-            sql::GENRE_ALBUMS.text(),
-            (folded, limit.max(1)),
+            view,
+            sql::genre_albums,
+            vec![Value::Text(folded), Value::Integer(limit.max(1))],
             sql::HomeAlbumColumns::read,
         )
         .await
@@ -323,30 +389,63 @@ impl HomeLibrary {
         Ok(rows.into_iter().map(album).collect())
     }
 
-    /// The artwork revision of each folded genre (0 when it has none).
-    pub async fn revisions(&self, folded: &[String]) -> Result<HashMap<String, i64>, String> {
-        if folded.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let rows = read_all(
-            &self.db,
-            "discover.home.genre_revisions",
-            sql::genre_revisions(ListLen::new(folded.len())),
-            rusqlite::params_from_iter(folded.to_vec()),
-            sql::GenreRevision::read,
-        )
-        .await
-        .map_err(|error| format!("genre artwork revisions read: {error}"))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| (row.genre_folded, row.value))
-            .collect())
+    /// The artwork revision of each folded genre (0 when it has none), the
+    /// memo key for `view`, and collage candidates for every genre whose
+    /// `(key, folded, revision)` is not in `known`: read in one pooled read
+    /// and WAL snapshot so key, revisions and candidates always agree.
+    pub async fn genre_art_snapshot(
+        &self,
+        view: &LibraryView,
+        folded: &[String],
+        known: HashSet<(String, String, i64)>,
+    ) -> Result<(HashMap<String, i64>, String, Vec<GenreCandidates>), String> {
+        let view = view.clone();
+        let asked: Vec<String> = folded.to_vec();
+        let values: Vec<Value> = folded.iter().cloned().map(Value::Text).collect();
+        self.db
+            .read("discover.home.genre_art", move |conn| {
+                // Revisions, the library memo key and any missing candidates
+                // must agree on one snapshot of the library and its genres.
+                let seen = Seen::rule_in(conn, &view)?;
+                let key = seen.memo_key();
+                if values.is_empty() {
+                    return Ok((HashMap::new(), key, Vec::new()));
+                }
+                let revisions: HashMap<String, i64> = rows(
+                    conn,
+                    &sql::genre_revisions(ListLen::new(values.len())),
+                    &values,
+                    sql::GenreRevision::read,
+                )?
+                .into_iter()
+                .map(|row| (row.genre_folded, row.value))
+                .collect();
+                let missing: Vec<String> = asked
+                    .into_iter()
+                    .filter(|genre| {
+                        let rev = revisions.get(genre).copied().unwrap_or(0);
+                        !known.contains(&(key.clone(), genre.clone(), rev))
+                    })
+                    .collect();
+                let candidates = if missing.is_empty() {
+                    Vec::new()
+                } else {
+                    art_candidates_on_conn(conn, &seen, &missing)?
+                };
+                Ok((revisions, key, candidates))
+            })
+            .await
+            .map_err(|error: DbError| format!("genre artwork read: {error}"))
     }
 
     /// Collage candidates for each genre (folded, deduplicated, at most
-    /// 20), in the order asked: albums whose own art the artwork route
-    /// can serve, most matching tracks first.
-    pub async fn art_candidates(&self, genres: &[String]) -> Result<Vec<GenreCandidates>, String> {
+    /// 20), in the order asked: albums of `view`'s library whose own art the
+    /// artwork route can serve, most matching tracks first.
+    pub async fn art_candidates(
+        &self,
+        view: &LibraryView,
+        genres: &[String],
+    ) -> Result<Vec<GenreCandidates>, String> {
         let mut folded: Vec<String> = Vec::new();
         for genre in genres {
             let name = fold(genre);
@@ -357,65 +456,81 @@ impl HomeLibrary {
         if folded.is_empty() {
             return Ok(Vec::new());
         }
-        let statement = sql::art_candidates(ListLen::new(folded.len()));
-        let binds: Vec<Value> = folded
-            .into_iter()
-            .enumerate()
-            .flat_map(|(ordinal, genre)| [Value::Text(genre), Value::Integer(ordinal as i64)])
-            .collect();
-        let rows = read_all(
-            &self.db,
-            "discover.home.art_candidates",
-            statement,
-            rusqlite::params_from_iter(binds),
-            sql::ArtCandidateColumns::read,
-        )
-        .await
-        .map_err(|error| format!("genre artwork read: {error}"))?;
-        let mut out: Vec<GenreCandidates> = Vec::new();
-        for row in rows {
-            if out
-                .last()
-                .is_none_or(|last| last.folded != row.genre_folded)
-            {
-                out.push(GenreCandidates {
-                    folded: row.genre_folded,
-                    revision: row.revision,
-                    candidates: Vec::new(),
-                });
-            }
-            let (
-                Some(album_id),
-                Some(album_title),
-                Some(cover_version),
-                Some(source),
-                Some(path),
-                Some(last),
-            ) = (
-                row.album_id,
-                row.album_title,
-                row.cover_version,
-                row.source,
-                row.path,
-                out.last_mut(),
-            )
-            else {
-                continue;
-            };
-            let root = library_folder(Path::new(&path), row.tracks.as_deref());
-            last.candidates.push(ArtCandidate {
-                album_id,
-                album_title,
-                album_artist_name: row.album_artist_name,
-                album_artist_id: row.album_artist_id,
-                match_count: row.match_count.unwrap_or(0),
-                cover_version,
-                content_hash: row.content_hash,
-                source,
-                path,
-                root,
+        let view = view.clone();
+        self.db
+            .read("discover.home.art_candidates", move |conn| {
+                let seen = Seen::rule_in(conn, &view)?;
+                Ok::<_, DbError>(art_candidates_on_conn(conn, &seen, &folded)?)
+            })
+            .await
+            .map_err(|error| format!("genre artwork read: {error}"))
+    }
+}
+
+fn art_candidates_on_conn(
+    conn: &Connection,
+    seen: &Seen,
+    folded: &[String],
+) -> rusqlite::Result<Vec<GenreCandidates>> {
+    if folded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let len = ListLen::new(folded.len());
+    let binds: Vec<Value> = folded
+        .iter()
+        .enumerate()
+        .flat_map(|(ordinal, genre)| [Value::Text(genre.clone()), Value::Integer(ordinal as i64)])
+        .collect();
+    let rows = kept_rows(
+        conn,
+        seen,
+        |rule| sql::art_candidates(len, rule),
+        &binds,
+        sql::ArtCandidateColumns::read,
+    )?;
+    let mut out: Vec<GenreCandidates> = Vec::new();
+    for row in rows {
+        if out
+            .last()
+            .is_none_or(|last| last.folded != row.genre_folded)
+        {
+            out.push(GenreCandidates {
+                folded: row.genre_folded,
+                revision: row.revision,
+                candidates: Vec::new(),
             });
         }
-        Ok(out)
+        let (
+            Some(album_id),
+            Some(album_title),
+            Some(cover_version),
+            Some(source),
+            Some(path),
+            Some(last),
+        ) = (
+            row.album_id,
+            row.album_title,
+            row.cover_version,
+            row.source,
+            row.path,
+            out.last_mut(),
+        )
+        else {
+            continue;
+        };
+        let root = library_folder(Path::new(&path), row.tracks.as_deref()).map(|(root, _)| root);
+        last.candidates.push(ArtCandidate {
+            album_id,
+            album_title,
+            album_artist_name: row.album_artist_name,
+            album_artist_id: row.album_artist_id,
+            match_count: row.match_count.unwrap_or(0),
+            cover_version,
+            content_hash: row.content_hash,
+            source,
+            path,
+            root,
+        });
     }
+    Ok(out)
 }

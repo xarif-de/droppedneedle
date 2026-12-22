@@ -1,5 +1,4 @@
 import type {
-	DuplicateCollisionKind,
 	LibraryManagementPlanItem,
 	LibraryManagementProfile,
 	LibraryManagementPreviewDetailResponse,
@@ -16,65 +15,6 @@ export interface ManagementFieldDiff {
 	representationLoss: string | null;
 }
 
-export interface ManagementCollision {
-	classification: string;
-	requestKind: DuplicateCollisionKind | null;
-	existingRootId: string | null;
-	existingRelativePath: string | null;
-	existingLocalTrackId: string | null;
-}
-
-export interface ManagementRestorationArtwork {
-	imageType: string;
-	mimeType: string | null;
-	description: string;
-	width: number | null;
-	height: number | null;
-	byteSize: number;
-	sha256: string;
-}
-
-export interface ManagementRestoration {
-	scope: string;
-	nativeTags: {
-		changed: boolean;
-		currentPrimaryEntries: number;
-		restoredPrimaryEntries: number;
-		currentAuxiliaryEntries: number;
-		restoredAuxiliaryEntries: number;
-		currentEncodedPrimary: boolean;
-		restoredEncodedPrimary: boolean;
-		currentFingerprint: string | null;
-		restoredFingerprint: string | null;
-		changedRawKeys: string[];
-	};
-	artwork: {
-		changed: boolean;
-		current: ManagementRestorationArtwork[];
-		restored: ManagementRestorationArtwork[];
-	};
-	fileAttributes: {
-		changed: boolean;
-		currentMtimeNs: string | null;
-		restoredMtimeNs: string | null;
-		currentPermissionBits: number | null;
-		restoredPermissionBits: number | null;
-	};
-}
-
-export interface ManagementLyricsProjection {
-	status: 'available' | 'not_found' | 'deferred' | 'mismatch';
-	providerId: number | null;
-	providerRevision: string | null;
-	reason: string | null;
-	plainAvailable: boolean;
-	syncedAvailable: boolean;
-	plainSelected: boolean;
-	syncedSelected: boolean;
-	syncedSupported: boolean;
-	preserveExisting: boolean;
-}
-
 export interface ManagementScrubbedRawTag {
 	key: string;
 	valueKind: string;
@@ -86,13 +26,6 @@ export interface ManagementScrubbedRawTag {
 
 export type ManagementAuditChangeKind = 'tags' | 'artwork' | 'path' | 'sidecars';
 
-const MANAGEMENT_ARTWORK_PREVIEW_MIME_TYPES = new Set([
-	'image/gif',
-	'image/jpeg',
-	'image/png',
-	'image/webp'
-]);
-
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -103,61 +36,6 @@ function stringOrNull(value: unknown): string | null {
 
 function numberOrNull(value: unknown): number | null {
 	return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function restorationArtwork(value: unknown): ManagementRestorationArtwork[] {
-	if (!Array.isArray(value)) return [];
-	return value.flatMap((item) => {
-		if (!isRecord(item) || typeof item.sha256 !== 'string') return [];
-		return [
-			{
-				imageType: stringOrNull(item.image_type) ?? 'other',
-				mimeType: stringOrNull(item.mime_type),
-				description: stringOrNull(item.description) ?? '',
-				width: numberOrNull(item.width),
-				height: numberOrNull(item.height),
-				byteSize: numberOrNull(item.byte_size) ?? 0,
-				sha256: item.sha256
-			}
-		];
-	});
-}
-
-export function managementRestoration(
-	item: LibraryManagementPlanItem
-): ManagementRestoration | null {
-	const value = item.diff.restoration;
-	if (!isRecord(value) || typeof value.scope !== 'string') return null;
-	const nativeTags = isRecord(value.native_tags) ? value.native_tags : {};
-	const artwork = isRecord(value.artwork) ? value.artwork : {};
-	const fileAttributes = isRecord(value.file_attributes) ? value.file_attributes : {};
-	return {
-		scope: value.scope,
-		nativeTags: {
-			changed: nativeTags.changed === true,
-			currentPrimaryEntries: numberOrNull(nativeTags.current_primary_entries) ?? 0,
-			restoredPrimaryEntries: numberOrNull(nativeTags.restored_primary_entries) ?? 0,
-			currentAuxiliaryEntries: numberOrNull(nativeTags.current_auxiliary_entries) ?? 0,
-			restoredAuxiliaryEntries: numberOrNull(nativeTags.restored_auxiliary_entries) ?? 0,
-			currentEncodedPrimary: nativeTags.current_encoded_primary === true,
-			restoredEncodedPrimary: nativeTags.restored_encoded_primary === true,
-			currentFingerprint: stringOrNull(nativeTags.current_fingerprint),
-			restoredFingerprint: stringOrNull(nativeTags.restored_fingerprint),
-			changedRawKeys: managementStringList(nativeTags.changed_raw_keys)
-		},
-		artwork: {
-			changed: artwork.changed === true,
-			current: restorationArtwork(artwork.current),
-			restored: restorationArtwork(artwork.restored)
-		},
-		fileAttributes: {
-			changed: fileAttributes.changed === true,
-			currentMtimeNs: stringOrNull(fileAttributes.current_mtime_ns),
-			restoredMtimeNs: stringOrNull(fileAttributes.restored_mtime_ns),
-			currentPermissionBits: numberOrNull(fileAttributes.current_permission_bits),
-			restoredPermissionBits: numberOrNull(fileAttributes.restored_permission_bits)
-		}
-	};
 }
 
 export function managementFieldDiffs(item: LibraryManagementPlanItem): ManagementFieldDiff[] {
@@ -218,28 +96,20 @@ export function managementScrubbedRawTags(
 	});
 }
 
-export function managementLyricsProjection(
-	item: LibraryManagementPlanItem
-): ManagementLyricsProjection | null {
-	const diff = isRecord(item.diff) ? item.diff : {};
-	const value = diff.lyrics_projection;
-	if (!isRecord(value)) return null;
-	const status = stringOrNull(value.status);
-	if (!status || !['available', 'not_found', 'deferred', 'mismatch'].includes(status)) {
-		return null;
-	}
-	return {
-		status: status as ManagementLyricsProjection['status'],
-		providerId: numberOrNull(value.provider_id),
-		providerRevision: stringOrNull(value.provider_revision),
-		reason: stringOrNull(value.reason),
-		plainAvailable: value.plain_available === true,
-		syncedAvailable: value.synced_available === true,
-		plainSelected: value.plain_selected === true,
-		syncedSelected: value.synced_selected === true,
-		syncedSupported: value.synced_supported !== false,
-		preserveExisting: value.preserve_existing === true
-	};
+export const TAG_LAYOUT_ONLY_NOTE =
+	'Only how the tags are stored changes. Every value stays the same.';
+
+/**
+ * A tag rewrite that changes no value: Repair tags fixing a damaged tag, or
+ * Restore originals putting the old tag header back. The server also sends
+ * `tags_changed` for a new embedded cover, which is not one.
+ */
+export function isTagLayoutOnlyChange(item: LibraryManagementPlanItem): boolean {
+	return (
+		item.diff?.tags_changed === true &&
+		item.diff.artwork_changed !== true &&
+		managementFieldDiffs(item).length === 0
+	);
 }
 
 export function managementStringList(value: unknown): string[] {
@@ -274,20 +144,6 @@ export function managementPlanTitle(item: LibraryManagementPlanItem): string {
 		item.destination_relative_path?.split('/').at(-1) ??
 		item.source_relative_path?.split('/').at(-1) ??
 		`Item ${item.ordinal + 1}`
-	);
-}
-
-export function managementPlanArtist(item: LibraryManagementPlanItem): string | null {
-	return (
-		managementDesiredField(item, 'artist') ?? stringOrNull(item.capability.catalog_artist_name)
-	);
-}
-
-export function managementPlanAlbumArtist(item: LibraryManagementPlanItem): string | null {
-	return (
-		managementDesiredField(item, 'album_artist') ??
-		stringOrNull(item.capability.catalog_album_artist_name) ??
-		managementPlanArtist(item)
 	);
 }
 
@@ -350,35 +206,8 @@ export function managementPlanChanges(
 	return changes;
 }
 
-export function managementPlanIsExceptional(item: LibraryManagementPlanItem): boolean {
-	const capability = isRecord(item.capability) ? item.capability : {};
-	return Boolean(
-		item.eligibility !== 'eligible' ||
-		item.reason_code ||
-		managementStringList(capability.warnings).length ||
-		managementStringList(capability.blockers).length ||
-		managementStringList(capability.representation_losses).length ||
-		(Array.isArray(item.collisions) && item.collisions.length)
-	);
-}
-
-export function managementArtworkPreviewHash(choice: Record<string, unknown>): string | null {
-	const sha256 = stringOrNull(choice.blob_sha256);
-	const mimeType = stringOrNull(choice.mime_type);
-	if (!sha256?.match(/^[0-9a-f]{64}$/)) return null;
-	return mimeType === null || MANAGEMENT_ARTWORK_PREVIEW_MIME_TYPES.has(mimeType) ? sha256 : null;
-}
-
 export function managementAudioFormat(item: LibraryManagementPlanItem): string {
 	return stringOrNull(item.capability.audio_format) ?? 'unknown';
-}
-
-export function managementAlbumArtworkVersion(item: LibraryManagementPlanItem): number | null {
-	return numberOrNull(item.capability.album_artwork_version);
-}
-
-export function managementAdapter(item: LibraryManagementPlanItem): string | null {
-	return stringOrNull(item.capability.adapter);
 }
 
 export function managementSidecars(
@@ -386,47 +215,6 @@ export function managementSidecars(
 ): Array<Record<string, unknown>> {
 	const value = item.diff.sidecars;
 	return Array.isArray(value) ? value.filter(isRecord) : [];
-}
-
-function collisionRequestKind(classification: string): DuplicateCollisionKind | null {
-	const exact: DuplicateCollisionKind[] = [
-		'same_path_same_content',
-		'same_path_different_content',
-		'same_release_position_different_content',
-		'normalized_path_collision',
-		'sidecar_collision',
-		'destination_created_after_preview'
-	];
-	if (exact.includes(classification as DuplicateCollisionKind)) {
-		return classification as DuplicateCollisionKind;
-	}
-	if (classification === 'normalized_catalog_path_collision') return 'normalized_path_collision';
-	if (classification === 'sidecar_path_collision') return 'sidecar_collision';
-	return null;
-}
-
-export function managementCollisions(item: LibraryManagementPlanItem): ManagementCollision[] {
-	return item.collisions.flatMap((value) => {
-		if (!isRecord(value) || typeof value.classification !== 'string') return [];
-		return [
-			{
-				classification: value.classification,
-				requestKind: collisionRequestKind(value.classification),
-				existingRootId:
-					stringOrNull(value.existing_root_id) ??
-					stringOrNull(value.destination_root_id) ??
-					item.destination_root_id ??
-					null,
-				existingRelativePath:
-					stringOrNull(value.existing_relative_path) ??
-					stringOrNull(value.destination_relative_path) ??
-					item.destination_relative_path ??
-					null,
-				existingLocalTrackId:
-					stringOrNull(value.existing_local_track_id) ?? stringOrNull(value.catalog_track_id)
-			}
-		];
-	});
 }
 
 export function formatManagementValue(value: unknown): string {
@@ -485,6 +273,7 @@ export const MANAGEMENT_REASON_LABELS: Record<string, string> = {
 	SYMLINK_UNSUPPORTED: 'Symbolic links cannot be organized',
 	PATH_COLLISION_IDENTICAL: 'Identical file already at the destination',
 	PATH_COLLISION_DIFFERENT: 'Different file already at the destination',
+	FOLDER_CASE_COLLISION: 'Folder name differs only in letter case',
 	POSITION_COLLISION: 'Two files claim the same release position',
 	SIDECAR_COLLISION: 'Sidecar file already at the destination',
 	PATH_TOO_LONG: 'Planned path exceeds the configured length limit',
@@ -530,10 +319,6 @@ export function qualifiedManagementReasonLabel(
 	return deferredSource ? `${base} (${deferredSource})` : base;
 }
 
-export function managementPreviewHeading(mode: string): string {
-	return mode === 'preview' ? 'Organization preview' : `${titleManagementValue(mode)} preview`;
-}
-
 /**
  * Files per list tab, from a preview's summary: the files that are written
  * and change something, the rest, and all of them.
@@ -544,7 +329,7 @@ export function managementScopeCounts(
 	if (!summary) return { changing: 0, not_changing: 0, all: 0 };
 	const changing = Math.max(
 		0,
-		summary.eligible_count + summary.warning_count - summary.no_change_count
+		summary.eligible_count + summary.warning_count - (summary.no_change_count ?? 0)
 	);
 	return {
 		changing,
@@ -557,31 +342,62 @@ export function managementQuantity(value: number, singular: string, plural = `${
 	return `${value.toLocaleString()} ${value === 1 ? singular : plural}`;
 }
 
-export function formatManagementBytes(value: number): string {
-	if (value < 1024) return `${value} B`;
-	if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KiB`;
-	if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MiB`;
-	return `${(value / 1024 ** 3).toFixed(1)} GiB`;
+const CHANGE_COUNT_FIELDS = [
+	['path', 'path_change_count', 'path'],
+	['tag', 'tag_change_count', 'tag update'],
+	['artwork', 'artwork_change_count', 'artwork update'],
+	['sidecar', 'sidecar_change_count', 'sidecar']
+] as const;
+
+/** A preview's kinds of change that touch at least one file, in reading order ("3 paths"). */
+export function managementChangeCounts(
+	summary: ManagementSummary | null | undefined
+): Array<{ kind: (typeof CHANGE_COUNT_FIELDS)[number][0]; label: string }> {
+	if (!summary) return [];
+	return CHANGE_COUNT_FIELDS.flatMap(([kind, field, noun]) =>
+		summary[field] > 0 ? [{ kind, label: managementQuantity(summary[field], noun) }] : []
+	);
 }
 
-/** A server time in seconds; no time means the preview never expires. */
-export function formatManagementDate(value: number | null | undefined): string {
-	return value ? new Date(value * 1000).toLocaleString() : 'No expiry';
+const TAG_FIELD_LABELS: Record<string, string> = {
+	acoustid_fingerprint: 'AcoustID fingerprint',
+	acoustid_id: 'AcoustID',
+	album_artist: 'Album artist',
+	track_number: 'Track number',
+	disc_number: 'Disc number',
+	total_tracks: 'Total tracks',
+	total_discs: 'Total discs',
+	original_date: 'Original date',
+	catalog_number: 'Catalog number'
+};
+
+export function formatTagFieldLabel(field: string): string {
+	const mapped = TAG_FIELD_LABELS[field];
+	if (mapped) return mapped;
+	const cleaned = field.replaceAll('_', ' ').trim();
+	if (!cleaned) return 'Tag';
+	return (cleaned.charAt(0).toUpperCase() + cleaned.slice(1))
+		.replace(/\bMusicbrainz\b/gi, 'MusicBrainz')
+		.replace(/\bAcoustid\b/gi, 'AcoustID')
+		.replace(/\bIsrc\b/gi, 'ISRC')
+		.replace(/\bId\b/g, 'ID');
 }
 
-export function managementRootLabel(
-	roots: ReadonlyArray<{ id: string; label: string }>,
-	value: string | null | undefined
-): string {
-	return roots.find((root) => root.id === value)?.label ?? (value ? 'Unavailable root' : 'No root');
+export function isOpaqueTagField(field: string, values: string[]): boolean {
+	if (
+		field === 'acoustid_fingerprint' ||
+		field === 'acoustid_id' ||
+		field.startsWith('musicbrainz_')
+	) {
+		return true;
+	}
+	return values.some((value) => value.length > 48 && !value.includes(' '));
 }
 
-export function managementDisplayPath(
-	roots: ReadonlyArray<{ id: string; label: string }>,
-	root: string | null,
-	relative: string | null
-): string {
-	return `${managementRootLabel(roots, root)} · ${relative ?? 'No path'}`;
+export function opaqueTagAction(before: string[], after: string[]): string {
+	if (before.length === 0) return 'added';
+	if (after.length === 0) return 'removed';
+	return 'updated';
 }
 
 export function managementStaleBannerDetail(preview: LibraryManagementPreviewDetailResponse) {
@@ -600,91 +416,6 @@ export function managementStaleBannerDetail(preview: LibraryManagementPreviewDet
 		: '';
 	const fileText = managementQuantity(staleInputCount, 'file');
 	return `${labels}. ${fileText} changed since planning${sampleText ? `: ${sampleText}` : ''}. Generate a fresh preview.`;
-}
-
-/**
- * What the preview says about its metadata sources. A dead preview (stale,
- * expired, not ready, finished or empty) claims nothing.
- */
-export function managementProviderStatus(
-	preview: LibraryManagementPreviewDetailResponse | null
-): string {
-	if (
-		!preview ||
-		preview.stale ||
-		preview.expired ||
-		preview.state !== 'ready' ||
-		preview.terminal_code ||
-		preview.summary.item_count === 0
-	)
-		return 'Provider status unavailable';
-	if (preview.summary.reasons.METADATA_UNAVAILABLE) return 'Required metadata unavailable';
-	const deferred = Object.entries(preview.summary.deferred_sources ?? {}).sort(
-		(left, right) => right[1] - left[1]
-	)[0];
-	if (deferred) return `Deferred: ${deferred[0]} ×${deferred[1].toLocaleString()}`;
-	if (preview.summary.reasons.OPTIONAL_ENRICHMENT_DEFERRED)
-		return qualifiedManagementReasonLabel('OPTIONAL_ENRICHMENT_DEFERRED');
-	return 'Required metadata pinned';
-}
-
-export interface ManagementApplyCopy {
-	barTitle: string;
-	barDetail: string;
-	button: string;
-	title: string;
-	detail: string;
-	confirmButton: string;
-}
-
-/** The apply bar and confirmation copy for each kind of preview. */
-export function managementApplyCopy(
-	preview: LibraryManagementPreviewDetailResponse | null
-): ManagementApplyCopy {
-	const eligible = preview?.summary.eligible_count ?? 0;
-	const warnings = preview?.summary.warning_count ?? 0;
-	const count = eligible + warnings;
-	const files = `${count} ${count === 1 ? 'file' : 'files'}`;
-	switch (preview?.mode) {
-		case 'undo':
-			return {
-				barTitle: 'Undo changes only after confirmation',
-				barDetail: 'Files changed again later, blocked rows, and expired snapshots are excluded.',
-				button: `Undo this operation for ${files}`,
-				title: 'Undo this operation from this exact preview?',
-				detail: `DroppedNeedle will restore this operation's before-state for ${files}. Later edits are preserved and this does not restore the broader original baseline.`,
-				confirmButton: 'Undo operation'
-			};
-		case 'baseline_restore':
-			return {
-				barTitle: 'Baseline restore changes files only after confirmation',
-				barDetail:
-					'Restored files leave file organization and can be managed again only through a new preview.',
-				button: `Restore original state for ${files}`,
-				title: 'Restore these original baselines?',
-				detail: `DroppedNeedle will restore ${files} to their earliest saved state from before it first managed them. This is broader than Undo and leaves those files unmanaged.`,
-				confirmButton: 'Restore original state'
-			};
-		case 'duplicate_resolution':
-			return {
-				barTitle: 'Collision resolution changes files only after confirmation',
-				barDetail:
-					'Only the explicitly selected resolution is included; no duplicate is deleted automatically.',
-				button: `Apply collision resolution for ${files}`,
-				title: 'Apply this exact collision resolution?',
-				detail: `DroppedNeedle will carry out the explicitly previewed collision resolution for ${files}. No destination is overwritten and no duplicate is deleted automatically.`,
-				confirmButton: 'Apply collision resolution'
-			};
-		default:
-			return {
-				barTitle: 'Applying is the first write action',
-				barDetail: 'Blocked, stale, and no-change rows are excluded.',
-				button: `Write tags and organize ${files}`,
-				title: 'Apply this exact preview?',
-				detail: `DroppedNeedle will write tags and organize ${eligible} eligible files plus ${warnings} files with warnings. No destination is overwritten automatically.`,
-				confirmButton: 'Apply exact preview'
-			};
-	}
 }
 
 /** The kinds of file change a rule set's switches allow, in reading order. */
@@ -788,4 +519,103 @@ export function sharedWarnings(perAlbum: string[][]): string[] {
 	if (perAlbum.length < 2) return [];
 	const [first, ...rest] = perAlbum;
 	return first.filter((warning) => rest.every((list) => list.includes(warning)));
+}
+
+// What an apply of a cache-only preview looks up again, by the source a plan lists as deferred.
+const LOOKED_UP_ON_APPLY: ReadonlyArray<readonly [source: string, noun: string]> = [
+	['listenbrainz', 'genres'],
+	['lrclib', 'lyrics'],
+	['cover', 'covers']
+];
+
+/**
+ * The one line a cache-only preview says about what it did not look up: the genres, lyrics and
+ * covers it found uncached are looked up when it is applied. `null` when it deferred none of them.
+ */
+export function lookedUpOnApplySentence(
+	deferredSources: Record<string, number> | null | undefined
+): string | null {
+	const nouns = LOOKED_UP_ON_APPLY.filter(([source]) => (deferredSources?.[source] ?? 0) > 0).map(
+		([, noun]) => noun
+	);
+	if (nouns.length === 0) return null;
+	const list =
+		nouns.length === 1 ? nouns[0] : `${nouns.slice(0, -1).join(', ')} and ${nouns.at(-1)}`;
+	return `${list.charAt(0).toUpperCase()}${list.slice(1)} not cached yet are looked up when you organize.`;
+}
+
+/** A file a plan writes beside an album's tracks. */
+export interface ManagementGeneratedFile {
+	kind: string;
+	path: string;
+}
+
+export function managementGeneratedFiles(
+	item: LibraryManagementPlanItem
+): ManagementGeneratedFile[] {
+	const raw = item.diff.generated;
+	if (!Array.isArray(raw)) return [];
+	return raw.flatMap((entry) => {
+		if (!isRecord(entry) || typeof entry.destination_relative_path !== 'string') return [];
+		const kind = typeof entry.kind === 'string' ? entry.kind : 'file';
+		return [{ kind, path: entry.destination_relative_path }];
+	});
+}
+
+export function managementSidecarLine(sidecar: Record<string, unknown>): string {
+	const src = sidecar.source_relative_path;
+	const dst = sidecar.destination_relative_path;
+	if (typeof src === 'string' && typeof dst === 'string') {
+		return `${src} -> ${dst}`;
+	}
+	return formatManagementValue(sidecar);
+}
+
+export function managementArtworkLine(choice: Record<string, unknown>): string {
+	const kind =
+		typeof choice.output_kind === 'string' ? titleManagementValue(choice.output_kind) : 'Artwork';
+	const imageType =
+		typeof choice.image_type === 'string' ? titleManagementValue(choice.image_type) : null;
+	const dims =
+		typeof choice.width === 'number' && typeof choice.height === 'number'
+			? `${choice.width.toLocaleString()} x ${choice.height.toLocaleString()} px`
+			: null;
+	const destination =
+		typeof choice.destination_relative_path === 'string' ? choice.destination_relative_path : null;
+	return [[kind, imageType].filter(Boolean).join(' · '), dims, destination]
+		.filter(Boolean)
+		.join(' · ');
+}
+
+export function compactManagementValue(value: unknown): { display: string; full: string } {
+	const full = formatManagementValue(value);
+	if (full.length <= 72) return { display: full, full };
+	return {
+		display: `${full.slice(0, 44)}... (${full.length.toLocaleString()} chars)`,
+		full
+	};
+}
+
+export function managementPathChanged(item: LibraryManagementPlanItem): boolean {
+	return Boolean(
+		item.destination_relative_path &&
+		(item.destination_relative_path !== item.source_relative_path ||
+			item.destination_root_id !== item.source_root_id)
+	);
+}
+
+export function managementTagChanges(item: LibraryManagementPlanItem) {
+	return [...managementFieldDiffs(item), ...managementCustomTagDiffs(item)].filter(
+		(diff) => diff.operation !== 'unchanged' && diff.operation !== 'preserve'
+	);
+}
+
+export function managementDetailSummary(item: LibraryManagementPlanItem): string {
+	const parts: string[] = [];
+	const tagCount = managementTagChanges(item).length + managementScrubbedRawTags(item).length;
+	if (tagCount > 0) parts.push(managementQuantity(tagCount, 'tag'));
+	if (item.artwork_choices.length > 0) parts.push('artwork');
+	const sidecarCount = managementSidecars(item).length + managementGeneratedFiles(item).length;
+	if (sidecarCount > 0) parts.push(managementQuantity(sidecarCount, 'sidecar'));
+	return parts.length ? `Details (${parts.join(', ')})` : 'Details';
 }

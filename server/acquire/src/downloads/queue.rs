@@ -18,6 +18,7 @@ use super::store::{QuarantineRow, TaskRow};
 use super::watchdog::RetryPolicy;
 use crate::dispatch::DispatchOrigin;
 use crate::downloads::worker::{DownloadWorker, NextSourceError, RetryError};
+use crate::probes::{DownloadClientIssue, ProbeCache, all_sources_blocked, blocking_client_issues};
 use crate::reason::Reason;
 
 /// Queue failures, mapped to HTTP statuses by the handlers.
@@ -39,7 +40,7 @@ pub enum QueueError {
 
 /// What a queue action answers while the download settings do not read.
 pub const SETTINGS_UNREADABLE: &str =
-    "Download settings can't be read. Save Settings, Download Client again.";
+    "Download settings can't be read. Save Settings, Sources again.";
 
 fn unavailable(error: impl std::fmt::Display) -> QueueError {
     QueueError::Unavailable(error.to_string())
@@ -70,6 +71,7 @@ pub struct TaskView {
 pub struct DownloadQueue {
     journal: Arc<Journal>,
     worker: Arc<DownloadWorker>,
+    probes: Arc<ProbeCache>,
 }
 
 /// Whether the retry sweep will pick the task up again by itself.
@@ -85,9 +87,34 @@ fn will_auto_retry(policy: &RetryPolicy, task: &TaskRow, held: bool) -> Option<f
 }
 
 impl DownloadQueue {
-    /// The queue over `journal`; `worker` runs the actions that wake it.
-    pub fn new(journal: Arc<Journal>, worker: Arc<DownloadWorker>) -> Self {
-        Self { journal, worker }
+    /// The queue over `journal`; `worker` runs the actions that wake it,
+    /// and `probes` carries the cached download client health.
+    pub fn new(
+        journal: Arc<Journal>,
+        worker: Arc<DownloadWorker>,
+        probes: Arc<ProbeCache>,
+    ) -> Self {
+        Self {
+            journal,
+            worker,
+            probes,
+        }
+    }
+
+    /// The blocking download client issues and whether every enabled source
+    /// is blocked. Client issues go only to admins.
+    pub fn source_health(&self, viewer: &Viewer) -> (Vec<DownloadClientIssue>, bool) {
+        let Some(probes) = self.probes.probed_snapshot() else {
+            return (Vec::new(), false);
+        };
+        let configured = self.worker.readiness().now().configured;
+        let issues = blocking_client_issues(&probes);
+        let paused = all_sources_blocked(&probes, &configured);
+        if viewer.admin {
+            (issues, paused)
+        } else {
+            (Vec::new(), paused)
+        }
     }
 
     /// The viewer's tasks, newest first, with their reasons and schedule.
@@ -151,14 +178,24 @@ impl DownloadQueue {
     }
 
     /// Retry one settled task now. Answers the new task's id.
-    pub async fn retry(&self, viewer: &Viewer, task_id: &str) -> Result<String, QueueError> {
+    pub async fn retry(
+        &self,
+        viewer: &Viewer,
+        task_id: &str,
+        drop_edition_pin: bool,
+    ) -> Result<String, QueueError> {
         let row = self.owned(viewer, task_id).await?;
-        self.retry_task(&row.task).await
+        self.retry_task(&row.task, drop_edition_pin, viewer).await
     }
 
-    async fn retry_task(&self, task: &TaskRow) -> Result<String, QueueError> {
+    async fn retry_task(
+        &self,
+        task: &TaskRow,
+        drop_edition_pin: bool,
+        presser: &Viewer,
+    ) -> Result<String, QueueError> {
         self.worker
-            .retry_now(task)
+            .retry_now(task, drop_edition_pin, presser)
             .await
             .map_err(|error| match error {
                 RetryError::Conflict(message) => QueueError::Conflict(message.to_owned()),
@@ -167,22 +204,29 @@ impl DownloadQueue {
     }
 
     /// Hide the viewer's settled tasks that will not run again from the
-    /// Downloads page (`DownloadStore::clear_history`); nothing is deleted.
-    /// While the download settings do not read, nothing is hidden: which
-    /// failures still retry cannot be told.
-    pub async fn clear(&self, viewer: &Viewer) -> Result<i64, QueueError> {
+    /// Downloads page (`DownloadStore::clear_history`), either for one album
+    /// when `release_group_mbid` is given or for the whole queue otherwise;
+    /// nothing is deleted. While the download settings do not read, nothing
+    /// is hidden: which failures still retry cannot be told.
+    pub async fn clear(
+        &self,
+        viewer: &Viewer,
+        release_group_mbid: Option<&str>,
+    ) -> Result<i64, QueueError> {
         let policy = self
             .worker
             .current_config()
             .ok_or_else(|| QueueError::Conflict(SETTINGS_UNREADABLE.to_owned()))?
             .retry;
         let owner = viewer.owner_filter().map(str::to_owned);
+        let release_group_mbid = release_group_mbid.map(str::to_owned);
         let clock = self.journal.db().clock().clone();
         let cleared = self
             .journal
             .run_foreground("downloads.clear", move |store| {
                 store.clear_history(
                     owner.as_deref(),
+                    release_group_mbid.as_deref(),
                     i64::from(policy.auto_retry_max()),
                     |task| will_auto_retry(&policy, task, false).is_some(),
                     crate::db::unix_secs_f64(clock.as_ref()),
@@ -221,7 +265,8 @@ impl DownloadQueue {
     /// Retry each of the viewer's failed downloads that will not retry by
     /// itself (auto-retry off or attempts spent),
     /// once per album or track: older failures superseded by a newer task
-    /// for the same target are skipped, and so are failures Clear hid.
+    /// for the same target are skipped, and so are failures Clear hid. An
+    /// admin pressing it decides on no one album, so it approves none.
     pub async fn retry_all_failed(&self, viewer: &Viewer) -> Result<i64, QueueError> {
         let policy = self
             .worker
@@ -229,6 +274,10 @@ impl DownloadQueue {
             .ok_or_else(|| QueueError::Conflict(SETTINGS_UNREADABLE.to_owned()))?
             .retry;
         let (tasks, held) = self.unsettled(viewer).await?;
+        let presser = Viewer {
+            admin: false,
+            ..viewer.clone()
+        };
         let mut retried = 0;
         for task in tasks {
             // Held files wait for a person's decision; downloading the
@@ -240,7 +289,7 @@ impl DownloadQueue {
             {
                 continue;
             }
-            match self.retry_task(&task).await {
+            match self.retry_task(&task, false, &presser).await {
                 Ok(_) => retried += 1,
                 Err(QueueError::Conflict(message)) => {
                     tracing::info!(task_id = %task.id, %message, "bulk retry skipped a task");
@@ -259,14 +308,15 @@ impl DownloadQueue {
             .map_err(unavailable)
     }
 
-    /// One page of the blocklist (admin view).
+    /// One page of the live blocklist, grouped by blocked copy, plus the
+    /// total group count (admin view).
     pub async fn quarantine(
         &self,
-        page: i64,
-        page_size: i64,
-    ) -> Result<Vec<QuarantineRow>, QueueError> {
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<(Vec<QuarantineRow>, u64), QueueError> {
         self.journal
-            .read_quarantine_page(page, page_size)
+            .read_quarantine_page(after, limit)
             .await
             .map_err(unavailable)
     }

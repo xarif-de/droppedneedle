@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use crate::{
-    admin::AdminSetup, bootstrap::jobs::JobsSetup, settings::wiring::SettingsSetup,
-    setup::SetupFinder,
+    admin::AdminSetup, bootstrap::jobs::JobsSetup, cards::wiring::CardsSetup,
+    layouts::wiring::LayoutsSetup, settings::wiring::SettingsSetup, setup::SetupFinder,
 };
 use droppedneedle_acquire::AcquireSetup;
 use droppedneedle_auth::wiring::AuthSetup;
@@ -47,6 +47,10 @@ pub struct AppState {
     pub admin: AdminSetup,
     /// Settings: section service with save effects.
     pub settings: SettingsSetup,
+    /// Customizable page layouts (personal and shared house layouts).
+    pub layouts: LayoutsSetup,
+    /// Reusable custom Home cards and per-card KV state.
+    pub cards: CardsSetup,
     /// The setup guide's look at services and folders.
     pub setup: Arc<SetupFinder>,
     /// Jobs: registry, playlist route, boot loops.
@@ -76,6 +80,8 @@ impl AppState {
         compat: CompatSetup,
         admin: AdminSetup,
         settings: SettingsSetup,
+        layouts: LayoutsSetup,
+        cards: CardsSetup,
         setup: Arc<SetupFinder>,
         jobs: JobsSetup,
         plugins: PluginsSetup,
@@ -94,6 +100,8 @@ impl AppState {
             compat,
             admin,
             settings,
+            layouts,
+            cards,
             setup,
             jobs,
             plugins,

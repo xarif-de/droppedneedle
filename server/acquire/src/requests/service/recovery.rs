@@ -117,6 +117,7 @@ impl RequestsService {
             .store
             .link_task(kind, &record.key, task_id, Some(record.generation))
             .await?
+            .is_some()
             || self.follows_task(kind, &record.key, task_id).await?
         {
             return Ok(Some(revived));

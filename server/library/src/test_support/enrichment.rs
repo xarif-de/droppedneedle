@@ -20,6 +20,8 @@ pub struct ScriptedEnrichment {
     pub cached_edition: Option<CachePeek<Option<Cover>>>,
     /// Names of live (non-peek) provider calls made on this port.
     pub live_calls: std::sync::Mutex<Vec<String>>,
+    /// Album titles of the lyrics queries made (live or peek).
+    pub lyrics_asked: std::sync::Mutex<Vec<String>>,
     /// What the archive answers for the edition's own cover; `None`
     /// answers that it has none.
     pub edition: std::sync::Mutex<Option<Result<Option<Cover>, String>>>,
@@ -36,6 +38,25 @@ pub struct ScriptedEnrichment {
     pub acoustid: std::sync::Mutex<Option<ScriptedAcoustId>>,
     /// The prints AcoustID was asked about, one list per request.
     pub acoustid_calls: std::sync::Mutex<Vec<Vec<AcoustIdPrint>>>,
+    /// Each runs on every live call, as it is made.
+    pub on_live_call: std::sync::Mutex<Vec<Box<dyn FnMut() + Send>>>,
+    /// Live calls that cannot be answered now, by name.
+    pub down: std::sync::Mutex<Vec<&'static str>>,
+}
+
+impl ScriptedEnrichment {
+    /// Record a live call; false when it cannot be answered now.
+    fn live(&self, call: &str) -> bool {
+        if let Ok(mut calls) = self.live_calls.lock() {
+            calls.push(call.to_owned());
+        }
+        if let Ok(mut hooks) = self.on_live_call.lock() {
+            for hook in hooks.iter_mut() {
+                hook();
+            }
+        }
+        self.down.lock().is_ok_and(|down| !down.contains(&call))
+    }
 }
 
 /// A scripted AcoustID.
@@ -57,8 +78,8 @@ impl EnrichmentPort for ScriptedEnrichment {
         _release_group_mbid: &'a str,
         _background: bool,
     ) -> BoxFuture<'a, Result<GenreAnswer, String>> {
-        if let Ok(mut calls) = self.live_calls.lock() {
-            calls.push("listenbrainz_genres".to_owned());
+        if !self.live("listenbrainz_genres") {
+            return Box::pin(async { Err("listenbrainz_genres is down".to_owned()) });
         }
         let answer = Ok(self
             .listenbrainz
@@ -80,11 +101,14 @@ impl EnrichmentPort for ScriptedEnrichment {
 
     fn lyrics<'a>(
         &'a self,
-        _query: &'a LyricsQuery,
+        query: &'a LyricsQuery,
         _background: bool,
     ) -> BoxFuture<'a, Result<Option<LyricsFound>, String>> {
-        if let Ok(mut calls) = self.live_calls.lock() {
-            calls.push("lyrics".to_owned());
+        if let Ok(mut asked) = self.lyrics_asked.lock() {
+            asked.push(query.album.clone());
+        }
+        if !self.live("lyrics") {
+            return Box::pin(async { Err("lyrics is down".to_owned()) });
         }
         let answer = Ok(self.lyrics.clone());
         Box::pin(async move { answer })
@@ -92,20 +116,22 @@ impl EnrichmentPort for ScriptedEnrichment {
 
     fn peek_lyrics<'a>(
         &'a self,
-        _query: &'a LyricsQuery,
+        query: &'a LyricsQuery,
     ) -> BoxFuture<'a, CachePeek<Option<LyricsFound>>> {
+        if let Ok(mut asked) = self.lyrics_asked.lock() {
+            asked.push(query.album.clone());
+        }
         let answer = self.cached_lyrics.clone().unwrap_or(CachePeek::Uncached);
         Box::pin(async move { answer })
     }
 
     fn front_cover<'a>(
         &'a self,
-        _release_mbid: &'a str,
-        _release_group_mbid: &'a str,
+        _release: &'a crate::matching::Release,
         _background: bool,
     ) -> BoxFuture<'a, Result<Option<Cover>, String>> {
-        if let Ok(mut calls) = self.live_calls.lock() {
-            calls.push("front_cover".to_owned());
+        if !self.live("front_cover") {
+            return Box::pin(async { Err("front_cover is down".to_owned()) });
         }
         let answer = Ok(self.cover.clone());
         Box::pin(async move { answer })
@@ -113,8 +139,7 @@ impl EnrichmentPort for ScriptedEnrichment {
 
     fn peek_front_cover<'a>(
         &'a self,
-        _release_mbid: &'a str,
-        _release_group_mbid: &'a str,
+        _release: &'a crate::matching::Release,
     ) -> BoxFuture<'a, CachePeek<Option<Cover>>> {
         let answer = self.cached_cover.clone().unwrap_or(CachePeek::Uncached);
         Box::pin(async move { answer })
@@ -125,9 +150,7 @@ impl EnrichmentPort for ScriptedEnrichment {
         release_mbid: &'a str,
         _background: bool,
     ) -> BoxFuture<'a, Result<Option<Cover>, String>> {
-        if let Ok(mut calls) = self.live_calls.lock() {
-            calls.push("edition_cover".to_owned());
-        }
+        let _ = self.live("edition_cover");
         if let Ok(mut asked) = self.edition_asks.lock() {
             asked.push(release_mbid.to_owned());
         }
@@ -154,9 +177,7 @@ impl EnrichmentPort for ScriptedEnrichment {
         wants: ExtrasWanted,
         background: bool,
     ) -> BoxFuture<'a, Result<ReleaseExtras, String>> {
-        if let Ok(mut calls) = self.live_calls.lock() {
-            calls.push("release_extras".to_owned());
-        }
+        let _ = self.live("release_extras");
         if let Ok(mut lookups) = self.lookups.lock() {
             lookups.push((wants, background));
         }
@@ -183,9 +204,7 @@ impl EnrichmentPort for ScriptedEnrichment {
         use droppedneedle_providers::acoustid::Unanswered;
         let script = self.acoustid.lock().ok().and_then(|script| script.clone());
         if !prints.is_empty() {
-            if let Ok(mut calls) = self.live_calls.lock() {
-                calls.push("acoustid_lookup".to_owned());
-            }
+            let _ = self.live("acoustid_lookup");
             if let Ok(mut calls) = self.acoustid_calls.lock() {
                 calls.push(prints.to_vec());
             }

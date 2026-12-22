@@ -197,7 +197,7 @@ async fn cross_album_preview_drops_duplicate_cover_and_applies_both() {
         "Shared Album",
         "11111111-0002-4111-8111-111111111111",
         "rg-shared-b",
-        "Shared Album",
+        "Shared ALBUM",
         "Shared Artist",
         "Closing Song",
         2,
@@ -291,6 +291,13 @@ async fn cross_album_preview_drops_duplicate_cover_and_applies_both() {
         path_b.parent(),
         "both tracks landed in the same destination folder"
     );
+    let first_dest = first.dest_rel.as_deref().expect("first destination");
+    let second_dest = second.dest_rel.as_deref().expect("second destination");
+    assert_eq!(
+        std::path::Path::new(first_dest).parent(),
+        std::path::Path::new(second_dest).parent(),
+        "second album adopted the first album's new folder spelling"
+    );
     assert!(path_a.exists() && path_b.exists());
     let cover = path_a.parent().expect("folder").join("cover.png");
     assert!(cover.exists(), "cover.png written once");
@@ -298,6 +305,203 @@ async fn cross_album_preview_drops_duplicate_cover_and_applies_both() {
     // Undo restores both albums cleanly.
     let _ = managed.undo_run(&handle.job_id, "undo-both").await;
     assert!(!cover.exists(), "undo removes generated cover.png");
+
+    // A's source sits under an existing lowercase `artist/` folder and renames
+    // it to `Artist/`; B moves into the same on-disk folder. A's rename spelling
+    // stays scoped to A whether A is planned first or last.
+    let managed = ManagedLibrary::scripted(
+        "lm-cross-album-renames",
+        shared_folder_profile,
+        cover_enrichment([30, 120, 220]),
+    )
+    .await;
+    let (case_a, case_track_a) = plant_and_confirm_single_track(
+        &managed,
+        "artist/Album A (2020)",
+        "01 - Song A.flac",
+        "Album A",
+        "11111111-0003-4111-8111-111111111111",
+        "rg-case-a",
+        "Album A",
+        "Artist",
+        "Song A",
+        1,
+    )
+    .await;
+    let (case_b, case_track_b) = plant_and_confirm_single_track(
+        &managed,
+        "incoming-case-b",
+        "02 - Song B.flac",
+        "Album B",
+        "11111111-0004-4111-8111-111111111111",
+        "rg-case-b",
+        "Album B",
+        "artist",
+        "Song B",
+        2,
+    )
+    .await;
+
+    let (_, case_items) = managed
+        .preview(
+            SelectionKind::Albums,
+            &[&case_a, &case_b],
+            "case-rename-a-b",
+        )
+        .await;
+    let case_a_item = case_items
+        .iter()
+        .find(|item| item.album_id == case_a)
+        .expect("case album A");
+    let case_b_item = case_items
+        .iter()
+        .find(|item| item.album_id == case_b)
+        .expect("case album B");
+    assert!(
+        case_a_item.bundle_ordinal < case_b_item.bundle_ordinal,
+        "A must plan before B: {:?} >= {:?}",
+        case_a_item.bundle_ordinal,
+        case_b_item.bundle_ordinal
+    );
+    assert_eq!(
+        case_a_item.dest_rel.as_deref(),
+        Some("Artist/Album A (2020)/01 - Song A.flac"),
+        "A renames its emptied artist folder: {case_a_item:?}"
+    );
+    assert_eq!(
+        case_b_item.dest_rel.as_deref(),
+        Some("artist/Album B (2020)/02 - Song B.flac"),
+        "A's rename spelling must not leak into B: {case_b_item:?}"
+    );
+
+    // In a fresh library make B sort before A so B really plans first: B adopts
+    // the existing lowercase `artist/` and A still renames its emptied folder.
+    let reverse_managed = ManagedLibrary::scripted(
+        "lm-cross-album-renames-reverse",
+        shared_folder_profile,
+        cover_enrichment([30, 120, 220]),
+    )
+    .await;
+    let (reverse_a, _) = plant_and_confirm_single_track(
+        &reverse_managed,
+        "artist/Album Z (2020)",
+        "01 - Song Z.flac",
+        "Album Z",
+        "11111111-0005-4111-8111-111111111111",
+        "rg-case-reverse-a",
+        "Album Z",
+        "Artist",
+        "Song Z",
+        1,
+    )
+    .await;
+    let (reverse_b, _) = plant_and_confirm_single_track(
+        &reverse_managed,
+        "incoming-case-b-reverse",
+        "02 - Song A.flac",
+        "Album A",
+        "11111111-0006-4111-8111-111111111111",
+        "rg-case-reverse-b",
+        "Album A",
+        "artist",
+        "Song A",
+        2,
+    )
+    .await;
+    let (_, reverse_items) = reverse_managed
+        .preview(
+            SelectionKind::Albums,
+            &[&reverse_b, &reverse_a],
+            "case-rename-b-a",
+        )
+        .await;
+    let reverse_a_item = reverse_items
+        .iter()
+        .find(|item| item.album_id == reverse_a)
+        .expect("reverse album A");
+    let reverse_b_item = reverse_items
+        .iter()
+        .find(|item| item.album_id == reverse_b)
+        .expect("reverse album B");
+    assert!(
+        reverse_b_item.bundle_ordinal < reverse_a_item.bundle_ordinal,
+        "B must plan before A: {:?} >= {:?}",
+        reverse_b_item.bundle_ordinal,
+        reverse_a_item.bundle_ordinal
+    );
+    assert_eq!(
+        reverse_b_item.dest_rel.as_deref(),
+        Some("artist/Album A (2020)/02 - Song A.flac"),
+        "B adopts the existing lowercase artist folder: {reverse_b_item:?}"
+    );
+    assert_eq!(
+        reverse_a_item.dest_rel.as_deref(),
+        Some("Artist/Album Z (2020)/01 - Song Z.flac"),
+        "A still renames its own emptied folder: {reverse_a_item:?}"
+    );
+
+    // Holding A blocked must not let its planned rename leak into B, and B
+    // still moves into the real lowercase folder while A stays put.
+    managed
+        .db()
+        .execute(
+            "INSERT INTO library_track_management_state (local_track_id, written_sha256) \
+             VALUES (?1, '0000000000000000000000000000000000000000000000000000000000000000') \
+             ON CONFLICT (local_track_id) DO UPDATE SET written_sha256 = excluded.written_sha256",
+            params![case_track_a],
+        )
+        .expect("seed written_sha256");
+    let (held_handle, held_items) = managed
+        .preview(
+            SelectionKind::Albums,
+            &[&case_a, &case_b],
+            "case-rename-a-held",
+        )
+        .await;
+    let held_a = held_items
+        .iter()
+        .find(|item| item.album_id == case_a)
+        .expect("held album A");
+    let held_b = held_items
+        .iter()
+        .find(|item| item.album_id == case_b)
+        .expect("held album B");
+    assert_eq!(held_a.eligibility, Eligibility::Blocked, "{held_a:?}");
+    assert_eq!(
+        held_a.facts.reason.as_ref().map(|r| r.code.as_str()),
+        Some("CHANGED_OUTSIDE")
+    );
+    assert!(
+        held_b.eligibility.writes(),
+        "blocked A must not block B: {held_b:?}"
+    );
+    assert_eq!(
+        held_b.dest_rel.as_deref(),
+        Some("artist/Album B (2020)/02 - Song B.flac"),
+        "blocked A's rename spelling must not leak into B: {held_b:?}"
+    );
+    let held_applied = management_apply(&managed.library, &held_handle).await;
+    assert_eq!(
+        held_applied.job.state.as_str(),
+        "succeeded",
+        "B writes while blocked A stays put: {:?}",
+        held_applied.job.terminal_code
+    );
+    let case_b_path = managed.path(&case_track_b);
+    assert_eq!(
+        case_b_path,
+        managed.music.join("artist/Album B (2020)/02 - Song B.flac")
+    );
+    assert!(case_b_path.exists());
+    assert_eq!(
+        managed.path(&case_track_a),
+        managed.music.join("artist/Album A (2020)/01 - Song A.flac"),
+        "blocked A must not move or rename its folder"
+    );
+    assert!(
+        !managed.music.join("Artist").exists(),
+        "blocked A must not create a renamed Artist folder"
+    );
 }
 
 /// When dropping a duplicate generated output leaves no remaining changes on
@@ -984,11 +1188,11 @@ async fn shared_folder_cover_guard_respects_indexed_availability() {
     assert!(managed.music.join("shared-missing/cover.png").exists());
 }
 
-/// An in-place (`SamePath`) album generating a `.lrc` that collides with an
-/// existing case-variant `.LRC` file on disk is caught at preview time as
-/// `PATH_COLLISION_DIFFERENT`, never `PATH_COLLISION_IDENTICAL`.
+/// An in-place (`SamePath`) album whose track already has a case-variant
+/// `.LRC` on disk keeps it: no `.lrc` beside it is generated (no second
+/// file, nothing replaced), and the warning names the file as it is.
 #[tokio::test]
-async fn same_path_generated_lrc_fold_sibling_collision_caught_at_preview() {
+async fn same_path_lrc_fold_sibling_is_kept_not_generated_beside() {
     let managed = ManagedLibrary::scripted(
         "lm-samepath-lrc-fold",
         |profile| {
@@ -1005,7 +1209,7 @@ async fn same_path_generated_lrc_fold_sibling_collision_caught_at_preview() {
     .await;
 
     let (album, _) = managed.add_album("lrc-fold", 1).await;
-    // Plant case-variant sibling on disk (`01.LRC` vs generated `01.lrc`).
+    // A case variant of the `01.lrc` the plan would write.
     std::fs::write(managed.music.join("lrc-fold/01.LRC"), b"[00:01.00] Old\n")
         .expect("write 01.LRC");
 
@@ -1013,12 +1217,16 @@ async fn same_path_generated_lrc_fold_sibling_collision_caught_at_preview() {
         .preview(SelectionKind::Albums, &[&album], "samepath-lrc")
         .await;
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].eligibility, Eligibility::Blocked, "{:?}", items[0]);
+    assert_eq!(items[0].eligibility, Eligibility::Warning, "{:?}", items[0]);
+    assert!(items[0].facts.reason.is_none(), "{:?}", items[0]);
     assert_eq!(
-        items[0].facts.reason.as_ref().map(|r| r.code.as_str()),
-        Some("PATH_COLLISION_DIFFERENT"),
-        "must report PATH_COLLISION_DIFFERENT, not PATH_COLLISION_IDENTICAL: {:?}",
-        items[0].facts.reason
+        items[0].facts.warnings,
+        ["lrc-fold/01.LRC already exists, so its lyrics are kept."]
+    );
+    assert!(
+        items[0].diff.generated.is_empty(),
+        "no .lrc is generated beside the kept one: {:?}",
+        items[0].diff.generated
     );
 }
 
@@ -2164,7 +2372,7 @@ async fn replaygain_replace_warning_and_api_view_fields() {
     let rg_applied = management_apply(&managed.library, &rg_handle).await;
     assert_eq!(rg_applied.job.state.as_str(), "succeeded");
     let results = management
-        .results(&rg_handle.job_id, -1, 50, None)
+        .results(&rg_handle.job_id, -1, 50, None, false)
         .expect("results");
     assert_eq!(results.items.len(), 1);
     let result_view = ManagementResultItemView::from(results.items[0].clone());
@@ -2182,6 +2390,68 @@ async fn replaygain_replace_warning_and_api_view_fields() {
         "ManagementResultItemView.journal_states must report real journal states: {:?}",
         result_view.journal_states
     );
+
+    // 2b. A preview uses the loudness loop's stored measurement of the file's
+    //     current bytes instead of measuring it again, so the silent file
+    //     plans the stored -23 LUFS: +5.00 dB.
+    let block = 10f64.powf((-23.0 + 0.691) / 10.0);
+    let mut blocks = vec![1u8, 47];
+    blocks.extend_from_slice(&100u32.to_le_bytes());
+    blocks.extend_from_slice(&(100.0 * block).to_le_bytes());
+    managed
+        .db()
+        .execute(
+            "INSERT INTO library_loudness_measurements \
+             (local_track_id, stat_revision, outcome, peak, blocks, measured_at, measure_version) \
+             SELECT id, stat_revision, 'measured', 0.25, ?2, 1000, 2 FROM local_tracks WHERE id = ?1",
+            params![tracks_a[0], blocks],
+        )
+        .expect("store a measurement");
+    let (_, stored_items) = managed
+        .preview_with(SelectionKind::Albums, &[&album_a], "rg-stored-prev", true)
+        .await;
+    let planned = |field: &str| {
+        stored_items[0]
+            .diff
+            .field_mutations
+            .iter()
+            .find(|mutation| mutation.name == field)
+            .map(|mutation| mutation.after.to_string())
+    };
+    assert!(
+        planned("replaygain_track_gain").is_some_and(|gain| gain.contains("5.00 dB"))
+            && planned("replaygain_album_gain").is_some_and(|gain| gain.contains("5.00 dB")),
+        "the stored measurement is planned: {:?} {:?}",
+        stored_items[0].diff.field_mutations,
+        stored_items[0].facts.warnings
+    );
+    //     A file changed on disk since the scan is measured again, not given
+    //     the stored measurement of its old bytes: the silent audio plans none.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(managed.path(&tracks_a[0]))
+        .expect("open the track");
+    let modified = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .expect("modified time");
+    file.set_modified(modified + std::time::Duration::from_secs(5))
+        .expect("change the modified time");
+    let (_, changed_items) = managed
+        .preview_with(SelectionKind::Albums, &[&album_a], "rg-changed-prev", true)
+        .await;
+    assert!(
+        changed_items[0]
+            .diff
+            .field_mutations
+            .iter()
+            .all(|mutation| !mutation.name.starts_with("replaygain_")),
+        "a changed file does not use the stored measurement: {:?}",
+        changed_items[0].diff.field_mutations
+    );
+    file.set_modified(modified)
+        .expect("put the modified time back");
+    drop(file);
 
     // 3. `collisions` on ManagementPlanItemView (two albums targeting the same path):
     while managed.library.identification.identify_tick().await > 0 {}
@@ -2299,9 +2569,28 @@ async fn grouping_lock_compilation_prepass_and_detach_sticky_rescan() {
         "Double Set",
     );
 
-    // 3. Incremental compilation: first scan sees 2 tracks.
+    // 3. Incremental compilation: first scan sees 2 tracks, one in a disc
+    // folder, and a third with an album artist in that disc folder.
     let i1 = plant("inc-comp", "01.flac", "Inc 1", "Delta", "Incremental Mix");
-    let i2 = plant("inc-comp", "02.flac", "Inc 2", "Echo", "Incremental Mix");
+    let i2 = plant(
+        "inc-comp/CD 1",
+        "02.flac",
+        "Inc 2",
+        "Echo",
+        "Incremental Mix",
+    );
+    let i4 = plant(
+        "inc-comp/CD 1",
+        "04.flac",
+        "Inc 4",
+        "Golf",
+        "Incremental Mix",
+    );
+    save_tags(
+        &managed.music.join(&i4),
+        &[TagEdit::new(TagField::AlbumArtist, vec!["Golf".to_owned()])],
+    )
+    .expect("tag album artist");
 
     // 4. Separate album for grouping-lock & detach-sticky checks.
     let lock_rel = plant(
@@ -2343,8 +2632,25 @@ async fn grouping_lock_compilation_prepass_and_detach_sticky_rescan() {
     assert_eq!(disc_num, 2);
 
     // Add 3rd track to inc-comp on Scan 2: DB-aware pre-pass combines DB tracks
-    // with incoming track and infers Various Artists.
+    // with incoming track and infers Various Artists. It reaches i2 in the
+    // disc folder, and leaves out i4, whose row is locked, though the window
+    // reads i4 again with its album artist.
     let _ = (i1, i2);
+    let ti4 = store.track_at("music", &i4).unwrap().expect("i4");
+    db.execute(
+        "UPDATE local_tracks SET membership_source = 'manual', membership_locked = 1 \
+         WHERE id = ?1",
+        params![ti4],
+    )
+    .expect("lock i4");
+    save_tags(
+        &managed.music.join(&i4),
+        &[TagEdit::new(
+            TagField::Title,
+            vec!["Inc 4 again".to_owned()],
+        )],
+    )
+    .expect("retag i4");
     let i3 = plant("inc-comp", "03.flac", "Inc 3", "Foxtrot", "Incremental Mix");
     rescan(&managed.library).await;
     let ti3 = store.track_at("music", &i3).unwrap().expect("i3");

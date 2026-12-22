@@ -19,6 +19,8 @@ use droppedneedle_kernel::runtime_config::secret_sections::AdvancedSettings;
 use droppedneedle_kernel::runtime_config::sections::ListenSource;
 
 use super::Catalog;
+use super::artist::ArtistDetail;
+use super::discovery::Section;
 use super::error::CatalogError;
 use crate::discover::facts::WantOrder;
 use crate::discover::listening::similar;
@@ -181,12 +183,30 @@ impl Catalog {
                 if !with_similar {
                     return Ok(());
                 }
-                self.similar_artists(user_id, mbid, SIMILAR_COUNT, source, BACKGROUND)
-                    .await
-                    .map(|_| ())
+                self.artist_section(
+                    user_id,
+                    mbid,
+                    SIMILAR_COUNT,
+                    source,
+                    Section::Similar,
+                    BACKGROUND,
+                )
+                .await
+                .map(|_| ())
             },
             self.top_songs(user_id, mbid, TOP_SONGS_COUNT, source, BACKGROUND),
-            self.top_albums(user_id, mbid, TOP_ALBUMS_COUNT, source, BACKGROUND),
+            async {
+                self.artist_section(
+                    user_id,
+                    mbid,
+                    TOP_ALBUMS_COUNT,
+                    source,
+                    Section::TopAlbums,
+                    BACKGROUND,
+                )
+                .await
+                .map(|_| ())
+            },
         );
         if let Some(error) = [similar.err(), songs.err(), albums.err()]
             .into_iter()
@@ -239,14 +259,13 @@ impl Catalog {
     }
 
     /// Candidate image URLs for an artist, best first, the providers asked
-    /// at `priority`: TheAudioDB's thumbnail, else the pictures of the one
-    /// Wikidata item carrying the artist's MBID (Deezer's, then Commons'),
-    /// else, when no single item carries it, the portrait MusicBrainz's
-    /// Wikidata link leads to. A page reads TheAudioDB from the cache only
-    /// and queues a fill on a miss, so a cold page asks neither MusicBrainz
-    /// nor TheAudioDB when Wikidata knows the MBID; background work asks
-    /// TheAudioDB directly only with a custom API key, and otherwise reuses
-    /// any cached TheAudioDB answer.
+    /// at `priority`: TheAudioDB's thumbnail, else the Commons portrait of
+    /// the one Wikidata item carrying the artist's MBID, else, when no single
+    /// item carries it, the portrait MusicBrainz's Wikidata link leads to. A
+    /// page reads TheAudioDB from the cache only and queues a fill on a miss,
+    /// so a cold page asks neither MusicBrainz nor TheAudioDB when Wikidata
+    /// knows the MBID; background work asks TheAudioDB directly only with a
+    /// custom API key, and otherwise reuses any cached TheAudioDB answer.
     pub async fn artist_image_candidates(
         &self,
         mbid: &str,
@@ -332,25 +351,42 @@ impl Catalog {
         candidates
     }
 
-    /// The pictures of the one Wikidata item whose MusicBrainz artist id
-    /// (P434) is `mbid`: Deezer's picture by the item's Deezer artist id
-    /// (P2722), else its Commons image (P18). Matched by exact id, never by
-    /// name.
+    /// The pictures of the artist's Wikidata item: prefers the cached
+    /// `artist_detail.wikidata_id` when present, else falls back to a cached
+    /// P434 MusicBrainz-id lookup. Reads P18 (Commons) from the shared
+    /// `wikidata:artist_wikidata_ids:<qid>` cache.
     async fn wikidata_artist_pictures(
         &self,
         mbid: &str,
         priority: droppedneedle_providers::RequestPriority,
     ) -> WikidataPictures {
         let wiki = self.upstream().wikidata();
-        let item = match wiki.item_for_musicbrainz_artist(mbid, priority).await {
-            Ok(Some(item)) => item,
-            Ok(None) => return WikidataPictures::NoMatch { failed: false },
-            Err(error) => {
-                tracing::debug!(artist = mbid, %error, "artist image: Wikidata search failed");
-                return WikidataPictures::NoMatch { failed: true };
-            }
+        let cached_qid = self
+            .upstream()
+            .cache()
+            .peek::<ArtistDetail>(&self.artist_detail_key(mbid))
+            .await
+            .flatten()
+            .and_then(|detail| {
+                detail.wikidata_id.or_else(|| {
+                    detail
+                        .wiki_url
+                        .as_deref()
+                        .and_then(droppedneedle_providers::wikidata::extract_wikidata_id)
+                })
+            });
+        let item = match cached_qid {
+            Some(qid) => qid,
+            None => match self.wikidata_item_for_mbid(mbid, priority).await {
+                Ok(Some(item)) => item,
+                Ok(None) => return WikidataPictures::NoMatch { failed: false },
+                Err(error) => {
+                    tracing::debug!(artist = mbid, %error, "artist image: Wikidata search failed");
+                    return WikidataPictures::NoMatch { failed: true };
+                }
+            },
         };
-        let ids = match wiki.artist_picture_ids(&item, priority).await {
+        let ids = match self.wikidata_picture_ids(&item, priority).await {
             Ok(ids) => ids.unwrap_or_default(),
             Err(error) => {
                 tracing::debug!(artist = mbid, %error, "artist image: Wikidata claims failed");
@@ -361,26 +397,6 @@ impl Catalog {
             }
         };
         let mut failed = false;
-        if let Some(deezer_id) = ids.deezer_artist {
-            match self
-                .upstream()
-                .deezer()
-                .deezer_artist_picture(deezer_id, priority)
-                .await
-            {
-                Ok(Some(url)) => {
-                    return WikidataPictures::Matched {
-                        images: vec![ArtistImageCandidate::uncredited(url)],
-                        failed: false,
-                    };
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(artist = mbid, %error, "artist image: Deezer failed");
-                    failed = true;
-                }
-            }
-        }
         let mut images = Vec::new();
         if let Some(file) = &ids.commons_file {
             match wiki.commons_image(file, priority).await {
@@ -487,8 +503,7 @@ impl CatalogPrecache {
             return false;
         }
         let artist = [artist_mbid.to_owned()];
-        let (facts, cache) = (self.catalog.facts(), self.catalog.upstream().cache());
-        similar::want(facts, cache, &artist, WantOrder::Library).await;
+        similar::want(self.catalog.facts(), &artist, WantOrder::Library).await;
         true
     }
 }

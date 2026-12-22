@@ -1,17 +1,29 @@
+import { goto } from '$app/navigation';
 import type { components } from '$lib/api/v3/openapi';
+import { toAuthUser } from '$lib/features/auth/queries/types';
 import { queryClient } from '$lib/queries/QueryClient';
+import { authStore } from '$lib/stores/authStore.svelte';
+import { withBasePath } from '$lib/utils/basePath';
+import { albumHref } from '$lib/utils/entityRoutes';
 import {
 	applyEffects,
+	applyEffectsIn,
 	catalogChanged,
 	concertsChanged,
+	downloadRequestsChanged,
 	downloadsChanged,
 	dropImportsChanged,
+	jamChanged,
+	layoutChanged,
 	libraryActivityChanged,
+	libraryModeChanged,
+	libraryPlacesChanged,
 	libraryOperationsChanged,
 	localChanged,
 	anyRequestChanged,
 	newReleasesChanged,
 	pendingApprovalsChanged,
+	personalizationChanged,
 	playlistChanged,
 	playlistRequestStatesChanged,
 	playlistSyncChanged,
@@ -24,7 +36,7 @@ import {
 } from '$lib/queries/effects';
 import { LibraryQueryKeyFactory } from '$lib/features/library/queries/LibraryQueryKeyFactory';
 import type { LibraryActivityResponse } from '$lib/features/library-management/queries/LibraryOperationsTypes';
-import { toastStore } from '$lib/stores/toast';
+import { toastStore, type ToastAction } from '$lib/stores/toast';
 import { muxEventStream, type MuxEventStream, type MuxUnsubscribe } from './MuxEventStream';
 
 type StreamEvent = components['schemas']['StreamEvent'];
@@ -43,6 +55,8 @@ export interface EventToast {
 	id: string;
 	message: string;
 	type: 'success' | 'info';
+	/** One button, which keeps the toast long enough to press it. */
+	action?: ToastAction;
 }
 
 interface EventContext {
@@ -74,11 +88,19 @@ export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
 	'downloads.changed': {
 		effects: (_, { userId }) => [
 			downloadsChanged(userId),
-			requestsChanged(userId),
+			downloadRequestsChanged(userId),
 			playlistRequestStatesChanged()
 		]
 	},
 	'cache.sync': {},
+	// An admin changed who arranges what, or saved the house layout: the
+	// board on screen may now be another one, or read-only.
+	'layout.policy_changed': {
+		effects: () => [personalizationChanged()]
+	},
+	'layout.shared_changed': {
+		effects: (data, { userId }) => [layoutChanged(userId, data.page)]
+	},
 	wanted_new_candidates: {
 		effects: (_, { userId }) => [wantedChanged(userId)]
 	},
@@ -143,6 +165,11 @@ export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
 	search_job_updated: {
 		effects: (data, { userId }) => [searchJobChanged(userId, data.job_id)]
 	},
+	// The player follows it itself (`player/state/queueSync`).
+	play_queue_changed: {},
+	// The Jam's copy follows both itself (`jam/state/jamFeed`).
+	jam_changed: {},
+	jam_notice: {},
 	requests_decided: {
 		effects: (_, { userId }) => [requestsChanged(userId), playlistRequestStatesChanged()],
 		toast: (data) => ({
@@ -150,8 +177,63 @@ export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
 			message: decidedMessage(data),
 			type: data.approved > 0 ? 'success' : 'info'
 		})
+	},
+	// An admin decided the person's asks, added albums for them, or changed
+	// their library setting: their places change everywhere. A setting
+	// change also changes whether their adds wait, so the session is read again.
+	library_changed: {
+		effects: (data, { userId }) =>
+			data.reason === 'setting_changed'
+				? [libraryModeChanged(userId, userId)]
+				: [libraryPlacesChanged(userId), requestsChanged(userId)],
+		handle: (data, { session }) => {
+			if (data.reason !== 'setting_changed') return;
+			// Loaded on use: a static import closes an import cycle back to this module.
+			import('$lib/features/profile/queries/profile.svelte')
+				.then(({ profileQueryOptions }) =>
+					queryClient.fetchQuery(profileQueryOptions(session.userId))
+				)
+				.then(
+					(user) => authStore.setUser(toAuthUser(user)),
+					(error: unknown) => console.error('Reading the library setting again failed', error)
+				);
+		},
+		toast: (data) => libraryChangedToast(data)
 	}
 };
+
+function libraryChangedToast(data: ServerEventData<'library_changed'>): EventToast | null {
+	const id = `library-changed:${data.event_id}`;
+	if (data.added > 0) {
+		const one = data.added === 1 && data.declined === 0 && data.album_title;
+		const asked = data.added + data.declined;
+		const albumId = data.album_id;
+		return {
+			id,
+			message: one
+				? `${data.album_title} is now in your library.`
+				: data.declined > 0
+					? `${data.added} of ${asked} albums added to your library.`
+					: `${data.added} ${data.added === 1 ? 'album' : 'albums'} added to your library.`,
+			type: 'success',
+			action: {
+				label: 'Open',
+				run: () => goto(one && albumId ? albumHref(albumId) : withBasePath('/library/albums'))
+			}
+		};
+	}
+	if (data.declined > 0) {
+		return {
+			id,
+			message:
+				data.declined === 1 && data.album_title
+					? `An admin declined ${data.album_title}.`
+					: `An admin declined your ${data.declined} ${data.declined === 1 ? 'ask' : 'asks'}.`,
+			type: 'info'
+		};
+	}
+	return null;
+}
 
 function decidedMessage(data: ServerEventData<'requests_decided'>): string {
 	const total = data.approved + data.rejected;
@@ -165,6 +247,9 @@ function mixMessage(data: ServerEventData<'personal_mix_refreshed'>): string {
 		}
 		if (data.reason === 'listenbrainz_off') {
 			return 'ListenBrainz recommendations are turned off.';
+		}
+		if (data.reason === 'listenbrainz_unavailable') {
+			return "ListenBrainz isn't answering right now. Try again in a few minutes.";
 		}
 		return "Couldn't refresh Your Weekly Mix.";
 	}
@@ -188,9 +273,11 @@ function reconnectEffects({ userId, isAdmin }: EventSession): Effect[] {
 		searchJobsChanged(userId),
 		downloadsChanged(userId),
 		requestsChanged(userId),
-		localChanged()
+		localChanged(),
+		layoutChanged(userId, 'home'),
+		jamChanged(userId)
 	];
-	if (isAdmin) effects.push(libraryOperationsChanged());
+	if (isAdmin) effects.push(libraryOperationsChanged(), personalizationChanged());
 	return effects;
 }
 
@@ -198,6 +285,7 @@ function reconnectEffects({ userId, isAdmin }: EventSession): Effect[] {
 // once per id, remembered for the browser session.
 const SEEN_TOASTS_KEY = 'dn:event_toasts';
 const MAX_SEEN_TOASTS = 200;
+const ACTION_TOAST_MS = 15_000;
 
 function loadSeenToasts(): string[] {
 	try {
@@ -331,7 +419,11 @@ function createActivityTracker(getSession: () => EventSession | null): ActivityT
 	};
 }
 
-type LiveListener<N extends ServerEventName> = (data: ServerEventData<N>) => void;
+/** `repeated`: the stream said it again as it opened, so a page has read what came of it. */
+type LiveListener<N extends ServerEventName> = (
+	data: ServerEventData<N>,
+	repeated: boolean
+) => void;
 
 /**
  * The one way server events reach the app. Each event runs its table entry
@@ -341,14 +433,14 @@ export function createEventDispatcher(mux: MuxEventStream = muxEventStream) {
 	let session: EventSession | null = null;
 	let unsubs: MuxUnsubscribe[] = [];
 	let seenToasts: string[] = [];
-	const live = new Map<ServerEventName, Set<(data: unknown) => void>>();
+	const live = new Map<ServerEventName, Set<(data: unknown, repeated: boolean) => void>>();
 	const activity = createActivityTracker(() => session);
 
-	function showToast(toast: EventToast | null): void {
-		if (!toast || seenToasts.includes(toast.id)) return;
-		seenToasts = [...seenToasts, toast.id].slice(-MAX_SEEN_TOASTS);
+	function toastOnce({ id, ...toast }: EventToast): void {
+		if (seenToasts.includes(id)) return;
+		seenToasts = [...seenToasts, id].slice(-MAX_SEEN_TOASTS);
 		saveSeenToasts(seenToasts);
-		toastStore.show({ message: toast.message, type: toast.type });
+		toastStore.show({ ...toast, duration: toast.action && ACTION_TOAST_MS });
 	}
 
 	function dispatch<N extends ServerEventName>(name: N, event: Event): void {
@@ -363,13 +455,17 @@ export function createEventDispatcher(mux: MuxEventStream = muxEventStream) {
 		if (session) {
 			if (entry.effects) void applyEffects(...entry.effects(data, session));
 			entry.handle?.(data, { session, activity });
-			if (entry.toast) showToast(entry.toast(data));
+			const toast = entry.toast?.(data);
+			if (toast) toastOnce(toast);
 		}
-		for (const listener of [...(live.get(name) ?? [])]) listener(data);
+		for (const listener of [...(live.get(name) ?? [])]) listener(data, mux.isRepeat(event));
 	}
 
-	function reconnected(stale = true): void {
-		if (session && stale) void applyEffects(...reconnectEffects(session));
+	function reconnected(stale = true, connectStartedAt?: number): void {
+		if (!session || !stale) return;
+		const options =
+			connectStartedAt !== undefined ? { updatedBefore: connectStartedAt } : undefined;
+		void applyEffectsIn(undefined, reconnectEffects(session), options);
 	}
 
 	function stop(): void {
@@ -394,11 +490,13 @@ export function createEventDispatcher(mux: MuxEventStream = muxEventStream) {
 			if (mux.isConnected) reconnected();
 		},
 		stop,
+		/** Shows a toast about an event, once, whatever the stream replays. */
+		toastOnce,
 		/** Listens for one event's data while a live view is open. */
 		on<N extends ServerEventName>(name: N, listener: LiveListener<N>): MuxUnsubscribe {
 			let set = live.get(name);
 			if (!set) live.set(name, (set = new Set()));
-			const wrapped = listener as (data: unknown) => void;
+			const wrapped = listener as (data: unknown, repeated: boolean) => void;
 			set.add(wrapped);
 			return () => {
 				set.delete(wrapped);

@@ -30,6 +30,60 @@ pub struct UserRecord {
     pub created_at: i64,
     /// Last login time, unix seconds.
     pub last_login_at: Option<i64>,
+    /// The account's library setting.
+    pub library: LibrarySetting,
+}
+
+pub use droppedneedle_kernel::runtime_config::sections::LibraryMode;
+
+/// An account's library setting, read with its role wherever a principal
+/// is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LibrarySetting {
+    /// Which albums the library shows.
+    pub mode: LibraryMode,
+    /// Whether the account's adds wait for an admin; only a `user` role
+    /// keeps it (see [`super::roles::Principal::adds_wait`]).
+    pub adds_need_approval: bool,
+}
+
+impl LibrarySetting {
+    /// The setting of an account made before libraries were per person:
+    /// the whole library, adds never waiting.
+    pub const WHOLE: Self = Self {
+        mode: LibraryMode::Whole,
+        adds_need_approval: false,
+    };
+
+    /// The setting as stored in `auth_users.library_mode` and
+    /// `auth_users.adds_need_approval`.
+    pub fn from_stored(mode: LibraryMode, adds_need_approval: bool) -> Self {
+        Self {
+            mode,
+            adds_need_approval,
+        }
+    }
+
+    /// Whether the adds of an account with this setting and `role` wait for
+    /// an admin: the account's switch, which only a `user` role keeps.
+    /// Trusted and admin never wait, and a demotion brings the switch back.
+    pub fn adds_wait(self, role: Role) -> bool {
+        self.adds_need_approval && role == Role::User
+    }
+
+    /// Whether the account's asks read as its own: always in a whole
+    /// library, and in an own one when its adds need no approval.
+    pub fn asks_open(self, role: Role) -> bool {
+        self.mode == LibraryMode::Whole || !self.adds_wait(role)
+    }
+
+    /// Whether the account may play only what its own library holds
+    /// approved (the playback rule): an own library whose adds wait. Its
+    /// SQL form is `droppedneedle_library::restricted_account!`; the two
+    /// change together.
+    pub fn restricted(self, role: Role) -> bool {
+        !self.asks_open(role)
+    }
 }
 
 /// A local-password credential row (the `local` auth provider).
@@ -153,6 +207,12 @@ pub struct UserResponse {
     pub created_at: i64,
     /// Last login time, unix seconds.
     pub last_login_at: Option<i64>,
+    /// Which albums the account's library shows.
+    pub library_mode: LibraryMode,
+    /// The account's switch for whether an album it adds from the server
+    /// waits for an administrator, as stored. A trusted person's and an
+    /// administrator's adds never wait, whatever it says.
+    pub adds_need_approval: bool,
 }
 
 /// Own profile. Identity only; connected services and library stats belong

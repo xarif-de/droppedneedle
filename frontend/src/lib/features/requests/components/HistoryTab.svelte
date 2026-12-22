@@ -10,6 +10,7 @@
 		createRetryRequestMutation
 	} from '$lib/features/requests/queries/RequestMutations.svelte';
 	import type { RequestItem, RequestKind } from '$lib/features/requests/queries/types';
+	import type { HistoryRequester } from '$lib/features/requests/queries/historyQuery';
 	import { getWantedWatchesQuery } from '$lib/features/requests/queries/wanted.svelte';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import RequestsAlert from './RequestsAlert.svelte';
@@ -19,21 +20,32 @@
 
 	interface Props {
 		active: boolean;
+		requester?: HistoryRequester | '';
+		/** Goes up on every requester pick, so picking a value again still starts over. */
+		requesterPicks?: number;
 		oncount?: (count: number) => void;
 	}
 
-	let { active, oncount }: Props = $props();
+	let { requester = $bindable(''), requesterPicks = 0, active, oncount }: Props = $props();
 
-	let historyPage = $state(1);
 	const historyPageSize = 20;
 	let historyFilter = $state<string | undefined>(undefined);
 	let historySort = $state<string | undefined>(undefined);
+
+	// This tab stays mounted while Active is open, and Active shares the
+	// requester, so a page remembers the requester pick it was turned under:
+	// a new pick from either tab lands on page 1 without fetching the old page.
+	const pageScope = $derived(`${requesterPicks}|${requester}`);
+	let pickedPage = $state({ scope: '', page: 1 });
+	const historyPage = $derived(pickedPage.scope === pageScope ? pickedPage.page : 1);
+
 	const historyQuery = getRequestHistoryQuery(
 		() => ({
 			page: historyPage,
 			pageSize: historyPageSize,
 			status: historyFilter,
-			sort: historySort
+			sort: historySort,
+			requester: authStore.isAdmin && requester ? requester : undefined
 		}),
 		() => active
 	);
@@ -83,25 +95,35 @@
 	}
 
 	function handleHistoryPageChange(page: number) {
-		historyPage = page;
+		pickedPage = { scope: pageScope, page };
 	}
 
 	function handleFilterChange(e: Event) {
-		const value = (e.target as HTMLSelectElement).value;
-		historyFilter = value || undefined;
-		historyPage = 1;
+		historyFilter = (e.target as HTMLSelectElement).value || undefined;
+		pickedPage.page = 1;
 	}
 
 	function handleSortChange(e: Event) {
-		const value = (e.target as HTMLSelectElement).value;
-		historySort = value || undefined;
-		historyPage = 1;
+		historySort = (e.target as HTMLSelectElement).value || undefined;
+		pickedPage.page = 1;
 	}
 </script>
 
 {#if active}
 	<div in:fade={{ duration: 150 }}>
 		<div class="dn-toolbar">
+			{#if authStore.isAdmin}
+				<select
+					class="select dn-toolbar__select"
+					aria-label="Filter by requester"
+					bind:value={requester}
+				>
+					<option value="">All requests</option>
+					<option value="mine">My requests</option>
+					<option value="others">Other users' requests</option>
+				</select>
+			{/if}
+
 			<select
 				class="select dn-toolbar__select"
 				aria-label="Filter by status"
@@ -152,8 +174,16 @@
 		{#if historyLoading && historyItems.length === 0}
 			<RequestSkeleton count={5} />
 		{:else if historyItems.length === 0}
-			<RequestsEmpty icon={Clock} tone="muted" title="No history yet">
-				Completed and failed requests will appear here.
+			<RequestsEmpty
+				icon={Clock}
+				tone="muted"
+				title={(authStore.isAdmin && requester) || historyFilter
+					? 'No matching requests'
+					: 'No history yet'}
+			>
+				{(authStore.isAdmin && requester) || historyFilter
+					? 'No requests match these filters.'
+					: 'Completed and failed requests will appear here.'}
 			</RequestsEmpty>
 		{:else}
 			<div class="flex flex-col gap-4">

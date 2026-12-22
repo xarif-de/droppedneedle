@@ -3,12 +3,14 @@ import {
 	type CreateMutationOptions,
 	createMutation,
 	type DefaultError,
+	type Query,
 	type QueryClient,
 	type QueryKey
 } from '@tanstack/svelte-query';
 
 import { invalidateQueriesWithPersister } from '$lib/queries/QueryClient';
 import { everyScope, key, userScope } from '$lib/queries/keys';
+import { LISTENING_EFFECTS } from '$lib/queries/listeningEffects';
 import { ArtistQueryKeyFactory } from '$lib/features/artist/queries/ArtistQueryKeyFactory';
 import { AppearanceQueryKeyFactory } from '$lib/queries/featureKeys';
 import { ArtistLinkQueryKeyFactory } from '$lib/queries/featureKeys';
@@ -16,10 +18,11 @@ import { DiscoverQueryKeyFactory } from '$lib/features/discover/queries/Discover
 import { DownloadQueryKeyFactory } from '$lib/features/downloads/queries/DownloadQueryKeyFactory';
 import { FollowQueryKeyFactory } from '$lib/features/following/queries/FollowQueryKeyFactory';
 import { HomeQueryKeyFactory } from '$lib/queries/featureKeys';
+import { CardQueryKeyFactory, LayoutQueryKeyFactory } from '$lib/queries/featureKeys';
 import { DropImportQueryKeyFactory } from '$lib/queries/featureKeys';
 import { LibraryQueryKeyFactory } from '$lib/features/library/queries/LibraryQueryKeyFactory';
 import { LOCAL_KEYS } from '$lib/features/library/queries/LocalV3Keys';
-import { LyricsQueryKeyFactory } from '$lib/queries/featureKeys';
+import { JamQueryKeyFactory, LyricsQueryKeyFactory } from '$lib/queries/featureKeys';
 import { RatingQueryKeyFactory } from '$lib/queries/featureKeys';
 import { RequestQueryKeyFactory } from '$lib/features/requests/queries/RequestQueryKeyFactory';
 import { SearchQueryKeyFactory } from '$lib/features/search/queries/SearchQueryKeyFactory';
@@ -28,23 +31,18 @@ import { AlbumMatchKeyFactory } from '$lib/queries/featureKeys';
 import { AlbumQueryKeyFactory } from '$lib/features/album/queries/AlbumQueryKeyFactory';
 import { AuthQueryKeyFactory } from '$lib/features/auth/queries/AuthQueryKeyFactory';
 import { ConnectAppsQueryKeyFactory } from '$lib/queries/featureKeys';
-import { ConnectionsQueryKeyFactory } from '$lib/features/profile/queries/ConnectionsQueryKeyFactory';
 import { LibraryContributionQueryKeyFactory } from '$lib/features/library/queries/LibraryContributionQueryKeyFactory';
 import { LibraryManagementQueryKeyFactory } from '$lib/features/library-management/queries/LibraryManagementQueryKeyFactory';
 import { LidarrImportQueryKeyFactory } from '$lib/queries/featureKeys';
-import { ListeningHistoryQueryKeyFactory } from '$lib/queries/featureKeys';
 import { PluginQueryKeyFactory } from '$lib/features/settings/queries/plugins/PluginQueryKeyFactory';
 import { ProfileQueryKeyFactory } from '$lib/queries/featureKeys';
 import { RemoteQueryKeyFactory } from '$lib/features/remote-library/queries/RemoteQueryKeyFactory';
-import { ScrobblePreferencesQueryKeyFactory } from '$lib/queries/featureKeys';
-import { SectionPrefsQueryKeyFactory } from '$lib/queries/featureKeys';
 import { SessionsQueryKeyFactory } from '$lib/queries/featureKeys';
 import { SettingsQueryKeyFactory } from '$lib/features/settings/queries/SettingsQueryKeyFactory';
 import { SourcePlaylistQueryKeyFactory } from '$lib/queries/featureKeys';
 import { SpotifyQueryKeyFactory } from '$lib/queries/featureKeys';
 import { PlaylistSyncApprovalsQueryKeyFactory } from '$lib/queries/featureKeys';
 import { ProblemsQueryKeyFactory, SystemQueryKeyFactory } from '$lib/queries/featureKeys';
-import { YearReviewQueryKeyFactory } from '$lib/queries/featureKeys';
 import { PlaylistQueryKeyFactory } from '$lib/features/playlists/queries/PlaylistQueryKeyFactory';
 import type { RemoteSource } from '$lib/features/remote-library/queries/types';
 
@@ -57,17 +55,23 @@ type SourcePlaylistSource = Parameters<typeof SourcePlaylistQueryKeyFactory.sour
  * `dropSaved` also removes the saved copies, for a change where painting the
  * old answer first would be wrong; `mark` only marks the queries stale, for a
  * page that refetches them itself; `favoritesLists` narrows a catalog sweep to
- * active `favorites: true` list and letter queries.
+ * active `favorites: true` or favorite-rule list/letter/count queries;
+ * `ratingLists` narrows a catalog sweep to active rating-filtered or
+ * rating-rule list/letter/count queries; `historyLists` narrows a catalog
+ * sweep to active track list/letter/count queries whose `ruleGroup` references
+ * `play_count` or `last_played`.
  */
-export type Sweep =
+export type Sweep = { readonly dropSaved?: true } & (
 	| {
 			readonly key: QueryKey;
 			readonly exact?: true;
-			readonly dropSaved?: true;
 			readonly mark?: true;
 			readonly favoritesLists?: true;
+			readonly ratingLists?: true;
+			readonly historyLists?: true;
 	  }
-	| { readonly everyScope: readonly [feature: string, ...parts: string[]] };
+	| { readonly everyScope: readonly [feature: string, ...parts: string[]] }
+);
 
 /** A named fact about what changed, and the cached areas it refreshes. */
 export interface Effect {
@@ -77,22 +81,57 @@ export interface Effect {
 
 const LIBRARY_MANAGEMENT = 'library-management';
 
+// Card reads whose query key stays under `cards.read.<id>` because their
+// params or response shape differ from any canonical feature query. Reads that
+// reuse a canonical feature key refresh automatically with that feature.
+const LIBRARY_LIST_CARD_READS = ['library.albums', 'library.artists', 'library.tracks'] as const;
+const LIBRARY_COUNT_CARD_READS = [
+	...LIBRARY_LIST_CARD_READS,
+	'library.genres',
+	'library.decades',
+	'library.formats'
+] as const;
+const LIBRARY_CARD_READS = [...LIBRARY_COUNT_CARD_READS, 'library.artist_gap'] as const;
+
+const cardReads = (
+	userId: UserId,
+	reads: readonly string[],
+	opts?: { readonly mark?: true }
+): Sweep[] => reads.map((feed) => ({ key: CardQueryKeyFactory.read(userId, feed), ...opts }));
+
+const everyCardReads = (reads: readonly string[]): Sweep[] =>
+	reads.map((feed) => ({ everyScope: [CardQueryKeyFactory.feature, 'read', feed] }));
+
+// Every read saying where albums stand in one person's library, and only theirs.
+const placesOf = (userId: UserId): Sweep[] => [
+	...[
+		LibraryQueryKeyFactory.feature,
+		LOCAL_KEYS.feature,
+		AlbumQueryKeyFactory.feature,
+		ArtistQueryKeyFactory.feature,
+		DiscoverQueryKeyFactory.feature,
+		HomeQueryKeyFactory.feature,
+		PlaylistQueryKeyFactory.feature
+	].map((feature): Sweep => ({ key: key(userScope(userId), feature) })),
+	{ key: SearchQueryKeyFactory.v3.root(userId) },
+	...cardReads(userId, LIBRARY_CARD_READS)
+];
+
 /**
  * What can change, and what each change refreshes. Mutations and server
  * events name a fact here instead of listing keys themselves.
  */
 export const EFFECTS = {
+	...LISTENING_EFFECTS,
 	/** Catalog rows moved: a scan, an import, a retag, a merge or a removal. */
 	catalogChanged: (userId: UserId): Sweep[] => [
-		{ everyScope: [LibraryQueryKeyFactory.feature] },
+		...EFFECTS.libraryChanged(),
 		{ everyScope: [LIBRARY_MANAGEMENT] },
-		{ everyScope: [HomeQueryKeyFactory.feature] },
-		{ everyScope: [LOCAL_KEYS.feature] },
-		{ everyScope: [PlaylistQueryKeyFactory.feature, 'smart-matches'] },
 		{ everyScope: [DownloadQueryKeyFactory.feature] },
 		{ everyScope: [DropImportQueryKeyFactory.feature] },
 		{ key: SearchQueryKeyFactory.v3.root(userId) },
-		{ key: AlbumQueryKeyFactory.unlinkedCopiesPrefix(userId) }
+		{ key: AlbumQueryKeyFactory.unlinkedCopiesPrefix(userId) },
+		...everyCardReads(['admin.downloads'])
 	],
 	/** Scans, identification or operations moved without touching the catalog. */
 	libraryActivityChanged: (userId: UserId): Sweep[] => [
@@ -108,7 +147,8 @@ export const EFFECTS = {
 	localChanged: (): Sweep[] => [{ everyScope: [LOCAL_KEYS.feature] }],
 	/** The download queue moved: a task, its status, its source or a held file. */
 	downloadsChanged: (userId: UserId): Sweep[] => [
-		{ key: DownloadQueryKeyFactory.tasksPrefix(userId) }
+		{ key: DownloadQueryKeyFactory.tasksPrefix(userId) },
+		...cardReads(userId, ['admin.downloads'])
 	],
 	/**
 	 * The caller's requests, and their week, past weeks, the albums they kept
@@ -121,7 +161,22 @@ export const EFFECTS = {
 		{ key: DiscoverQueryKeyFactory.v3.pastWeeks(userId) },
 		{ key: DiscoverQueryKeyFactory.v3.found(userId) },
 		{ key: DiscoverQueryKeyFactory.v3.newReleases(userId) },
-		{ key: HomeQueryKeyFactory.home(userId) }
+		{ key: HomeQueryKeyFactory.home(userId) },
+		...cardReads(userId, ['following.releases'])
+	],
+	/**
+	 * An intermediate download tick moved request status: actively refresh
+	 * request lists and mark slow Discover, Home and card views stale without
+	 * triggering active refetches on every tick.
+	 */
+	downloadRequestsChanged: (userId: UserId): Sweep[] => [
+		{ key: RequestQueryKeyFactory.all(userId) },
+		{ key: DiscoverQueryKeyFactory.v3.week(userId), mark: true },
+		{ key: DiscoverQueryKeyFactory.v3.pastWeeks(userId), mark: true },
+		{ key: DiscoverQueryKeyFactory.v3.found(userId), mark: true },
+		{ key: DiscoverQueryKeyFactory.v3.newReleases(userId), mark: true },
+		{ key: HomeQueryKeyFactory.home(userId), mark: true },
+		...cardReads(userId, ['following.releases', 'admin.downloads'], { mark: true })
 	],
 	/** One manual album search moved. */
 	searchJobChanged: (userId: UserId, jobId: string): Sweep[] => [
@@ -137,10 +192,16 @@ export const EFFECTS = {
 		{ key: DownloadQueryKeyFactory.heldPrefix(userId) }
 	],
 	/** The caller's playlists, the weekly mix included. */
-	playlistsChanged: (userId: UserId): Sweep[] => [{ key: PlaylistQueryKeyFactory.root(userId) }],
+	playlistsChanged: (userId: UserId): Sweep[] => [
+		{ key: PlaylistQueryKeyFactory.root(userId) },
+		...cardReads(userId, ['playlists.list'])
+	],
+	/** The caller's Jam and invites, read whole: for a page that may have missed a message. */
+	jamChanged: (userId: UserId): Sweep[] => [{ key: JamQueryKeyFactory.mine(userId) }],
 	/** New releases from followed artists. */
 	newReleasesChanged: (userId: UserId): Sweep[] => [
-		{ key: FollowQueryKeyFactory.newReleasesUnseen(userId) }
+		{ key: FollowQueryKeyFactory.newReleasesUnseen(userId) },
+		...cardReads(userId, ['following.releases'])
 	],
 	/** Concerts for followed artists. */
 	concertsChanged: (userId: UserId): Sweep[] => [
@@ -222,7 +283,7 @@ export const EFFECTS = {
 		{ key: LibraryQueryKeyFactory.catalog.artistDetail(userId, artistId) },
 		...mbids.flatMap((mbid): Sweep[] => [
 			{ key: LibraryQueryKeyFactory.catalog.artistDetail(userId, mbid) },
-			{ key: ArtistQueryKeyFactory.basic(mbid) }
+			{ key: ArtistQueryKeyFactory.basic(userId, mbid) }
 		]),
 		{ everyScope: ['library', 'artist-reconciliation'] }
 	],
@@ -249,6 +310,23 @@ export const EFFECTS = {
 	albumHeaderChanged: (userId: UserId, albumId: string): Sweep[] => [
 		{ key: AlbumQueryKeyFactory.basic(userId, albumId) }
 	],
+	/**
+	 * An album's cover was refreshed from Cover Art Archive: reload its local
+	 * detail and copy strip immediately and mark library lists stale so any
+	 * cached `art_missing: true` flag clears.
+	 */
+	albumCoverRefreshed: (userId: UserId, localAlbumId?: string): Sweep[] => [
+		...(localAlbumId
+			? [{ key: LibraryQueryKeyFactory.catalog.albumDetail(userId, localAlbumId) }]
+			: []),
+		{ key: LibraryQueryKeyFactory.catalog.albumCopiesPrefix(userId) },
+		{ key: LibraryQueryKeyFactory.catalog.root(userId), mark: true },
+		{ everyScope: [LOCAL_KEYS.feature] },
+		{ key: PlaylistQueryKeyFactory.smartList(userId) },
+		{ key: PlaylistQueryKeyFactory.smartDetails(userId) },
+		{ key: PlaylistQueryKeyFactory.smartMatches(userId) },
+		...cardReads(userId, ['smart_playlists.tracks'])
+	],
 	/** The caller's app passwords. */
 	appPasswordsChanged: (userId: string): Sweep[] => [
 		{ key: ConnectAppsQueryKeyFactory.appPasswords(userId) }
@@ -271,6 +349,17 @@ export const EFFECTS = {
 	myAppearanceChanged: (userId: UserId): Sweep[] => [
 		{ key: AppearanceQueryKeyFactory.mine(userId) }
 	],
+	/** The caller's named CSS themes and the admin moderation list. */
+	cssThemesChanged: (userId: UserId): Sweep[] => [
+		{ key: AppearanceQueryKeyFactory.cssThemes(userId) },
+		{ key: AppearanceQueryKeyFactory.adminCssThemes() }
+	],
+	/** The admin moderation list, reviews, and the caller's own and shared theme lists. */
+	adminCssThemesChanged: (userId: UserId): Sweep[] => [
+		{ key: AppearanceQueryKeyFactory.adminCssThemes() },
+		{ key: AppearanceQueryKeyFactory.sharedCssThemes(userId) },
+		{ key: AppearanceQueryKeyFactory.cssThemes(userId) }
+	],
 	/** The site CSS or its switch, which every person's appearance carries. */
 	siteAppearanceChanged: (): Sweep[] => [
 		{ key: AppearanceQueryKeyFactory.site() },
@@ -283,12 +372,6 @@ export const EFFECTS = {
 	/** The caller's own Connect Apps choices. */
 	myConnectAppsChanged: (userId: string): Sweep[] => [
 		{ key: ConnectAppsQueryKeyFactory.mine(userId) }
-	],
-	/** The caller's linked accounts. */
-	connectionsChanged: (userId: UserId): Sweep[] => [
-		{ key: ConnectionsQueryKeyFactory.list(userId) },
-		{ key: SpotifyQueryKeyFactory.link(userId) },
-		{ key: ScrobblePreferencesQueryKeyFactory.status(userId) }
 	],
 	/** The caller's playlists on one media server. */
 	sourcePlaylistsChanged: (userId: UserId, source: SourcePlaylistSource): Sweep[] => [
@@ -311,44 +394,6 @@ export const EFFECTS = {
 	discoverHomeChanged: (userId: UserId): Sweep[] => [
 		{ key: DiscoverQueryKeyFactory.v3.home(userId) }
 	],
-	/**
-	 * The caller forgot their history: everything Discover answered them and
-	 * the home page, saved copies included, since they were built from it,
-	 * where their imported listening history stands, and their year in
-	 * review, whose new artists read that history.
-	 */
-	discoverHistoryForgotten: (userId: UserId): Sweep[] => [
-		{ key: DiscoverQueryKeyFactory.v3.root(userId), dropSaved: true },
-		{ key: HomeQueryKeyFactory.home(userId), dropSaved: true },
-		{ key: ListeningHistoryQueryKeyFactory.get(userId) },
-		{ key: YearReviewQueryKeyFactory.all(userId) }
-	],
-	/**
-	 * The caller uploaded or asked for a ListenBrainz export: where their
-	 * history stands, and their year in review, whose new artists read it.
-	 */
-	listeningHistoryChanged: (userId: UserId): Sweep[] => [
-		{ key: ListeningHistoryQueryKeyFactory.get(userId) },
-		{ key: YearReviewQueryKeyFactory.all(userId) }
-	],
-	/**
-	 * The caller toggled counting imported ListenBrainz listens in Your year:
-	 * their year list, every year review, and their scrobble preferences.
-	 */
-	yearReviewListensChanged: (userId: UserId): Sweep[] => [
-		{ key: YearReviewQueryKeyFactory.all(userId) },
-		{ key: ScrobblePreferencesQueryKeyFactory.get(userId) }
-	],
-	/**
-	 * Where recommendations come from changed (the ListenBrainz switch or the
-	 * caller's primary source): the album and artist shelves and which
-	 * sections can show.
-	 */
-	recommendationSourcesChanged: (userId: UserId): Sweep[] => [
-		{ key: key(userScope(userId), AlbumQueryKeyFactory.feature, 'similar') },
-		{ key: key(userScope(userId), ArtistQueryKeyFactory.feature) },
-		{ key: SectionPrefsQueryKeyFactory.prefs(userId) }
-	],
 	/** The caller's discovery batches. */
 	discoveryBatchesChanged: (userId: UserId): Sweep[] => [
 		{ key: DiscoverQueryKeyFactory.v3.batches(userId) }
@@ -360,7 +405,8 @@ export const EFFECTS = {
 	/** The library's counts and recently added albums. */
 	libraryCountsChanged: (userId: UserId): Sweep[] => [
 		{ key: LibraryQueryKeyFactory.catalog.stats(userId) },
-		{ key: LibraryQueryKeyFactory.catalog.recentlyAddedPrefix(userId) }
+		{ key: LibraryQueryKeyFactory.catalog.recentlyAddedPrefix(userId) },
+		...cardReads(userId, LIBRARY_COUNT_CARD_READS)
 	],
 	/** Whether each download source is ready, and Home's setup prompts that read it. */
 	downloadReadinessChanged: (): Sweep[] => [
@@ -405,7 +451,10 @@ export const EFFECTS = {
 		{ key: SettingsQueryKeyFactory.soundAnalysisStatus(userId) }
 	],
 	/** Any download, in the caller's views and the admin's. */
-	anyDownloadChanged: (): Sweep[] => [{ everyScope: [DownloadQueryKeyFactory.feature] }],
+	anyDownloadChanged: (): Sweep[] => [
+		{ everyScope: [DownloadQueryKeyFactory.feature] },
+		...everyCardReads(['admin.downloads'])
+	],
 	/** Any request, in the caller's views and the admin's. */
 	anyRequestChanged: (): Sweep[] => [{ everyScope: [RequestQueryKeyFactory.feature] }],
 	/** One album's library status. */
@@ -416,7 +465,27 @@ export const EFFECTS = {
 	libraryChanged: (): Sweep[] => [
 		{ everyScope: [LibraryQueryKeyFactory.feature] },
 		{ everyScope: [LOCAL_KEYS.feature] },
-		{ everyScope: [HomeQueryKeyFactory.feature] }
+		{ everyScope: [HomeQueryKeyFactory.feature] },
+		{ everyScope: [PlaylistQueryKeyFactory.feature, 'smart-list'] },
+		{ everyScope: [PlaylistQueryKeyFactory.feature, 'smart-detail'] },
+		{ everyScope: [PlaylistQueryKeyFactory.feature, 'smart-matches'] },
+		...everyCardReads([...LIBRARY_CARD_READS, 'smart_playlists.tracks'])
+	],
+	/** The caller's library changed: by their own act, or an admin's on it. */
+	libraryPlacesChanged: (userId: UserId): Sweep[] => placesOf(userId),
+	/** An admin decided asks or added albums: the picker, asks, nobody's albums, maybe their own. */
+	libraryAdminActed: (userId: UserId, accountIds: readonly string[] = []): Sweep[] => [
+		{ key: LibraryQueryKeyFactory.albumPeoplePrefix() },
+		{ key: RequestQueryKeyFactory.approvalBatches(userId) },
+		{ key: FollowQueryKeyFactory.pendingApprovalCount(userId), exact: true },
+		{ key: LibraryQueryKeyFactory.catalog.root(userId) },
+		...(userId && accountIds.includes(userId) ? placesOf(userId) : [])
+	],
+	/** One account's library setting: as an admin's act on it, with the account list and profile. */
+	libraryModeChanged: (userId: UserId, accountId: string): Sweep[] => [
+		{ key: AuthQueryKeyFactory.adminUsers(userId) },
+		{ key: ProfileQueryKeyFactory.profile(accountId) },
+		...EFFECTS.libraryAdminActed(userId, [accountId])
 	],
 	/** The download quarantine. */
 	quarantineChanged: (): Sweep[] => [{ key: DownloadQueryKeyFactory.quarantine() }],
@@ -458,10 +527,6 @@ export const EFFECTS = {
 	anyLibraryActivityChanged: (): Sweep[] => [
 		{ everyScope: [LibraryQueryKeyFactory.feature, 'activity'] }
 	],
-	/** Identity preparation runs. */
-	identityPreparationsChanged: (userId: UserId): Sweep[] => [
-		{ key: LibraryQueryKeyFactory.identityPreparationsPrefix(userId) }
-	],
 	/** Identity repair runs. */
 	repairsChanged: (): Sweep[] => [{ key: LibraryQueryKeyFactory.repairsPrefix() }],
 	/** The library's review lists. */
@@ -498,11 +563,66 @@ export const EFFECTS = {
 		{ key: LidarrImportQueryKeyFactory.candidates(userId) }
 	],
 	/** Follows, new releases and approvals, in every scope. */
-	anyFollowChanged: (): Sweep[] => [{ everyScope: ['following'] }],
+	anyFollowChanged: (): Sweep[] => [
+		{ everyScope: ['following'] },
+		{ everyScope: ['follow'] },
+		...everyCardReads(['following.releases'])
+	],
 	/** Home, in every scope. */
 	homeChanged: (): Sweep[] => [{ everyScope: [HomeQueryKeyFactory.feature] }],
+	/**
+	 * A page's board moved: the caller's own or the house layout was saved or
+	 * reset. The caller's board, the house layout and, for Home, the page,
+	 * whose server build skips the widgets the board leaves off.
+	 */
+	layoutChanged: (userId: UserId, page: string): Sweep[] => [
+		{ key: LayoutQueryKeyFactory.me(userId, page) },
+		{ key: LayoutQueryKeyFactory.shared(page) },
+		...(page === 'home' ? [{ key: HomeQueryKeyFactory.home(userId) }] : [])
+	],
+	/**
+	 * The admins' personalization mode or code cards policy changed: which board
+	 * everyone sees, who may arrange it, and which code cards run, so every
+	 * board, Home, and custom card query refreshes with it.
+	 */
+	personalizationChanged: (): Sweep[] => [
+		{ key: LayoutQueryKeyFactory.personalization() },
+		{ everyScope: [LayoutQueryKeyFactory.feature] },
+		{ everyScope: [HomeQueryKeyFactory.feature, 'page'] },
+		{ everyScope: [CardQueryKeyFactory.feature, 'list'] },
+		{ everyScope: [CardQueryKeyFactory.feature, 'plugin-routes'] },
+		{ everyScope: [CardQueryKeyFactory.feature, 'feeds'] },
+		{ everyScope: [CardQueryKeyFactory.feature, 'feed-data'] },
+		{ key: CardQueryKeyFactory.settings() },
+		{ key: CardQueryKeyFactory.usage() }
+	],
+	/** The caller's custom card library changed (created, updated, deleted, duplicated or imported). */
+	cardsChanged: (userId: UserId): Sweep[] => [
+		{ key: CardQueryKeyFactory.lists(userId) },
+		{ key: CardQueryKeyFactory.usage() },
+		{ key: LayoutQueryKeyFactory.me(userId, 'home') }
+	],
+	/** A shared house custom card changed: refresh every card list, admin usage, and board layouts. */
+	houseCardsChanged: (): Sweep[] => [
+		{ everyScope: [CardQueryKeyFactory.feature, 'list'] },
+		{ key: CardQueryKeyFactory.usage() },
+		{ everyScope: [LayoutQueryKeyFactory.feature] }
+	],
+	/** One card's caller-private KV state changed. */
+	cardStateChanged: (userId: UserId, cardId: string): Sweep[] => [
+		{ key: CardQueryKeyFactory.state(userId, cardId) }
+	],
+	/** Admin-configured named card feeds changed (created, updated, or deleted). */
+	cardFeedsChanged: (): Sweep[] => [
+		{ key: CardQueryKeyFactory.adminFeeds() },
+		{ everyScope: [CardQueryKeyFactory.feature, 'feeds'] },
+		{ everyScope: [CardQueryKeyFactory.feature, 'feed-data'] }
+	],
 	/** The caller's playlist list. */
-	playlistListChanged: (userId: UserId): Sweep[] => [{ key: PlaylistQueryKeyFactory.list(userId) }],
+	playlistListChanged: (userId: UserId): Sweep[] => [
+		{ key: PlaylistQueryKeyFactory.list(userId) },
+		...cardReads(userId, ['playlists.list'])
+	],
 	/** The caller's playlist folders and where they filed their playlists. */
 	playlistFoldersChanged: (userId: UserId): Sweep[] => [
 		{ key: PlaylistQueryKeyFactory.folders(userId) }
@@ -516,28 +636,55 @@ export const EFFECTS = {
 	smartPlaylistChanged: (userId: UserId, id: string): Sweep[] => [
 		{ key: PlaylistQueryKeyFactory.smartList(userId) },
 		{ key: PlaylistQueryKeyFactory.smartDetail(userId, id) },
-		{ key: PlaylistQueryKeyFactory.smartTracks(userId, id) }
+		{ key: PlaylistQueryKeyFactory.smartTracks(userId, id) },
+		...cardReads(userId, ['smart_playlists.tracks'])
 	],
 	/** A smart playlist was deleted: the list refreshes, and its own page closes. */
 	smartPlaylistRemoved: (userId: UserId): Sweep[] => [
-		{ key: PlaylistQueryKeyFactory.smartList(userId) }
+		{ key: PlaylistQueryKeyFactory.smartList(userId) },
+		...cardReads(userId, ['smart_playlists.tracks'])
 	],
 	/** One playlist, and whom it is shared with. */
 	playlistChanged: (userId: UserId, playlistId: string): Sweep[] => [
 		{ key: PlaylistQueryKeyFactory.detail(userId, playlistId) },
 		{ key: PlaylistQueryKeyFactory.members(userId, playlistId) }
 	],
-	/** Installed plugins, in every scope. */
-	pluginsChanged: (): Sweep[] => [{ everyScope: [PluginQueryKeyFactory.feature] }],
+	/** Installed plugins, in every scope, and their card-callable routes. */
+	pluginsChanged: (): Sweep[] => [
+		{ everyScope: [PluginQueryKeyFactory.feature] },
+		{ everyScope: [CardQueryKeyFactory.feature, 'plugin-routes'] }
+	],
 	/** Files one plugin added. */
 	pluginFilesChanged: (name: string): Sweep[] => [{ key: PluginQueryKeyFactory.files(name) }],
 	/** One account's profile. */
 	profileChanged: (userId: string): Sweep[] => [{ key: ProfileQueryKeyFactory.profile(userId) }],
-	/** The caller's ratings, and the library lists a rating filter narrows. */
+	/** The caller's ratings, smart-playlist counts/covers, and library lists a rating filter narrows. */
 	ratingsChanged: (userId: UserId): Sweep[] => [
 		{ key: RatingQueryKeyFactory.user(userId) },
+		{ key: PlaylistQueryKeyFactory.smartList(userId) },
+		{ key: PlaylistQueryKeyFactory.smartDetails(userId) },
 		{ key: PlaylistQueryKeyFactory.smartMatches(userId) },
-		{ key: LibraryQueryKeyFactory.catalog.root(userId), mark: true }
+		{ key: LibraryQueryKeyFactory.catalog.root(userId), mark: true },
+		{ key: LibraryQueryKeyFactory.catalog.root(userId), ratingLists: true },
+		...cardReads(userId, [...LIBRARY_LIST_CARD_READS, 'smart_playlists.tracks'])
+	],
+	/** The caller's rating sharing switch, and every rating it can rewrite. */
+	ratingSharingChanged: (userId: UserId): Sweep[] => [
+		{ key: RatingQueryKeyFactory.sharing(userId) },
+		...EFFECTS.ratingsChanged(userId)
+	],
+	/**
+	 * A play was recorded in personal listening history: actively refetch mounted
+	 * track lists filtered by `play_count` or `last_played`, and mark smart
+	 * playlists and non-history views stale without refetch storms.
+	 */
+	playbackRecorded: (userId: UserId): Sweep[] => [
+		{ key: LibraryQueryKeyFactory.catalog.root(userId), mark: true },
+		{ key: LibraryQueryKeyFactory.catalog.root(userId), historyLists: true },
+		{ key: PlaylistQueryKeyFactory.smartList(userId), mark: true },
+		{ key: PlaylistQueryKeyFactory.smartDetails(userId), mark: true },
+		{ key: PlaylistQueryKeyFactory.smartMatches(userId), mark: true },
+		...cardReads(userId, ['library.tracks', 'smart_playlists.tracks'], { mark: true })
 	],
 	/** Which copies the caller's media servers hold of each album. */
 	albumMatchesChanged: (userId: UserId): Sweep[] => [{ key: AlbumMatchKeyFactory.user(userId) }],
@@ -546,10 +693,9 @@ export const EFFECTS = {
 		{ key: RemoteQueryKeyFactory.source(userId, source) }
 	],
 	/** The library, in every scope. */
-	anyLibraryChanged: (): Sweep[] => [{ everyScope: [LibraryQueryKeyFactory.feature] }],
-	/** Weekly Mix auto-requests waiting for an admin. */
-	personalMixApprovalsChanged: (): Sweep[] => [
-		{ key: ScrobblePreferencesQueryKeyFactory.personalMixApprovals() }
+	anyLibraryChanged: (): Sweep[] => [
+		{ everyScope: [LibraryQueryKeyFactory.feature] },
+		...everyCardReads(LIBRARY_CARD_READS)
 	],
 	/** The caller's signed-in sessions. */
 	sessionsChanged: (userId: UserId): Sweep[] => [{ key: SessionsQueryKeyFactory.list(userId) }],
@@ -564,8 +710,10 @@ export const EFFECTS = {
 	cacheStatsChanged: (userId: UserId): Sweep[] => [
 		{ key: SettingsQueryKeyFactory.cacheStats(userId) }
 	],
-	/** Artist pages, in every scope. */
-	anyArtistChanged: (): Sweep[] => [{ everyScope: [ArtistQueryKeyFactory.feature] }],
+	/** Artist pages, in every scope, dropping saved pages so new release-type rules apply at once. */
+	anyArtistChanged: (): Sweep[] => [
+		{ everyScope: [ArtistQueryKeyFactory.feature], dropSaved: true }
+	],
 	/** Lyrics, in every scope. */
 	lyricsChanged: (): Sweep[] => [{ everyScope: [LyricsQueryKeyFactory.feature] }],
 	/** One album's YouTube video. */
@@ -616,7 +764,11 @@ export const EFFECTS = {
 		{ key: LibraryQueryKeyFactory.catalog.root(userId), mark: true },
 		{ key: LibraryQueryKeyFactory.albumPrefix(userId), mark: true },
 		{ key: LibraryQueryKeyFactory.catalog.stats(userId), exact: true },
-		{ key: LibraryQueryKeyFactory.catalog.root(userId), favoritesLists: true }
+		{ key: LibraryQueryKeyFactory.catalog.root(userId), favoritesLists: true },
+		{ key: PlaylistQueryKeyFactory.smartList(userId) },
+		{ key: PlaylistQueryKeyFactory.smartDetails(userId) },
+		{ key: PlaylistQueryKeyFactory.smartMatches(userId) },
+		...cardReads(userId, [...LIBRARY_LIST_CARD_READS, 'smart_playlists.tracks'])
 	],
 	/** The caller's task list itself, not the lists nested under it. */
 	downloadTaskListChanged: (userId: UserId): Sweep[] => [
@@ -643,7 +795,9 @@ export const EFFECTS = {
 		{ key: AlbumMatchKeyFactory.album(userId, albumId), mark: true }
 	],
 	/** One artist's header. */
-	artistChanged: (artistId: string): Sweep[] => [{ key: ArtistQueryKeyFactory.basic(artistId) }],
+	artistChanged: (userId: UserId, artistId: string): Sweep[] => [
+		{ key: ArtistQueryKeyFactory.basic(userId, artistId) }
+	],
 	/** What playlists' missing songs wait for, in every scope. */
 	playlistRequestStatesChanged: (): Sweep[] => [
 		{ everyScope: [PlaylistQueryKeyFactory.feature, 'request-state'] }
@@ -673,10 +827,12 @@ export const libraryOperationsChanged = fact('libraryOperationsChanged');
 export const localChanged = fact('localChanged');
 export const downloadsChanged = fact('downloadsChanged');
 export const requestsChanged = fact('requestsChanged');
+export const downloadRequestsChanged = fact('downloadRequestsChanged');
 export const searchJobChanged = fact('searchJobChanged');
 export const searchJobsChanged = fact('searchJobsChanged');
 export const dropImportsChanged = fact('dropImportsChanged');
 export const playlistsChanged = fact('playlistsChanged');
+export const jamChanged = fact('jamChanged');
 export const newReleasesChanged = fact('newReleasesChanged');
 export const concertsChanged = fact('concertsChanged');
 export const wantedChanged = fact('wantedChanged');
@@ -693,6 +849,7 @@ export const userImportCandidatesChanged = fact('userImportCandidatesChanged');
 export const userQuotaChanged = fact('userQuotaChanged');
 export const albumReread = fact('albumReread');
 export const albumHeaderChanged = fact('albumHeaderChanged');
+export const albumCoverRefreshed = fact('albumCoverRefreshed');
 export const appPasswordsChanged = fact('appPasswordsChanged');
 export const sharesChanged = fact('sharesChanged');
 export const appPasswordRosterChanged = fact('appPasswordRosterChanged');
@@ -700,9 +857,13 @@ export const connectAppsSettingsChanged = fact('connectAppsSettingsChanged');
 export const appConnectSettingsChanged = fact('appConnectSettingsChanged');
 export const myConnectAppsChanged = fact('myConnectAppsChanged');
 export const myAppearanceChanged = fact('myAppearanceChanged');
+export const cssThemesChanged = fact('cssThemesChanged');
+export const adminCssThemesChanged = fact('adminCssThemesChanged');
 export const siteAppearanceChanged = fact('siteAppearanceChanged');
 export const userCustomCssChanged = fact('userCustomCssChanged');
 export const connectionsChanged = fact('connectionsChanged');
+export const myScrobbleServersChanged = fact('myScrobbleServersChanged');
+export const scrobbleServersChanged = fact('scrobbleServersChanged');
 export const sourcePlaylistsChanged = fact('sourcePlaylistsChanged');
 export const spotifyPlaylistsChanged = fact('spotifyPlaylistsChanged');
 export const playlistSyncChanged = fact('playlistSyncChanged');
@@ -727,6 +888,9 @@ export const anyDownloadChanged = fact('anyDownloadChanged');
 export const anyRequestChanged = fact('anyRequestChanged');
 export const albumStatusChanged = fact('albumStatusChanged');
 export const libraryChanged = fact('libraryChanged');
+export const libraryPlacesChanged = fact('libraryPlacesChanged');
+export const libraryAdminActed = fact('libraryAdminActed');
+export const libraryModeChanged = fact('libraryModeChanged');
 export const quarantineChanged = fact('quarantineChanged');
 export const upgradesChanged = fact('upgradesChanged');
 export const autoDownloadApprovalsChanged = fact('autoDownloadApprovalsChanged');
@@ -740,7 +904,6 @@ export const albumLocalCopyChanged = fact('albumLocalCopyChanged');
 export const albumRemovalsChanged = fact('albumRemovalsChanged');
 export const libraryPoliciesChanged = fact('libraryPoliciesChanged');
 export const anyLibraryActivityChanged = fact('anyLibraryActivityChanged');
-export const identityPreparationsChanged = fact('identityPreparationsChanged');
 export const repairsChanged = fact('repairsChanged');
 export const reviewsChanged = fact('reviewsChanged');
 export const retagPairsChanged = fact('retagPairsChanged');
@@ -753,6 +916,12 @@ export const lidarrSettingsChanged = fact('lidarrSettingsChanged');
 export const lidarrCandidatesChanged = fact('lidarrCandidatesChanged');
 export const anyFollowChanged = fact('anyFollowChanged');
 export const homeChanged = fact('homeChanged');
+export const layoutChanged = fact('layoutChanged');
+export const personalizationChanged = fact('personalizationChanged');
+export const cardsChanged = fact('cardsChanged');
+export const houseCardsChanged = fact('houseCardsChanged');
+export const cardStateChanged = fact('cardStateChanged');
+export const cardFeedsChanged = fact('cardFeedsChanged');
 export const playlistListChanged = fact('playlistListChanged');
 export const playlistFoldersChanged = fact('playlistFoldersChanged');
 export const playlistRotationChanged = fact('playlistRotationChanged');
@@ -764,6 +933,8 @@ export const pluginsChanged = fact('pluginsChanged');
 export const pluginFilesChanged = fact('pluginFilesChanged');
 export const profileChanged = fact('profileChanged');
 export const ratingsChanged = fact('ratingsChanged');
+export const ratingSharingChanged = fact('ratingSharingChanged');
+export const playbackRecorded = fact('playbackRecorded');
 export const albumMatchesChanged = fact('albumMatchesChanged');
 export const remoteSourceChanged = fact('remoteSourceChanged');
 export const anyLibraryChanged = fact('anyLibraryChanged');
@@ -793,9 +964,12 @@ export const playlistSourcesDropped = fact('playlistSourcesDropped');
 export const discoverRadioChanged = fact('discoverRadioChanged');
 export const yearReviewListensChanged = fact('yearReviewListensChanged');
 
-const FAVORITE_LIST_SEGMENTS = new Set([
+const LIBRARY_LIST_SEGMENTS = new Set([
 	'albums',
+	'album-count',
+	'artist-count',
 	'tracks',
+	'track-count',
 	'album-block',
 	'artist-block',
 	'track-block',
@@ -804,25 +978,104 @@ const FAVORITE_LIST_SEGMENTS = new Set([
 	'track-letters'
 ]);
 
+const TRACK_LIST_SEGMENTS = new Set(['tracks', 'track-count', 'track-block', 'track-letters']);
+
+function ruleGroupHasField(
+	raw: unknown,
+	...fields: ('favorite' | 'rating' | 'play_count' | 'last_played')[]
+): boolean {
+	if (typeof raw !== 'string' || !raw) return false;
+	try {
+		const parsed = JSON.parse(raw) as { rules?: unknown };
+		if (!Array.isArray(parsed?.rules)) return false;
+		return parsed.rules.some(
+			(rule) =>
+				typeof rule === 'object' &&
+				rule !== null &&
+				fields.includes(
+					(rule as { field?: unknown }).field as
+						'favorite' | 'rating' | 'play_count' | 'last_played'
+				)
+		);
+	} catch {
+		return false;
+	}
+}
+
 function isFavoritesListQuery(query: { queryKey: QueryKey }): boolean {
 	const segment = query.queryKey[3];
 	const params = query.queryKey[4];
+	if (
+		typeof segment !== 'string' ||
+		!LIBRARY_LIST_SEGMENTS.has(segment) ||
+		typeof params !== 'object' ||
+		params === null
+	) {
+		return false;
+	}
+	const typed = params as { favorites?: unknown; ruleGroup?: unknown };
+	return typed.favorites === true || ruleGroupHasField(typed.ruleGroup, 'favorite');
+}
+
+function isRatingListQuery(query: { queryKey: QueryKey }): boolean {
+	const segment = query.queryKey[3];
+	const params = query.queryKey[4];
+	if (
+		typeof segment !== 'string' ||
+		!LIBRARY_LIST_SEGMENTS.has(segment) ||
+		typeof params !== 'object' ||
+		params === null
+	) {
+		return false;
+	}
+	const typed = params as { rating?: unknown; ruleGroup?: unknown };
 	return (
-		typeof segment === 'string' &&
-		FAVORITE_LIST_SEGMENTS.has(segment) &&
-		typeof params === 'object' &&
-		params !== null &&
-		(params as { favorites?: unknown }).favorites === true
+		(typeof typed.rating === 'number' && typed.rating > 0) ||
+		ruleGroupHasField(typed.ruleGroup, 'rating')
 	);
 }
 
-function filterFor(sweep: Sweep) {
-	if ('everyScope' in sweep) return everyScope(...sweep.everyScope);
+function isHistoryListQuery(query: { queryKey: QueryKey }): boolean {
+	const segment = query.queryKey[3];
+	const params = query.queryKey[4];
+	if (
+		typeof segment !== 'string' ||
+		!TRACK_LIST_SEGMENTS.has(segment) ||
+		typeof params !== 'object' ||
+		params === null
+	) {
+		return false;
+	}
+	const typed = params as { ruleGroup?: unknown };
+	return ruleGroupHasField(typed.ruleGroup, 'play_count', 'last_played');
+}
+
+export interface ApplyEffectsOptions {
+	/** Skip invalidating queries already updated at or after this epoch ms timestamp. */
+	updatedBefore?: number;
+}
+
+function filterFor(sweep: Sweep, updatedBefore?: number) {
+	const base =
+		'everyScope' in sweep
+			? everyScope(...sweep.everyScope)
+			: {
+					queryKey: sweep.key,
+					...(sweep.exact ? { exact: true } : {}),
+					...(sweep.mark ? { refetchType: 'none' as const } : {}),
+					...(sweep.favoritesLists ? { predicate: isFavoritesListQuery } : {}),
+					...(sweep.ratingLists ? { predicate: isRatingListQuery } : {}),
+					...(sweep.historyLists ? { predicate: isHistoryListQuery } : {})
+				};
+	if (updatedBefore === undefined) return base;
+	const prevPredicate = 'predicate' in base ? base.predicate : undefined;
 	return {
-		queryKey: sweep.key,
-		...(sweep.exact ? { exact: true } : {}),
-		...(sweep.mark ? { refetchType: 'none' as const } : {}),
-		...(sweep.favoritesLists ? { predicate: isFavoritesListQuery } : {})
+		...base,
+		predicate: (query: Query) => {
+			if (prevPredicate && !prevPredicate(query)) return false;
+			const updatedAt = query.state?.dataUpdatedAt;
+			return typeof updatedAt !== 'number' || updatedAt < updatedBefore;
+		}
 	};
 }
 
@@ -832,7 +1085,8 @@ function filterFor(sweep: Sweep) {
  */
 export async function applyEffectsIn(
 	client: QueryClient | undefined,
-	effects: readonly Effect[]
+	effects: readonly Effect[],
+	options?: ApplyEffectsOptions
 ): Promise<void> {
 	const sweeps = new Map<string, Sweep>();
 	for (const { sweeps: list } of effects) {
@@ -840,11 +1094,15 @@ export async function applyEffectsIn(
 	}
 	await Promise.all(
 		[...sweeps.values()].map((sweep) => {
-			const dropSaved = 'key' in sweep && sweep.dropSaved;
-			if (!client && !dropSaved) return invalidateQueriesWithPersister(filterFor(sweep));
-			return invalidateQueriesWithPersister(filterFor(sweep), undefined, {
+			const dropSaved = sweep.dropSaved === true;
+			const filter = filterFor(sweep, options?.updatedBefore);
+			if (!client && !dropSaved) return invalidateQueriesWithPersister(filter);
+			return invalidateQueriesWithPersister(filter, undefined, {
 				...(client ? { client } : {}),
-				...(dropSaved ? { removePersisted: true } : {})
+				...(dropSaved ? { removePersisted: true } : {}),
+				...(dropSaved && 'everyScope' in sweep
+					? { persistedPredicate: everyScope(...sweep.everyScope).predicate }
+					: {})
 			});
 		})
 	);

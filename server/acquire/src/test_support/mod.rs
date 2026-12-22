@@ -44,12 +44,10 @@ pub fn scratch_settings(dir: &std::path::Path) -> Result<ConfigStore, String> {
 }
 
 /// The Deemix wiring over `settings` and `clock` for clients built
-/// outside the app, with Deezer's API through `providers` and no app
-/// folders.
+/// outside the app, with no app folders.
 pub fn deemix_wiring(
     settings: &ConfigStore,
     clock: Arc<dyn droppedneedle_kernel::clock::Clock>,
-    providers: &droppedneedle_providers::Providers,
 ) -> Result<crate::wiring::DeemixWiring, String> {
     let http = droppedneedle_kernel::http_client::HttpClientFactory::new()
         .map_err(|error| error.to_string())?;
@@ -57,13 +55,13 @@ pub fn deemix_wiring(
         settings,
         http.no_redirect().clone(),
         clock,
-        providers.previews.clone(),
         crate::wiring::AppFolders {
             staging_root: std::path::PathBuf::new(),
             slskd_downloads: std::path::PathBuf::new(),
             plugins_dir: std::path::PathBuf::new(),
             app: Vec::new(),
         },
+        Arc::new(tokio::sync::watch::Sender::new(0)),
     ))
 }
 
@@ -133,11 +131,15 @@ pub fn downloads_router(worker: Arc<DownloadWorker>) -> Result<axum::Router, Str
         settings.live(),
         Arc::new(dispatch),
     );
+    let probes = Arc::new(crate::probes::ProbeCache::new(
+        worker.settings.clients.clone(),
+    ));
     Ok(routes()
         .with_state(DownloadsRoutes::new(
             worker.journal().clone(),
             worker,
             upgrades,
+            probes,
         ))
         .into_router())
 }

@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
+use droppedneedle_kernel::clock::{Clock, SystemClock};
 use droppedneedle_kernel::db::DbError;
 use droppedneedle_kernel::platform::Platform;
 use droppedneedle_kernel::runtime_config::crypto::{Crypto, CryptoError};
@@ -34,9 +35,9 @@ use droppedneedle_providers::RequestPriority;
 use super::source::{AdapterError, BoxFuture, RemoteHandle};
 
 use super::jellyfin::JellyfinAdapter;
-use super::models::{AccountMode, SourceName};
-use super::navidrome::NavidromeAdapter;
-use super::plex::PlexAdapter;
+use super::models::SourceName;
+use super::navidrome::{NavidromeAdapter, NavidromeStatsCache};
+use super::plex::{PlexAdapter, PlexSectionCache};
 use super::sql;
 use super::transport::{RemoteHttp, USER_READS_PER_SOURCE};
 
@@ -453,6 +454,15 @@ impl ConfigServers {
 // Resolution
 // ---------------------------------------------------------------------------
 
+/// Whose account a connection reaches the server through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountMode {
+    /// The caller's own linked account.
+    Linked,
+    /// The admin's shared account.
+    Shared,
+}
+
 /// Decrypted connection material, ready for adapter construction. Short
 /// lived: build the adapter and drop it.
 pub struct ResolvedConnection {
@@ -614,10 +624,28 @@ fn source_slot(source: SourceName) -> usize {
 
 /// Build the client for `connection`, its calls held to `bound` when
 /// there is one.
+/// Shared in-memory caches passed into remote adapters at construction.
+pub(crate) struct RemoteCaches {
+    pub(crate) navidrome_stats: Arc<NavidromeStatsCache>,
+    pub(crate) plex_sections: Arc<PlexSectionCache>,
+    pub(crate) clock: Arc<dyn Clock>,
+}
+
+impl Default for RemoteCaches {
+    fn default() -> Self {
+        Self {
+            navidrome_stats: Arc::default(),
+            plex_sections: Arc::default(),
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
 fn build_client(
     http: &reqwest::Client,
     connection: ResolvedConnection,
     bound: Option<Arc<Semaphore>>,
+    caches: RemoteCaches,
 ) -> RemoteHandle {
     let http = RemoteHttp::new(http.clone(), connection.source, bound);
     match connection.source {
@@ -632,6 +660,8 @@ fn build_client(
             connection.base_url,
             connection.username,
             connection.credential,
+            caches.navidrome_stats,
+            caches.clock,
         )),
         SourceName::Plex => RemoteHandle::Plex(PlexAdapter::over(
             http,
@@ -639,6 +669,8 @@ fn build_client(
             connection.credential,
             connection.client_id,
             connection.section_ids,
+            caches.plex_sections,
+            caches.clock,
         )),
     }
 }
@@ -671,17 +703,27 @@ impl ConnectionResolver {
         connection: ResolvedConnection,
         reads: Reads,
     ) -> RemoteHandle {
+        self.client_cached(http, connection, reads, RemoteCaches::default())
+    }
+
+    pub(crate) fn client_cached(
+        &self,
+        http: &reqwest::Client,
+        connection: ResolvedConnection,
+        reads: Reads,
+        caches: RemoteCaches,
+    ) -> RemoteHandle {
         let bound = match reads {
             Reads::User => Some(Arc::clone(&self.user_reads[source_slot(connection.source)])),
             Reads::Background => None,
         };
-        build_client(http, connection, bound)
+        build_client(http, connection, bound, caches)
     }
 
     /// The client for values not stored yet (see
     /// [`ResolvedConnection::unsaved`]), outside any bound.
     pub fn unsaved_client(http: &reqwest::Client, connection: ResolvedConnection) -> RemoteHandle {
-        build_client(http, connection, None)
+        build_client(http, connection, None, RemoteCaches::default())
     }
 
     /// The admin's server for one source.
@@ -944,7 +986,8 @@ impl ConnectionLinks {
     }
 }
 
-fn linked(user_id: &str, server: &ServerSettings, link: UserLink) -> ResolvedConnection {
+/// The connection through the caller's own `link` on `server`.
+pub(super) fn linked(user_id: &str, server: &ServerSettings, link: UserLink) -> ResolvedConnection {
     let label = if link.username().is_empty() {
         link.source().display().to_owned()
     } else {
@@ -985,7 +1028,9 @@ fn linked(user_id: &str, server: &ServerSettings, link: UserLink) -> ResolvedCon
     }
 }
 
-fn shared(
+/// The connection through the admin's shared account; not configured
+/// when there is none.
+pub(super) fn shared(
     user_id: &str,
     source: SourceName,
     server: &ServerSettings,

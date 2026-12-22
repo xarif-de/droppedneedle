@@ -16,8 +16,9 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::http_client::{
-    BodyError, FileBodyError, HttpClientFactory, is_public_ip, is_public_lookup_error, read_capped,
-    read_capped_to, url_is_always_blocked_literal, url_is_non_public_literal,
+    BodyError, FileBodyError, HttpClientFactory, is_always_blocked_ip, is_card_feed_lookup_error,
+    is_public_ip, is_public_lookup_error, read_capped, read_capped_to,
+    url_is_always_blocked_literal, url_is_non_public_literal,
 };
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
@@ -126,6 +127,10 @@ pub struct Request {
     redirects: Redirects,
     /// Whether only a publicly routable address may be reached.
     pub public_only: bool,
+    /// Whether to send direct (no proxy) with `SafeFeedResolver` and
+    /// connected-peer filtering against always-blocked addresses (LAN and
+    /// loopback stay allowed for self-hosted services).
+    pub safe_lan: bool,
 }
 
 impl std::fmt::Debug for Request {
@@ -209,6 +214,7 @@ impl Request {
             large: None,
             redirects: Redirects::Refuse,
             public_only: false,
+            safe_lan: false,
         }
     }
 
@@ -266,6 +272,14 @@ impl Request {
     #[must_use]
     pub fn public_only(mut self, public_only: bool) -> Self {
         self.public_only = public_only;
+        self
+    }
+
+    /// Send direct (no proxy) through the factory's always-blocked-filtered
+    /// resolver, keeping LAN and loopback reachable for self-hosted services.
+    #[must_use]
+    pub fn safe_lan(mut self, safe_lan: bool) -> Self {
+        self.safe_lan = safe_lan;
         self
     }
 }
@@ -382,6 +396,38 @@ pub fn standard_classify(answer: &Answer<'_>) -> Result<(), ProviderError> {
     })
 }
 
+/// How long MusicBrainz and Cover Art Archive rest after answering with a
+/// web page where an API or image reply belongs. 30 s meets the background
+/// retry budget so no call retries inside [`Executor::send`], caps sustained
+/// traffic at two calls a minute, and stays under the 60 s identify lease.
+pub(crate) const WEB_PAGE_REST: Duration = Duration::from_secs(30);
+
+/// Treat a web-page reply as [`ProviderError::Unavailable`] resting the
+/// source's own row for `rest`. Rejects 2xx web pages (except 204); when
+/// `reject_4xx` is true, also rejects 4xx web pages other than 404 and 429.
+pub(crate) fn reject_web_page(
+    answer: &Answer<'_>,
+    rest: Duration,
+    reject_4xx: bool,
+) -> Result<(), ProviderError> {
+    let status = answer.reply.status();
+    let is_page_status = (200..300).contains(&status)
+        || (reject_4xx && (400..500).contains(&status) && !matches!(status, 404 | 429));
+    if answer.reply.is_web_page() && is_page_status {
+        let provider = answer.reply.provider;
+        tracing::info!(
+            provider,
+            status,
+            "provider answered with a web page instead of the expected reply"
+        );
+        return Err(ProviderError::Unavailable {
+            provider,
+            retry_after: Some(rest),
+        });
+    }
+    Ok(())
+}
+
 /// A provider's answer: the status, the headers that matter, the body.
 #[derive(Debug, Clone)]
 pub struct Reply {
@@ -393,6 +439,12 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// The provider name carried on this reply.
+    #[must_use]
+    pub(crate) fn provider(&self) -> &'static str {
+        self.provider
+    }
+
     /// The status code.
     #[must_use]
     pub fn status(&self) -> u16 {
@@ -412,6 +464,18 @@ impl Reply {
     #[must_use]
     pub fn content_type(&self) -> Option<&str> {
         self.header("content-type")
+    }
+
+    /// Whether the answer is a web page (`text/html` or
+    /// `application/xhtml+xml`). A 204 has no body, whatever type it names.
+    #[must_use]
+    pub fn is_web_page(&self) -> bool {
+        self.status != 204
+            && self.content_type().is_some_and(|kind| {
+                let kind = kind.split(';').next().unwrap_or_default().trim();
+                kind.eq_ignore_ascii_case("text/html")
+                    || kind.eq_ignore_ascii_case("application/xhtml+xml")
+            })
     }
 
     /// The body.
@@ -509,6 +573,9 @@ pub struct Prepared<'a> {
     pub max_body: usize,
     /// Whether only a publicly routable address may be reached.
     pub public_only: bool,
+    /// Whether to send direct (no proxy) through the always-blocked-filtered
+    /// client for self-hosted LAN/loopback services.
+    pub safe_lan: bool,
 }
 
 impl std::fmt::Debug for Prepared<'_> {
@@ -596,12 +663,14 @@ pub struct WireDownload {
 }
 
 /// The production wire: the factory's client that never follows a
-/// redirect, since redirects are the executor's job, and the public one for
-/// a hop that must stay on the internet.
+/// redirect, since redirects are the executor's job, the public one for a
+/// hop that must stay on the internet, and the direct always-blocked-filtered
+/// client for admin-configured self-hosted addresses.
 #[derive(Debug, Clone)]
 pub struct ReqwestWire {
     client: reqwest::Client,
     public_client: reqwest::Client,
+    safe_lan_client: reqwest::Client,
 }
 
 impl ReqwestWire {
@@ -611,6 +680,7 @@ impl ReqwestWire {
         Self {
             client: http.no_redirect().clone(),
             public_client: http.public_no_redirect().clone(),
+            safe_lan_client: http.card_feed().clone(),
         }
     }
 }
@@ -639,6 +709,8 @@ impl ReqwestWire {
         };
         let client = if prepared.public_only {
             &self.public_client
+        } else if prepared.safe_lan {
+            &self.safe_lan_client
         } else {
             &self.client
         };
@@ -660,6 +732,9 @@ impl ReqwestWire {
             if prepared.public_only && is_public_lookup_error(&error) {
                 return WireError::Refused("the name has no public address");
             }
+            if prepared.safe_lan && is_card_feed_lookup_error(&error) {
+                return WireError::Refused("the address is never allowed");
+            }
             let kind = if error.is_timeout() {
                 TransportKind::Timeout
             } else if error.is_connect() {
@@ -674,6 +749,13 @@ impl ReqwestWire {
             );
             WireError::Transport(kind)
         })?;
+        if prepared.safe_lan
+            && response
+                .remote_addr()
+                .is_some_and(|peer| is_always_blocked_ip(peer.ip()))
+        {
+            return Err(WireError::Refused("the address is never allowed"));
+        }
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -781,6 +863,26 @@ impl Budget {
     }
 }
 
+/// What one attempt saw besides its outcome, kept when it fails.
+#[derive(Default)]
+struct Seen {
+    /// Body bytes read.
+    body_bytes: u64,
+    /// Whether the last hop went to a foreign target.
+    foreign: bool,
+    /// The last answer's status; zero when none came.
+    status: u16,
+}
+
+impl Seen {
+    /// Whether a wait belongs to this row alone: a foreign target's is not
+    /// the provider's, and only a 429 or a 503 asks for one, so after any
+    /// other answer the wait is our own pick.
+    fn own_rest(&self) -> bool {
+        self.foreign || !matches!(self.status, 429 | 503)
+    }
+}
+
 /// Sends one rate row's requests. Built once inside the providers and
 /// shared by every caller of that row.
 #[derive(Clone)]
@@ -823,6 +925,19 @@ impl Executor {
     #[must_use]
     pub fn limiter(&self) -> &RateLimiter {
         &self.limiter
+    }
+
+    /// This executor's limiter, wire, health and clock under a different
+    /// wire `spec` (for a probe that classifies statuses differently).
+    #[must_use]
+    pub(crate) fn with_spec(&self, spec: &'static Spec) -> Self {
+        Self {
+            spec,
+            limiter: Arc::clone(&self.limiter),
+            wire: Arc::clone(&self.wire),
+            health: Arc::clone(&self.health),
+            clock: Arc::clone(&self.clock),
+        }
     }
 
     /// Now, in milliseconds, from the clock this executor reads.
@@ -883,7 +998,7 @@ impl Executor {
                 }
             };
             let sent = *first_sent.get_or_insert_with(Instant::now);
-            let (outcome, foreign) = self.attempt(&request, priority).await;
+            let (outcome, seen) = self.attempt(&request, priority).await;
             // The slot and the token are never held through a sleep.
             drop(slot);
             let error = match outcome {
@@ -893,15 +1008,9 @@ impl Executor {
                     return Ok(reply);
                 }
                 Err(error) => {
-                    off_host = foreign;
+                    off_host = seen.foreign;
                     let error = self.cap_wait(error);
-                    if let Some(delay) = self.cooldown_after(&error) {
-                        if foreign {
-                            self.limiter.cool_down(delay);
-                        } else {
-                            self.limiter.cool_down_shared(delay);
-                        }
-                    }
+                    self.rest_after(&error, seen.own_rest());
                     error
                 }
             };
@@ -964,6 +1073,7 @@ impl Executor {
                     url: &request.url,
                     max_body: self.spec.max_body,
                     public_only: request.public_only,
+                    safe_lan: request.safe_lan,
                 },
                 to,
                 (cap, deadline),
@@ -972,12 +1082,13 @@ impl Executor {
         .await
         .unwrap_or(Err(WireError::Transport(TransportKind::Timeout)));
         drop(slot);
-        let (outcome, bytes) = match fetched {
+        let mut seen = Seen::default();
+        let outcome = match fetched {
             Err(WireError::Write) => {
                 self.limiter.record_call(priority, CallOutcome::Failed, 0);
                 return Err(DownloadError::Write);
             }
-            Err(error) => (Err(wire_failure(provider, error, cap)), 0),
+            Err(error) => Err(wire_failure(provider, error, cap)),
             Ok(got) => {
                 let reply = Reply {
                     provider,
@@ -990,11 +1101,12 @@ impl Executor {
                     body: got.body,
                     peer_public: None,
                 };
-                let bytes = got.written.saturating_add(reply.body.len() as u64);
+                seen.body_bytes = got.written.saturating_add(reply.body.len() as u64);
+                seen.status = reply.status;
                 if let Some(wait) = cool_down(&reply) {
                     self.limiter.cool_down(wait.min(self.spec.retry_after_cap));
                 }
-                let outcome = if (300..400).contains(&reply.status) {
+                if (300..400).contains(&reply.status) {
                     Err(ProviderError::Redirect {
                         provider,
                         status: reply.status,
@@ -1016,12 +1128,11 @@ impl Executor {
                             .map(|()| got.written)
                         }
                     })
-                };
-                (outcome, bytes)
+                }
             }
         };
         self.limiter
-            .record_call(priority, CallOutcome::of(&outcome), bytes);
+            .record_call(priority, CallOutcome::of(&outcome), seen.body_bytes);
         match outcome {
             Ok(written) => {
                 self.limiter.clear_headerless_limits();
@@ -1030,9 +1141,7 @@ impl Executor {
             }
             Err(error) => {
                 let error = self.cap_wait(error);
-                if let Some(delay) = self.cooldown_after(&error) {
-                    self.limiter.cool_down_shared(delay);
-                }
+                self.rest_after(&error, seen.own_rest());
                 Err(DownloadError::Provider(self.finish(error)))
             }
         }
@@ -1056,32 +1165,23 @@ impl Executor {
         &self,
         request: &Request,
         priority: RequestPriority,
-    ) -> (Result<Reply, ProviderError>, bool) {
-        let mut body_bytes = 0;
-        let mut foreign = false;
+    ) -> (Result<Reply, ProviderError>, Seen) {
+        let mut seen = Seen::default();
         let deadline = request
             .large
             .map_or(self.spec.timeout, |(_, deadline)| deadline);
-        let outcome = tokio::time::timeout(
-            deadline,
-            self.exchange(request, &mut body_bytes, &mut foreign),
-        )
-        .await
-        .unwrap_or(Err(ProviderError::Transport {
-            provider: self.spec.source,
-            kind: TransportKind::Timeout,
-        }));
+        let outcome = tokio::time::timeout(deadline, self.exchange(request, &mut seen))
+            .await
+            .unwrap_or(Err(ProviderError::Transport {
+                provider: self.spec.source,
+                kind: TransportKind::Timeout,
+            }));
         self.limiter
-            .record_call(priority, CallOutcome::of(&outcome), body_bytes);
-        (outcome, foreign)
+            .record_call(priority, CallOutcome::of(&outcome), seen.body_bytes);
+        (outcome, seen)
     }
 
-    async fn exchange(
-        &self,
-        request: &Request,
-        body_bytes: &mut u64,
-        foreign: &mut bool,
-    ) -> Result<Reply, ProviderError> {
+    async fn exchange(&self, request: &Request, seen: &mut Seen) -> Result<Reply, ProviderError> {
         let provider = self.spec.source;
         let max_body = match (request.large, request.max_body) {
             (Some((cap, _)), _) => cap,
@@ -1106,10 +1206,11 @@ impl Executor {
                     url: &url,
                     max_body,
                     public_only,
+                    safe_lan: request.safe_lan,
                 })
                 .await;
             let raw = answer.map_err(|error| wire_failure(provider, error, max_body as u64))?;
-            *body_bytes = body_bytes.saturating_add(raw.body.len() as u64);
+            seen.body_bytes = seen.body_bytes.saturating_add(raw.body.len() as u64);
             if raw.peer_public == Some(true) {
                 public_only = true;
             }
@@ -1156,7 +1257,7 @@ impl Executor {
                             });
                         }
                         hops += 1;
-                        *foreign = (rule.foreign)(&request.url, &next);
+                        seen.foreign = (rule.foreign)(&request.url, &next);
                         url = next;
                         continue;
                     }
@@ -1166,6 +1267,7 @@ impl Executor {
                 reply: &reply,
                 now_unix: self.clock.now_unix(),
             });
+            seen.status = reply.status;
             return verdict.map(|()| reply);
         }
     }
@@ -1189,6 +1291,19 @@ impl Executor {
                 retry_after: cap(retry_after),
             },
             other => other,
+        }
+    }
+
+    /// Rest the row for the wait `error` carries, and the rows resting with
+    /// it unless the wait is this row's `own`.
+    fn rest_after(&self, error: &ProviderError, own: bool) {
+        let Some(delay) = self.cooldown_after(error) else {
+            return;
+        };
+        if own {
+            self.limiter.cool_down(delay);
+        } else {
+            self.limiter.cool_down_shared(delay);
         }
     }
 
@@ -1363,6 +1478,7 @@ mod tests {
             url,
             max_body: CAP,
             public_only: false,
+            safe_lan: false,
         })
         .await
     }

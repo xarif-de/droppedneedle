@@ -18,14 +18,14 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use super::plan::TaskPlan;
-use super::quarantine::RejectedCopies;
+use super::quarantine::{QUARANTINE_TTL_SECONDS, RejectedCopies};
 use super::source_tag::SourceTag;
 use super::sql;
 use super::state::{AttemptDisposition, AttemptState, TaskStatus};
 use crate::db::{ms_from_secs_f64 as ms, secs_f64_from_ms as secs};
 use crate::dispatch::DispatchOrigin;
 use crate::reason::Reason;
-use crate::requests::settle::{Fulfilled, on_task_settled};
+use crate::requests::settle::{Fulfilled, SettledTask, on_task_settled, task_request_key};
 
 /// Journal failures: the database's own, or a lifecycle write the journal
 /// refuses. A write closure over the journal fails with this type, so a
@@ -147,6 +147,18 @@ fn unknown_value(column: &str, value: String) -> rusqlite::Error {
 }
 
 impl TaskRow {
+    /// The key people wait for this download under: the stored key of a
+    /// request for what it fetches, or the download itself when a search
+    /// pick names no album. `None` for a song with no recording.
+    pub(crate) fn request_key(&self) -> Option<String> {
+        task_request_key(
+            &self.id,
+            &self.download_type,
+            &self.release_group_mbid,
+            self.recording_mbid.as_deref(),
+        )
+    }
+
     /// Decode one `download_tasks` row: the one mapper for the table.
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         let status_text: String = row.get("status")?;
@@ -303,14 +315,33 @@ impl AttemptRow {
     }
 }
 
-/// Quarantine (blocklist) row.
+/// An attempt and its client handle as stored.
+#[derive(Debug, Clone)]
+pub struct StoredAttempt {
+    /// The attempt.
+    pub row: AttemptRow,
+    /// The handle's JSON, empty when the attempt has none.
+    pub handle_json: String,
+}
+
+impl StoredAttempt {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            row: AttemptRow::from_row(row)?,
+            handle_json: row.get("handle_json")?,
+        })
+    }
+}
+
+/// One grouped quarantine (blocklist) attempt, with album metadata when a
+/// matching download task exists.
 #[derive(Debug, Clone)]
 pub struct QuarantineRow {
-    /// Row id.
+    /// Representative row id (used to delete the whole group).
     pub id: i64,
-    /// `soulseek`, `usenet`, or `plugin:<key>`.
+    /// `soulseek`, `usenet`, `deezer` or `plugin:<key>`.
     pub source: String,
-    /// Canonical source identity.
+    /// Representative stored identity (never sent on the wire).
     pub identity: String,
     /// Album scope for retry-clearing, when set.
     pub release_group_mbid: Option<String>,
@@ -320,25 +351,34 @@ pub struct QuarantineRow {
     pub reason_code: Option<Reason>,
     /// What that check found, when it was recorded.
     pub detail: Option<String>,
+    /// Block time (unix milliseconds, for exact keyset cursors).
+    pub quarantined_at_ms: i64,
     /// Block time (unix seconds; stored as milliseconds).
     pub quarantined_at: f64,
+    /// Blocked rows grouped under this attempt (file count for Soulseek).
+    pub file_count: i64,
+    /// Album title from the newest `download_tasks` row of this release group.
+    pub album_title: Option<String>,
+    /// Artist name from the newest `download_tasks` row of this release group.
+    pub artist_name: Option<String>,
 }
 
-impl QuarantineRow {
-    /// Decode one `download_quarantine` row: the one mapper for the table.
-    pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get("id")?,
-            source: row.get("source")?,
-            identity: row.get("identity")?,
-            release_group_mbid: row.get("release_group_mbid")?,
-            reason: row.get("reason")?,
-            reason_code: row
-                .get::<_, Option<String>>("reason_code")?
-                .and_then(|code| Reason::from_code(&code)),
-            detail: row.get("detail")?,
-            quarantined_at: secs(row.get("quarantined_at")?),
-        })
+impl From<sql::QuarantinePageRow> for QuarantineRow {
+    fn from(row: sql::QuarantinePageRow) -> Self {
+        Self {
+            id: row.id,
+            source: row.source,
+            identity: row.identity,
+            release_group_mbid: row.release_group_mbid,
+            reason: row.reason,
+            reason_code: row.reason_code.and_then(|code| Reason::from_code(&code)),
+            detail: row.detail,
+            quarantined_at_ms: row.quarantined_at,
+            quarantined_at: secs(row.quarantined_at),
+            file_count: row.file_count,
+            album_title: row.album_title,
+            artist_name: row.artist_name,
+        }
     }
 }
 
@@ -452,9 +492,10 @@ impl<'conn> DownloadStore<'conn> {
     }
 
     /// Settle the requests linked to `task_id`, which settled as `status`
-    /// at `now` (epoch seconds). The journal's own terminal writes call
-    /// this; the status sweep calls it for a task whose requests did not
-    /// follow it.
+    /// at `now` (epoch seconds), and land what it placed for whoever waits
+    /// for it (see [`on_task_settled`]). The journal's own terminal
+    /// writes call this; the status sweep calls it for a task whose
+    /// requests did not follow it.
     pub fn settle_requests(
         &self,
         task_id: &str,
@@ -462,7 +503,16 @@ impl<'conn> DownloadStore<'conn> {
         now: f64,
     ) -> Result<(), StoreError> {
         let at_ms = (now * 1000.0).round() as i64;
-        let moved = on_task_settled(self.conn, task_id, status, at_ms)?;
+        let Some(row) = self
+            .conn
+            .prepare_cached(sql::TASK_SETTLE_KEY.text())?
+            .query_row([task_id], sql::TaskSettleKey::read)
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let task = SettledTask::from_key(task_id, &row);
+        let moved = on_task_settled(self.conn, &task, status, at_ms)?;
         self.fulfilled.borrow_mut().extend(moved);
         Ok(())
     }
@@ -676,6 +726,11 @@ impl<'conn> DownloadStore<'conn> {
             .optional()?)
     }
 
+    /// The worker's admission order. Other queue views keep their own sort.
+    pub(super) fn queued_for_worker(&self) -> Result<Vec<TaskRow>, StoreError> {
+        self.rows(sql::QUEUED_FOR_WORKER.text(), [], TaskRow::from_row)
+    }
+
     /// Every task currently in one of the given statuses.
     pub fn list_active(&self, statuses: &[TaskStatus]) -> Result<Vec<TaskRow>, StoreError> {
         if statuses.is_empty() {
@@ -733,6 +788,16 @@ impl<'conn> DownloadStore<'conn> {
     pub fn touch_poll(&self, task_id: &str, now: f64) -> Result<(), StoreError> {
         self.conn
             .execute(sql::TOUCH_POLL.text(), rusqlite::params![ms(now), task_id])?;
+        Ok(())
+    }
+
+    /// Zero a live task's progress and remote-queue counters on failover or
+    /// fresh enqueue so stale numbers never bleed across attempts.
+    pub fn reset_task_progress(&self, task_id: &str, now: f64) -> Result<(), StoreError> {
+        self.conn.execute(
+            sql::RESET_TASK_PROGRESS.text(),
+            rusqlite::params![ms(now), task_id],
+        )?;
         Ok(())
     }
 
@@ -811,6 +876,28 @@ impl<'conn> DownloadStore<'conn> {
         attempt_id: &str,
         now: f64,
     ) -> Result<ReimportStart, StoreError> {
+        self.begin_reimport_with(task_id, attempt_id, now, sql::BEGIN_REIMPORT.text())
+    }
+
+    /// Start an automatic retry reimport: same atomic claim as
+    /// [`Self::begin_reimport`], while advancing `retry_count` so automatic
+    /// reimports stay bounded by the retry ceiling.
+    pub fn begin_auto_reimport(
+        &self,
+        task_id: &str,
+        attempt_id: &str,
+        now: f64,
+    ) -> Result<ReimportStart, StoreError> {
+        self.begin_reimport_with(task_id, attempt_id, now, sql::BEGIN_AUTO_REIMPORT.text())
+    }
+
+    fn begin_reimport_with(
+        &self,
+        task_id: &str,
+        attempt_id: &str,
+        now: f64,
+        update_sql: &str,
+    ) -> Result<ReimportStart, StoreError> {
         let reimportable = self
             .get_task(task_id)?
             .is_some_and(|task| matches!(task.status, TaskStatus::Failed | TaskStatus::Partial));
@@ -824,10 +911,8 @@ impl<'conn> DownloadStore<'conn> {
         if claimed == 0 {
             return Ok(ReimportStart::FilesGone);
         }
-        self.conn.execute(
-            sql::BEGIN_REIMPORT.text(),
-            rusqlite::params![ms(now), task_id],
-        )?;
+        self.conn
+            .execute(update_sql, rusqlite::params![ms(now), task_id])?;
         Ok(ReimportStart::Begun)
     }
 
@@ -958,6 +1043,33 @@ impl<'conn> DownloadStore<'conn> {
         )
     }
 
+    /// Stored handles of active or preserved Soulseek attempts excluding
+    /// `exclude_job_name` (when non-empty).
+    pub fn active_slskd_handles(&self, exclude_job_name: &str) -> Result<Vec<String>, StoreError> {
+        self.rows(
+            sql::ACTIVE_SLSKD_HANDLES.text(),
+            rusqlite::params![exclude_job_name],
+            |row| row.get(0),
+        )
+    }
+
+    /// Count wait-spending deferred landing decisions for one attempt so
+    /// landing wait budgets survive restarts without counting busy/outage rows.
+    pub fn deferred_decision_count(
+        &self,
+        task_id: &str,
+        attempt_id: &str,
+    ) -> Result<u32, StoreError> {
+        let refused =
+            droppedneedle_library::identify::sources::AcoustIdUnavailable::Refused.to_string();
+        let count: i64 = self.conn.query_row(
+            sql::DEFERRED_DECISIONS_FOR_ATTEMPT.text(),
+            rusqlite::params![task_id, attempt_id, refused],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    }
+
     /// Every attempt for a task, oldest first.
     pub fn list_attempts(&self, task_id: &str) -> Result<Vec<AttemptRow>, StoreError> {
         self.rows(
@@ -965,6 +1077,36 @@ impl<'conn> DownloadStore<'conn> {
             rusqlite::params![task_id],
             AttemptRow::from_row,
         )
+    }
+
+    /// [`Self::list_attempts`], each with its stored client handle.
+    pub fn attempts_with_handles(&self, task_id: &str) -> Result<Vec<StoredAttempt>, StoreError> {
+        self.rows(
+            sql::ATTEMPTS_FOR_TASK.text(),
+            rusqlite::params![task_id],
+            StoredAttempt::from_row,
+        )
+    }
+
+    /// The tasks in any of `statuses` and every attempt of theirs with its
+    /// stored client handle, oldest first within each task. Both reads
+    /// share one snapshot, so every listed task has all its attempts.
+    pub fn live_with_attempts(
+        &self,
+        statuses: &[TaskStatus],
+    ) -> Result<(Vec<TaskRow>, Vec<StoredAttempt>), StoreError> {
+        let tasks = self.list_active(statuses)?;
+        if tasks.is_empty() {
+            return Ok((tasks, Vec::new()));
+        }
+        let text = sql::attempts_of_tasks_in(ListLen::new(statuses.len()));
+        let wires = statuses.iter().map(|status| status.as_str());
+        let attempts = self.rows(
+            &text,
+            rusqlite::params_from_iter(wires),
+            StoredAttempt::from_row,
+        )?;
+        Ok((tasks, attempts))
     }
 
     /// Transition an attempt guarded by its revision (compare-and-swap).
@@ -1137,15 +1279,18 @@ impl<'conn> DownloadStore<'conn> {
         lease_seconds: f64,
     ) -> Result<Vec<AttemptRow>, StoreError> {
         let expires = now + lease_seconds;
-        self.conn.execute(
+        let mut claimed = self.rows(
             sql::CLAIM_CLEANUP.text(),
             rusqlite::params![worker_id, ms(expires), ms(now), limit],
-        )?;
-        self.rows(
-            sql::CLAIMED_ATTEMPTS.text(),
-            rusqlite::params![worker_id, ms(expires)],
             AttemptRow::from_row,
-        )
+        )?;
+        claimed.sort_by(|a, b| {
+            a.next_retry_at
+                .total_cmp(&b.next_retry_at)
+                .then_with(|| a.created_at.total_cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(claimed)
     }
 
     /// Record a deferred cleanup: bump failures, stamp the error, and push
@@ -1363,23 +1508,61 @@ impl<'conn> DownloadStore<'conn> {
         })))
     }
 
-    /// Every quarantine row, newest first (for the review surface).
-    pub fn list_quarantine(&self) -> Result<Vec<QuarantineRow>, StoreError> {
-        self.rows(sql::QUARANTINE_ALL.text(), [], QuarantineRow::from_row)
+    /// The stored handles of Soulseek copies a landing turned down as the
+    /// wrong album for one album.
+    pub fn album_wrong_album_copies(
+        &self,
+        release_group_mbid: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        if release_group_mbid.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.rows(
+            sql::ALBUM_WRONG_ALBUM_COPIES.text(),
+            [release_group_mbid.trim()],
+            |row| row.get(0),
+        )
     }
 
-    /// One page of quarantine entries, newest first.
+    /// The stored handles of Soulseek copies the landings of one task held
+    /// as a weak match.
+    pub fn task_weak_match_copies(&self, task_id: &str) -> Result<Vec<String>, StoreError> {
+        self.rows(sql::TASK_WEAK_MATCH_COPIES.text(), [task_id], |row| {
+            row.get(0)
+        })
+    }
+
+    /// One page of live quarantine groups inside the 7-day blocklist window,
+    /// newest first, after keyset cursor `(quarantined_at_ms, id)`, fetching up
+    /// to `limit + 1` rows for `Page::cut`, plus the total count of live
+    /// groups from the same pass.
     pub fn quarantine_page(
         &self,
-        page: i64,
-        page_size: i64,
-    ) -> Result<Vec<QuarantineRow>, StoreError> {
-        let offset = (page.max(1) - 1) * page_size;
-        self.rows(
+        now: f64,
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<(Vec<QuarantineRow>, u64), StoreError> {
+        let cutoff = ms(now - QUARANTINE_TTL_SECONDS);
+        let (before_ms, before_id) = after.unwrap_or((i64::MAX, i64::MAX));
+        let fetch = i64::try_from(limit.max(1)).unwrap_or(200).saturating_add(1);
+        let raw = self.rows(
             sql::QUARANTINE_PAGE.text(),
-            rusqlite::params![page_size, offset],
-            QuarantineRow::from_row,
-        )
+            rusqlite::params![cutoff, before_ms, before_id, fetch],
+            sql::QuarantinePageRow::read,
+        )?;
+        let total: i64 = if let Some(first) = raw.first() {
+            first.total_groups
+        } else if after.is_some() {
+            self.conn.query_row(
+                sql::QUARANTINE_GROUP_COUNT.text(),
+                rusqlite::params![cutoff],
+                |row| row.get(0),
+            )?
+        } else {
+            0
+        };
+        let rows = raw.into_iter().map(QuarantineRow::from).collect();
+        Ok((rows, u64::try_from(total).unwrap_or(0)))
     }
 
     /// Clear an album's blocklist on manual retry: an explicit "try again"
@@ -1394,14 +1577,12 @@ impl<'conn> DownloadStore<'conn> {
         Ok(removed as i64)
     }
 
-    /// Lift the album's blocklist entries for another edition: a song may
-    /// be taken from any edition of its album.
-    pub fn delete_edition_refusals_for_album(
-        &self,
-        release_group_mbid: &str,
-    ) -> Result<i64, StoreError> {
+    /// Lift the album's blocklist entries for another edition (a song may
+    /// be taken from any edition of its album) and for a quality outside the
+    /// range (the person may have widened it).
+    pub fn delete_refusals_for_album(&self, release_group_mbid: &str) -> Result<i64, StoreError> {
         let removed = self.conn.execute(
-            sql::DELETE_EDITION_REFUSALS_FOR_ALBUM.text(),
+            sql::DELETE_REFUSALS_FOR_ALBUM.text(),
             rusqlite::params![release_group_mbid],
         )?;
         Ok(removed as i64)
@@ -1476,20 +1657,5 @@ impl<'conn> DownloadStore<'conn> {
                 |row| row.get(0),
             )
             .optional()?)
-    }
-
-    /// Active (`downloading`/`processing`) tasks no poller has touched
-    /// within `threshold_seconds`. The reap sweep fails these; tasks with
-    /// a live owner are filtered by the caller before reaping.
-    pub fn list_unpolled_active(
-        &self,
-        now: f64,
-        threshold_seconds: f64,
-    ) -> Result<Vec<TaskRow>, StoreError> {
-        self.rows(
-            sql::UNPOLLED_ACTIVE.text(),
-            rusqlite::params![ms(now - threshold_seconds)],
-            TaskRow::from_row,
-        )
     }
 }

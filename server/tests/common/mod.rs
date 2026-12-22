@@ -64,21 +64,18 @@ fn test_http() -> HttpClientFactory {
 }
 
 /// A fresh directory under the system temp dir, removed with everything in
-/// it when dropped. Use this for every scratch path so test runs leave
-/// nothing behind.
+/// it when dropped. Wraps [`droppedneedle_kernel::test_support::ScratchDir`]
+/// for infallible test setup.
 #[derive(Debug)]
-pub struct ScratchDir {
-    path: PathBuf,
-}
+pub struct ScratchDir(droppedneedle_kernel::test_support::ScratchDir);
 
 impl ScratchDir {
-    /// Create `<tmp>/dn-it-<tag>-<pid>-<seq>`.
+    /// Create `<tmp>/dn-it-<tag>-<pid>-<seq>-<uuid>`.
     pub fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("dn-it-{tag}-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("scratch dir creates");
-        Self { path }
+        Self(
+            droppedneedle_kernel::test_support::ScratchDir::new(&format!("it-{tag}"))
+                .expect("scratch dir creates"),
+        )
     }
 }
 
@@ -86,19 +83,13 @@ impl std::ops::Deref for ScratchDir {
     type Target = Path;
 
     fn deref(&self) -> &Path {
-        &self.path
+        &self.0
     }
 }
 
 impl AsRef<Path> for ScratchDir {
     fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        self.0.as_ref()
     }
 }
 
@@ -107,6 +98,49 @@ impl Drop for ScratchDir {
 pub fn track_file(path: &Path) -> droppedneedle_library::tags::TrackFile<'_> {
     let folder = path.parent().expect("a file has a folder");
     droppedneedle_library::tags::TrackFile::new(folder, path)
+}
+
+/// `router` under the request wrapper: minted UUID request ids and the 5xx
+/// boundary with default compat error framing, for a test that serves its own
+/// routes without booting [`TestApp`].
+pub fn request_scope(router: axum::Router) -> axum::Router {
+    let boundary = droppedneedle::middleware::Boundary::new(
+        Arc::new(droppedneedle_kernel::ids::UuidGenerator),
+        Arc::new(|| None),
+        |path, head, query, status, retry_after| {
+            droppedneedle_compat::http::server_error_response(
+                path,
+                head,
+                query,
+                status,
+                retry_after,
+                &droppedneedle_compat::subsonic::Settings::default(),
+            )
+        },
+    );
+    router.layer(axum::middleware::from_fn_with_state(
+        boundary,
+        droppedneedle::middleware::request_scope,
+    ))
+}
+
+/// Wait for something the app does in its own time. `check` is asked
+/// again and again until it answers, for up to [`PATIENCE`]; `what`
+/// names the wait if it never does.
+pub async fn until<T, F>(what: &str, mut check: impl FnMut() -> F) -> T
+where
+    F: std::future::Future<Output = Option<T>>,
+{
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(found) = check().await {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        // Slower than the request limiter refills, so a check may ask
+        // the app each time round.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Ask again while the app answers busy (503 with `Retry-After`), waiting
@@ -161,6 +195,19 @@ pub async fn break_schema(db: &droppedneedle_kernel::db::Db, sql: &'static str) 
 
 /// Write a private copy of the migrated database to `path`, which must not
 /// exist yet. The migrations run once per test binary, not once per test.
+/// The library view of account `user_id` on the whole library: what a
+/// person reads with nothing removed.
+pub fn whole_view(user_id: &str) -> droppedneedle_catalog::local::view::LibraryView {
+    droppedneedle_catalog::local::view::LibraryView::mine(
+        &droppedneedle_auth::Principal::acting_for(
+            user_id,
+            droppedneedle_auth::Role::User,
+            droppedneedle_auth::LibrarySetting::WHOLE,
+            None,
+        ),
+    )
+}
+
 pub fn migrated_db(path: &Path) {
     droppedneedle_kernel::test_support::template::copy_to(path).expect("migrated database copies");
 }
@@ -339,11 +386,6 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
         wikipedia: at("wikipedia-{lang}"),
         commons: at("commons"),
         itunes: at("itunes/search"),
-        deezer: at("deezer"),
-        deezer_links: at("deezer-links"),
-        // Its own closed origin: pictures are allowed by origin, so the
-        // mock's origin must not count as Deezer's.
-        deezer_images: "http://127.0.0.1:9".to_owned(),
         cover_art_archive: at("coverart"),
         discogs: at("discogs"),
         lrclib: at("lrclib"),
@@ -360,6 +402,7 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
         spotify_cover_cdn: Some(at("spotify-cdn")),
         ticketmaster: at("ticketmaster"),
         skiddle: at("skiddle"),
+        jambase: at("jambase"),
         geocoding: at("geocoding"),
         musicbrainz: at("musicbrainz"),
         brainzmash: at("brainzmash"),

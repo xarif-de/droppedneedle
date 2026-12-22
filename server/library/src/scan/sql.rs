@@ -5,7 +5,7 @@
 // `sql!` needs a macro call in parentheses to take it as one part.
 #![allow(unused_parens, clippy::double_parens)]
 
-use droppedneedle_kernel::db::statement::{Choice, ListLen};
+use droppedneedle_kernel::db::statement::Choice;
 use droppedneedle_kernel::db::time::Millis;
 
 use crate::identify::sql::RELOOK_OPEN;
@@ -368,20 +368,32 @@ droppedneedle_kernel::sql! {
          COALESCE(a.grouping_locked, 0) = 1 AS album_grouping_locked, \
          COALESCE(t.album_artist_name_folded, '') AS album_artist_folded \
          FROM local_tracks t LEFT JOIN local_albums a ON a.id = t.local_album_id WHERE t.id = ?1";
-    pub(super) DIRECTORY_TRACKS_BELOW = "SELECT t.relative_path, t.tag_album_title, \
+    /// A track's folder depth: the slashes in its path, so a file directly
+    /// in the root is at 0 and one in `Artist/Album/` at 2. Migration 0227's
+    /// `idx_local_tracks_root_depth` repeats this text word for word: change
+    /// one and the planner walks the whole root.
+    fragment DEPTH_T = "(length(t.relative_path) - length(replace(t.relative_path, '/', '')))";
+    /// The root's (`?1`) indexed tracks at depth `?2`, as the compilation
+    /// pre-pass weighs them.
+    fragment FILES_AT_DEPTH = "SELECT t.relative_path, t.tag_album_title, \
          t.tag_album_artist_name, t.artist_name, t.embedded_release_mbid, \
          t.embedded_release_group_mbid, t.membership_locked = 1 AS locked, \
          COALESCE(a.grouping_locked, 0) = 1 AS album_grouping_locked \
          FROM local_tracks t LEFT JOIN local_albums a ON a.id = t.local_album_id \
-         WHERE t.root_id = ?1 AND t.availability = 'indexed' \
-         AND t.relative_path >= ?2 AND t.relative_path < ?3";
-    pub(super) DIRECTORY_TRACKS_ROOT = "SELECT t.relative_path, t.tag_album_title, \
-         t.tag_album_artist_name, t.artist_name, t.embedded_release_mbid, \
-         t.embedded_release_group_mbid, t.membership_locked = 1 AS locked, \
-         COALESCE(a.grouping_locked, 0) = 1 AS album_grouping_locked \
-         FROM local_tracks t LEFT JOIN local_albums a ON a.id = t.local_album_id \
-         WHERE t.root_id = ?1 AND +t.availability = 'indexed' \
-         AND instr(substr(t.relative_path, instr(t.relative_path, '/') + 1), '/') = 0";
+         WHERE t.root_id = ?1 AND " + DEPTH_T + " = ?2 AND +t.availability = 'indexed'";
+    /// [`FILES_AT_DEPTH`] in a folder: paths from `?3` (`folder/`) up to `?4`
+    /// (`folder0`).
+    pub(super) FOLDER_FILES = FILES_AT_DEPTH + " AND t.relative_path >= ?3 AND t.relative_path < ?4";
+    /// [`FILES_AT_DEPTH`] in the whole root: no path bound, so no path is cut off.
+    pub(super) ROOT_FILES = FILES_AT_DEPTH;
+    /// The paths at depth `?2` of root `?1`, every availability, read from the
+    /// index alone: the pre-pass takes the disc folders among them.
+    fragment PATHS_AT_DEPTH = "SELECT t.relative_path FROM local_tracks t \
+         WHERE t.root_id = ?1 AND " + DEPTH_T + " = ?2";
+    /// [`PATHS_AT_DEPTH`] in a folder, from `?3` (`folder/`) up to `?4` (`folder0`).
+    pub(super) FOLDER_PATHS = PATHS_AT_DEPTH + " AND t.relative_path >= ?3 AND t.relative_path < ?4";
+    /// [`PATHS_AT_DEPTH`] in the whole root.
+    pub(super) ROOT_PATHS = PATHS_AT_DEPTH;
     pub(super) TRACK_EXISTS = "SELECT EXISTS(SELECT 1 FROM local_tracks WHERE id = ?1)";
     pub(super) WRITE_TRACK_ROW = "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
          path_hash, file_size_bytes, file_mtime_ns, stat_revision, stat_revision_kind, \
@@ -552,7 +564,7 @@ droppedneedle_kernel::sql! {
     pub(super) ALBUMS_TRACKS_MOVED_TO = "SELECT DISTINCT t.local_album_id FROM library_scan_album_moves m \
              JOIN local_tracks t ON t.id = m.local_track_id \
              WHERE m.run_id = ?1 AND m.previous_album_id = ?2";
-    pub(super) REGROUPED_COUNTS = "SELECT (SELECT COUNT(DISTINCT m.local_track_id) FROM library_scan_album_moves m \
+    pub(super) REGROUPED_COUNTS = "SELECT (SELECT COUNT(DISTINCT t.id) FROM library_scan_album_moves m \
                JOIN local_tracks t ON t.id = m.local_track_id \
                WHERE m.run_id = ?1 AND m.previous_album_id = ?2 AND t.local_album_id = ?3) AS moved, \
              (SELECT COUNT(*) FROM local_tracks WHERE local_album_id = ?2) AS stayed";
@@ -681,18 +693,30 @@ droppedneedle_kernel::sql! {
                  COALESCE(started_at, ?4), \
                  COALESCE(started_at, ?4) \
                  FROM library_scan_runs WHERE id = ?1";
-    pub(super) STAMP_DEPARTURE_ARRIVALS = "UPDATE library_album_departures SET arrived_at = ( \
+    pub(super) DEPARTURES_TO_TIDY = "SELECT d.local_track_id, d.previous_album_id \
+         FROM library_album_departures d \
+         WHERE EXISTS (SELECT 1 FROM library_scan_album_moves m \
+           JOIN local_tracks t ON t.id = m.local_track_id \
+           WHERE m.run_id = ?1 AND m.local_track_id = d.local_track_id \
+           AND t.local_album_id <> m.previous_album_id) \
+         OR EXISTS (SELECT 1 FROM local_tracks t \
+           WHERE t.id = d.local_track_id AND t.local_album_id = d.previous_album_id) \
+         OR EXISTS (SELECT 1 FROM local_albums a \
+           WHERE a.id = d.previous_album_id AND a.retired_into_album_id IS NOT NULL)";
+    pub(super) STAMP_DEPARTURE_ARRIVAL = "UPDATE library_album_departures SET arrived_at = ( \
            SELECT COALESCE(started_at, ?2) FROM library_scan_runs \
            WHERE id = ?1) \
-         WHERE local_track_id IN (SELECT m.local_track_id FROM library_scan_album_moves m \
+         WHERE local_track_id = ?3 AND previous_album_id = ?4 \
+         AND EXISTS (SELECT 1 FROM library_scan_album_moves m \
            JOIN local_tracks t ON t.id = m.local_track_id \
-           WHERE m.run_id = ?1 AND t.local_album_id <> m.previous_album_id)";
-    pub(super) DROP_RETURNED_DEPARTURES = "DELETE FROM library_album_departures WHERE EXISTS (SELECT 1 FROM local_tracks t \
-           WHERE t.id = library_album_departures.local_track_id \
-           AND t.local_album_id = library_album_departures.previous_album_id) \
+           WHERE m.run_id = ?1 AND m.local_track_id = ?3 \
+           AND t.local_album_id <> m.previous_album_id)";
+    pub(super) DROP_RETURNED_DEPARTURE = "DELETE FROM library_album_departures \
+         WHERE local_track_id = ?1 AND previous_album_id = ?2 \
+         AND (EXISTS (SELECT 1 FROM local_tracks t \
+           WHERE t.id = ?1 AND t.local_album_id = ?2) \
          OR EXISTS (SELECT 1 FROM local_albums a \
-           WHERE a.id = library_album_departures.previous_album_id \
-           AND a.retired_into_album_id IS NOT NULL)";
+           WHERE a.id = ?2 AND a.retired_into_album_id IS NOT NULL))";
     pub(super) OFFER_HELD_BACK = "SELECT DISTINCT t.local_album_id FROM library_scan_album_moves m \
              JOIN local_tracks t ON t.id = m.local_track_id \
              JOIN library_scan_inventory i ON i.run_id = m.run_id AND i.root_id = m.root_id \
@@ -826,35 +850,19 @@ droppedneedle_kernel::sql! {
                  error_code = NULL, discovery_generation = discovery_generation + 1, \
                  walk_revision = NULL \
                  WHERE run_id = ?1 AND discovery_state != 'completed'";
-    pub(super) RECOUNT_DISCOVERED = "UPDATE library_scan_runs SET discovered_count = ( \
-                 SELECT COUNT(*) FROM library_scan_inventory i \
-                 JOIN library_scan_run_scopes s ON s.run_id = i.run_id \
-                 AND s.root_id = i.root_id AND s.relative_path = i.scope_relative_path \
-                 WHERE i.run_id = ?1 AND s.discovery_generation = i.discovery_generation \
-                 ), row_revision = row_revision + 1 WHERE id = ?1";
-    pub(super) FINALIZE_DISCOVERY = "UPDATE library_scan_runs SET total_count = ( \
-                 SELECT COUNT(*) FROM library_scan_inventory i \
-                 JOIN library_scan_run_scopes s ON s.run_id = i.run_id \
-                 AND s.root_id = i.root_id AND s.relative_path = i.scope_relative_path \
-                 WHERE i.run_id = ?1 AND s.discovery_generation = i.discovery_generation \
-                 ), discovered_count = ( \
-                 SELECT COUNT(*) FROM library_scan_inventory i \
-                 JOIN library_scan_run_scopes s ON s.run_id = i.run_id \
-                 AND s.root_id = i.root_id AND s.relative_path = i.scope_relative_path \
-                 WHERE i.run_id = ?1 AND s.discovery_generation = i.discovery_generation \
-                 ), updated_at = ?2, row_revision = row_revision + 1, \
+    /// The run's (`?1`) current-generation inventory rows, counted from
+    /// the scopes so each scope is one index seek and stale rows are never
+    /// read. The CROSS JOIN keeps the scopes outer.
+    pub(super) CURRENT_INVENTORY_COUNT = "SELECT COUNT(*) FROM library_scan_run_scopes s \
+                 CROSS JOIN library_scan_inventory i ON i.run_id = s.run_id \
+                 AND i.root_id = s.root_id AND i.scope_relative_path = s.relative_path \
+                 AND i.discovery_generation = s.discovery_generation \
+                 WHERE s.run_id = ?1";
+    pub(super) SET_DISCOVERED_COUNT = "UPDATE library_scan_runs SET discovered_count = ?2, \
+                 row_revision = row_revision + 1 WHERE id = ?1";
+    pub(super) FINALIZE_DISCOVERY = "UPDATE library_scan_runs SET total_count = ?2, \
+                 discovered_count = ?2, updated_at = ?3, row_revision = row_revision + 1, \
                  event_revision = event_revision + 1 WHERE id = ?1";
-    pub(super) INVENTORY_FOR_RUN = "SELECT i.root_id, i.relative_path, i.absolute_path, i.file_size_bytes, \
-                 i.file_mtime_ns, i.stat_revision, i.effective_policy, i.comparison_result, \
-                 i.policy_revision, COALESCE(i.local_track_id, t.id) AS local_track_id, \
-                 i.scope_relative_path \
-                 FROM library_scan_inventory i \
-                 JOIN library_scan_run_scopes s ON s.run_id = i.run_id \
-                 AND s.root_id = i.root_id AND s.relative_path = i.scope_relative_path \
-                 LEFT JOIN local_tracks t ON t.root_id = i.root_id \
-                 AND t.relative_path = i.relative_path \
-                 WHERE i.run_id = ?1 AND s.discovery_generation = i.discovery_generation \
-                 ORDER BY i.rowid DESC LIMIT ?2";
     pub(super) INVENTORY_PAGE = "SELECT i.root_id, i.relative_path, i.absolute_path, i.file_size_bytes, \
                  i.file_mtime_ns, i.stat_revision, i.effective_policy, i.comparison_result, \
                  i.policy_revision, i.local_track_id, i.scope_relative_path \
@@ -1091,8 +1099,9 @@ droppedneedle_kernel::sql! {
     /// at the new one. One read: the open and waiting rows by the state index
     /// (the open states listed are every state `fenced_by!` does not call
     /// terminal), the rows moved since the run's earliest walk by their
-    /// revision. The CROSS JOIN keeps the fencing rows outer, so tracks are
-    /// read by id: without statistics SQLite 3.54 would walk them instead.
+    /// revision. The CROSS JOINs pin the order with the fencing rows outer,
+    /// so tracks and replacements are read by key whatever the planner's
+    /// statistics: without statistics SQLite 3.54 would walk every track.
     pub(super) FENCED_PATHS = "WITH fencing AS ( \
        SELECT id, state, fence_revision, track_id, source_root, source_rel, dest_root, dest_rel \
          FROM library_publish_journal \
@@ -1105,7 +1114,7 @@ droppedneedle_kernel::sql! {
        SELECT state, fence_revision, track_id FROM fencing WHERE track_id IS NOT NULL \
        UNION ALL \
        SELECT f.state, f.fence_revision, r.replaced_track_id FROM fencing f \
-         JOIN library_publish_replacements r ON r.journal_id = f.id \
+         CROSS JOIN library_publish_replacements r ON r.journal_id = f.id \
          WHERE r.replaced_track_id IS NOT NULL) \
      SELECT t.root_id, t.relative_path FROM named j CROSS JOIN local_tracks t ON t.id = j.track_id \
       WHERE EXISTS (SELECT 1 FROM library_scan_run_scopes s WHERE s.run_id = ?1 \
@@ -1199,8 +1208,6 @@ droppedneedle_kernel::sql! {
     pub(super) MISSING_CATALOG_PATHS = "SELECT t.relative_path, " + (held_back!("?3", "t")) + " AS held_back FROM local_tracks t \
              WHERE t.root_id = ?1 AND t.availability = 'indexed' AND " + IN_SCOPE + " \
              AND " + (walked_past!("?3")) + " ORDER BY t.relative_path";
-    /// Catalog tracks under any of a list of scopes, each counted once. Each scope binds its root and path.
-    family SCOPES_TRACK_COUNT = scopes_track_count;
     /// Saved compat bookmarks whose track row is gone.
     pub(super) DROP_ORPHAN_BOOKMARKS = "DELETE FROM compat_bookmarks WHERE " + (track_gone!("compat_bookmarks"));
     pub(super) USERS_WITH_ORPHAN_QUEUE_ITEMS = "SELECT DISTINCT user_id FROM compat_play_queue_items WHERE " + (track_gone!("compat_play_queue_items"));
@@ -1220,7 +1227,7 @@ droppedneedle_kernel::sql! {
     /// Mark one listed path (`?2` under root `?1`) missing at `?3`, only while run `?4` still walked past it.
     pub(super) MARK_WALKED_PAST_MISSING = "UPDATE local_tracks AS t SET availability = 'missing', missing_at = ?3 \
      WHERE t.root_id = ?1 AND t.relative_path = ?2 AND t.availability = 'indexed' AND " + (walked_past!("?4"));
-    /// Whether run `?1` lifts the hold aliased `h`: the run completed and walked a folder covering it to the end, refused no folder covering it or inside it, held back no folder equal to or inside it (nor any ancestor unless `h` itself was confirmed for this run), and either the admin confirmed `h` for this run or no file under it went missing in the run from an album that holds no indexed file and is not merged into another. `?2` is now, for a run with no start.
+    /// Whether run `?1` lifts the hold aliased `h`: the run completed and walked a folder covering it to the end, refused no folder covering it or inside it, held back no folder equal to or inside it (nor any ancestor unless `h` itself was confirmed for this run), and either the admin confirmed `h` for this run or no file under it went missing in the run from an album that holds no indexed file and is not merged into another. `?2` is now, for a run with no start. `+t.root_id` keeps the missing-track read on the run's missing tracks: before the new depth index has statistics the planner would walk the whole root by it, once per held folder.
     pub(super) fragment HOLD_LIFTS = "EXISTS (SELECT 1 FROM library_scan_runs r \
        JOIN library_scan_run_scopes s ON s.run_id = r.id \
        WHERE r.id = ?1 AND r.state = 'completed' AND s.root_id = h.root_id \
@@ -1236,7 +1243,7 @@ droppedneedle_kernel::sql! {
        WHERE c.run_id = ?1 AND c.root_id = h.root_id AND c.relative_path = h.relative_path) \
        OR NOT EXISTS (SELECT 1 FROM local_tracks t \
          JOIN local_albums a ON a.id = t.local_album_id \
-         WHERE t.availability = 'missing' AND t.root_id = h.root_id \
+         WHERE t.availability = 'missing' AND +t.root_id = h.root_id \
          AND t.missing_at >= (SELECT COALESCE(started_at, ?2) \
            FROM library_scan_runs WHERE id = ?1) \
          AND " + (covers!("h.relative_path", "t.relative_path")) + " AND a.retired_into_album_id IS NULL \
@@ -1301,7 +1308,7 @@ droppedneedle_kernel::sql! {
         policy_revision: String,
         estimated_count: Option<i64>,
     }
-    pub(super) row InventoryRow for [INVENTORY_FOR_RUN, INVENTORY_PAGE] {
+    pub(super) row InventoryRow for [INVENTORY_PAGE] {
         root_id: String,
         relative_path: String,
         absolute_path: String,
@@ -1422,7 +1429,7 @@ droppedneedle_kernel::sql! {
         album_grouping_locked: bool,
         album_artist_folded: String,
     }
-    pub(super) row DirectoryTrackRow for [DIRECTORY_TRACKS_BELOW, DIRECTORY_TRACKS_ROOT] {
+    pub(super) row DirectoryTrackRow for [FOLDER_FILES, ROOT_FILES] {
         relative_path: String,
         tag_album_title: Option<String>,
         tag_album_artist_name: Option<String>,
@@ -1553,6 +1560,10 @@ droppedneedle_kernel::sql! {
         local_album_id: String,
         relative_path: String,
     }
+    pub(super) row DepartureToTidy for [DEPARTURES_TO_TIDY] {
+        local_track_id: String,
+        previous_album_id: String,
+    }
     pub(super) row FencedPath for [FENCED_PATHS] {
         root_id: String,
         relative_path: String,
@@ -1612,23 +1623,6 @@ droppedneedle_kernel::sql! {
         folded_name: String,
         source: GenreSource,
     }
-}
-
-pub(super) fn scopes_track_count(scopes: ListLen) -> String {
-    let clauses: Vec<String> = (0..scopes.get())
-        .map(|index| {
-            let root = 2 * index + 1;
-            let path = root + 1;
-            format!(
-                "(root_id = ?{root} AND (?{path} = '.' OR relative_path = ?{path} \
-                 OR (relative_path > ?{path} || '/' AND relative_path < ?{path} || '0')))"
-            )
-        })
-        .collect();
-    format!(
-        "SELECT COUNT(*) FROM local_tracks WHERE {}",
-        clauses.join(" OR ")
-    )
 }
 
 pub(super) fn add_to_counter(counter: Counter) -> String {

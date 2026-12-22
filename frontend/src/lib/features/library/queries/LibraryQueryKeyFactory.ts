@@ -7,6 +7,9 @@ type Schemas = components['schemas'];
 
 // A long list's params, without its cursor: a list's pages share one key.
 export interface LibraryV3AlbumsParams {
+	/** Which albums the list draws from: the caller's library (default), the server, or (admins) nobody's. */
+	view?: Schemas['LibraryViewKind'];
+	includeServerPlays?: boolean;
 	missingTracks?: boolean;
 	limit: number;
 	sort?: Schemas['AlbumListSort'];
@@ -28,11 +31,15 @@ export interface LibraryV3AlbumsParams {
 	ratingMode?: Schemas['RatingMode'];
 	/** Only the caller's favourites; without a sort, the newest first. */
 	favorites?: boolean;
+	/** JSON-encoded compound rule group (`AlbumRuleGroup`). */
+	ruleGroup?: string;
 	/** The shuffle `sort: 'random'` reads by position; read only by the block reads. */
 	seed?: number;
 }
 
 export interface LibraryV3ArtistsParams {
+	/** Which albums the list draws from: the caller's library (default), the server, or (admins) nobody's. */
+	view?: Schemas['LibraryViewKind'];
 	limit: number;
 	sort?: Schemas['ArtistListSort'];
 	order?: Schemas['ListOrder'];
@@ -48,11 +55,16 @@ export interface LibraryV3ArtistsParams {
 	ratingMode?: Schemas['RatingMode'];
 	/** Only the caller's favourites; without a sort, the newest first. */
 	favorites?: boolean;
+	/** JSON-encoded compound rule group (`ArtistRuleGroup`). */
+	ruleGroup?: string;
 	/** The caller's play figures for each artist on a page; the letters route reads none. */
 	includePlayStats?: boolean;
+	includeServerPlays?: boolean;
 }
 
 export interface LibraryV3TracksParams {
+	/** Which albums the list draws from: the caller's library (default), the server, or (admins) nobody's. */
+	view?: Schemas['LibraryViewKind'];
 	limit: number;
 	sort?: Schemas['TrackListSort'];
 	order?: Schemas['ListOrder'];
@@ -69,8 +81,13 @@ export interface LibraryV3TracksParams {
 	ratingMode?: Schemas['RatingMode'];
 	/** Only the caller's favourites; without a sort, the newest first. */
 	favorites?: boolean;
+	/** JSON-encoded compound rule group (`TrackRuleGroup`). */
+	ruleGroup?: string;
 	/** The shuffle `sort: 'random'` reads by position; read only by the block reads. */
 	seed?: number;
+	/** The caller's play figures for each track on a page; the letters route reads none. */
+	includePlayStats?: boolean;
+	includeServerPlays?: boolean;
 }
 
 /** A long list's params for its letter index: the filters and order, no page size. */
@@ -145,6 +162,19 @@ export const LibraryQueryKeyFactory = {
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'album-formats'] as const,
 		tracks: (userId: LibraryV3UserId, params: LibraryV3TracksParams) =>
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'tracks', params] as const,
+		albumCount: (userId: LibraryV3UserId, params: LibraryV3AlbumsParams) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'album-count', params] as const,
+		artistCount: (userId: LibraryV3UserId, params: LibraryV3ArtistsParams) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'artist-count', params] as const,
+		trackCount: (userId: LibraryV3UserId, params: LibraryV3TracksParams) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'track-count', params] as const,
+		artistSearch: (
+			userId: LibraryV3UserId,
+			q: string,
+			scope: Schemas['ArtistListScope'],
+			limit: number
+		) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'artist-search', scope, limit, q] as const,
 		artistThumbs: (userId: LibraryV3UserId) =>
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'artist-thumbs'] as const,
 		albumDetail: (userId: LibraryV3UserId, albumId: string) =>
@@ -153,6 +183,9 @@ export const LibraryQueryKeyFactory = {
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'album-copies', albumId] as const,
 		albumTracks: (userId: LibraryV3UserId, albumId: string, params: LibraryV3PageParams) =>
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'album-tracks', albumId, params] as const,
+		// The playable copies of a track's verified recording.
+		trackCopies: (userId: LibraryV3UserId, trackId: string) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'track-copies', trackId] as const,
 		artistDetail: (userId: LibraryV3UserId, artistId: string) =>
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'artist-detail', artistId] as const,
 		artistAlbums: (userId: LibraryV3UserId, artistId: string, params: LibraryV3CursorParams) =>
@@ -176,6 +209,15 @@ export const LibraryQueryKeyFactory = {
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'album-search', q] as const,
 		stats: (userId: LibraryV3UserId) =>
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'stats'] as const,
+		// The library's genres, most tracks first.
+		genres: (userId: LibraryV3UserId) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'genres'] as const,
+		// An artist's albums the library lacks, from what is already kept.
+		artistGap: (userId: LibraryV3UserId, artistId: string) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'artist-gap', artistId] as const,
+		// One of Home's library shelves: its list and the query it reads it with.
+		homeShelf: (userId: LibraryV3UserId, entity: string, query: Record<string, unknown>) =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'home-shelf', entity, query] as const,
 		edition: (userId: LibraryV3UserId, albumId: string) =>
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'edition', albumId] as const,
 		editionPlanPrefix: (userId: LibraryV3UserId, albumId: string) =>
@@ -211,23 +253,26 @@ export const LibraryQueryKeyFactory = {
 			[...LibraryQueryKeyFactory.catalog.recycleBinPrefix(userId), 'summary'] as const,
 		recycleBinStatus: (userId: LibraryV3UserId) =>
 			[...LibraryQueryKeyFactory.catalog.recycleBinPrefix(userId), 'status'] as const,
-		duplicates: (userId: LibraryV3UserId) =>
-			[...LibraryQueryKeyFactory.catalog.root(userId), 'duplicates'] as const,
+		duplicates: (userId: LibraryV3UserId, kind: 'albums' | 'recordings' = 'albums') =>
+			[...LibraryQueryKeyFactory.catalog.root(userId), 'duplicates', kind] as const,
 		unconfirmedPrefix: (userId: LibraryV3UserId) =>
 			[...LibraryQueryKeyFactory.catalog.root(userId), 'unconfirmed'] as const,
 		unconfirmed: (userId: LibraryV3UserId, state: string) =>
 			[...LibraryQueryKeyFactory.catalog.unconfirmedPrefix(userId), state] as const
 	},
 	activity: (userId: LibraryV3UserId) => key(userScope(userId), 'library', 'activity'),
+	// Where one album stands in every account's library, for the admin's
+	// "Add to someone's library" picker.
+	albumPeoplePrefix: () => key(ADMIN, 'library', 'album-people'),
+	albumPeople: (albumId: string) =>
+		[...LibraryQueryKeyFactory.albumPeoplePrefix(), albumId] as const,
 	membership: (userId: LibraryV3UserId, albumIds: string[]) =>
 		key(userScope(userId), 'library', 'membership', [...albumIds].sort()),
 	currentRuns: () => [...operations(), 'current-runs'] as const,
-	heldScopes: () => [...operations(), 'held-scopes'] as const,
 	runHistory: (cursor: string | undefined) =>
 		[...operations(), 'run-history', cursor ?? 'first'] as const,
 	run: (runId: string) => [...operations(), 'run', runId] as const,
 	runFailures: (runId: string) => [...operations(), 'run-failures', runId] as const,
-	runEstimate: (scopeIds: string[]) => [...operations(), 'estimate', [...scopeIds].sort()] as const,
 	reviewsPrefix: reviews,
 	reviews: (params: object) => [...reviews(), params] as const,
 	reviewCount: (params: object) => [...reviews(), 'count', params] as const,
@@ -247,35 +292,6 @@ export const LibraryQueryKeyFactory = {
 	repairFindings: (jobId: string, findingCategory: string, cursor: string | undefined) =>
 		[
 			...LibraryQueryKeyFactory.repairsPrefix(),
-			'findings',
-			jobId,
-			findingCategory,
-			cursor ?? 'first'
-		] as const,
-	// The caller's identity reports sit beside the admin operations, so
-	// `everyScope('library', 'operations')` refreshes both.
-	identityPreparationsPrefix: (userId: LibraryV3UserId) =>
-		key(userScope(userId), 'library', 'operations', 'identity-preparations'),
-	identityPreparations: (userId: LibraryV3UserId, cursor: string | undefined) =>
-		[
-			...LibraryQueryKeyFactory.identityPreparationsPrefix(userId),
-			'history',
-			cursor ?? 'first'
-		] as const,
-	identityPreparationEstimate: (userId: LibraryV3UserId, rootIds: string[]) =>
-		[
-			...LibraryQueryKeyFactory.identityPreparationsPrefix(userId),
-			'estimate',
-			[...rootIds].sort()
-		] as const,
-	identityPreparationFindings: (
-		userId: LibraryV3UserId,
-		jobId: string,
-		findingCategory: string,
-		cursor: string | undefined
-	) =>
-		[
-			...LibraryQueryKeyFactory.identityPreparationsPrefix(userId),
 			'findings',
 			jobId,
 			findingCategory,

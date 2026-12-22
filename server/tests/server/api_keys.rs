@@ -402,6 +402,19 @@ async fn scopes_and_csrf_exemption() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        app.clone(),
+        "POST",
+        "/api/v3/covers/refresh",
+        &[("x-api-key", ro_key.as_str())],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "read_only key refused on POST /api/v3/covers/refresh"
+    );
 
     // full_access: normal writes succeed without Origin (CSRF exempt), even with foreign Origin.
     let (status, _, _) = call(
@@ -416,6 +429,19 @@ async fn scopes_and_csrf_exemption() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        app.clone(),
+        "POST",
+        "/api/v3/covers/refresh",
+        &[("x-api-key", full_key.as_str())],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "full_access admin key reaches POST /api/v3/covers/refresh"
+    );
 
     // full_access still blocked on every global denylist route.
     let global_denied = [
@@ -434,8 +460,10 @@ async fn scopes_and_csrf_exemption() {
         ("PUT", "/api/v3/me/email"),
         ("GET", "/api/v3/me/app-passwords"),
         ("GET", "/api/v3/me/connections"),
+        ("GET", "/api/v3/admin/scrobble-servers"),
         ("GET", "/api/v3/remotes/jellyfin/connection"),
         ("GET", "/api/v3/settings/security"),
+        ("PUT", "/api/v3/settings/new-accounts"),
         ("GET", "/api/v3/settings/oidc"),
         ("GET", "/api/v3/settings/jellyfin"),
         ("GET", "/api/v3/settings/plex"),
@@ -733,6 +761,7 @@ fn openapi_routes_align_with_api_key_scope_policy() {
                 || path.starts_with("/api/v3/plugins")
                 || path.starts_with("/api/v3/admin/users")
                 || path.starts_with("/api/v3/settings/security")
+                || path.starts_with("/api/v3/settings/new-accounts")
                 || path.starts_with("/api/v3/settings/oidc")
                 || path.starts_with("/api/v3/settings/jellyfin")
                 || path.starts_with("/api/v3/settings/plex")
@@ -761,6 +790,17 @@ fn openapi_routes_align_with_api_key_scope_policy() {
                 );
             }
         }
+    }
+    // An admin's changes to people's libraries sit under the users prefix.
+    for path in [
+        "/api/v3/admin/users/{id}/library",
+        "/api/v3/admin/users/library/albums",
+        "/api/v3/admin/users/library/albums/{album_id}",
+    ] {
+        assert!(
+            checked_sensitive.contains(path),
+            "{path} is denied to API keys"
+        );
     }
     assert!(
         checked_sensitive.len() >= 15,

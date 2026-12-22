@@ -61,6 +61,11 @@ pub struct SourceHandle {
     /// item from its client: discard and abort leave it there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// Kernel wall-clock time (epoch milliseconds) when this attempt finished
+    /// enqueuing at its client. Used to bound slskd `?includeRemoved=true`
+    /// fallback records to this attempt's window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueued_at_ms: Option<i64>,
 }
 
 impl SourceHandle {
@@ -77,6 +82,7 @@ impl SourceHandle {
             release_identity: String::new(),
             pinned: false,
             adopted: false,
+            enqueued_at_ms: None,
         }
     }
 }
@@ -226,6 +232,10 @@ pub trait DownloadSource: Send + Sync {
     fn mount_healthy<'a>(&'a self, _handle: &'a SourceHandle) -> BoxFuture<'a, Option<bool>> {
         Box::pin(async { None })
     }
+
+    /// Notify the source of an attempt failure so sources with per-peer state
+    /// (such as Soulseek peer cooldowns) can demote the failing peer.
+    fn note_attempt_failure(&self, _handle: &SourceHandle, _reason: Reason) {}
 }
 
 /// Ownership lookups the orphan reconciler needs. Kept as a trait (rather

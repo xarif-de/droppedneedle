@@ -6,6 +6,7 @@
 	import SmartPlaylistTracks from '$lib/features/playlists/components/SmartPlaylistTracks.svelte';
 	import {
 		createDeleteSmartPlaylistMutation,
+		formatSmartPlaylistSort,
 		getSmartPlaylistQuery,
 		getSmartTracksQuery
 	} from '$lib/features/playlists/queries/smart.svelte';
@@ -27,17 +28,20 @@
 	const currentId = $derived(authStore.user?.id + '/' + params.id);
 	let editingId = $state<string | null>(null);
 	let deleteOpen = $state(false);
+	let deleteTarget = $state<{ id: string; revision: number; userId: string }>();
 
 	const tracks = $derived(matches.data?.pages.flatMap((page) => page.items) ?? []);
-	const total = $derived(matches.data?.pages[0]?.total ?? null);
-	// The first few albums' covers make the sleeve.
+	const total = $derived(matches.data?.pages[0]?.total ?? definition.data?.track_count ?? null);
+	// Use server summary covers on first paint; fall back to first-page track covers only if empty.
 	const coverUrls = $derived.by(() => {
+		const summaryCovers = definition.data?.cover_urls ?? [];
+		if (summaryCovers.length > 0) return summaryCovers;
 		const albums: string[] = [];
 		const urls: string[] = [];
 		for (const track of tracks) {
 			if (urls.length === 4) break;
 			if (albums.includes(track.album_id)) continue;
-			const url = libraryCoverPath(track.album_id, track.release_group_mbid, track.art_missing);
+			const url = libraryCoverPath(track.album_id, track.art_missing);
 			if (url) {
 				albums.push(track.album_id);
 				urls.push(url);
@@ -51,10 +55,25 @@
 		void queue.playFrom(params.id, { tracks, next }, index);
 	}
 
+	function playAll() {
+		if (definition.data?.sort === 'random' && matches.data) {
+			playFrom(0);
+			return;
+		}
+		void queue.play(params.id);
+	}
+
+	function shuffleAll() {
+		if (definition.data?.sort === 'random' && matches.data) {
+			playFrom(0);
+			return;
+		}
+		void queue.shuffle(params.id);
+	}
+
 	async function confirmDelete() {
-		const userId = authStore.user?.id;
-		if (!userId) return;
-		await remove.mutateAsync({ id: params.id, userId });
+		if (!deleteTarget) return;
+		await remove.mutateAsync(deleteTarget);
 		await goto(withBasePath('/playlists'));
 	}
 </script>
@@ -70,10 +89,15 @@
 			{coverUrls}
 			{total}
 			starting={queue.starting}
-			onplay={() => void queue.play(playlist.id)}
-			onshuffle={() => void queue.shuffle(playlist.id)}
+			onplay={playAll}
+			onshuffle={shuffleAll}
 			onedit={() => (editingId = currentId)}
-			ondelete={() => (deleteOpen = true)}
+			ondelete={() => {
+				const userId = authStore.user?.id;
+				if (!userId) return;
+				deleteTarget = { id: playlist.id, revision: playlist.revision, userId };
+				deleteOpen = true;
+			}}
 		/>
 		<div class="mx-auto w-full max-w-7xl px-4 pb-10 sm:px-6 lg:px-8">
 			<QueryBoundary
@@ -83,11 +107,12 @@
 			>
 				{#snippet empty()}
 					<PaperPanel>
-						<p class="px-6 py-10 text-center text-sm">No songs match this rule yet.</p>
+						<p class="px-6 py-10 text-center text-sm">No tracks match these rules yet.</p>
 					</PaperPanel>
 				{/snippet}
 				<SmartPlaylistTracks
 					{tracks}
+					sortLabel={formatSmartPlaylistSort(playlist.sort, playlist.order)}
 					hasMore={matches.hasNextPage}
 					loadingMore={matches.isFetchingNextPage}
 					loadMoreError={matches.isFetchNextPageError}
@@ -97,7 +122,12 @@
 			</QueryBoundary>
 		</div>
 		{#if editingId === currentId}
-			<SmartPlaylistEditor {playlist} onclose={() => (editingId = null)} />
+			<SmartPlaylistEditor
+				{playlist}
+				onclose={() => (editingId = null)}
+				oncreated={(saved) =>
+					void goto(withBasePath('/playlists/smart/' + encodeURIComponent(saved.id)))}
+			/>
 		{/if}
 		<ConfirmDialog
 			bind:open={deleteOpen}

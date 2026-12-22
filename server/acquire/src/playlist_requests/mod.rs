@@ -51,7 +51,9 @@ use crate::requests::batches::models::{BatchOutcome, BatchSource};
 use crate::requests::batches::store::{BatchHead, BatchItem, BatchStore, NewBatch};
 use crate::requests::error::RequestsError;
 use crate::requests::ledger::{ApprovalState, RequestStatus};
-use crate::requests::models::{RequestKind, RequestTaskState, TrackIntake, TrackIntakeResponse};
+use crate::requests::models::{
+    RequestKind, RequestTaskState, TrackAsk, TrackIntake, TrackIntakeResponse,
+};
 use crate::requests::service::RequestsService;
 use crate::spotify_sync::store::SyncStore;
 
@@ -241,7 +243,7 @@ impl PlaylistRequests {
             .owner(owner)
             .await
             .map_err(failed)?
-            .is_some_and(|(role, _)| role.is_curator());
+            .is_some_and(|owner| owner.role().is_curator());
         let granted = curator || sync.grant == Some(ApprovalState::Approved);
         if !sync.enabled || !granted {
             return Ok(HashSet::new());
@@ -363,7 +365,12 @@ impl PlaylistRequests {
         }
         let wanted = wanted_albums(&tracks);
         let groups: Vec<String> = wanted.iter().map(|album| album.group.clone()).collect();
-        let owned = self.library.owned_albums(&groups).await?;
+        // The held door, before the request quota's room cut: albums the
+        // server holds whole join the presser's library and count as held.
+        let service = RequestsService::new(&self.requests);
+        let held =
+            crate::requests::service::add_held_albums(&self.requests.library, caller, &groups)
+                .await?;
         let statuses = self
             .requests
             .store
@@ -382,7 +389,7 @@ impl PlaylistRequests {
         let mut asks = Vec::new();
         for album in wanted {
             let status = statuses.get(&album.group).map(|state| state.0);
-            if owned.contains(&album.group) {
+            if held.contains_key(&album.group) {
                 result.in_library += 1;
             } else if status
                 .is_some_and(|status| status.is_active() || status == RequestStatus::Cancelling)
@@ -434,10 +441,7 @@ impl PlaylistRequests {
             items,
             made_from: None,
         };
-        match RequestsService::new(&self.requests)
-            .file_discovery_batch(caller, batch)
-            .await?
-        {
+        match service.file_discovery_batch(caller, batch).await? {
             BatchFiling::Filed => {}
             BatchFiling::Taken { .. } => return self.filed_before(caller, &head).await,
         }
@@ -489,7 +493,7 @@ impl PlaylistRequests {
             release_mbid: None,
         };
         Ok(RequestsService::new(&self.requests)
-            .request_track(caller, &intake)
+            .request_track(caller, &intake, TrackAsk::Import)
             .await?)
     }
 

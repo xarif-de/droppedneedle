@@ -13,6 +13,8 @@ const HAVE_FUTURE_DATA = 3;
 export const UNPLAYABLE_ERROR = 'UNPLAYABLE';
 /** The server would not send the stream; the error's message is the StreamRefusal. */
 export const STREAM_REFUSED = 'STREAM_REFUSED';
+/** The browser wants a press before it plays sound; the stream itself is fine. */
+export const AUTOPLAY_BLOCKED = 'AUTOPLAY_BLOCKED';
 
 type NativeSourceType = 'jellyfin' | 'local' | 'navidrome' | 'plex';
 
@@ -24,6 +26,8 @@ type NativeSourceType = 'jellyfin' | 'local' | 'navidrome' | 'plex';
 export interface LiveTranscode {
 	/** The track's length in seconds, 0 when it is not known. */
 	duration: number;
+	/** Where in the track the first pipe starts, in seconds. */
+	start: number;
 	urlAt(seconds: number): string;
 }
 
@@ -51,6 +55,11 @@ export class NativeAudioSource implements PlaybackSource {
 	private destroyed = false;
 	// Asked to play since the last load: only then can it stall.
 	private started = false;
+	// The last load is done.
+	private loaded = false;
+	// The failure the server is being asked about, until it is reported.
+	private asking: symbol | null = null;
+	private rejectLoad: ((reason: Error) => void) | null = null;
 	private currentState: PlaybackState = 'idle';
 
 	constructor(
@@ -76,19 +85,14 @@ export class NativeAudioSource implements PlaybackSource {
 
 	async load(_info?: unknown): Promise<void> {
 		this.destroyed = false;
-		this.started = false;
+		this.started = this.loaded = false;
+		this.asking = null;
 		this.cleanupListeners();
 		this.clearStallTimeout();
 		this.emitStateChange('loading');
 
 		await new Promise<void>((resolve, reject) => {
-			let settled = false;
-
-			const finalize = (action: () => void): void => {
-				if (settled || this.destroyed) return;
-				settled = true;
-				action();
-			};
+			this.rejectLoad = reject;
 
 			const emitProgress = () => {
 				const currentTime = this.getCurrentTime();
@@ -96,16 +100,10 @@ export class NativeAudioSource implements PlaybackSource {
 				this.progressCallbacks.forEach((cb) => cb(currentTime, duration));
 			};
 
-			const onReady = () => {
-				finalize(() => {
-					emitProgress();
-					this.readyCallbacks.forEach((cb) => cb());
-					resolve();
-				});
-			};
-
 			const onPlaying = () => {
 				this.clearStallTimeout();
+				// Sound came back while the server was asked: nothing failed after all.
+				this.asking = null;
 				if (this.currentState !== 'playing') {
 					this.emitStateChange('playing');
 				}
@@ -114,7 +112,9 @@ export class NativeAudioSource implements PlaybackSource {
 			const onPause = () => {
 				// A paused deck waits for its listener: data it stops fetching is not a stall.
 				this.clearStallTimeout();
-				if (this.audio.ended) return;
+				// The browser also says `pause` when a song ends or fails while it plays.
+				// Nobody paused that one; a press, a headset or a phone call comes with neither.
+				if (this.audio.ended || this.audio.error) return;
 				this.emitStateChange('paused');
 			};
 
@@ -137,24 +137,11 @@ export class NativeAudioSource implements PlaybackSource {
 
 			const onError = () => {
 				const code = this.audio.error?.code ?? 0;
-				const message = this.getMediaErrorMessage(code);
-				const failed = this.audio.src;
-				this.emitStateChange('error');
-				// The element reads a refused stream as one it cannot decode.
-				void this.refusalOf(failed).then((refusal) => {
-					if (this.destroyed) return;
-					if (refusal) {
-						this.emitError(STREAM_REFUSED, refusal);
-					} else {
-						this.emitError(
-							code === MEDIA_ERR_DECODE || code === MEDIA_ERR_SRC_NOT_SUPPORTED
-								? UNPLAYABLE_ERROR
-								: 'LOAD_ERROR',
-							message
-						);
-					}
-					finalize(() => reject(new Error(message)));
-				});
+				const unreadable = code === MEDIA_ERR_DECODE || code === MEDIA_ERR_SRC_NOT_SUPPORTED;
+				void this.fail(
+					unreadable ? UNPLAYABLE_ERROR : 'LOAD_ERROR',
+					this.getMediaErrorMessage(code)
+				);
 			};
 
 			const onStalled = () => {
@@ -162,25 +149,27 @@ export class NativeAudioSource implements PlaybackSource {
 			};
 
 			const timeoutHandle = setTimeout(() => {
-				if (settled || this.destroyed) return;
-				settled = true;
-				const message = `Native audio source load timed out after ${LOAD_TIMEOUT_MS}ms`;
-				if (this.lease.held()) this.audio.src = '';
+				if (this.destroyed) return;
+				void this.fail(
+					'LOAD_TIMEOUT',
+					`Native audio source load timed out after ${LOAD_TIMEOUT_MS}ms`
+				);
 				this.cleanupListeners();
-				this.clearStallTimeout();
-				this.emitError('LOAD_TIMEOUT', message);
-				reject(new Error(message));
+				if (this.lease.held()) this.audio.src = '';
 			}, LOAD_TIMEOUT_MS);
 
 			const readyEvents = ['canplay', 'loadedmetadata', 'loadeddata'];
 			const handleReady = () => {
 				clearTimeout(timeoutHandle);
 				// Single-shot: detach all ready listeners on first fire so the other
-				// two events can never re-enter onReady.
+				// two events never say it is ready again.
 				for (const event of readyEvents) {
 					this.unregisterListener(event, handleReady);
 				}
-				onReady();
+				this.loaded = true;
+				emitProgress();
+				this.readyCallbacks.forEach((cb) => cb());
+				resolve();
 			};
 			for (const event of readyEvents) {
 				this.registerListener(event, handleReady);
@@ -197,7 +186,9 @@ export class NativeAudioSource implements PlaybackSource {
 			});
 			this.registerListener('stalled', onStalled);
 
-			this.audio.src = this.url;
+			this.audio.src = this.transcode
+				? this.pipeFrom(this.transcode, this.transcode.start)
+				: this.url;
 			this.audio.volume = this.pendingVolume / 100;
 			this.audio.load();
 		});
@@ -232,13 +223,9 @@ export class NativeAudioSource implements PlaybackSource {
 		if (!this.seekable) {
 			return;
 		}
+		if (this.transcode) return this.restartPipe(this.transcode, seconds);
 		const clamped = Math.max(0, seconds);
 		const dur = this.getDuration();
-		if (this.transcode) {
-			// A pipe started at the very end would answer nothing and read as a failure.
-			this.restartPipe(this.transcode, dur > 1 ? Math.min(clamped, dur - 1) : clamped);
-			return;
-		}
 		this.audio.currentTime = dur > 0 ? Math.min(clamped, dur) : clamped;
 	}
 
@@ -250,6 +237,31 @@ export class NativeAudioSource implements PlaybackSource {
 		}
 	}
 
+	/**
+	 * A paused transcode gives up its pipe, so the server converts nothing for a song nobody hears.
+	 * It stays where it is; the next seek, which has to come before it plays, starts a new one there.
+	 */
+	dropPipe(): void {
+		if (!this.transcode || !this.seekable || !this.loaded || !this.audio.src) return;
+		this.pipeStart = this.getCurrentTime();
+		this.asking = null;
+		this.clearStallTimeout();
+		// No address, rather than an empty one, which the element would report as a failure.
+		this.audio.removeAttribute('src');
+		this.audio.load();
+		this.emitStateChange('paused');
+	}
+
+	/** Whether the sound at this spot is here already: going there waits for nothing. Never a pipe's. */
+	isLoaded(seconds: number): boolean {
+		if (this.transcode) return false;
+		const { buffered } = this.audio;
+		for (let i = 0; i < buffered.length; i++) {
+			if (seconds >= buffered.start(i) && seconds < buffered.end(i)) return true;
+		}
+		return false;
+	}
+
 	getCurrentTime(): number {
 		const current = this.audio.currentTime;
 		return this.pipeStart + (Number.isFinite(current) ? current : 0);
@@ -258,7 +270,8 @@ export class NativeAudioSource implements PlaybackSource {
 	getDuration(): number {
 		if (this.transcode?.duration) return this.transcode.duration;
 		const total = this.audio.duration;
-		return Number.isFinite(total) ? total : 0;
+		// A pipe's own length is what was left of the track from where it started.
+		return Number.isFinite(total) ? this.pipeStart + total : 0;
 	}
 
 	destroy(): void {
@@ -297,15 +310,36 @@ export class NativeAudioSource implements PlaybackSource {
 		return this.seekable;
 	}
 
-	private async refusalOf(url: string): Promise<StreamRefusal | null> {
-		if (!this.whyRefused || !url) return null;
-		return this.whyRefused(url);
+	/**
+	 * Every failure ends here: the server is asked why, then it is reported,
+	 * once. The element reads a refused stream as one it cannot decode, and a
+	 * stall or a load that never came say nothing of the server at all.
+	 */
+	private async fail(code: string, message: string): Promise<void> {
+		if (this.asking) return;
+		const asking = (this.asking = Symbol());
+		const failed = this.audio.src;
+		this.clearStallTimeout();
+		this.emitStateChange('error');
+		const refusal = failed ? await this.whyRefused?.(failed) : null;
+		if (this.destroyed || this.asking !== asking) return;
+		this.emitError(refusal ? STREAM_REFUSED : code, refusal ?? message);
+		this.rejectLoad?.(new Error(message));
+	}
+
+	/** The address of a pipe that starts at `seconds`, which the position then counts from. */
+	private pipeFrom(transcode: LiveTranscode, seconds: number): string {
+		// A pipe started at the very end would answer nothing and read as a failure.
+		const last = transcode.duration > 1 ? transcode.duration - 1 : Infinity;
+		this.pipeStart = Math.min(Math.max(0, seconds), last);
+		return transcode.urlAt(this.pipeStart);
 	}
 
 	private restartPipe(transcode: LiveTranscode, seconds: number): void {
 		const wasPlaying = !this.audio.paused;
-		this.pipeStart = seconds;
-		this.audio.src = transcode.urlAt(seconds);
+		this.asking = null;
+		this.audio.src = this.pipeFrom(transcode, seconds);
+		this.audio.volume = this.pendingVolume / 100;
 		this.audio.load();
 		if (wasPlaying) this.play();
 	}
@@ -334,8 +368,7 @@ export class NativeAudioSource implements PlaybackSource {
 		this.clearStallTimeout();
 		this.stallTimeoutHandle = setTimeout(() => {
 			if (this.destroyed || this.audio.paused) return;
-			this.emitError('NETWORK_STALL', `Playback stalled for ${STALL_TIMEOUT_MS}ms`);
-			this.emitStateChange('error');
+			void this.fail('NETWORK_STALL', `Playback stalled for ${STALL_TIMEOUT_MS}ms`);
 		}, STALL_TIMEOUT_MS);
 	}
 
@@ -364,14 +397,13 @@ export class NativeAudioSource implements PlaybackSource {
 			// A new load interrupted this play: a seek or a track change, not a failure.
 			if (name === 'AbortError') return;
 			if (name === 'NotAllowedError') {
-				this.emitError('AUTOPLAY_BLOCKED', 'Playback failed. Browser may be blocking autoplay.');
-			} else {
-				this.emitError(
-					'PLAY_FAILED',
-					'Playback failed (' + (name || 'unknown error') + '). The server may not have responded.'
-				);
+				this.emitStateChange('error');
+				this.emitError(AUTOPLAY_BLOCKED, 'Playback failed. Browser may be blocking autoplay.');
+				return;
 			}
-			this.emitStateChange('error');
+			// A load that failed rejects this too, in the same moment: its own error says more.
+			if (this.destroyed || this.audio.error) return;
+			void this.fail('PLAY_FAILED', `Playback failed (${name || 'unknown error'}).`);
 		}
 	}
 

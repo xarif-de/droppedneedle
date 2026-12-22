@@ -1,3 +1,7 @@
+<!--
+	Where the person is signed in, in Profile's Signed in row (the row says
+	how many): each session with its revoke, then sign out everywhere.
+-->
 <script lang="ts">
 	import { LogOut, Monitor, Smartphone, Trash2, TriangleAlert } from 'lucide-svelte';
 	import { getSessionsQuery } from '$lib/features/profile/queries/sessions.svelte';
@@ -9,6 +13,7 @@
 	import Button from '$lib/ui/Button.svelte';
 	import StatusChip from '$lib/ui/StatusChip.svelte';
 	import ConfirmDialog from '$lib/ui/ConfirmDialog.svelte';
+	import { formatRelativeTime } from '$lib/utils/formatting';
 
 	const sessionsQuery = getSessionsQuery();
 	// this browser's session first; a long list shows its first few until asked
@@ -31,11 +36,10 @@
 	}
 
 	function relativeTime(epochSeconds: number): string {
-		const diff = Date.now() / 1000 - epochSeconds;
-		if (diff < 60) return 'just now';
-		if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-		if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-		return `${Math.floor(diff / 86400)}d ago`;
+		return formatRelativeTime(new Date(epochSeconds * 1000), {
+			lowercaseJustNow: true,
+			fallbackAfterDays: null
+		});
 	}
 
 	function formatDate(epochSeconds: number): string {
@@ -54,16 +58,6 @@
 		}
 	}
 </script>
-
-<p class="pf-group">
-	{#if sessionsQuery.isPending}
-		Loading signed-in devices
-	{:else if sessions.length === 1}
-		1 signed-in session
-	{:else}
-		{sessions.length.toLocaleString()} signed-in sessions
-	{/if}
-</p>
 
 {#if sessionsQuery.isPending}
 	<div data-testid="sessions-skeleton" class="flex flex-col gap-3">
@@ -147,12 +141,7 @@
 	{/if}
 {/if}
 <div class="ss-foot">
-	<Button
-		variant="danger-outline"
-		size="display-sm"
-		icon={LogOut}
-		onclick={() => (signOutAllOpen = true)}
-	>
+	<Button variant="danger-outline" size="sm" icon={LogOut} onclick={() => (signOutAllOpen = true)}>
 		Sign out everywhere
 	</Button>
 </div>

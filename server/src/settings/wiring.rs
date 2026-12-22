@@ -143,6 +143,7 @@ impl SettingsSetup {
             platform.http.public_no_redirect().clone(),
             providers,
             droppedneedle_auth::federated::settings::InstallIds::new(platform.settings.clone()),
+            platform.clock.clone(),
         ))
     }
 
@@ -307,6 +308,7 @@ pub fn routes() -> Routes<SettingsSetup> {
         .admin(routes!(h::get_library, h::put_library))
         .admin(routes!(h::get_library_policy_tree))
         .admin(routes!(h::preview_library_script))
+        .admin(routes!(h::preview_library_naming_rules))
         .admin(routes!(h::preview_library_policy_impact))
         .admin(routes!(h::preview_library_policy_apply))
         .admin(routes!(h::get_restorable_library_roots))
@@ -319,8 +321,7 @@ pub fn routes() -> Routes<SettingsSetup> {
         .admin(routes!(h::get_plex_libraries))
         .admin(routes!(h::verify_lastfm))
         .admin(routes!(h::verify_youtube))
-        .admin(routes!(h::test_ticketmaster))
-        .admin(routes!(h::test_skiddle))
+        .admin(routes!(h::test_events_source))
         .admin(routes!(h::verify_hibp))
         .admin(routes!(h::verify_oidc))
         .admin(routes!(h::get_musicbrainz, h::put_musicbrainz))

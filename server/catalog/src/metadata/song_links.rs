@@ -1,16 +1,16 @@
-//! Song links: a Deezer, Apple Music or Spotify song address, or a
-//! song.link one carrying such an id, read into the MusicBrainz songs it
-//! names.
+//! Song links: an Apple Music, Spotify or YouTube song address, or a
+//! song.link one carrying a Spotify or Apple Music id, read into the
+//! MusicBrainz songs it names.
 //!
-//! The link's service gives the song's ISRC (Deezer, Spotify), its title,
-//! artist and length (Apple Music), or a video's title and channel
-//! (YouTube). An ISRC finds every recording MusicBrainz files it under. A
-//! name finds the recordings that score at least [`NAME_SCORE`] and run
-//! within [`LENGTH_SLACK_SECS`] of it, so a weak match shows nothing rather
-//! than a guess. Spotify is read with the server's Spotify app, without
-//! anyone's sign-in, and YouTube only while it is switched on. A Deezer
-//! short link is followed one hop and counts only when it lands on a
-//! Deezer track. Ids must match each service's pattern, and logs carry
+//! The link's service gives the song's ISRC (Spotify), its title, artist and
+//! length (Apple Music), or a video's title and channel (YouTube). An ISRC
+//! finds every recording MusicBrainz files it under. A name finds the
+//! recordings that score at least [`NAME_SCORE`] and run within
+//! [`LENGTH_SLACK_SECS`] of it, so a weak match shows nothing rather than a
+//! guess. A song whose ISRC MusicBrainz files under nothing is looked for by
+//! name too, as many are listed without their ISRCs. Spotify is read with the
+//! server's Spotify app, without anyone's sign-in, and YouTube only while it
+//! is switched on. Ids must match each service's pattern, and logs carry
 //! `service:id`, never the link.
 
 use std::fmt;
@@ -22,7 +22,7 @@ use droppedneedle_providers::{CacheKey, Fetched, Policy, ProviderError, RequestP
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::search::{RemoteBucket, RemoteHit, found_hits, song_hits};
+use super::search::{RemoteBucket, RemoteHit, RemoteState, found_hits, song_hits};
 use super::{Catalog, CatalogError, mb_search_error};
 
 /// The lowest MusicBrainz score a song found by name may have.
@@ -35,8 +35,6 @@ const LINK_WIDTH: u32 = 25;
 /// A song link: its service and that service's id for the song.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SongLink {
-    /// A Deezer track.
-    Deezer(u64),
     /// An Apple Music song in one country's store.
     AppleMusic {
         /// The store's song id.
@@ -48,18 +46,14 @@ pub enum SongLink {
     Spotify(String),
     /// A YouTube video.
     YouTube(String),
-    /// A Deezer short link's code (`link.deezer.com/s/{code}`).
-    DeezerShort(String),
 }
 
 impl fmt::Display for SongLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Deezer(id) => write!(f, "deezer:{id}"),
             Self::AppleMusic { id, country } => write!(f, "apple:{country}:{id}"),
             Self::Spotify(id) => write!(f, "spotify:{id}"),
             Self::YouTube(id) => write!(f, "youtube:{id}"),
-            Self::DeezerShort(code) => write!(f, "deezer-short:{code}"),
         }
     }
 }
@@ -84,9 +78,6 @@ fn parse_word(word: &str) -> Option<SongLink> {
         ("open.spotify.com", [intl, "track", id]) if intl.starts_with("intl-") => {
             spotify_id(id).map(SongLink::Spotify)
         }
-        ("www.deezer.com" | "deezer.com", ["track", id] | [_, "track", id]) => {
-            store_id(id).map(SongLink::Deezer)
-        }
         ("music.apple.com" | "geo.music.apple.com", [country, "album", ..]) => {
             let song = url.query_pairs().find(|(key, _)| key == "i")?.1;
             apple(country, &song)
@@ -100,14 +91,7 @@ fn parse_word(word: &str) -> Option<SongLink> {
         }
         ("www.youtube.com" | "youtube.com" | "m.youtube.com", ["shorts", id])
         | ("youtu.be", [id]) => youtube_id(id).map(SongLink::YouTube),
-        ("link.deezer.com", ["s", code]) => {
-            let ok = !code.is_empty()
-                && code.len() <= 40
-                && code.bytes().all(|b| b.is_ascii_alphanumeric());
-            ok.then(|| SongLink::DeezerShort((*code).to_owned()))
-        }
         ("song.link", ["s", id]) => spotify_id(id).map(SongLink::Spotify),
-        ("song.link", ["d", id]) => store_id(id).map(SongLink::Deezer),
         // shortcut: song.link's Apple ids carry no store, so the US one is
         // asked; read the store once song.link links name one.
         ("song.link", ["i", id]) => apple("us", id),
@@ -123,7 +107,7 @@ fn apple(country: &str, id: &str) -> Option<SongLink> {
     })
 }
 
-/// A Deezer or Apple id: digits only.
+/// An Apple Music store id: digits only.
 fn store_id(id: &str) -> Option<u64> {
     (!id.is_empty() && id.len() <= 19 && id.bytes().all(|b| b.is_ascii_digit()))
         .then(|| id.parse().ok())
@@ -162,22 +146,23 @@ struct SongClue {
     duration_secs: Option<i64>,
 }
 
-/// The MusicBrainz query for `clue`: its ISRC when it has a well-formed
-/// one, else its title and artist; `None` without a title or an artist.
-fn link_query(clue: &SongClue) -> Option<String> {
+/// The MusicBrainz queries for `clue`, in the order they are asked: its
+/// ISRC when it has a well-formed one, then its title and artist when it
+/// has both. The second is asked only when the first finds nothing.
+fn link_queries(clue: &SongClue) -> Vec<String> {
     let isrc = clue.isrc.as_deref().map(str::trim).unwrap_or_default();
-    if isrc.len() == 12 && isrc.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Some(format!("isrc:{}", isrc.to_ascii_uppercase()));
-    }
     let title = bare_title(&clue.title);
     let artist = clue.artist.trim();
-    (!title.is_empty() && !artist.is_empty()).then(|| {
+    let by_isrc = (isrc.len() == 12 && isrc.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| format!("isrc:{}", isrc.to_ascii_uppercase()));
+    let by_name = (!title.is_empty() && !artist.is_empty()).then(|| {
         format!(
             r#"recording:"{}" AND artist:"{}""#,
             escape_lucene_phrase(title),
             escape_lucene_phrase(artist)
         )
-    })
+    });
+    by_isrc.into_iter().chain(by_name).collect()
 }
 
 /// `title` without a "(feat. ...)" part, which MusicBrainz keeps in the
@@ -319,31 +304,41 @@ impl Catalog {
                 return Err(LinkUnread::Unreadable);
             }
         };
-        let query = link_query(&clue).ok_or(LinkUnread::Unreadable)?;
-        let by_name = !query.starts_with("isrc:");
         let (_, namespace) = self.upstream().musicbrainz(RequestPriority::UserInitiated);
-        let key = CacheKey::hashed(
-            Source::MusicBrainz,
-            "song_link",
-            &[namespace.as_str(), query.as_str()],
-        );
-        let catalog = self.clone();
-        let fetch = move |priority| async move {
-            let (client, _) = catalog.upstream().musicbrainz(priority);
-            let page = client
-                .search_recordings_query(&query, LINK_WIDTH, Criticality::IdentityCritical)
-                .await
-                .map_err(mb_search_error)?;
-            Ok(found_hits(song_hits(page.items)))
-        };
-        let left = deadline.saturating_sub(started.elapsed());
-        let mut bucket = self.remote_bucket(key, left, fetch).await;
-        if by_name {
-            bucket
-                .hits
-                .retain(|hit| hit.score >= NAME_SCORE && length_fits(hit, clue.duration_secs));
+        let mut found = None;
+        for query in link_queries(&clue) {
+            let by_name = !query.starts_with("isrc:");
+            let key = CacheKey::hashed(
+                Source::MusicBrainz,
+                "song_link",
+                &[namespace.as_str(), query.as_str()],
+            );
+            let catalog = self.clone();
+            let fetch = move |priority| async move {
+                let (client, _) = catalog.upstream().musicbrainz(priority);
+                let page = client
+                    .search_recordings_query(&query, LINK_WIDTH, Criticality::IdentityCritical)
+                    .await
+                    .map_err(mb_search_error)?;
+                Ok(found_hits(song_hits(page.items)))
+            };
+            let left = deadline.saturating_sub(started.elapsed());
+            let mut bucket = self
+                .remote_bucket(key, Policy::SONG_LINK, left, fetch)
+                .await;
+            if by_name {
+                bucket
+                    .hits
+                    .retain(|hit| hit.score >= NAME_SCORE && length_fits(hit, clue.duration_secs));
+            }
+            // Only an answer with nothing in it is worth asking by name.
+            let nothing = bucket.hits.is_empty() && bucket.state == RemoteState::Ok;
+            found = Some(bucket);
+            if !nothing {
+                break;
+            }
         }
-        Ok(bucket)
+        found.ok_or(LinkUnread::Unreadable)
     }
 
     /// What `link`'s service says about its song, through the cache;
@@ -378,14 +373,6 @@ impl Catalog {
     ) -> Result<Option<SongClue>, ProviderError> {
         let upstream = self.upstream();
         Ok(match link {
-            SongLink::Deezer(id) => self.read_deezer(*id, priority).await?,
-            SongLink::DeezerShort(code) => {
-                let dest = upstream.deezer().deezer_short_link(code, priority).await?;
-                match dest.as_deref().and_then(parse_word) {
-                    Some(SongLink::Deezer(id)) => self.read_deezer(id, priority).await?,
-                    _ => None,
-                }
-            }
             SongLink::YouTube(id) => upstream
                 .youtube()
                 .oembed(id, priority)
@@ -428,30 +415,11 @@ impl Catalog {
             }
         })
     }
-
-    /// Deezer track `id`'s ISRC, title, artist and length.
-    async fn read_deezer(
-        &self,
-        id: u64,
-        priority: RequestPriority,
-    ) -> Result<Option<SongClue>, ProviderError> {
-        let track = self.upstream().deezer().deezer_track(id, priority).await?;
-        Ok(track.map(|track| SongClue {
-            isrc: track.isrc,
-            title: if track.title_short.is_empty() {
-                track.title
-            } else {
-                track.title_short
-            },
-            artist: track.artist.map(|artist| artist.name).unwrap_or_default(),
-            duration_secs: track.duration,
-        }))
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SongClue, SongLink, bare_title, link_query, parse, video_clue};
+    use super::{SongClue, SongLink, bare_title, link_queries, parse, video_clue};
 
     #[test]
     fn links_read_as_their_service_and_id() {
@@ -477,18 +445,6 @@ mod tests {
                 spotify(),
             ),
             ("https://song.link/s/1a2B3c4D5e6F7g8H9i0JkL", spotify()),
-            (
-                "https://www.deezer.com/track/13791930",
-                Some(SongLink::Deezer(13791930)),
-            ),
-            (
-                "https://www.deezer.com/en/track/13791930?utm_source=x",
-                Some(SongLink::Deezer(13791930)),
-            ),
-            (
-                "https://song.link/d/13791930",
-                Some(SongLink::Deezer(13791930)),
-            ),
             (
                 "https://music.apple.com/us/album/nevermind/1440783617?i=1440783625",
                 apple("us"),
@@ -518,14 +474,12 @@ mod tests {
                 "https://www.youtube.com/shorts/hTWKbfoikeg",
                 Some(SongLink::YouTube("hTWKbfoikeg".to_owned())),
             ),
-            (
-                "https://link.deezer.com/s/31Wq4dKe1ARDAb5TeNIGh",
-                Some(SongLink::DeezerShort("31Wq4dKe1ARDAb5TeNIGh".to_owned())),
-            ),
-            // Not songs, not these services, or not well formed.
+            // Not songs, not supported services, or not well formed.
+            ("https://www.deezer.com/track/13791930", None),
+            ("https://link.deezer.com/s/31Wq4dKe1ARDAb5TeNIGh", None),
+            ("https://song.link/d/13791930", None),
             ("https://www.youtube.com/watch?v=short", None),
             ("https://www.youtube.com/channel/hTWKbfoikeg", None),
-            ("https://link.deezer.com/s/../track", None),
             (
                 "https://music.apple.com/us/album/nevermind/1440783617",
                 None,
@@ -539,8 +493,6 @@ mod tests {
                 "https://open.spotify.com.example.test/track/1a2B3c4D5e6F7g8H9i0JkL",
                 None,
             ),
-            ("http://www.deezer.com/track/13791930", None),
-            ("https://www.deezer.com/track/12ab", None),
             ("https://music.apple.com/usa/song/x/1440783625", None),
             ("smells like teen spirit", None),
         ] {
@@ -581,22 +533,27 @@ mod tests {
     }
 
     #[test]
-    fn a_link_asks_musicbrainz_by_isrc_else_by_name() {
+    fn a_link_asks_musicbrainz_by_isrc_then_by_name() {
         let clue = |isrc: Option<&str>, title: &str, artist: &str| SongClue {
             isrc: isrc.map(str::to_owned),
             title: title.to_owned(),
             artist: artist.to_owned(),
             duration_secs: None,
         };
+        let by_name = r#"recording:"Opener" AND artist:"Aurora""#;
         assert_eq!(
-            link_query(&clue(Some("usgf19942501"), "Opener", "Aurora")).as_deref(),
-            Some("isrc:USGF19942501")
+            link_queries(&clue(Some("usgf19942501"), "Opener", "Aurora")),
+            ["isrc:USGF19942501", by_name]
         );
         assert_eq!(
-            link_query(&clue(Some("not-an-isrc"), "Opener", "Aurora")).as_deref(),
-            Some(r#"recording:"Opener" AND artist:"Aurora""#)
+            link_queries(&clue(Some("not-an-isrc"), "Opener", "Aurora")),
+            [by_name]
         );
-        assert_eq!(link_query(&clue(None, "Opener", " ")), None);
+        assert_eq!(
+            link_queries(&clue(Some("USGF19942501"), "Opener", " ")),
+            ["isrc:USGF19942501"]
+        );
+        assert!(link_queries(&clue(None, "Opener", " ")).is_empty());
         assert_eq!(bare_title("Second Song (feat. Aurora)"), "Second Song");
         assert_eq!(bare_title("Second Song [Feat. Aurora]"), "Second Song");
     }

@@ -219,6 +219,7 @@ fn jellyfin_router(recorder: MockRecorder) -> axum::Router {
     axum::Router::new()
         .route("/System/Info", get(jf_system_info))
         .route("/Users", get(jf_users))
+        .route("/Users/Me", get(jf_me))
         .route("/Items", get(jf_items))
         .route("/Artists", get(jf_artists))
         .route("/Items/Latest", get(jf_latest))
@@ -297,6 +298,14 @@ async fn jf_users(State(recorder): State<MockRecorder>, headers: HeaderMap) -> R
         return jf_unauthorized();
     }
     Json(json!([{"Id": "jf-user-1", "Name": "Listener"}])).into_response()
+}
+
+/// The token's own user: any signed-in user may read it.
+async fn jf_me(State(recorder): State<MockRecorder>, headers: HeaderMap) -> Response {
+    if !jf_authorized(&headers, &recorder) {
+        return jf_unauthorized();
+    }
+    Json(json!({"Id": "jf-user-1", "Name": "Listener"})).into_response()
 }
 
 fn jf_albums() -> Vec<Value> {
@@ -1175,7 +1184,7 @@ async fn nd_handle(
                 .collect();
             nd_envelope(json!({"songsByGenre": {"song": songs}}))
         }
-        "getPlaylists" => nd_envelope(json!({"playlists": {"playlist": [nd_playlist_meta()]}})),
+        "getPlaylists" => nd_envelope(json!({"playlists": {"playlist": nd_playlist_metas()}})),
         "getPlaylist" => {
             let id = query.get("id").copied().unwrap_or("");
             if id != "nd-pl-1" {
@@ -1242,6 +1251,25 @@ fn nd_playlist_meta() -> Value {
         "owner": "Listener", "public": false,
         "created": "2026-01-01", "changed": "2026-02-01", "coverArt": "nd-pl-1",
     })
+}
+
+fn nd_playlist_metas() -> Vec<Value> {
+    let mut smart = nd_playlist_meta();
+    smart["id"] = json!("nd-smart-1");
+    smart["name"] = json!("Smart Mix");
+    smart["validUntil"] = json!("2026-03-01T00:00:00Z");
+    smart["readonly"] = json!(true);
+    let mut owned_readonly = nd_playlist_meta();
+    owned_readonly["id"] = json!("nd-smart-2");
+    owned_readonly["name"] = json!("Owned smart");
+    owned_readonly["owner"] = json!(NAVIDROME_USER);
+    owned_readonly["readonly"] = json!(true);
+    let mut foreign_readonly = nd_playlist_meta();
+    foreign_readonly["id"] = json!("nd-other-readonly");
+    foreign_readonly["name"] = json!("Someone else's");
+    foreign_readonly["owner"] = json!("Listener2");
+    foreign_readonly["readonly"] = json!(true);
+    vec![nd_playlist_meta(), smart, owned_readonly, foreign_readonly]
 }
 
 async fn nd_cover(

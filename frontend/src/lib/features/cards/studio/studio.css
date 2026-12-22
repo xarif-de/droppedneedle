@@ -1,0 +1,168 @@
+/*
+  The Card Studio's working surface: uniform template grid, full-height
+  desktop workspace with a wide cutting mat beside a quiet right Inspector
+  rail, and the phone's sticky proof over its slips.
+*/
+
+.dn-studio-group {
+	margin: 0 0 0.375rem;
+	font-family: var(--font-mono);
+	font-size: 0.6875rem;
+	font-weight: 700;
+	letter-spacing: 0.14em;
+	text-transform: uppercase;
+	color: var(--dn-muted);
+}
+
+.dn-studio-hint {
+	margin: 0;
+	font-size: 0.8125rem;
+	color: var(--dn-muted);
+}
+
+.dn-studio-opening {
+	min-height: 20rem;
+	border: 1px solid var(--dn-line);
+	border-radius: var(--radius-box, 0.75rem);
+	background: var(--dn-mat);
+}
+
+.dn-studio-start {
+	min-height: 0;
+	flex: 1 1 auto;
+	overflow-y: auto;
+}
+
+.dn-studio-start__grid {
+	display: grid;
+	align-items: stretch;
+	gap: 0.875rem;
+}
+
+@media (min-width: 640px) {
+	.dn-studio-start__grid {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+@media (min-width: 1024px) {
+	.dn-studio-start__grid {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
+}
+
+.dn-studio-live {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) 25.5rem;
+	gap: 1.25rem;
+	flex: 1 1 auto;
+	min-height: 0;
+	min-width: 0;
+}
+
+.dn-studio-live__proof {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+}
+
+.dn-studio-live__pane {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+	overflow: hidden;
+	border: 1px solid var(--dn-line);
+	border-radius: var(--radius-box, 0.75rem);
+	background: var(--color-base-100);
+}
+
+.dn-studio-live__pane .dn-studio-tabs {
+	padding-inline: 0.875rem;
+	flex-shrink: 0;
+}
+
+.dn-studio-live__panel {
+	flex: 1 1 auto;
+	min-height: 0;
+	min-width: 0;
+	overflow-y: auto;
+}
+
+.dn-studio-live__body {
+	padding: 0.875rem;
+	border-top: 1px solid var(--dn-line);
+	min-width: 0;
+}
+
+.dn-studio-pushed {
+	display: grid;
+	gap: 1rem;
+	justify-items: stretch;
+}
+
+.dn-studio-pushed > :first-child {
+	justify-self: start;
+}
+
+.dn-studio-phone {
+	display: grid;
+	gap: 1rem;
+}
+
+.dn-studio-phone__proof {
+	position: relative;
+	display: grid;
+	gap: 0.375rem;
+	justify-items: start;
+	padding-block: 0.5rem;
+	background: var(--color-base-100);
+	border-bottom: 1px solid var(--dn-line);
+}
+
+.dn-studio-phone__proof > :last-child {
+	width: 100%;
+}
+
+/* a one-row proof stays in view over the slips; a taller one would fill the screen */
+.dn-studio-phone__proof.is-sticky {
+	position: sticky;
+	top: -1rem;
+	z-index: 1;
+}
+
+.dn-studio-phone__acts {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+}
+
+/* Shared floating drag slip for both canvas and hierarchy pointer drags. */
+.dn-studio-ghost {
+	position: fixed;
+	top: 0;
+	left: 0;
+	z-index: 9999;
+	pointer-events: none;
+	will-change: transform;
+}
+
+.dn-studio-ghost__slip {
+	display: inline-flex;
+	align-items: center;
+	max-width: 18rem;
+	padding: 0.375rem 0.625rem;
+	border: 2px solid var(--dn-action-edge);
+	border-radius: 0.375rem;
+	background: var(--dn-action);
+	color: var(--dn-action-content);
+	font-family: var(--font-mono);
+	font-size: 0.75rem;
+	font-weight: 700;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}

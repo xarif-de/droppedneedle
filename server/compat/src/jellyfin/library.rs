@@ -24,31 +24,21 @@ use crate::jellyfin::views::{
 use crate::library::{CompatError, CompatLibrary, SoundSeed, cover_version};
 use crate::subsonic::views::song_path;
 use droppedneedle_catalog::collections::service::Visible;
+use droppedneedle_catalog::collections::smart_playlists::app::AppSmartPlaylist;
 use droppedneedle_catalog::collections::store::play_marks::MarkScope;
 use droppedneedle_catalog::local::player::{
     AlbumOrder, AlbumQuery, OrderKey, PlayerAlbum, PlayerTrack, TrackOrder, TrackQuery,
 };
 use droppedneedle_catalog::local::store::LocalCatalog;
 use droppedneedle_catalog::local::stores::{ArtistRecord, ArtistScope as CatalogScope};
+use droppedneedle_catalog::local::view::LibraryView;
 
 fn to_u32(value: Option<i64>) -> Option<u32> {
     value.and_then(|value| u32::try_from(value).ok())
 }
 
-/// A track as the Jellyfin builders see it. `local_first` is the local-art
-/// setting its album's picture tag is worked out under.
-fn track_view(track: PlayerTrack, local_first: bool) -> TrackView {
-    let album_image_tag =
-        (track.cover_available || track.release_group_mbid.is_some()).then(|| {
-            album_tag(
-                &track.album_id,
-                &cover_version(
-                    track.art_version,
-                    track.release_group_mbid.as_deref(),
-                    local_first,
-                ),
-            )
-        });
+/// A track as the Jellyfin builders see it, with its precomputed album image tag.
+fn track_view(track: PlayerTrack, album_image_tag: Option<String>) -> TrackView {
     TrackView {
         file_id: track.id,
         title: track.title,
@@ -63,7 +53,7 @@ fn track_view(track: PlayerTrack, local_first: bool) -> TrackView {
         album_artist_name: track.album_artist_name,
         album_artist_id: Some(track.album_artist_id),
         album_artists: Vec::new(),
-        genre: track.genres.first().cloned(),
+        genres: track.genres,
         file_format: Some(track.format),
         bitrate: to_u32(track.bit_rate),
         channels: to_u32(track.channels),
@@ -84,6 +74,35 @@ fn track_view(track: PlayerTrack, local_first: bool) -> TrackView {
         album_image_tag,
         has_lyrics: track.has_lyrics,
     }
+}
+
+/// Build track views for a page, memoizing each album's SHA-256 image tag once
+/// per distinct album id.
+fn track_views(tracks: Vec<PlayerTrack>, local_first: bool) -> Vec<TrackView> {
+    let mut album_tags: HashMap<String, Option<String>> = HashMap::new();
+    tracks
+        .into_iter()
+        .map(|track| {
+            let album_image_tag = if let Some(cached) = album_tags.get(&track.album_id) {
+                cached.clone()
+            } else {
+                let tag =
+                    (track.cover_available || track.release_group_mbid.is_some()).then(|| {
+                        album_tag(
+                            &track.album_id,
+                            &cover_version(
+                                track.art_version,
+                                track.release_group_mbid.as_deref(),
+                                local_first,
+                            ),
+                        )
+                    });
+                album_tags.insert(track.album_id.clone(), tag.clone());
+                tag
+            };
+            track_view(track, album_image_tag)
+        })
+        .collect()
 }
 
 /// An album as the Jellyfin builders see it, its picture tag worked out
@@ -111,7 +130,7 @@ fn album_view(album: PlayerAlbum, local_first: bool) -> AlbumView {
         album_artists: Vec::new(),
         year: record.year.and_then(|year| i32::try_from(year).ok()),
         release_date: album.original_release_date,
-        genre: album.genre,
+        genres: album.genres,
         track_count: record.track_count as usize,
         total_duration_seconds: Some(record.total_duration_seconds),
         date_added: record.date_added,
@@ -142,20 +161,26 @@ fn artist_view(artist: ArtistRecord) -> ArtistView {
 /// The picture tag of an artist. An unlinked artist gets it only when it
 /// has album art to draw its picture from (see `overlay_artists`).
 fn artist_tag(id: &str) -> String {
-    tag_for(&format!("artist:{id}"))
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"artist:");
+    hasher.update(id.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
 }
 
 /// The picture tag of an album: it changes with the album's cover version,
 /// so an app that sends the tag asks for the new picture. The item id
 /// stays the same.
 fn album_tag(id: &str, version: &str) -> String {
-    tag_for(&format!("album:{id}:{version}"))
-}
-
-/// Short stable etag for an image key.
-fn tag_for(key: &str) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(key.as_bytes()))[..16].to_owned()
+    let mut hasher = Sha256::new();
+    hasher.update(b"album:");
+    hasher.update(id.as_bytes());
+    hasher.update(b":");
+    hasher.update(version.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
 }
 
 /// Jellyfin library over the v3 catalog (see module docs).
@@ -170,6 +195,15 @@ fn playlist_view(visible: Visible) -> PlaylistView {
         name: visible.row.name,
         track_count: visible.row.streamable_count,
         total_duration_seconds: Some(visible.row.streamable_duration),
+    }
+}
+
+fn smart_playlist_view(id: String, playlist: AppSmartPlaylist) -> PlaylistView {
+    PlaylistView {
+        id,
+        name: playlist.name,
+        track_count: usize::try_from(playlist.track_count).unwrap_or(usize::MAX),
+        total_duration_seconds: Some(playlist.seconds as f64),
     }
 }
 
@@ -280,35 +314,36 @@ impl JellyfinLibrary {
         Ok(views)
     }
 
-    /// Tracks by id in the order asked; unknown ids drop out.
+    /// The tracks among `ids` that `kept` keeps, in the order asked;
+    /// unknown ids drop out.
     async fn read_tracks(
         &self,
         user_id: &str,
+        kept: &LibraryView,
         ids: &[String],
     ) -> Result<Vec<TrackView>, CompatError> {
         let mut unique = ids.to_vec();
         unique.sort();
         unique.dedup();
-        let found = self.library.tracks_by_ids(&unique).await?;
+        let found = self.library.tracks_by_ids(kept, &unique).await?;
         let local_first = self.library.local_art_first();
-        let views = found
-            .into_iter()
-            .map(|track| track_view(track, local_first))
-            .collect();
+        let views = track_views(found, local_first);
         let views = self.overlay_tracks(user_id, views).await?;
         Ok(in_order(ids, views, |view| view.file_id.as_str()))
     }
 
-    /// Albums with a streamable track, by id in the order asked.
+    /// The albums with a streamable track among `ids` that `kept` keeps, in
+    /// the order asked.
     async fn read_albums(
         &self,
         user_id: &str,
+        kept: &LibraryView,
         ids: &[String],
     ) -> Result<Vec<AlbumView>, CompatError> {
         let local_first = self.library.local_art_first();
         let found = self
             .library
-            .albums_in_order(ids)
+            .albums_in_order(kept, ids)
             .await?
             .into_iter()
             .filter(|album| album.record.track_count > 0)
@@ -322,7 +357,7 @@ impl JellyfinLibrary {
         user_id: &str,
         id: &str,
     ) -> Result<Option<ArtistView>, CompatError> {
-        let Some(artist) = self.library.artist(id).await? else {
+        let Some(artist) = self.library.artist(&LibraryView::everything(), id).await? else {
             return Ok(None);
         };
         Ok(self
@@ -334,6 +369,7 @@ impl JellyfinLibrary {
     async fn read_artists(
         &self,
         user_id: &str,
+        kept: &LibraryView,
         ids: &[String],
     ) -> Result<Vec<ArtistView>, CompatError> {
         let mut unique = ids.to_vec();
@@ -344,7 +380,7 @@ impl JellyfinLibrary {
         }
         let mut views = Vec::with_capacity(unique.len());
         for chunk in unique.chunks(500) {
-            let found = self.library.artists_by_ids(chunk).await?;
+            let found = self.library.artists_by_ids(kept, chunk).await?;
             let chunk_views = found.into_iter().map(artist_view).collect();
             views.extend(self.overlay_artists(user_id, chunk_views).await?);
         }
@@ -445,13 +481,14 @@ impl JellyfinLibrary {
     /// total is counted only when `counted`.
     pub async fn track_page(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         filter: &TrackFilter,
         sort: ItemSort,
         start: usize,
         limit: usize,
         counted: bool,
     ) -> Result<(Vec<TrackView>, Option<usize>), ReadFailed> {
+        let user_id = view.user_id();
         let query = TrackQuery {
             q: filter.search.clone(),
             album_id: filter.album.clone(),
@@ -469,46 +506,49 @@ impl JellyfinLibrary {
         });
         let (limit, offset) = (to_u64(limit), to_u64(start));
         let (tracks, total) = if counted {
-            let (tracks, total) = self.library.tracks(&query, order, limit, offset).await?;
+            let (tracks, total) = self
+                .library
+                .tracks(view, &query, order, limit, offset)
+                .await?;
             (tracks, Some(to_usize(total)))
         } else {
             let tracks = self
                 .library
-                .track_page(&query, order, limit, offset)
+                .track_page(view, &query, order, limit, offset)
                 .await?;
             (tracks, None)
         };
         let local_first = self.library.local_art_first();
-        let views = tracks
-            .into_iter()
-            .map(|track| track_view(track, local_first))
-            .collect();
+        let views = track_views(tracks, local_first);
         Ok((self.overlay_tracks(user_id, views).await?, total))
     }
 
-    /// Tracks by id in the order asked; unknown ids drop out.
+    /// The tracks among `ids` that `kept` keeps, in the order asked;
+    /// unknown ids drop out. Tracks named by id keep
+    /// [`LibraryView::everything`].
     pub async fn tracks_by_ids(
         &self,
         user_id: &str,
+        kept: &LibraryView,
         ids: &[String],
     ) -> Result<Vec<TrackView>, ReadFailed> {
-        Ok(self.read_tracks(user_id, ids).await?)
+        Ok(self.read_tracks(user_id, kept, ids).await?)
     }
 
-    /// Up to `limit` tracks that sound like `seed`, in a station's walking
-    /// order; empty while the sound engine does not answer apps or finds
-    /// nothing near enough.
+    /// Up to `limit` tracks of the caller's library that sound like
+    /// `seed`, in a station's walking order; empty while the sound engine
+    /// does not answer apps or finds nothing near enough.
     pub async fn sound_similar(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         seed: SoundSeed<'_>,
         limit: usize,
     ) -> Result<Vec<TrackView>, ReadFailed> {
-        let ids = self.library.sound_similar(user_id, seed, limit).await?;
+        let ids = self.library.sound_similar(view, seed, limit).await?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.tracks_by_ids(user_id, &ids).await
+        self.tracks_by_ids(view.user_id(), view, &ids).await
     }
 
     pub async fn track(
@@ -517,7 +557,7 @@ impl JellyfinLibrary {
         file_id: &str,
     ) -> Result<Option<TrackView>, ReadFailed> {
         Ok(self
-            .tracks_by_ids(user_id, &[file_id.to_owned()])
+            .tracks_by_ids(user_id, &LibraryView::everything(), &[file_id.to_owned()])
             .await?
             .pop())
     }
@@ -526,13 +566,14 @@ impl JellyfinLibrary {
     /// total is counted only when `counted`.
     pub async fn album_page(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         filter: &AlbumFilter,
         sort: ItemSort,
         start: usize,
         limit: usize,
         counted: bool,
     ) -> Result<(Vec<AlbumView>, Option<usize>), ReadFailed> {
+        let user_id = view.user_id();
         let query = AlbumQuery {
             q: filter.search.clone(),
             album_artist_ids: filter.artists.clone(),
@@ -549,12 +590,15 @@ impl JellyfinLibrary {
         });
         let (limit, offset) = (to_u64(limit), to_u64(start));
         let (albums, total) = if counted {
-            let (albums, total) = self.library.albums(&query, order, limit, offset).await?;
+            let (albums, total) = self
+                .library
+                .albums(view, &query, order, limit, offset)
+                .await?;
             (albums, Some(to_usize(total)))
         } else {
             let albums = self
                 .library
-                .album_page(&query, order, limit, offset)
+                .album_page(view, &query, order, limit, offset)
                 .await?;
             (albums, None)
         };
@@ -566,13 +610,16 @@ impl JellyfinLibrary {
         Ok((self.overlay_albums(user_id, views).await?, total))
     }
 
-    /// Albums by id in the order asked; unknown ids drop out.
+    /// The albums among `ids` that `kept` keeps, in the order asked;
+    /// unknown ids drop out. Albums named by id keep
+    /// [`LibraryView::everything`].
     pub async fn albums_by_ids(
         &self,
         user_id: &str,
+        kept: &LibraryView,
         ids: &[String],
     ) -> Result<Vec<AlbumView>, ReadFailed> {
-        Ok(self.read_albums(user_id, ids).await?)
+        Ok(self.read_albums(user_id, kept, ids).await?)
     }
 
     pub async fn album(
@@ -581,15 +628,16 @@ impl JellyfinLibrary {
         rg_mbid: &str,
     ) -> Result<Option<AlbumView>, ReadFailed> {
         Ok(self
-            .albums_by_ids(user_id, &[rg_mbid.to_owned()])
+            .albums_by_ids(user_id, &LibraryView::everything(), &[rg_mbid.to_owned()])
             .await?
             .pop())
     }
 
-    /// One page of artists in name order, optionally name-filtered.
+    /// One page of the artists the caller's library keeps in name order,
+    /// optionally name-filtered.
     pub async fn artist_page(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         scope: ArtistScope,
         search: Option<&str>,
         start: usize,
@@ -601,10 +649,13 @@ impl JellyfinLibrary {
         };
         let (artists, total) = self
             .library
-            .artist_page(scope, search, to_u64(limit), to_u64(start))
+            .artist_page(view, scope, search, to_u64(limit), to_u64(start))
             .await?;
         let views = artists.into_iter().map(artist_view).collect();
-        Ok((self.overlay_artists(user_id, views).await?, to_usize(total)))
+        Ok((
+            self.overlay_artists(view.user_id(), views).await?,
+            to_usize(total),
+        ))
     }
 
     pub async fn artist(
@@ -615,13 +666,16 @@ impl JellyfinLibrary {
         Ok(self.read_artist(user_id, mbid).await?)
     }
 
-    /// Artists by id in the order asked; unknown ids drop out.
+    /// The artists among `ids` that `kept` keeps, in the order asked;
+    /// unknown ids drop out. Artists named by id keep
+    /// [`LibraryView::everything`].
     pub async fn artists_by_ids(
         &self,
         user_id: &str,
+        kept: &LibraryView,
         ids: &[String],
     ) -> Result<Vec<ArtistView>, ReadFailed> {
-        Ok(self.read_artists(user_id, ids).await?)
+        Ok(self.read_artists(user_id, kept, ids).await?)
     }
 
     /// One track, album or artist (`kind`) as the reads above give it,
@@ -633,14 +687,15 @@ impl JellyfinLibrary {
         internal: &str,
     ) -> Result<Option<ItemView>, ReadFailed> {
         let ids = [internal.to_owned()];
+        let everything = LibraryView::everything();
         Ok(match kind {
             "track" => self
-                .read_tracks(user_id, &ids)
+                .read_tracks(user_id, &everything, &ids)
                 .await?
                 .pop()
                 .map(|item| ItemView::Track(Box::new(item))),
             "album" => self
-                .read_albums(user_id, &ids)
+                .read_albums(user_id, &everything, &ids)
                 .await?
                 .pop()
                 .map(|item| ItemView::Album(Box::new(item))),
@@ -652,10 +707,11 @@ impl JellyfinLibrary {
         })
     }
 
-    pub async fn genres(&self) -> Result<Vec<GenreView>, ReadFailed> {
+    /// The genres of the caller's library.
+    pub async fn genres(&self, view: &LibraryView) -> Result<Vec<GenreView>, ReadFailed> {
         Ok(self
             .library
-            .genres()
+            .genres(view)
             .await?
             .into_iter()
             .map(|genre| GenreView {
@@ -665,12 +721,12 @@ impl JellyfinLibrary {
             .collect())
     }
 
-    /// Every year a playable album has, ascending.
-    pub async fn years(&self) -> Result<Vec<i32>, ReadFailed> {
+    /// Every year a playable album of the caller's library has, ascending.
+    pub async fn years(&self, view: &LibraryView) -> Result<Vec<i32>, ReadFailed> {
         let years = self
             .library
             .catalog
-            .album_years()
+            .album_years(view)
             .await
             .map_err(CompatError::from)?;
         Ok(years
@@ -679,31 +735,111 @@ impl JellyfinLibrary {
             .collect())
     }
 
-    pub async fn playlists(&self, user_id: &str) -> Result<Vec<PlaylistView>, ReadFailed> {
-        Ok(self
-            .library
-            .playlists(user_id)
-            .await?
-            .into_iter()
-            .map(playlist_view)
-            .collect())
+    pub async fn playlists(&self, view: &LibraryView) -> Result<Vec<PlaylistView>, ReadFailed> {
+        let playlists = self.library.playlists(view).await?;
+        let mut out: Vec<PlaylistView> = playlists.shared.into_iter().map(playlist_view).collect();
+        out.extend(playlists.smart.into_iter().map(|playlist| {
+            let id = format!("smart:{}", playlist.id);
+            smart_playlist_view(id, playlist)
+        }));
+        Ok(out)
     }
 
     /// One readable playlist by id, whether or not the user's list shows it.
     pub async fn playlist_item(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         id: &str,
     ) -> Result<Option<PlaylistView>, ReadFailed> {
-        Ok(self.library.playlist(user_id, id).await?.map(playlist_view))
+        if let Some(smart_id) = id.strip_prefix("smart:") {
+            let found = self
+                .library
+                .smart
+                .get(view, smart_id)
+                .await
+                .map_err(CompatError::from)?;
+            return Ok(found.map(|playlist| smart_playlist_view(id.to_owned(), playlist)));
+        }
+        Ok(self
+            .library
+            .playlist(view.user_id(), id)
+            .await?
+            .map(playlist_view))
     }
 
     pub async fn playlist(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         id: &str,
     ) -> Result<Option<PlaylistDetail>, ReadFailed> {
-        Ok(self.readable_entries(user_id, id).await?)
+        let Some(smart_id) = id.strip_prefix("smart:") else {
+            return Ok(self.readable_entries(view.user_id(), id).await?);
+        };
+        let Some((playlist, ids)) = self
+            .library
+            .smart
+            .track_ids(view, smart_id, 0, u64::MAX)
+            .await
+            .map_err(CompatError::from)?
+        else {
+            return Ok(None);
+        };
+        let entries = ids
+            .into_iter()
+            .map(|file_id| PlaylistEntry {
+                id: file_id.clone(),
+                file_id: Some(file_id),
+            })
+            .collect();
+        Ok(Some(PlaylistDetail {
+            id: id.to_owned(),
+            name: playlist.name,
+            entries,
+            open_access: false,
+        }))
+    }
+
+    /// Whether the caller owns a saved smart playlist, without reading its
+    /// songs.
+    pub async fn owns_smart_playlist(
+        &self,
+        view: &LibraryView,
+        id: &str,
+    ) -> Result<bool, ReadFailed> {
+        Ok(self
+            .library
+            .smart
+            .metadata(view, id)
+            .await
+            .map_err(CompatError::from)?
+            .is_some())
+    }
+
+    /// One page of an owned saved smart playlist's served tracks, read only
+    /// for that window.
+    pub async fn smart_tracks(
+        &self,
+        view: &LibraryView,
+        id: &str,
+        start: u64,
+        limit: u64,
+    ) -> Result<Option<(AppSmartPlaylist, Vec<TrackView>)>, ReadFailed> {
+        let Some((playlist, ids)) = self
+            .library
+            .smart
+            .track_ids(view, id, start, limit)
+            .await
+            .map_err(CompatError::from)?
+        else {
+            return Ok(None);
+        };
+        if ids.is_empty() {
+            return Ok(Some((playlist, Vec::new())));
+        }
+        let tracks = self
+            .tracks_by_ids(view.user_id(), &LibraryView::everything(), &ids)
+            .await?;
+        Ok(Some((playlist, tracks)))
     }
 
     /// Create a playlist holding the library files `file_ids`, as one
@@ -875,7 +1011,7 @@ impl JellyfinLibrary {
                 .map(|album| album.record.title)
         } else {
             self.library
-                .artist(catalog_id)
+                .artist(&LibraryView::everything(), catalog_id)
                 .await?
                 .map(|artist| artist.name)
         })
@@ -948,7 +1084,7 @@ impl CatalogIds {
     }
 
     /// Stable 32-hex id for a (kind, internal) pair. Reads nothing.
-    pub async fn to_jf(&self, kind: &str, internal: &str) -> String {
+    pub fn to_jf(&self, kind: &str, internal: &str) -> String {
         self.ids.handed_out(kind, internal)
     }
 
@@ -970,17 +1106,61 @@ impl CatalogIds {
     }
 
     /// [`Self::from_jf`] for several ids, in order, waiting at most once
-    /// for all of them.
+    /// for all of them and batching catalog live-id checks by kind.
     #[allow(clippy::wrong_self_convention)]
     pub async fn from_jf_many(
         &self,
         jf_ids: &[String],
     ) -> Result<Vec<Option<(String, String)>>, ReadFailed> {
         let found = self.ids.resolve(jf_ids, true).await?;
+        let mut album_ids = Vec::new();
+        let mut artist_ids = Vec::new();
+        let mut track_ids = Vec::new();
+        for item in found.iter().flatten() {
+            match item.0 {
+                IdKind::Album => album_ids.push(item.1.clone()),
+                IdKind::Artist => artist_ids.push(item.1.clone()),
+                IdKind::Track => track_ids.push(item.1.clone()),
+                IdKind::Genre | IdKind::Playlist | IdKind::Library => {}
+            }
+        }
+        let albums = if album_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.catalog
+                .current_ids("album", &album_ids)
+                .await
+                .map_err(CompatError::from)?
+        };
+        let artists = if artist_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.catalog
+                .current_ids("artist", &artist_ids)
+                .await
+                .map_err(CompatError::from)?
+        };
+        let tracks = if track_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.catalog
+                .current_ids("track", &track_ids)
+                .await
+                .map_err(CompatError::from)?
+        };
         let mut out = Vec::with_capacity(found.len());
         for item in found {
             out.push(match item {
-                Some((kind, internal)) => self.current(kind, internal).await?,
+                Some((IdKind::Album, internal)) => albums
+                    .get(&internal)
+                    .map(|id| ("album".to_owned(), id.clone())),
+                Some((IdKind::Artist, internal)) => artists
+                    .get(&internal)
+                    .map(|id| ("artist".to_owned(), id.clone())),
+                Some((IdKind::Track, internal)) => tracks
+                    .get(&internal)
+                    .map(|id| ("track".to_owned(), id.clone())),
+                Some((kind, internal)) => Some((kind.as_str().to_owned(), internal)),
                 None => None,
             });
         }

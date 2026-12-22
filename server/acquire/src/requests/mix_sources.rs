@@ -24,7 +24,7 @@ use droppedneedle_kernel::runtime_config::Live;
 use droppedneedle_kernel::runtime_config::sections::{ListenBrainzSettings, listenbrainz_reads_on};
 use droppedneedle_media::playback::listening::ListeningStore;
 use droppedneedle_providers::listenbrainz::playlists::{
-    RecommendationPlaylist, RecommendationTrack,
+    RecommendationPlaylist, RecommendationTrack, RecommendedRecording,
 };
 use droppedneedle_providers::listenbrainz::{
     ListenBrainzClient, ListenBrainzCredentials, SimilarArtist, TopRecording,
@@ -132,6 +132,42 @@ impl MixSources for LiveMixSources {
         })
     }
 
+    fn recommended_recordings<'a>(
+        &'a self,
+        creds: &'a ListenBrainzCredentials,
+    ) -> BoxFuture<'a, Result<Vec<RecommendedRecording>, String>> {
+        // Read only when ListenBrainz lists no playlist of this week, once a
+        // build: this GET and the one lookup POST below, two calls about
+        // every six days per linked user, plus two per refresh by hand. A
+        // build that comes out empty is tried again the next day, so it
+        // costs up to two a day. Not cached: the next build wants the list
+        // as it is then. Builds for one user are serialized, so no two ask
+        // at once.
+        Box::pin(async move {
+            let username = creds.username.as_deref().unwrap_or_default();
+            settle(
+                self.client
+                    .recommended_recordings(username, creds, PRIORITY)
+                    .await,
+            )
+        })
+    }
+
+    fn recording_tracks<'a>(
+        &'a self,
+        recording_mbids: &'a [String],
+        creds: &'a ListenBrainzCredentials,
+    ) -> BoxFuture<'a, Result<HashMap<String, RecommendationTrack>, String>> {
+        // Not cached: each build deals other recordings.
+        Box::pin(async move {
+            settle(
+                self.client
+                    .recording_tracks(recording_mbids, creds, PRIORITY)
+                    .await,
+            )
+        })
+    }
+
     fn release_groups<'a>(
         &'a self,
         recording_mbids: &'a [String],
@@ -153,29 +189,22 @@ impl MixSources for LiveMixSources {
         limit: usize,
     ) -> BoxFuture<'a, Vec<Result<Vec<SimilarArtist>, String>>> {
         Box::pin(async move {
-            shared::similar_artists_each(
-                &self.facts,
-                &self.cache,
-                &self.client,
-                artist_mbids,
-                limit,
-                PRIORITY,
-            )
-            .await
-            .into_iter()
-            .map(|rows| {
-                Ok(settle(rows)?
-                    .into_iter()
-                    .filter_map(|row| {
-                        Some(SimilarArtist {
-                            artist_mbid: row.artist.mbid?,
-                            artist_name: row.artist.name,
-                            listen_count: row.artist.listen_count.unwrap_or_default(),
+            shared::similar_artists_each(&self.facts, &self.client, artist_mbids, limit, PRIORITY)
+                .await
+                .into_iter()
+                .map(|rows| {
+                    Ok(settle(rows)?
+                        .into_iter()
+                        .filter_map(|row| {
+                            Some(SimilarArtist {
+                                artist_mbid: row.artist.mbid?,
+                                artist_name: row.artist.name,
+                                listen_count: row.artist.listen_count.unwrap_or_default(),
+                            })
                         })
-                    })
-                    .collect())
-            })
-            .collect()
+                        .collect())
+                })
+                .collect()
         })
     }
 
@@ -183,7 +212,7 @@ impl MixSources for LiveMixSources {
         &'a self,
         user_id: &'a str,
         artist_mbid: &'a str,
-    ) -> BoxFuture<'a, Result<Option<TopRecording>, String>> {
+    ) -> BoxFuture<'a, Result<Option<TopRecording>, ProviderError>> {
         Box::pin(async move {
             let key = CacheKey::new(
                 Source::ListenBrainz,
@@ -194,8 +223,7 @@ impl MixSources for LiveMixSources {
                 artist_mbid.to_owned(),
                 self.lender(user_id),
             );
-            let found = self
-                .cache
+            self.cache
                 .get_or_fetch(
                     &key,
                     Policy::LISTENBRAINZ_ARTIST,
@@ -211,8 +239,7 @@ impl MixSources for LiveMixSources {
                             .map_or(Fetched::Missing, Fetched::Found))
                     },
                 )
-                .await;
-            settle(found)
+                .await
         })
     }
 }

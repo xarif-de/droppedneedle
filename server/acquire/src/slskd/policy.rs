@@ -8,10 +8,11 @@
 use std::time::Duration;
 
 use droppedneedle_kernel::runtime_config::sections::{
-    DownloadPolicy as SavedPolicy, QualityRecipeEntry,
+    DownloadPolicy as SavedPolicy, QualityRecipeEntry, RecipeFormat, RecipeQuality,
 };
 
 use crate::landing::quality::{RecipeFit, in_range, recipe_fit, tier_for};
+use crate::settings::{clamp_u64, normalise_terms};
 
 /// The tier a search result shows, by the landing's rules, or `None` when
 /// the search does not show it: a lossy file with no bitrate, or an MP4
@@ -48,6 +49,15 @@ pub struct DownloadPolicy {
     pub completion_grace: Duration,
     /// Pause between search-state polls.
     pub poll_interval: Duration,
+    /// Hard upper bound on one album's total size in MB (0 = unbounded).
+    pub max_size_mb: u64,
+    /// Normalised terms whose appearance in leaf folder or file names refuses a folder.
+    pub ignored_terms: Vec<String>,
+    /// Normalised terms that must all appear in leaf folder or file names.
+    pub required_terms: Vec<String>,
+    /// Stored `DownloadPolicy` revision this policy was built from, when read
+    /// from the live config store.
+    pub policy_revision: Option<i64>,
 }
 
 impl Default for DownloadPolicy {
@@ -67,7 +77,20 @@ impl DownloadPolicy {
             search_timeout: Duration::from_secs(30),
             completion_grace: Duration::from_secs(30),
             poll_interval: Duration::from_millis(500),
+            max_size_mb: clamp_u64(saved.max_size_mb),
+            ignored_terms: normalise_terms(&saved.ignored_terms),
+            required_terms: normalise_terms(&saved.required_terms),
+            policy_revision: None,
         }
+    }
+
+    /// Whether the recipe contains any FLAC entry narrower than unrestricted
+    /// `HiRes` (such as CD, 24-48, 24-96, 24-192, or exact custom depth/rate).
+    #[must_use]
+    pub fn has_narrow_flac_recipe(&self) -> bool {
+        self.quality_recipe.iter().any(|entry| {
+            entry.format == RecipeFormat::Flac && entry.quality != RecipeQuality::HiRes
+        })
     }
 
     /// Whether `tier` sits inside the band, as the landing checks it.

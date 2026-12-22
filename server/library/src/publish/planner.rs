@@ -15,9 +15,9 @@
 use crate::identity::ReleaseIdentity;
 use std::collections::{BTreeMap, HashSet};
 
-use super::PublishError;
 use super::paths::{CollisionKey, FileStat, Sandbox, collision_key};
-use super::tags_seam::TagUpdates;
+use super::tags_seam::{TagDocument, TagUpdates};
+use super::{FolderCase, PublishError};
 use crate::scan::models::Availability;
 use crate::tags::AudioFormat;
 
@@ -261,6 +261,11 @@ pub struct Adoption {
     /// back unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub set_aside: bool,
+    /// The people whose libraries the album the file lands on joins: an
+    /// upload's uploader, or whoever a held import is for. A download's
+    /// requesters land when its task settles instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holders: Vec<crate::holdings::Holder>,
     /// What the placement read of the joined copy's folder. The commit
     /// refuses the bundle when the copy has moved since; a resumed commit
     /// has none and finishes.
@@ -335,6 +340,9 @@ impl Adoption {
             join: journaled.and_then(|adopt| adopt.join.clone()).or(join),
             track: journaled.and_then(|adopt| adopt.track.clone()).or(track),
             set_aside: journaled.is_some_and(|adopt| adopt.set_aside) || set_aside,
+            holders: journaled
+                .map(|adopt| adopt.holders.clone())
+                .unwrap_or_default(),
             copy_seal: None,
         }
     }
@@ -500,6 +508,9 @@ pub const ALBUM_REMOVED: droppedneedle_kernel::jobs::queue::JobKind =
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AlbumRemoved {
     pub release_group_mbid: String,
+    /// The album row removed, whose holders wait for a replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_album_id: Option<String>,
     /// Stop the album's wanted watch; otherwise a fulfilled watch looks
     /// for a replacement again.
     pub stop_wanted: bool,
@@ -509,6 +520,9 @@ pub struct AlbumRemoved {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AlbumRemovedJob {
     pub release_group_mbid: String,
+    /// The album row removed (none in a job queued before it was kept).
+    #[serde(default)]
+    pub local_album_id: Option<String>,
     pub stop_wanted: bool,
     /// When the removal committed, unix seconds. The clean-up touches only
     /// rows stamped at or before it, so a request made since is left alone.
@@ -528,6 +542,7 @@ impl AlbumRemovedJob {
     ) -> Result<(), droppedneedle_kernel::jobs::queue::JobError> {
         let job = Self {
             release_group_mbid: removed.release_group_mbid.clone(),
+            local_album_id: removed.local_album_id.clone(),
             stop_wanted: removed.stop_wanted,
             removed_at,
         };
@@ -668,6 +683,26 @@ pub struct CommitSeal {
 }
 
 impl PlanItem {
+    /// The before-state to store for this item, from `read`, its file's tags
+    /// as they are now. An undo or a restore that writes no tags, or only
+    /// the stored header, goes on when they cannot be read: nothing depends
+    /// on them. Any other run stops: an empty first before-state would make
+    /// a later "Restore originals" clear the file's tags.
+    pub(crate) fn before_state<E>(
+        &self,
+        read: Result<TagDocument, E>,
+        restoring: bool,
+    ) -> Result<TagDocument, E> {
+        let unneeded = self.raw_header_restore.is_some() || self.managed_updates.is_empty();
+        read.or_else(|error| {
+            if restoring && unneeded {
+                Ok(TagDocument::empty())
+            } else {
+                Err(error)
+            }
+        })
+    }
+
     /// What the commit checks this item against; `None` for an adoption,
     /// or an item that was never sealed (which the check refuses).
     pub fn commit_seal(&self) -> Option<CommitSeal> {
@@ -902,6 +937,8 @@ pub struct CollisionEvidence {
     /// Whether the occupier holds identical bytes. Evidence and label
     /// only: identical occupancy is still never overwritten.
     pub identical_bytes: bool,
+    /// For a folded ancestor folder clash, both conflicting relative prefixes.
+    pub folder: Option<FolderCase>,
 }
 
 /// Collision gate: no occupied destination is ever overwritten, even
@@ -1065,6 +1102,13 @@ impl CollisionGate {
         if blockers.is_empty() {
             return Ok(());
         }
+        if let Some((blocker, folder)) = blockers
+            .iter()
+            .find_map(|blocker| blocker.folder.as_ref().map(|folder| (blocker, folder)))
+        {
+            return Err(super::folder_case(&folder.wanted, &folder.existing)
+                .file(&blocker.root_id, &blocker.rel_path));
+        }
         let summary = blockers
             .iter()
             .map(|blocker| {
@@ -1075,9 +1119,13 @@ impl CollisionGate {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        Err(PublishError::Collision(
+        let mut err = PublishError::Collision(
             format!("{} occupied destination(s): {summary}", blockers.len()).into(),
-        ))
+        );
+        if let Some(first) = blockers.first() {
+            err = err.file(&first.root_id, &first.rel_path);
+        }
+        Err(err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1098,6 +1146,7 @@ impl CollisionGate {
                 root_id: dest_root.to_string(),
                 rel_path: dest_rel.to_string(),
                 identical_bytes: false,
+                folder: None,
             });
             return Ok(());
         }
@@ -1107,7 +1156,8 @@ impl CollisionGate {
                 if meta.file_type().is_symlink() {
                     return Err(PublishError::UnsafePath(
                         format!("destination is a symlink: {dest_root}:{dest_rel}").into(),
-                    ));
+                    )
+                    .file(dest_root, dest_rel));
                 }
                 if (meta.file_type().is_file() && freed.contains_path(&dest))
                     || same_path_self.is_self_destination(dest_root, dest_rel)
@@ -1119,7 +1169,8 @@ impl CollisionGate {
                 if same_path_self.stale_if_changed {
                     return Err(PublishError::Validation(
                         format!("the file at {dest_root}:{dest_rel} changed after planning").into(),
-                    ));
+                    )
+                    .file(dest_root, dest_rel));
                 }
                 let identical = same_path_self.bytes_match_if_regular(&dest);
                 blockers.push(CollisionEvidence {
@@ -1127,6 +1178,7 @@ impl CollisionGate {
                     root_id: dest_root.to_string(),
                     rel_path: dest_rel.to_string(),
                     identical_bytes: identical,
+                    folder: None,
                 });
                 Ok(())
             }
@@ -1208,6 +1260,7 @@ impl CollisionGate {
                     root_id: dest_root.to_string(),
                     rel_path: dest_rel.to_string(),
                     identical_bytes: false,
+                    folder: None,
                 });
                 return Ok(());
             }
@@ -1232,6 +1285,7 @@ impl CollisionGate {
         };
         let _ = same_path_self;
         let mut current = root_dir.to_path_buf();
+        let mut prefix = String::new();
         for component in parent_rel.components() {
             let std::path::Component::Normal(os_name) = component else {
                 continue;
@@ -1239,9 +1293,15 @@ impl CollisionGate {
             let Some(wanted) = os_name.to_str() else {
                 break;
             };
+            let rel_prefix = if prefix.is_empty() {
+                wanted.to_owned()
+            } else {
+                format!("{prefix}/{wanted}")
+            };
             let next = current.join(wanted);
             match std::fs::symlink_metadata(&next) {
                 Ok(_) => {
+                    prefix = rel_prefix;
                     current = next;
                     continue;
                 }
@@ -1268,12 +1328,21 @@ impl CollisionGate {
                 // Refuse any folded ancestor sibling that is not a directory
                 // completely vacated by this bundle, regardless of where the
                 // incoming item originated.
-                if !is_dir || !dir_emptied_by_freed(&existing, &freed.paths) {
+                if !is_dir || !super::paths::dir_emptied_by_freed(&existing, &freed.paths) {
+                    let existing_prefix = if prefix.is_empty() {
+                        other.to_owned()
+                    } else {
+                        format!("{prefix}/{other}")
+                    };
                     blockers.push(CollisionEvidence {
                         subject: subject.to_string(),
                         root_id: dest_root.to_string(),
                         rel_path: dest_rel.to_string(),
                         identical_bytes: false,
+                        folder: Some(FolderCase {
+                            wanted: rel_prefix,
+                            existing: existing_prefix,
+                        }),
                     });
                     return Ok(true);
                 }
@@ -1282,39 +1351,6 @@ impl CollisionGate {
         }
         Ok(false)
     }
-}
-
-/// True when `dir` holds at least one file in `freed_paths` and every
-/// non-directory entry recursively inside `dir` is in `freed_paths` (with
-/// no symlinks), so moving this bundle's files empties `dir`.
-fn dir_emptied_by_freed(dir: &std::path::Path, freed_paths: &HashSet<std::path::PathBuf>) -> bool {
-    let mut stack = vec![dir.to_path_buf()];
-    let mut saw_freed = false;
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            return false;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                return false;
-            };
-            if meta.file_type().is_symlink() {
-                return false;
-            }
-            if meta.file_type().is_dir() {
-                stack.push(path);
-            } else if freed_paths.contains(&path) {
-                saw_freed = true;
-            } else {
-                return false;
-            }
-        }
-    }
-    saw_freed
 }
 
 /// Same-path writes legitimately target their own source path; the
@@ -1804,9 +1840,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn disk_preflight_aggregates_same_device_and_enforces_headroom() {
-        let mk_item = |id: &str, dest_root: &str, staged: u64, recycle: Option<&str>| PlanItem {
+    fn mk_item(id: &str, dest_root: &str, staged: u64, recycle: Option<&str>) -> PlanItem {
+        PlanItem {
             track_id: id.to_owned(),
             kind: PlanKind::Move,
             format: crate::tags::AudioFormat::Flac,
@@ -1843,7 +1878,46 @@ mod tests {
                 track_id: None,
                 recycle_to: path.to_owned(),
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn only_a_restore_goes_on_without_readable_tags() {
+        let moved = mk_item("t1", "root-a", 1, None);
+        let mut header = moved.clone();
+        header.raw_header_restore = Some(RawHeaderRestore {
+            snapshot: crate::tags::save::RawHeaderSnapshot {
+                format: crate::tags::AudioFormat::Mp3,
+                blob_sha256: "header".to_owned(),
+                header_kind: crate::tags::save::RawHeaderKind::Mp3Envelope,
+                original_audio_digest: "audio".to_owned(),
+            },
+            expected_source_sha256: "original".to_owned(),
+        });
+        let mut edited = moved.clone();
+        edited.managed_updates.set_pictures(Vec::new());
+        for (what, item, restoring, goes_on) in [
+            ("an ordinary move", &moved, false, false),
+            ("a restore that only moves", &moved, true, true),
+            ("a restore of the stored header", &header, true, true),
+            ("a restore that writes tags", &edited, true, false),
+        ] {
+            let state = item.before_state(Err("unreadable"), restoring);
+            assert_eq!(state.is_ok(), goes_on, "{what}");
+            let held = TagDocument {
+                version: 7,
+                ..TagDocument::empty()
+            };
+            assert_eq!(
+                item.before_state::<()>(Ok(held.clone()), restoring),
+                Ok(held),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_preflight_aggregates_same_device_and_enforces_headroom() {
         let bundle = PlanBundle {
             id: "b1".to_owned(),
             items: vec![

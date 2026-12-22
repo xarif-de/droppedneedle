@@ -39,7 +39,7 @@
 	}
 </script>
 
-<form class="mt-2 flex flex-wrap items-end gap-2" onsubmit={submitPreview}>
+<form class="flex flex-wrap items-end gap-2" onsubmit={submitPreview}>
 	<div class="min-w-0 flex-1">
 		<Field label="Install from GitHub">
 			{#snippet children(control)}
@@ -58,7 +58,7 @@
 	</div>
 	<Button
 		type="submit"
-		variant="primary"
+		variant="outline"
 		size="sm"
 		class="mb-1"
 		disabled={preview.isPending || install.isPending || !repoUrl.trim()}

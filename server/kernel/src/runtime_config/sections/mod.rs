@@ -21,20 +21,24 @@ mod access;
 mod acquisition;
 mod appearance;
 mod backups;
+mod custom_cards;
 mod library;
 mod listening;
 mod management;
 mod musicbrainz;
+mod personalization;
 mod plugins;
 
 pub use access::*;
 pub use acquisition::*;
 pub use appearance::*;
 pub use backups::*;
+pub use custom_cards::*;
 pub use library::*;
 pub use listening::*;
 pub use management::*;
 pub use musicbrainz::*;
+pub use personalization::*;
 pub use plugins::*;
 
 /// One user-editable runtime section, stored as one settings row.

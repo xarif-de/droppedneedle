@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use droppedneedle_kernel::db::{Db, DbError};
 use droppedneedle_kernel::page::{Page, PageRequest};
+use droppedneedle_library::identify::artist_links::placeholder;
 use time::OffsetDateTime;
 
 use crate::discover::engine::reason;
@@ -28,9 +29,14 @@ use crate::discover::models::{
     AlbumRef, MixTrackKind, NewRelease, NewReleaseSheet, PageSection, SecondaryKind, SectionContent,
 };
 use crate::discover::page::shelves;
-use crate::discover::{read_all, sql};
+use crate::discover::{ownership, read_all, sql};
+use crate::local::models::LibraryPlace;
+use crate::local::store::rows;
+use crate::local::view::kept::read_mine;
+use crate::local::view::{LibraryView, Seen};
 use crate::metadata::mapping::year_of;
 use crate::metadata::models::ReleaseType;
+use rusqlite::types::Value;
 
 /// Releases on a page of the list when the caller names no limit.
 pub const PAGE_DEFAULT: usize = 50;
@@ -38,6 +44,8 @@ pub const PAGE_DEFAULT: usize = 50;
 pub const PAGE_MAX: usize = 100;
 /// Releases the Discover page shows.
 pub const ON_PAGE: usize = 12;
+/// Releases the Home page shows (supports up to 3 rows on a Full widget).
+pub const ON_HOME: usize = 14;
 /// How many of the pool's strongest artists count as the person's
 /// closest neighbours.
 const NEIGHBOURS: i64 = 50;
@@ -97,18 +105,23 @@ fn window(now_ms: i64) -> (String, String) {
 }
 
 /// The person's artists, lowercased: one they play, own or follow over
-/// one that is only near theirs.
-async fn artists(db: &Db, user_id: &str) -> Result<HashMap<String, Artist>, DbError> {
-    let rows = read_all(
+/// one that is only near theirs. A special-purpose id (Various Artists,
+/// owned through any compilation) is no one's artist.
+async fn artists(db: &Db, view: &LibraryView) -> Result<HashMap<String, Artist>, DbError> {
+    let rows = read_mine(
         db,
         "discover.new_releases.artists",
-        sql::NEW_RELEASE_ARTISTS.text(),
-        (user_id.to_owned(), NEIGHBOURS),
+        view,
+        sql::new_release_artists,
+        vec![
+            Value::Text(view.user_id().to_owned()),
+            Value::Integer(NEIGHBOURS),
+        ],
         sql::NewReleaseArtist::read,
     )
     .await?;
     let mut artists: HashMap<String, Artist> = HashMap::new();
-    for row in rows {
+    for row in rows.into_iter().filter(|row| !placeholder(&row.mbid)) {
         let tie = match (row.tie.as_str(), row.near) {
             ("near", Some(near)) if !near.trim().is_empty() => Tie::Near(near.trim().to_owned()),
             ("near", _) => continue,
@@ -159,7 +172,7 @@ fn release(
     }
 }
 
-/// `user_id`'s whole list, newest first, without what they told Discover
+/// `view`'s person's whole list, newest first, without what they told Discover
 /// to hide, each row marked owned or requested.
 ///
 /// # Errors
@@ -168,12 +181,13 @@ fn release(
 pub(crate) async fn list(
     db: &Db,
     listening: &ListeningData,
-    user_id: &str,
+    view: &LibraryView,
 ) -> Result<Listed, DbError> {
+    let user_id = view.user_id();
     let now = listening.facts().now();
     let (from, to) = window(now);
     let feed = listening.fresh().kept().await;
-    let artists = artists(db, user_id).await?;
+    let artists = artists(db, view).await?;
     let mut rows: HashMap<String, NewRelease> = HashMap::new();
     let mut secondary: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(feed) = &feed {
@@ -270,7 +284,7 @@ pub(crate) async fn list(
             .cmp(&a.album.release_date)
             .then_with(|| a.album.musicbrainz_id.cmp(&b.album.musicbrainz_id))
     });
-    mark(db, &mut releases).await?;
+    mark(db, view, &mut releases).await?;
     Ok(Listed {
         releases,
         read_at: feed.map(|feed| feed.read_at),
@@ -281,14 +295,18 @@ pub(crate) async fn list(
 
 /// Mark which of `releases` the library holds and which have an open
 /// request, as they stand now.
-async fn mark(db: &Db, releases: &mut [NewRelease]) -> Result<(), DbError> {
+async fn mark(db: &Db, view: &LibraryView, releases: &mut [NewRelease]) -> Result<(), DbError> {
     let mut albums: Vec<&mut AlbumRef> = releases.iter_mut().map(|row| &mut row.album).collect();
-    mark_albums(db, &mut albums).await
+    mark_albums(db, view, &mut albums).await
 }
 
-/// Mark `albums` held by the library (with their library id) or asked for,
-/// as they stand now.
-async fn mark_albums(db: &Db, albums: &mut [&mut AlbumRef]) -> Result<(), DbError> {
+/// Mark `albums` held by the library (with their library id and where each
+/// stands for `view`) or asked for, as they stand now.
+async fn mark_albums(
+    db: &Db,
+    view: &LibraryView,
+    albums: &mut [&mut AlbumRef],
+) -> Result<(), DbError> {
     let ids: Vec<String> = albums
         .iter()
         .filter_map(|album| album.musicbrainz_id.clone())
@@ -297,40 +315,73 @@ async fn mark_albums(db: &Db, albums: &mut [&mut AlbumRef]) -> Result<(), DbErro
         return Ok(());
     }
     let asked = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
-    let marks: HashMap<String, (Option<String>, bool)> = read_all(
-        db,
-        "discover.new_releases.marks",
-        sql::RELEASE_MARKS.text(),
-        [asked],
-        sql::ReleaseMark::read,
-    )
-    .await?
-    .into_iter()
-    .map(|row| (row.mbid, (row.local_id, row.requested)))
-    .collect();
+    let view = view.clone();
+    let (marks, requested) = db
+        .read("discover.new_releases.marks", move |conn| {
+            // The places are read in the marks' snapshot.
+            let found = rows(
+                conn,
+                sql::RELEASE_MARKS.text(),
+                &[Value::Text(asked)],
+                sql::ReleaseMark::read,
+            )?;
+            let requested: HashSet<String> = found
+                .iter()
+                .filter(|row| row.requested)
+                .map(|row| row.mbid.to_ascii_lowercase())
+                .collect();
+            let held = found.into_iter().filter_map(|row| {
+                let local_id = row.local_id?;
+                let place = LibraryPlace::Yours;
+                Some((
+                    row.mbid.to_ascii_lowercase(),
+                    ownership::Held { local_id, place },
+                ))
+            });
+            let seen = Seen::rule_in(conn, &view)?;
+            let albums = if seen.is_everything() {
+                held.collect()
+            } else {
+                let groups: Vec<Value> = held.map(|(group, _)| Value::Text(group)).collect();
+                ownership::held_albums(conn, &seen, &groups)?
+            };
+            let marks = ownership::Marks {
+                albums,
+                ..ownership::Marks::default()
+            };
+            Ok::<_, DbError>((marks, requested))
+        })
+        .await?;
     for album in albums.iter_mut() {
-        let (local_id, requested) = album
-            .musicbrainz_id
-            .as_ref()
-            .and_then(|id| marks.get(id))
-            .cloned()
-            .unwrap_or_default();
-        album.in_library = local_id.is_some();
-        album.requested = !album.in_library && requested;
-        album.local_id = local_id;
+        marks.mark_album(album);
+        album.requested = !album.in_library
+            && album
+                .musicbrainz_id
+                .as_ref()
+                .is_some_and(|id| requested.contains(&id.to_ascii_lowercase()));
     }
     Ok(())
 }
 
-/// The section's rows: the newest [`ON_PAGE`] of `listed`, `None` when it
-/// holds none.
+/// The Discover section's rows: the newest [`ON_PAGE`] of `listed`, `None`
+/// when it holds none.
 pub(crate) fn sheet(listed: Listed) -> Option<SectionContent> {
+    sheet_capped(listed, ON_PAGE)
+}
+
+/// The Home section's rows: the newest [`ON_HOME`] of `listed`, `None` when
+/// it holds none.
+pub(crate) fn home_sheet(listed: Listed) -> Option<SectionContent> {
+    sheet_capped(listed, ON_HOME)
+}
+
+fn sheet_capped(listed: Listed, cap: usize) -> Option<SectionContent> {
     if listed.releases.is_empty() {
         return None;
     }
     let total = u64::try_from(listed.releases.len()).unwrap_or(u64::MAX);
     let mut releases = listed.releases;
-    releases.truncate(ON_PAGE);
+    releases.truncate(cap);
     Some(SectionContent::NewReleases {
         new_releases: NewReleaseSheet {
             releases,
@@ -353,11 +404,11 @@ pub(crate) fn stale_since(content: &SectionContent, now_ms: i64) -> Option<i64> 
 /// Mark the new releases and the mixes' new albums of the served `sections`
 /// owned or requested as they stand now. A failed read leaves them as built,
 /// with a log line.
-pub(crate) async fn mark_served(db: &Db, sections: &mut [PageSection]) {
+pub(crate) async fn mark_served(db: &Db, view: &LibraryView, sections: &mut [PageSection]) {
     for section in sections {
         match &mut section.content {
             SectionContent::NewReleases { new_releases } => {
-                if let Err(error) = mark(db, &mut new_releases.releases).await {
+                if let Err(error) = mark(db, view, &mut new_releases.releases).await {
                     tracing::warn!(%error, "new releases' marks unreadable; served as built");
                 }
             }
@@ -370,7 +421,7 @@ pub(crate) async fn mark_served(db: &Db, sections: &mut [PageSection]) {
                     .filter(|track| track.kind == MixTrackKind::New)
                     .map(|track| &mut track.album)
                     .collect();
-                if let Err(error) = mark_albums(db, &mut albums).await {
+                if let Err(error) = mark_albums(db, view, &mut albums).await {
                     tracing::warn!(%error, "mix albums' marks unreadable; served as built");
                 }
             }
@@ -392,29 +443,29 @@ impl NewReleaseLists {
         Self { db, listening }
     }
 
-    /// One page of `user_id`'s list.
+    /// One page of `view`'s person's list.
     ///
     /// # Errors
     ///
     /// A read of the person's rows failed.
     pub async fn page(
         &self,
-        user_id: &str,
+        view: &LibraryView,
         paging: PageRequest<ReleaseKey>,
     ) -> Result<Page<NewRelease>, DbError> {
-        page(&self.db, &self.listening, user_id, paging).await
+        page(&self.db, &self.listening, view, paging).await
     }
 }
 
-/// One page of `user_id`'s whole list, newest first, with how many it
+/// One page of `view`'s person's whole list, newest first, with how many it
 /// holds.
 async fn page(
     db: &Db,
     listening: &ListeningData,
-    user_id: &str,
+    view: &LibraryView,
     paging: PageRequest<ReleaseKey>,
 ) -> Result<Page<NewRelease>, DbError> {
-    let listed = list(db, listening, user_id).await?;
+    let listed = list(db, listening, view).await?;
     let total = u64::try_from(listed.releases.len()).unwrap_or(u64::MAX);
     let key = |row: &NewRelease| {
         (

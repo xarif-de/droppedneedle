@@ -129,11 +129,16 @@ function isReply(value: unknown): value is FakeReply {
 	return typeof value === 'object' && value !== null && replyBrand in value;
 }
 
+// Every answer of the server's own names its request; a proxy's page (`textReply`) does not.
+const FROM_SERVER = { 'x-request-id': 'fake-request' };
+
 function jsonResponse(status: number, body: unknown): Response {
-	if (body === undefined) return new Response(null, { status: status === 200 ? 204 : status });
+	if (body === undefined) {
+		return new Response(null, { status: status === 200 ? 204 : status, headers: FROM_SERVER });
+	}
 	return new Response(JSON.stringify(body), {
 		status,
-		headers: { 'Content-Type': 'application/json' }
+		headers: { 'Content-Type': 'application/json', ...FROM_SERVER }
 	});
 }
 
@@ -240,7 +245,7 @@ export function fakeApi(routes: FakeRoutes): FakeApi {
 		const method = (init?.method ?? request?.method ?? 'GET').toUpperCase();
 		const url = new URL(
 			request ? request.url : input instanceof URL ? input.href : String(input),
-			window.location.origin
+			globalThis.location?.origin ?? 'http://localhost'
 		);
 		for (const route of compiled) {
 			if (route.method !== method) continue;

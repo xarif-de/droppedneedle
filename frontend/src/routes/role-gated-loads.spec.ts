@@ -5,6 +5,7 @@ import { load as legacyLibrarySettingsLoad } from './settings/library/+page';
 import { load as libraryManagementLoad } from './library/management/+layout';
 
 const admin = { id: 'admin-1', role: 'admin' };
+const trusted = { id: 'trusted-1', role: 'trusted' };
 const regular = { id: 'user-1', role: 'user' };
 
 function delayedParent(user: typeof admin | typeof regular) {
@@ -25,7 +26,7 @@ describe('role-gated loads', () => {
 	it.each([
 		['Unmatched Library', unmatchedLoad, '/library'],
 		['Library Management', libraryManagementLoad, '/library'],
-		['legacy library settings', legacyLibrarySettingsLoad, '/']
+		['legacy library settings', legacyLibrarySettingsLoad, '/profile']
 	])('redirects a regular user from %s after hydration', async (_name, load, location) => {
 		const hydration = delayedParent(regular);
 		const result = load({ parent: hydration.parent } as never);
@@ -37,6 +38,15 @@ describe('role-gated loads', () => {
 		await expect(reviewLoad({ parent: async () => ({ user: regular }) } as never)).resolves.toEqual(
 			{}
 		);
+	});
+
+	it('admits administrators to Library Management and redirects trusted users', async () => {
+		await expect(
+			libraryManagementLoad({ parent: async () => ({ user: admin }) } as never)
+		).resolves.toEqual({});
+		await expect(
+			libraryManagementLoad({ parent: async () => ({ user: trusted }) } as never)
+		).rejects.toMatchObject({ status: 302, location: '/library' });
 	});
 
 	it('sends an administrator through the legacy library-settings redirect', async () => {

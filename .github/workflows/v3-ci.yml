@@ -71,26 +71,49 @@ jobs:
           # Compare a push with the commit before it, not with the default
           # branch, which would report every file on a long-lived branch.
           base: ${{ github.ref }}
+          # Required so `!` exclusions subtract from positive patterns in the
+          # same filter instead of matching every other path in the repo.
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             rust:
               - 'server/**'
               - 'sdk/**'
               - 'frontend/src/lib/stores/customCssRules.json'
+              - 'frontend/static/fonts/**'
               - 'examples/plugins/**'
               - '.cargo/**'
               - 'rust-toolchain.toml'
               - '.github/workflows/v3-ci.yml'
             contract:
-              - 'server/**'
-              - 'sdk/**'
-              - 'rust-toolchain.toml'
+              - 'server/openapi/**'
               - 'frontend/package.json'
+              - 'frontend/pnpm-lock.yaml'
               - 'frontend/src/lib/api/v3/openapi.d.ts'
               - '.github/node-version'
               - '.github/workflows/v3-ci.yml'
             image:
               - 'server/**'
+              - '!server/tests/!(fixtures)/**'
+              - '!server/tool/tests/**'
+              - '!server/gates/**'
+              - '!server/deny.toml'
+              - '!server/clock-outside-kernel.txt'
+              - '!server/forget-coverage.txt'
+              - '!server/size-budget.txt'
+              - '!server/table-owners.txt'
+              - '!server/scripts/!(e2e-*|with-sccache.sh|glibc-floor.sh)'
               - 'frontend/**'
+              - '!frontend/src/**/*.spec.ts'
+              - '!frontend/src/**/*.spec.js'
+              - '!frontend/src/**/*.test.ts'
+              - '!frontend/src/**/*.test.js'
+              - '!frontend/eslint.config.js'
+              - '!frontend/knip.json'
+              - '!frontend/.prettierrc'
+              - '!frontend/.prettierignore'
+              - '!frontend/vitest-setup-client.ts'
+              - '!frontend/env.development.example'
+              - '!frontend/scripts/home-budget.mjs'
               - 'sdk/**'
               - 'Dockerfile'
               - '.dockerignore'
@@ -157,7 +180,7 @@ jobs:
         with:
           workspaces: server
           shared-key: test
-          save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 'other targets' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && matrix.shard == 'other targets' }}
 
       - name: Run the library and server tests
         if: matrix.shard == 'library and server'
@@ -212,7 +235,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -227,7 +250,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: ./server
@@ -247,53 +270,16 @@ jobs:
       - name: Refuse public items nothing references
         run: python3 -I scripts/dead-code-scan.py .
 
-  audit:
-    name: Audit
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: ./server
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Install cargo-audit
+      - name: Install cargo-deny and cargo-machete
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit
+          tool: cargo-deny,cargo-machete
 
-      - name: Run audit
-        run: cargo audit
-
-  licenses:
-    name: Licenses
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: ./server
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-
-      - name: Check licenses
+      - name: Check advisories, licenses, bans and sources
         run: cargo deny check
+
+      - name: Check for unused dependencies
+        run: cargo machete --with-metadata
 
   ts-diff:
     name: Contract diff
@@ -305,15 +291,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: server
-          save-if: ${{ github.event_name != 'pull_request' }}
-
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -324,13 +301,17 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version-file: .github/node-version
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
 
       - name: Install the type generator
         working-directory: frontend
         run: pnpm install --frozen-lockfile
 
-      - name: Check contract drift
-        run: ./server/openapi/check.sh
+      # The snapshot itself is checked against the server binary in the
+      # Container E2E job, which builds it anyway.
+      - name: Check the TypeScript matches the snapshot
+        run: ./server/openapi/check.sh --types-only
 
   container-e2e:
     name: Container E2E
@@ -338,6 +319,11 @@ jobs:
     if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # Only pushes to main write the image caches on ghcr.io. Other runs,
+    # fork pull requests included, read them without signing in.
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -352,6 +338,7 @@ jobs:
           grep -q "^FROM almalinux:8\.[0-9]*@sha256:[0-9a-f]\{64\} AS chef$" Dockerfile
           grep -qxF "COPY rust-toolchain.toml ./" Dockerfile
           grep -qxF "RUN rustup toolchain install && cargo --version" Dockerfile
+          grep -qxF 'ENV LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_STAT4"' Dockerfile
           grep -q "^FROM rust:${rust_version}-bookworm " server/scripts/e2e-mocks.Dockerfile
           grep -qxF "rust-version = \"${rust_version%.*}\"" server/Cargo.toml
           grep -qxF "rust-version = \"${rust_version%.*}\"" server/testkit/Cargo.toml
@@ -359,10 +346,19 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      # Each image keeps its layers in its own cache scope, so a source-only
-      # change rebuilds only our crates. This image is built with the
-      # quicker ci-e2e profile; the release workflow boots the shipping
-      # build before it publishes.
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Each image keeps its layers in its own cache on ghcr.io, so a
+      # source-only change rebuilds only our crates. The image also reads the
+      # release build's amd64 cache, which shares the chef, ffmpeg and frontend
+      # layers. This image is built with the quicker ci-e2e profile; the
+      # release workflow boots the shipping build before it publishes.
       - name: Build the image
         uses: docker/build-push-action@v7
         with:
@@ -371,9 +367,22 @@ jobs:
           tags: droppedneedle-v3:e2e
           build-args: |
             CARGO_PROFILE=ci-e2e
-          cache-from: type=gha,scope=e2e
-          cache-to: type=gha,mode=max,scope=e2e
+          cache-from: |
+            type=registry,ref=ghcr.io/droppedneedle/droppedneedle:buildcache-e2e
+            type=registry,ref=ghcr.io/droppedneedle/droppedneedle:buildcache-amd64
+          cache-to: ${{ (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && 'type=registry,ref=ghcr.io/droppedneedle/droppedneedle:buildcache-e2e,mode=max,oci-mediatypes=true,image-manifest=true' || '' }}
           provenance: false
+
+      # The server binary without the test-support feature, so its document
+      # is the one that ships.
+      - name: Check the OpenAPI snapshot matches the server
+        run: |
+          docker run --rm --network none --entrypoint /usr/local/bin/droppedneedle \
+            droppedneedle-v3:e2e --print-openapi > "$RUNNER_TEMP/openapi.json"
+          if ! diff -u server/openapi/openapi.json "$RUNNER_TEMP/openapi.json"; then
+            echo "::error::server/openapi/openapi.json does not match the server binary. Run make contract-write."
+            exit 1
+          fi
 
       - name: Build the mocks image
         uses: docker/build-push-action@v7
@@ -382,8 +391,8 @@ jobs:
           file: server/scripts/e2e-mocks.Dockerfile
           load: true
           tags: droppedneedle-v3:e2e-mocks
-          cache-from: type=gha,scope=e2e-mocks
-          cache-to: type=gha,mode=max,scope=e2e-mocks
+          cache-from: type=registry,ref=ghcr.io/droppedneedle/droppedneedle:buildcache-e2e-mocks
+          cache-to: ${{ (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && 'type=registry,ref=ghcr.io/droppedneedle/droppedneedle:buildcache-e2e-mocks,mode=max,oci-mediatypes=true,image-manifest=true' || '' }}
           provenance: false
 
       - name: Setup pnpm
@@ -403,9 +412,21 @@ jobs:
         working-directory: ./frontend
         run: pnpm install --frozen-lockfile
 
-      - name: Install Playwright chromium
+      - name: Find the Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('./frontend/package.json').devDependencies['@playwright/test']")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright's Chromium
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+
+      # The journeys run Chromium headless, which is the headless shell alone.
+      # The system libraries it needs are installed every run.
+      - name: Install Playwright's Chromium
         working-directory: ./frontend
-        run: pnpm exec playwright install --with-deps chromium
+        run: pnpm exec playwright install --with-deps --only-shell chromium
 
       - name: Boot, probe, stop, then the browser journeys
         env:

@@ -18,7 +18,6 @@ const state = vi.hoisted(() => ({
 	setupRequired: false,
 	clear: vi.fn(),
 	markInitialized: vi.fn(),
-	resetQueryCache: vi.fn(),
 	sessionCleanup: vi.fn(),
 	scrobbleReset: vi.fn(),
 	shellLoad: vi.fn()
@@ -30,6 +29,8 @@ vi.stubGlobal('localStorage', {
 	setItem: (key: string, value: string) => storage.set(key, value),
 	removeItem: (key: string) => storage.delete(key)
 });
+// `browser` is true below, so the load reads the page's fragment too
+vi.stubGlobal('window', { location: new URL('http://localhost/') });
 
 vi.mock('$app/environment', () => ({ browser: true }));
 // imported for its side effect (applying the theme), which needs a DOM
@@ -44,7 +45,6 @@ vi.mock('$lib/shell/lazyComponentLoaders', () => ({
 	loadAuthenticatedAppShell: state.shellLoad
 }));
 vi.mock('$lib/queries/QueryClient', () => ({
-	resetQueryCacheForUserSwitch: state.resetQueryCache,
 	collectPersistedGarbage: vi.fn()
 }));
 vi.mock('$lib/features/player/state/scrobble.svelte', () => ({
@@ -110,10 +110,8 @@ function reset(): void {
 	state.shellLoad.mockResolvedValue(() => null);
 	state.clear.mockReset();
 	state.markInitialized.mockReset();
-	state.resetQueryCache.mockClear();
 	state.sessionCleanup.mockReset();
 	state.sessionCleanup.mockImplementation(async (options?: { clearAuth?: boolean }) => {
-		state.resetQueryCache();
 		state.scrobbleReset();
 		storage.delete('test:last-user');
 		if (options?.clearAuth !== false) {
@@ -189,7 +187,6 @@ describe('+layout load session bootstrap', () => {
 		storage.set('test:last-user', 'user-old');
 		state.user = user;
 		state.sessionCleanup.mockImplementationOnce(async () => {
-			state.resetQueryCache();
 			state.scrobbleReset();
 			storage.delete('test:last-user');
 			state.clear();
@@ -202,7 +199,6 @@ describe('+layout load session bootstrap', () => {
 
 		await expect(loadPage()).rejects.toMatchObject({ status: 302, location: '/login' });
 		expect(state.sessionCleanup).toHaveBeenCalledOnce();
-		expect(state.resetQueryCache).toHaveBeenCalledOnce();
 		expect(state.scrobbleReset).toHaveBeenCalledOnce();
 		expect(state.clear).toHaveBeenCalledOnce();
 		expect(storage.has('test:last-user')).toBe(false);
@@ -215,7 +211,6 @@ describe('+layout load session bootstrap', () => {
 		state.user = user;
 		state.initialized = true;
 		state.sessionCleanup.mockImplementationOnce(async (options?: { clearAuth?: boolean }) => {
-			state.resetQueryCache();
 			state.scrobbleReset();
 			storage.delete('test:last-user');
 			if (options?.clearAuth !== false) {
@@ -227,7 +222,6 @@ describe('+layout load session bootstrap', () => {
 
 		await expect(loadPage('/')).resolves.toEqual({ user });
 		expect(state.sessionCleanup).toHaveBeenCalledWith({ clearAuth: false });
-		expect(state.resetQueryCache).toHaveBeenCalledOnce();
 		expect(state.scrobbleReset).toHaveBeenCalledOnce();
 		expect(state.clear).not.toHaveBeenCalled();
 		expect(storage.get('test:last-user')).toBe('user-1');

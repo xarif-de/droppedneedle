@@ -11,16 +11,18 @@
 //! search names its priority: a person's search is user priority, the
 //! download worker's background.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use droppedneedle_library::matching::strings::strip_edition_words;
 use futures_util::future::{BoxFuture, join_all};
 use unicode_normalization::UnicodeNormalization;
 
-use super::indexer::{Indexer, IndexerQuery};
+use super::indexer::{Indexer, IndexerQuery, IndexerSearch};
 use crate::downloads::source_tag::SourceTag;
-use droppedneedle_providers::{ProviderError, RequestPriority};
+use crate::slskd::query::{fold_latin_diacritics, primary_artist, stripped_album_title};
+use droppedneedle_providers::{ProviderError, RequestPriority, Singleflight};
 
 pub use droppedneedle_providers::newznab::{
     NewznabApiLimits, NewznabCaps, NewznabCategory, NewznabClient, NewznabError,
@@ -122,20 +124,62 @@ pub(crate) fn fold_german_query(query: &str) -> String {
     if changed { out } else { query.to_owned() }
 }
 
-/// Deduplicated retry rungs after the canonical query: punctuation-normalized
-/// first (#259), then German-spelled (#711) on top of the punctuation-normalized
-/// query. Punctuation-stripped stays ahead of German spelling so non-German
-/// titles with umlauts and punctuation (`Mötley Crüe`, `Blue Öyster Cult`,
-/// `Björk`) still try their punctuation-only form first.
-pub(crate) fn newznab_retry_queries(query: &str) -> Vec<String> {
-    let mut rungs = Vec::with_capacity(2);
-    let punctuation = normalize_newznab_query(query);
-    if punctuation != query {
-        rungs.push(punctuation.clone());
+/// Deduplicated retry rungs after the canonical query:
+/// 1. punctuation-stripped (#259),
+/// 2. general ASCII diacritic fold (`Sigur Rós` -> `Sigur Ros`),
+/// 3. German umlaut/ß spelling fold (#711, `Zum Glück` -> `Zum Glueck`),
+/// 4. edition- and subtitle-stripped album title (when `is_album`), plus its
+///    punctuation/diacritic folds if distinct.
+pub(crate) fn newznab_retry_queries(primary: &str, subject: &str, is_album: bool) -> Vec<String> {
+    let canonical = format!("{primary} {subject}");
+    let canonical = canonical.trim();
+    if canonical.is_empty() {
+        return Vec::new();
     }
+    let mut rungs = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(canonical.to_lowercase());
+    let push = |rungs: &mut Vec<String>, seen: &mut HashSet<String>, candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            rungs.push(trimmed.to_owned());
+        }
+    };
+
+    let punctuation = normalize_newznab_query(canonical);
+    push(&mut rungs, &mut seen, &punctuation);
+
+    let ascii = fold_latin_diacritics(&punctuation);
+    push(&mut rungs, &mut seen, &ascii);
+
     let german = fold_german_query(&punctuation);
-    if german != query && german != punctuation {
-        rungs.push(german);
+    push(&mut rungs, &mut seen, &german);
+
+    if is_album {
+        let paren_and_sub = stripped_album_title(subject);
+        let edition_only = strip_edition_words(subject);
+        let both = strip_edition_words(&paren_and_sub);
+        let norm_paren = normalize_newznab_query(&paren_and_sub).to_lowercase();
+        let norm_edition = normalize_newznab_query(&edition_only).to_lowercase();
+        let candidates = if norm_edition == norm_paren {
+            [paren_and_sub, both, edition_only]
+        } else {
+            [edition_only, paren_and_sub, both]
+        };
+        for variant in candidates {
+            if variant.is_empty() {
+                continue;
+            }
+            let joined = format!("{primary} {variant}");
+            let norm = normalize_newznab_query(joined.trim());
+            if !norm.is_empty() {
+                push(&mut rungs, &mut seen, &norm);
+                let folded = fold_latin_diacritics(&norm);
+                push(&mut rungs, &mut seen, &folded);
+                let german_folded = fold_german_query(&norm);
+                push(&mut rungs, &mut seen, &german_folded);
+            }
+        }
     }
     rungs
 }
@@ -146,10 +190,23 @@ pub(crate) fn newznab_retry_queries(query: &str) -> Vec<String> {
 
 /// Newznab "No such function": fall back `t=music` → `t=search`.
 const UNKNOWN_FUNCTION: i32 = 202;
-/// Cap on cached search entries before opportunistic eviction.
-const SEARCH_CACHE_CAP: usize = 256;
-/// `(indexer id, query)` → expiry + pooled releases.
-pub(crate) type SearchCache = Mutex<HashMap<(String, String), (Instant, Vec<UsenetRelease>)>>;
+/// `(indexer id, query, effective year, effective use_music)` → expiry + pooled releases.
+type SearchCacheKey = (String, String, Option<i32>, bool);
+type SearchCache = Mutex<HashMap<SearchCacheKey, (Instant, Vec<UsenetRelease>)>>;
+
+#[derive(Debug, Clone, Copy)]
+struct FanOutMeta {
+    clean: bool,
+    used_music: bool,
+    sent_year: bool,
+}
+
+struct SearchOneResult {
+    releases: Vec<UsenetRelease>,
+    clean: bool,
+    used_music: bool,
+    sent_year: bool,
+}
 
 /// One configured indexer paired with its client. A runtime holder the
 /// wiring builds from settings; never serialised.
@@ -183,8 +240,10 @@ pub struct NewznabIndexer {
     entries: Vec<NewznabIndexerEntry>,
     search_cache_ttl: Duration,
     caps_cache_ttl: Duration,
-    caps_cache: Mutex<HashMap<String, (Instant, NewznabCaps)>>,
+    caps_cache: Arc<Mutex<HashMap<String, (Instant, NewznabCaps)>>>,
     search_cache: SearchCache,
+    /// Searches on the wire, by cache key: identical ones share a call.
+    searches: Singleflight<(Vec<UsenetRelease>, bool), NewznabError>,
 }
 
 impl NewznabIndexer {
@@ -200,8 +259,9 @@ impl NewznabIndexer {
             entries,
             search_cache_ttl,
             caps_cache_ttl,
-            caps_cache: Mutex::new(HashMap::new()),
+            caps_cache: Arc::new(Mutex::new(HashMap::new())),
             search_cache: Mutex::new(HashMap::new()),
+            searches: Singleflight::new(),
         }
     }
 
@@ -221,90 +281,103 @@ impl NewznabIndexer {
             .min()
     }
 
-    /// Album search: `artist album` free text, structured `t=music` when
-    /// caps allows it.
+    /// Album search: `primary_artist album` free text, structured `t=music`
+    /// when caps allows it.
     pub async fn search_album(
         &self,
         artist_name: &str,
         album_title: &str,
         year: Option<i32>,
         priority: RequestPriority,
-    ) -> Vec<IndexerResult> {
-        let query = format!("{artist_name} {album_title}");
+    ) -> IndexerSearch {
+        let primary = primary_artist(artist_name);
+        let query = format!("{primary} {album_title}");
         let query = query.trim().to_owned();
-        self.search_with_ladder(&query, artist_name, Some(album_title), year, priority)
-            .await
-            .into_iter()
-            .map(|usenet| IndexerResult {
-                source: SourceTag::Usenet,
-                usenet,
-            })
-            .collect()
+        self.search_with_ladder(
+            &query,
+            primary,
+            Some(album_title),
+            album_title,
+            year,
+            priority,
+        )
+        .await
     }
 
-    /// Track search: free-text `artist track` only. There is no reliable
-    /// single-track Usenet search; the orchestrator resolves a track to
-    /// the album, and `album=None` keeps the structured path off here.
+    /// Track search: free-text `primary_artist track` only. There is no
+    /// reliable single-track Usenet search; the orchestrator resolves a track
+    /// to the album, and `album=None` keeps the structured path off here.
     pub async fn search_track(
         &self,
         artist_name: &str,
         track_title: &str,
         priority: RequestPriority,
-    ) -> Vec<IndexerResult> {
-        let query = format!("{artist_name} {track_title}");
+    ) -> IndexerSearch {
+        let primary = primary_artist(artist_name);
+        let query = format!("{primary} {track_title}");
         let query = query.trim().to_owned();
-        self.search_with_ladder(&query, artist_name, None, None, priority)
+        self.search_with_ladder(&query, primary, None, track_title, None, priority)
             .await
-            .into_iter()
-            .map(|usenet| IndexerResult {
-                source: SourceTag::Usenet,
-                usenet,
-            })
-            .collect()
     }
 
-    /// Canonical query first; on a genuine empty, normalized retry rungs
-    /// (punctuation-stripped #259, then German umlaut spelling #711). Each
-    /// retry fires only when every enabled indexer actually answered (at
-    /// least one successful empty, none rate-limited, auth-failed, or
-    /// errored): an indexer that sat out a rate limit may hold the release,
-    /// so an empty pool with a silent indexer is not proof the query is dead.
-    /// Retry rungs force free-text `t=search` even when caps advertises
-    /// `t=music`: the structured params stay canonical by decision, so
-    /// re-sending them would be a byte-identical repeat; the normalized free
-    /// text is the new signal.
+    /// Canonical query first; on a clean empty, drop `year` from structured
+    /// `t=music`, then drop to free-text `t=search`, then normalized retry
+    /// rungs (punctuation, ASCII diacritics, German spelling, edition-stripped
+    /// album title). Each escalation fires only when every enabled indexer
+    /// answered cleanly, so a failed step stops the ladder immediately and
+    /// returns `complete = false`. No enabled indexer is complete (not an outage).
     async fn search_with_ladder(
         &self,
         query: &str,
         artist: &str,
         album: Option<&str>,
+        subject: &str,
         year: Option<i32>,
         priority: RequestPriority,
-    ) -> Vec<UsenetRelease> {
-        let (mut releases, mut clean) = self
+    ) -> IndexerSearch {
+        if !self.is_configured() {
+            return IndexerSearch::from_usenet(Vec::new(), true);
+        }
+        let (mut releases, mut meta) = self
             .fan_out(query, artist, album, year, priority, false)
             .await;
-        if !releases.is_empty() || !clean {
-            return releases;
+        if !releases.is_empty() || !meta.clean {
+            return IndexerSearch::from_usenet(releases, meta.clean);
         }
-        for retry in newznab_retry_queries(query) {
+        if meta.sent_year {
+            (releases, meta) = self
+                .fan_out(query, artist, album, None, priority, false)
+                .await;
+            if !releases.is_empty() || !meta.clean {
+                return IndexerSearch::from_usenet(releases, meta.clean);
+            }
+        }
+        if meta.used_music {
+            (releases, meta) = self
+                .fan_out(query, artist, album, None, priority, true)
+                .await;
+            if !releases.is_empty() || !meta.clean {
+                return IndexerSearch::from_usenet(releases, meta.clean);
+            }
+        }
+        for retry in newznab_retry_queries(artist, subject, album.is_some()) {
             tracing::info!(
                 query = query,
                 normalized_query = retry.as_str(),
                 "newznab.query_normalized_retry"
             );
-            (releases, clean) = self
-                .fan_out(&retry, artist, album, year, priority, true)
+            (releases, meta) = self
+                .fan_out(&retry, artist, album, None, priority, true)
                 .await;
-            if !releases.is_empty() || !clean {
+            if !releases.is_empty() || !meta.clean {
                 break;
             }
         }
-        releases
+        IndexerSearch::from_usenet(releases, meta.clean)
     }
 
     /// Fan one logical search out across the enabled indexers. Returns
-    /// `(pooled, clean)` where `clean` holds only when every enabled
+    /// `(pooled, meta)` where `meta.clean` holds only when every enabled
     /// indexer returned a successful response (even an empty one).
     async fn fan_out(
         &self,
@@ -314,26 +387,29 @@ impl NewznabIndexer {
         year: Option<i32>,
         priority: RequestPriority,
         text_only: bool,
-    ) -> (Vec<UsenetRelease>, bool) {
+    ) -> (Vec<UsenetRelease>, FanOutMeta) {
         let enabled: Vec<&NewznabIndexerEntry> =
             self.entries.iter().filter(|entry| entry.enabled).collect();
-        if enabled.is_empty() {
-            return (Vec::new(), false);
-        }
         let results =
             join_all(enabled.iter().map(|entry| {
                 self.search_one(entry, query, artist, album, year, priority, text_only)
             }))
             .await;
         let mut pooled = Vec::new();
-        let mut clean = true;
+        let mut meta = FanOutMeta {
+            clean: true,
+            used_music: false,
+            sent_year: false,
+        };
         for (entry, result) in enabled.iter().zip(results) {
             match result {
-                Ok((releases, ok)) => {
-                    if !ok {
-                        clean = false;
+                Ok(outcome) => {
+                    if !outcome.clean {
+                        meta.clean = false;
                     }
-                    pooled.extend(releases);
+                    meta.used_music |= outcome.used_music;
+                    meta.sent_year |= outcome.sent_year;
+                    pooled.extend(outcome.releases);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -341,19 +417,19 @@ impl NewznabIndexer {
                         error = err.to_string().as_str(),
                         "newznab indexer search failed"
                     );
-                    clean = false;
+                    meta.clean = false;
                 }
             }
         }
-        (dedup_releases(pooled), clean)
+        (dedup_releases(pooled), meta)
     }
 
-    /// One indexer's search. The bool reports a successful indexer answer
-    /// (results or a genuine empty); rate limits (the indexer's, its daily
-    /// cap, or a turn too far off) and refused keys report false so the
-    /// ladder never retries on their silence. An indexer at its grab cap
-    /// serves nothing, its warm cache included: none of its releases could
-    /// be fetched, and another indexer may have the release.
+    /// One indexer's search. Resolves caps first so the cache key reflects the
+    /// effective `(use_music, effective_year)` request sent on the wire: a
+    /// `t=search`-only indexer hits its own cache across year-drop and
+    /// text-only rungs with zero duplicate HTTP calls. Cache hits preserve
+    /// `used_music` and `sent_year` so repeat searches still escalate past a
+    /// cached empty rung.
     #[allow(clippy::too_many_arguments)]
     async fn search_one(
         &self,
@@ -364,26 +440,18 @@ impl NewznabIndexer {
         year: Option<i32>,
         priority: RequestPriority,
         text_only: bool,
-    ) -> Result<(Vec<UsenetRelease>, bool), NewznabError> {
-        let now = Instant::now();
+    ) -> Result<SearchOneResult, NewznabError> {
         if entry.client.grab_wait().is_some() {
             tracing::debug!(
                 indexer = entry.name.as_str(),
                 "newznab indexer at its grab cap; search skipped"
             );
-            return Ok((Vec::new(), false));
-        }
-        let cache_key = (entry.id.clone(), query.to_owned());
-        if let Ok(guard) = self.search_cache.lock()
-            && let Some((until, releases)) = guard.get(&cache_key)
-            && *until > now
-        {
-            return Ok((releases.clone(), true));
-        }
-        if let Ok(mut guard) = self.search_cache.lock()
-            && guard.len() > SEARCH_CACHE_CAP
-        {
-            guard.retain(|_, (until, _)| *until > now);
+            return Ok(SearchOneResult {
+                releases: Vec::new(),
+                clean: false,
+                used_music: false,
+                sent_year: false,
+            });
         }
         let caps = self.caps_for(entry, priority).await;
         let entry_limit = if entry.limit == 0 {
@@ -392,7 +460,7 @@ impl NewznabIndexer {
             entry.limit
         };
         let limit = entry_limit.min(caps.limit_max);
-        let audio_params: std::collections::HashSet<&str> = caps
+        let audio_params: HashSet<&str> = caps
             .audio_search_params
             .iter()
             .map(String::as_str)
@@ -410,26 +478,86 @@ impl NewznabIndexer {
         } else {
             None
         };
-        let outcome = if use_music {
-            let album = album.unwrap_or("");
-            self.music_or_fallback(entry, artist, album, query, year_param, limit, priority)
-                .await
-        } else {
-            entry
-                .client
-                .search(query, &entry.categories, 0, limit, priority)
-                .await
-                .map(|(releases, _)| releases)
-        };
-        let releases = match outcome {
-            Ok(releases) => releases,
+        let effective_year = if use_music { year_param } else { None };
+        let now = Instant::now();
+        let normalized_query = query.trim().to_lowercase();
+        let cache_key = (
+            entry.id.clone(),
+            normalized_query.clone(),
+            effective_year,
+            use_music,
+        );
+        if let Ok(guard) = self.search_cache.lock()
+            && let Some((until, releases)) = guard.get(&cache_key)
+            && *until > now
+        {
+            return Ok(SearchOneResult {
+                releases: releases.clone(),
+                clean: true,
+                used_music: use_music,
+                sent_year: effective_year.is_some(),
+            });
+        }
+        // Songs of one album looked up side by side search alike: an
+        // identical search already on the wire is joined, not sent again.
+        let flight = format!(
+            "{}\n{normalized_query}\n{effective_year:?}\n{use_music}",
+            entry.id
+        );
+        let (client, categories) = (entry.client.clone(), entry.categories.clone());
+        let (artist, album) = (artist.to_owned(), album.unwrap_or("").to_owned());
+        let query = query.to_owned();
+        let (caps_cache, caps_ttl) = (Arc::clone(&self.caps_cache), self.caps_cache_ttl);
+        let (indexer_id, indexer_name) = (entry.id.clone(), entry.name.clone());
+        let outcome = self
+            .searches
+            .run(&flight, move || async move {
+                if use_music {
+                    // Caps may advertise audio search while `t=music` still
+                    // answers 202 (a real quirk): note it at once, so later
+                    // searches go straight to `t=search`, and fall back.
+                    match client
+                        .music_search(&artist, &album, &categories, year_param, 0, limit, priority)
+                        .await
+                    {
+                        Ok((releases, _)) => return Ok((releases, true)),
+                        Err(err) if err.code() == Some(UNKNOWN_FUNCTION) => {
+                            tracing::info!(
+                                indexer = indexer_name.as_str(),
+                                "newznab indexer lacks t=music; falling back to t=search"
+                            );
+                            if let Ok(mut guard) = caps_cache.lock() {
+                                let cached = guard.entry(indexer_id).or_insert_with(|| {
+                                    (Instant::now() + caps_ttl, NewznabCaps::default())
+                                });
+                                cached.1.supports_audio_search = false;
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                client
+                    .search(&query, &categories, 0, limit, priority)
+                    .await
+                    .map(|(releases, _)| (releases, false))
+            })
+            .await
+            .map(|found| (*found).clone())
+            .map_err(|error| (*error).clone());
+        let (releases, actually_used_music) = match outcome {
+            Ok(pair) => pair,
             Err(NewznabError::Provider(ProviderError::RateLimited { retry_after, .. })) => {
                 tracing::warn!(
                     indexer = entry.name.as_str(),
                     wait_secs = retry_after.map(|wait| wait.as_secs()),
                     "newznab indexer rate-limited; skipping"
                 );
-                return Ok((Vec::new(), false));
+                return Ok(SearchOneResult {
+                    releases: Vec::new(),
+                    clean: false,
+                    used_music: false,
+                    sent_year: false,
+                });
             }
             Err(
                 err @ NewznabError::Provider(
@@ -441,49 +569,42 @@ impl NewznabIndexer {
                     error = err.to_string().as_str(),
                     "newznab indexer auth failed"
                 );
-                return Ok((Vec::new(), false));
+                return Ok(SearchOneResult {
+                    releases: Vec::new(),
+                    clean: false,
+                    used_music: false,
+                    sent_year: false,
+                });
             }
             Err(err) => return Err(err),
         };
+        let actual_year = if actually_used_music {
+            effective_year
+        } else {
+            None
+        };
+        let store_key = (
+            entry.id.clone(),
+            normalized_query,
+            actual_year,
+            actually_used_music,
+        );
         if let Ok(mut guard) = self.search_cache.lock() {
-            guard.insert(cache_key, (now + self.search_cache_ttl, releases.clone()));
+            let stored_at = Instant::now();
+            super::cache_insert(
+                &mut guard,
+                store_key,
+                stored_at + self.search_cache_ttl,
+                stored_at,
+                releases.clone(),
+            );
         }
-        Ok((releases, true))
-    }
-
-    /// Structured attempt with the 202 fallback: caps may advertise
-    /// audio-search while `t=music` still 202s (a real quirk), so fall
-    /// back to `t=search` on `UNKNOWN_FUNCTION` only.
-    #[allow(clippy::too_many_arguments)]
-    async fn music_or_fallback(
-        &self,
-        entry: &NewznabIndexerEntry,
-        artist: &str,
-        album: &str,
-        query: &str,
-        year: Option<i32>,
-        limit: u32,
-        priority: RequestPriority,
-    ) -> Result<Vec<UsenetRelease>, NewznabError> {
-        match entry
-            .client
-            .music_search(artist, album, &entry.categories, year, 0, limit, priority)
-            .await
-        {
-            Ok((releases, _)) => Ok(releases),
-            Err(err) if err.code() == Some(UNKNOWN_FUNCTION) => {
-                tracing::info!(
-                    indexer = entry.name.as_str(),
-                    "newznab indexer lacks t=music; falling back to t=search"
-                );
-                entry
-                    .client
-                    .search(query, &entry.categories, 0, limit, priority)
-                    .await
-                    .map(|(releases, _)| releases)
-            }
-            Err(err) => Err(err),
-        }
+        Ok(SearchOneResult {
+            releases,
+            clean: true,
+            used_music: actually_used_music,
+            sent_year: actual_year.is_some(),
+        })
     }
 
     /// Cached caps with the permissive default: a fetch failure keeps the
@@ -535,7 +656,7 @@ impl Indexer for NewznabIndexer {
         &'a self,
         query: &'a IndexerQuery<'a>,
         priority: RequestPriority,
-    ) -> BoxFuture<'a, Vec<IndexerResult>> {
+    ) -> BoxFuture<'a, IndexerSearch> {
         Box::pin(async move {
             match query {
                 IndexerQuery::Album(target) => {

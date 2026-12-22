@@ -70,18 +70,7 @@ use imports::spotify_store::{CollectionsPlaylistBridge, SqliteSpotifyLinks, Sqli
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
-/// Fixed error id for leak-envelope assertions. A valid UUID.
-const FIXED_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
-
-/// Id generator returning one fixed value.
-#[derive(Debug, Clone)]
-struct FixedIdGenerator;
-
-impl droppedneedle_kernel::ids::IdGenerator for FixedIdGenerator {
-    fn new_id(&self) -> String {
-        FIXED_ID.to_owned()
-    }
-}
+use crate::common::{FIXED_ID, FixedIdGenerator};
 
 /// The shared providers over the real wire, with Spotify at the given
 /// loopback mocks and every other provider closed.
@@ -204,7 +193,6 @@ fn rig_with(
         droppedneedle_acquire::test_support::deemix_wiring(
             &platform.settings,
             platform.clock.clone(),
-            &droppedneedle_providers::Providers::closed(),
         )
         .expect("deemix wiring"),
     ));
@@ -224,7 +212,7 @@ fn rig_with(
         spotify_imports,
         syncs,
         probes: Arc::new(LiveProbes::bundle(&probes)),
-        ids: Arc::new(FixedIdGenerator),
+        ids: Arc::new(FixedIdGenerator::new(FIXED_ID)),
         base_path: String::new(),
         trusted_proxies: Default::default(),
     };
@@ -902,7 +890,7 @@ async fn spotify_callback_address_follows_the_origin_or_a_trusted_proxy() {
         assert_eq!(body["error"]["code"], "INVALID_INPUT", "no host: {path}");
         let message = body["error"]["message"].as_str().unwrap_or("");
         assert!(
-            message.contains("Redirect Origin"),
+            message.contains("Redirect address"),
             "no host: saw {message}"
         );
     }
@@ -1866,7 +1854,7 @@ async fn linked(links: &SqliteSpotifyLinks, user_id: &str) -> SpotifyConnection 
 
 /// The listing holds the playlists the user owns and the collaborative one
 /// they joined, each once, across Spotify's two pages. A followed playlist
-/// that is not collaborative stays out.
+/// that is not collaborative stays out, including one whose owner is null.
 #[tokio::test]
 async fn spotify_listing_keeps_owned_and_collaborative_playlists_once() {
     let (auth, admin_id, user_id) = seed_rig().await;
@@ -2263,6 +2251,7 @@ async fn readiness_answers(setup: SourceSetup) -> Vec<bool> {
             landing,
             plugins: rig.plugins.clone(),
             targets: targets.clone(),
+            probe_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
         },
     ));
     let jobs = Arc::new(SearchJobs::new(

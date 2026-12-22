@@ -1,14 +1,16 @@
 //! A v2.3 tag holding v2.4 frames, multi-valued text frames, or receiving
 //! multi-valued text/`TXXX` edits, saved whole as ID3v2.4.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
 
 use super::document::FieldRead;
-use super::id3::{date_parts, frame_key, id3_read_as, id3_text, key_multiset, raw_map, text_map};
+use super::id3::{
+    date_parts, frame_key, id3_read_as, id3_text, key_multiset, raw_map, same_key, text_map,
+};
 use super::id3_bytes::{
     DeepId3, FrameStatus, Id3FrameTruth, Id3TextTruth, People, decode_people, encode_id3_strings,
-    is_key_value_id, parse_id3_deep, people_payload,
+    is_key_value_id, people_payload,
 };
 use super::id3_edit::joined_on_v23;
 use super::kept::PicturesPlan;
@@ -182,9 +184,11 @@ pub(super) fn as_saved(tag: DeepId3) -> Result<DeepId3, Refusal> {
 }
 
 /// The tag as a save applying `edits` writes it: upgraded to ID3v2.4 when the
-/// existing v2.3 tag is mixed or `edits` need ID3v2.4, else as it is.
+/// existing v2.3 tag is mixed or `edits` need ID3v2.4, else as it is. Before
+/// the upgrade, a field the edits rewrite loses its conflicting copies.
 pub(super) fn as_saved_for_edits(tag: DeepId3, edits: &[TagEdit]) -> Result<DeepId3, Refusal> {
     if needs_v24(&tag, edits) {
+        let tag = without_edited_conflicts(Cow::Owned(tag), edits);
         Ok(upgrade_to_v24(&tag)?.tag)
     } else {
         Ok(tag)
@@ -202,7 +206,7 @@ pub(super) fn upgrade_notes_for_edits(
     if !needs_v24(tag, edits) {
         return Ok(Vec::new());
     }
-    let upgrade = upgrade_to_v24(tag)?;
+    let upgrade = upgrade_to_v24(&without_edited_conflicts(Cow::Borrowed(tag), edits))?;
     let first = if holds_v24_frames(tag) {
         UPGRADE_NOTE
     } else if holds_non_genre_multi_valued_text(tag) {
@@ -215,6 +219,41 @@ pub(super) fn upgrade_notes_for_edits(
     let mut notes = vec![first.to_owned()];
     notes.extend(upgrade.conflicts);
     Ok(notes)
+}
+
+/// The tag without the frames of each field `edits` write that holds
+/// copies which disagree; unchanged (and not copied) when there are none.
+/// The save gives such a field the edit's value, so nothing it keeps is
+/// lost, as a v2.3 save that edits the field allows (`check_edits`). Native
+/// and spelling edits name no field, so they cover nothing.
+fn without_edited_conflicts<'a>(tag: Cow<'a, DeepId3>, edits: &[TagEdit]) -> Cow<'a, DeepId3> {
+    let owns = |field: TagField, key: &str| {
+        [false, true].into_iter().any(|v23| match field.id3(v23) {
+            Id3Target::Text(id) => same_key(id, key),
+            Id3Target::User(desc) => same_key(&format!("TXXX:{desc}"), key),
+            Id3Target::SplitDate => matches!(key, "TYER" | "TDAT" | "TIME"),
+            _ => false,
+        })
+    };
+    let fields: Vec<TagField> = edits
+        .iter()
+        .filter(|edit| edit.native.is_none() && edit.spelling.is_none())
+        .map(|edit| edit.field)
+        .filter(|field| {
+            tag.conflicting_text_keys
+                .iter()
+                .any(|key| owns(*field, key))
+        })
+        .collect();
+    if fields.is_empty() {
+        return tag;
+    }
+    let mut tag = tag.into_owned();
+    tag.frames
+        .retain(|frame| !fields.iter().any(|field| owns(*field, &frame_key(frame))));
+    tag.conflicting_text_keys
+        .retain(|key| !fields.iter().any(|field| owns(*field, key)));
+    Cow::Owned(tag)
 }
 
 /// Frames lofty 0.25.4 keeps only once per tag: a second one replaces
@@ -320,18 +359,6 @@ pub fn id3_lands_as_v23(at: TrackFile<'_>) -> Result<bool, TagsError> {
         return Ok(false);
     }
     super::inspect::inspect_file(at, false)?.id3_lands_as_v23()
-}
-
-/// Whether `bytes` from `path` will land as ID3v2.3 on save.
-pub fn id3_lands_as_v23_bytes(path: &Path, bytes: &[u8]) -> Result<bool, TagsError> {
-    if format_for_path(path)? != AudioFormat::Mp3 {
-        return Ok(false);
-    }
-    let tag = parse_id3_deep(bytes).map_err(|refusal| TagsError::TagRead {
-        path: path.display().to_string(),
-        reason: refusal.to_string(),
-    })?;
-    Ok(tag.is_some_and(|tag| tag.major == 3 && !is_mixed_v23(&tag)))
 }
 
 /// A mixed tag as ID3v2.4, and its conflict notes.
@@ -498,7 +525,7 @@ pub(super) fn upgrade_to_v24(tag: &DeepId3) -> Result<Upgrade, Refusal> {
         }
         for index in &sources {
             let src_key = frame_key(&tag.frames[*index]);
-            if tag.conflicting_text_keys.contains(&src_key) {
+            if tag.is_conflicting_key(&src_key) {
                 return Err(Refusal::NoByteInventory {
                     detail: format!("duplicate conflicting {src_key} frames cannot be upgraded"),
                 });

@@ -1,37 +1,47 @@
 //! "Your Weekly Mix": one playlist per ListenBrainz-linked user.
 //!
-//! The mix starts from the user's ListenBrainz recommendation playlists
-//! (weekly-jams, then weekly-exploration) and is topped up to 100 tracks
-//! with the top recording of artists similar to the first eight artists in
-//! it, each on the album ListenBrainz places that recording on. Tracks the
-//! library holds point at the local file, so they play straight away. When
-//! the user has asked for it and holds the standing grant (admins and
-//! trusted users always do; everyone else needs an admin's approval), up to
-//! five missing albums per build are requested. The top-up and the requests
-//! leave out what the user told Discover to hide; while that cannot be
-//! read, nothing is requested.
+//! The mix starts from this week's ListenBrainz recommendation playlists
+//! (weekly-jams, then weekly-exploration). When neither is this week's, it
+//! starts from the recordings ListenBrainz recommends to the user, dealt
+//! much as those playlists are: up to 50 tracks heard, but not in the last
+//! 60 days, then ones never heard until there are 100, so few of the first
+//! kind means more of the second; picked at random, at most two per artist.
+//! A mix still short is then topped up to 100 tracks with the top recording
+//! of artists similar to the first eight artists in it, each on the album
+//! ListenBrainz places that recording on. Tracks the library holds point at
+//! the local file, so they play straight away. When the user has asked for
+//! it and holds the standing grant (admins and trusted users always do;
+//! everyone else needs an admin's approval), up to five missing albums per
+//! build are requested. What the user told Discover to hide is left out of
+//! all of it; while that cannot be read the mix is built unfiltered and
+//! nothing is requested.
 //!
 //! A build is skipped, with a stable reason, when the user has no
 //! ListenBrainz link, the mix is less than six days old (ListenBrainz
-//! refreshes its playlists weekly), nothing could be gathered, or the
-//! account is gone. Builds for one user are serialized: the daily sweep and
-//! a manual refresh never race to create the same playlist.
+//! refreshes its playlists weekly), ListenBrainz could not be read or had
+//! nothing to offer, or the account is gone. Builds for one user are
+//! serialized: the daily sweep and a manual refresh never race to create the
+//! same playlist.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use rusqlite::{OptionalExtension, params_from_iter};
+use rusqlite::{params, params_from_iter};
 
 use super::RequestsState;
 use super::error::RequestsError;
 use super::ledger::ApprovalState;
 use super::models::AlbumIntake;
 use super::service::RequestsService;
+use super::sql;
+use super::sqlite::read;
 
 use droppedneedle_auth::{Principal, Role};
 use droppedneedle_catalog::collections::store::playlists::{NewEntry, PlaylistStore, Written};
 use droppedneedle_catalog::discover::feedback::Feedback;
+use droppedneedle_catalog::discover::page::build::this_weeks;
+use droppedneedle_catalog::discover::queue::select::Shuffler;
 use droppedneedle_catalog::discover::record::MadeFrom;
 use droppedneedle_catalog::metadata::library::LocalCatalog;
 use droppedneedle_kernel::db::DbError;
@@ -41,10 +51,13 @@ use droppedneedle_kernel::events::{
 };
 use droppedneedle_media::playback::listening::{ListeningStore, PrefsPatch};
 use droppedneedle_media::playback::models::MixGrantState;
+use droppedneedle_providers::ProviderError;
 use droppedneedle_providers::listenbrainz::playlists::{
-    RecommendationPlaylist, RecommendationTrack,
+    RecommendationPlaylist, RecommendationTrack, RecommendedRecording,
 };
-use droppedneedle_providers::listenbrainz::{ListenBrainzCredentials, SimilarArtist, TopRecording};
+use droppedneedle_providers::listenbrainz::{
+    ListenBrainzCredentials, RECORDING_BATCH, SimilarArtist, TopRecording,
+};
 
 /// The playlist's display name.
 pub const PLAYLIST_NAME: &str = "Your Weekly Mix";
@@ -64,6 +77,19 @@ pub const TRACK_CAP: usize = 100;
 /// mostly missing, so an uncapped walk would request most of the mix every
 /// week.
 pub const MAX_AUTO_REQUESTS: usize = 5;
+/// Most tracks the user has heard before when the mix is dealt from the
+/// recommended recordings; ones never heard fill the rest.
+const KNOWN_MOST: usize = TRACK_CAP / 2;
+/// Recordings looked up for a deal, one call's worth: three for each track,
+/// since the artist cut drops many when a few artists fill the list. At most
+/// half are heard ones; what those leave goes to the never heard.
+const LOOKUPS: usize = RECORDING_BATCH;
+/// A recommended recording heard this recently is left out, as ListenBrainz
+/// leaves it out of weekly-jams.
+const RECENTLY_HEARD_SECS: i64 = 60 * 86_400;
+/// Most recommended recordings dealt by one artist, as in the weekly
+/// playlists. The top-up adds none by an artist who has that many.
+const PER_ARTIST: usize = 2;
 /// MusicBrainz "Various Artists": never a useful similar artist.
 const VARIOUS_ARTISTS_MBID: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
 
@@ -81,6 +107,8 @@ pub enum SkipReason {
     UserNotFound,
     /// An admin switched ListenBrainz reads off.
     ListenBrainzOff,
+    /// ListenBrainz could not be read, which says nothing about what it has.
+    ListenBrainzUnavailable,
 }
 
 impl SkipReason {
@@ -92,6 +120,7 @@ impl SkipReason {
             Self::NoTracks => "no_tracks",
             Self::UserNotFound => "user_not_found",
             Self::ListenBrainzOff => "listenbrainz_off",
+            Self::ListenBrainzUnavailable => "listenbrainz_unavailable",
         }
     }
 }
@@ -172,6 +201,19 @@ pub trait MixSources: Send + Sync {
         playlist_id: &'a str,
         creds: &'a ListenBrainzCredentials,
     ) -> BoxFuture<'a, Result<Vec<RecommendationTrack>, String>>;
+    /// The recordings ListenBrainz recommends to the user, each with when
+    /// they last heard it.
+    fn recommended_recordings<'a>(
+        &'a self,
+        creds: &'a ListenBrainzCredentials,
+    ) -> BoxFuture<'a, Result<Vec<RecommendedRecording>, String>>;
+    /// Recording MBID to its track on its release group, for the ones
+    /// ListenBrainz places on one.
+    fn recording_tracks<'a>(
+        &'a self,
+        recording_mbids: &'a [String],
+        creds: &'a ListenBrainzCredentials,
+    ) -> BoxFuture<'a, Result<HashMap<String, RecommendationTrack>, String>>;
     /// Recording MBID to release-group MBID, for the ones ListenBrainz knows.
     fn release_groups<'a>(
         &'a self,
@@ -187,12 +229,13 @@ pub trait MixSources: Send + Sync {
         artist_mbids: &'a [String],
         limit: usize,
     ) -> BoxFuture<'a, Vec<Result<Vec<SimilarArtist>, String>>>;
-    /// An artist's most played recording.
+    /// An artist's most played recording. The error keeps its type: an
+    /// outage ends the reads, another failure only passes the artist over.
     fn top_recording<'a>(
         &'a self,
         user_id: &'a str,
         artist_mbid: &'a str,
-    ) -> BoxFuture<'a, Result<Option<TopRecording>, String>>;
+    ) -> BoxFuture<'a, Result<Option<TopRecording>, ProviderError>>;
 }
 
 /// A library file matched to a mix track: id, track number, disc number.
@@ -420,17 +463,29 @@ impl PersonalMixBuilder {
         .await
         .inspect_err(|error| {
             tracing::warn!(%error, user_id, "personal mix: discover answers unreadable; requesting nothing");
-        });
+        })
+        .ok();
 
-        let mut mix = self.recommended_tracks(&creds, &owned).await;
+        let wanted = |track: &MixTrack| {
+            feedback.as_ref().is_none_or(|feedback| {
+                !feedback.hides_album(
+                    Some(&track.release_group_mbid),
+                    track.artist_mbid.as_deref(),
+                )
+            })
+        };
+
+        let mut mix = match self.recommended_tracks(&creds, &owned).await {
+            Ok(mix) => mix,
+            Err(reason) => return Ok(MixOutcome::skipped(reason, existing)),
+        };
+        mix.retain(wanted);
         let seeds = pick_seed_artists(&mix);
         if !seeds.is_empty() && mix.len() < TRACK_CAP {
             let mut top_up = self
-                .similar_artist_tracks(user_id, &creds, &seeds, &mix, &owned)
+                .similar_artist_tracks(user_id, &creds, &seeds, &mix, &owned, feedback.as_ref())
                 .await;
-            if let Ok(feedback) = &feedback {
-                top_up.retain(|track| !hidden(feedback, track));
-            }
+            top_up.retain(wanted);
             mix.extend(top_up);
         }
         mix.truncate(TRACK_CAP);
@@ -439,21 +494,25 @@ impl PersonalMixBuilder {
         }
         self.match_library_files(&mut mix).await?;
 
-        let Some((role, name)) = self.owner_of(user_id).await? else {
+        let Some(owner) = self.requests.store.account_of(user_id).await? else {
             return Ok(MixOutcome::skipped(SkipReason::UserNotFound, None));
         };
+        if owner.restricted() {
+            self.keep_playable(&owner, &mut mix).await?;
+            if mix.is_empty() {
+                return Ok(MixOutcome::skipped(SkipReason::NoTracks, existing));
+            }
+        }
         let playlist_id = self
             .write_playlist(existing, user_id, &source_ref, &mix)
             .await?;
-        let requested = match &feedback {
-            Ok(feedback)
-                if self.prefs.prefs(user_id).await.auto_request_personal_mix
-                    && self.granted(user_id, role).await? =>
-            {
-                self.request_missing(user_id, role, name, &mix, feedback)
-                    .await
-            }
-            _ => 0,
+        let requested = if feedback.is_some()
+            && self.prefs.prefs(user_id).await.auto_request_personal_mix
+            && self.granted(user_id, owner.role()).await?
+        {
+            self.request_missing(&owner, &mix).await
+        } else {
+            0
         };
         Ok(MixOutcome {
             playlist_id: Some(playlist_id),
@@ -463,80 +522,176 @@ impl PersonalMixBuilder {
         })
     }
 
-    /// Weekly-jams then weekly-exploration tracks, resolved to release
-    /// groups, one entry per recording.
+    /// The tracks the mix starts from, each on its release group, one entry
+    /// per recording: this week's playlists', or the dealt recommendations
+    /// when the list holds none. A failed read that leaves nothing to start
+    /// from is [`SkipReason::ListenBrainzUnavailable`], never "none".
     async fn recommended_tracks(
         &self,
         creds: &ListenBrainzCredentials,
         owned: &HashSet<String>,
-    ) -> Vec<MixTrack> {
+    ) -> Result<Vec<MixTrack>, SkipReason> {
         let playlists = match self.sources.recommendation_playlists(creds).await {
             Ok(playlists) => playlists,
             Err(cause) => {
                 tracing::warn!(%cause, "personal mix: recommendation playlists unavailable");
-                return Vec::new();
+                return Err(SkipReason::ListenBrainzUnavailable);
             }
         };
-        let mut tracks = Vec::new();
+        // ListenBrainz keeps listing its last weekly playlists when it
+        // makes no new ones.
+        let now = self.requests.library.clock().now_unix();
+        let weekly: Vec<&RecommendationPlaylist> = RECOMMENDATION_PATCHES
+            .iter()
+            .filter_map(|patch| {
+                playlists
+                    .iter()
+                    .find(|p| p.source_patch == *patch && this_weeks(&p.date, now))
+            })
+            .collect();
+        let tracks = if weekly.is_empty() {
+            self.dealt_recommendations(creds).await?
+        } else {
+            self.playlist_tracks(&weekly, creds).await?
+        };
         let mut seen_recordings: HashSet<String> = HashSet::new();
-        for patch in RECOMMENDATION_PATCHES {
-            let Some(playlist) = playlists.iter().find(|p| p.source_patch == patch) else {
-                continue;
-            };
-            let entries = match self
+        Ok(tracks
+            .into_iter()
+            .filter_map(|track| {
+                let recording = track.recording_mbid?;
+                let group = track.release_group_mbid?.to_ascii_lowercase();
+                seen_recordings
+                    .insert(recording.to_ascii_lowercase())
+                    .then(|| MixTrack {
+                        in_library: owned.contains(&group),
+                        track_name: track.title,
+                        artist_name: track.creator,
+                        album_name: track.album,
+                        release_group_mbid: group,
+                        artist_mbid: track.artist_mbids.into_iter().next(),
+                        recording_mbid: Some(recording),
+                        library_file_id: None,
+                        track_number: None,
+                        disc_number: 1,
+                    })
+            })
+            .take(TRACK_CAP)
+            .collect())
+    }
+
+    /// The tracks of `playlists` in order, each on the release group
+    /// ListenBrainz places it on.
+    async fn playlist_tracks(
+        &self,
+        playlists: &[&RecommendationPlaylist],
+        creds: &ListenBrainzCredentials,
+    ) -> Result<Vec<RecommendationTrack>, SkipReason> {
+        let mut tracks = Vec::new();
+        let mut unread = false;
+        for playlist in playlists {
+            match self
                 .sources
                 .playlist_tracks(&playlist.playlist_id, creds)
                 .await
             {
-                Ok(entries) => entries,
+                Ok(found) => tracks.extend(found),
                 Err(cause) => {
-                    tracing::warn!(%cause, patch, "personal mix: playlist unavailable");
-                    continue;
+                    let patch = &playlist.source_patch;
+                    tracing::warn!(%cause, %patch, "personal mix: playlist unavailable");
+                    unread = true;
                 }
-            };
-            let recordings: Vec<String> = entries
-                .iter()
-                .filter_map(|track| track.recording_mbid.clone())
-                .collect();
-            let groups = match self.sources.release_groups(&recordings, creds).await {
-                Ok(groups) => groups,
-                Err(cause) => {
-                    tracing::warn!(%cause, patch, "personal mix: album lookup unavailable");
-                    continue;
-                }
-            };
-            for track in entries {
-                let Some(recording) = track.recording_mbid.clone() else {
-                    continue;
-                };
-                let Some(group) = groups.get(&recording) else {
-                    continue;
-                };
-                if !seen_recordings.insert(recording.to_ascii_lowercase()) {
-                    continue;
-                }
-                let group = group.to_ascii_lowercase();
-                tracks.push(MixTrack {
-                    in_library: owned.contains(&group),
-                    track_name: track.title,
-                    artist_name: track.creator,
-                    album_name: track.album,
-                    release_group_mbid: group,
-                    artist_mbid: track.artist_mbids.first().cloned(),
-                    recording_mbid: Some(recording),
-                    library_file_id: None,
-                    track_number: None,
-                    disc_number: 1,
-                });
             }
         }
-        tracks.truncate(TRACK_CAP);
-        tracks
+        if unread && tracks.is_empty() {
+            return Err(SkipReason::ListenBrainzUnavailable);
+        }
+        let recordings: Vec<String> = tracks
+            .iter()
+            .filter_map(|track| track.recording_mbid.clone())
+            .collect();
+        let groups = match self.sources.release_groups(&recordings, creds).await {
+            Ok(groups) => groups,
+            Err(cause) => {
+                tracing::warn!(%cause, "personal mix: album lookup unavailable");
+                return Err(SkipReason::ListenBrainzUnavailable);
+            }
+        };
+        for track in &mut tracks {
+            track.release_group_mbid = track
+                .recording_mbid
+                .as_ref()
+                .and_then(|recording| groups.get(recording).cloned());
+        }
+        Ok(tracks)
+    }
+
+    /// The recommended recordings, dealt much as ListenBrainz deals its
+    /// weekly playlists: up to [`KNOWN_MOST`] heard, but not in the last 60
+    /// days, then ones never heard up to [`TRACK_CAP`] in all, each kind
+    /// picked at random, at most [`PER_ARTIST`] per artist across both.
+    async fn dealt_recommendations(
+        &self,
+        creds: &ListenBrainzCredentials,
+    ) -> Result<Vec<RecommendationTrack>, SkipReason> {
+        let recommended = match self.sources.recommended_recordings(creds).await {
+            Ok(recommended) => recommended,
+            Err(cause) => {
+                tracing::warn!(%cause, "personal mix: recommended recordings unavailable");
+                return Err(SkipReason::ListenBrainzUnavailable);
+            }
+        };
+        let heard_before = self.requests.library.clock().now_unix() - RECENTLY_HEARD_SECS;
+        let (mut known, mut new) = (Vec::new(), Vec::new());
+        for recording in recommended {
+            match recording.last_heard {
+                None => new.push(recording.recording_mbid),
+                Some(at) if at < heard_before => known.push(recording.recording_mbid),
+                Some(_) => {}
+            }
+        }
+        tracing::info!(
+            known = known.len(),
+            new = new.len(),
+            "personal mix: no playlist this week; dealing the recommended recordings"
+        );
+        let mut shuffler = Shuffler::random();
+        shuffler.shuffle(&mut known);
+        shuffler.shuffle(&mut new);
+        known.truncate(LOOKUPS / 2);
+        new.truncate(LOOKUPS - known.len());
+        let lookups = [known.as_slice(), new.as_slice()].concat();
+        let mut found = match self.sources.recording_tracks(&lookups, creds).await {
+            Ok(found) => found,
+            Err(cause) => {
+                tracing::warn!(%cause, "personal mix: recommended recordings not looked up");
+                return Err(SkipReason::ListenBrainzUnavailable);
+            }
+        };
+        let mut per_artist: HashMap<String, usize> = HashMap::new();
+        let mut dealt = Vec::new();
+        for (recordings, most) in [(known, KNOWN_MOST), (new, TRACK_CAP)] {
+            let tracks = recordings
+                .iter()
+                .filter_map(|recording| found.remove(recording))
+                .filter(|track| {
+                    let artist = track.artist_mbids.first().unwrap_or(&track.creator);
+                    let held = per_artist.entry(artist.to_lowercase()).or_default();
+                    *held += 1;
+                    *held <= PER_ARTIST
+                })
+                .take(most - dealt.len());
+            dealt.extend(tracks);
+        }
+        Ok(dealt)
     }
 
     /// Top-up: the most played recording of artists similar to the seeds,
     /// one per artist, each on the album its own recording lookup names. A
     /// recording already in the mix, or one placed on no album, is left out.
+    /// An artist the user hid, or with [`PER_ARTIST`] tracks in the mix, is
+    /// passed over before their recording is read. An outage ends the reads,
+    /// since each one after it could wait out another rest of ListenBrainz's:
+    /// the top-up goes on with the recordings found so far.
     async fn similar_artist_tracks(
         &self,
         user_id: &str,
@@ -544,6 +699,7 @@ impl PersonalMixBuilder {
         seeds: &[String],
         mix: &[MixTrack],
         owned: &HashSet<String>,
+        feedback: Option<&Feedback>,
     ) -> Vec<MixTrack> {
         let needed = TRACK_CAP.saturating_sub(mix.len());
         let mut taken: HashSet<String> = mix
@@ -552,22 +708,39 @@ impl PersonalMixBuilder {
             .map(str::to_ascii_lowercase)
             .collect();
         let mut picks: Vec<(SimilarArtist, TopRecording, String)> = Vec::new();
-        let artists = self.similar_to_seeds(user_id, seeds).await;
+        let mut artists = self.similar_to_seeds(user_id, seeds).await;
+        artists.retain(|artist| {
+            if feedback.is_some_and(|answers| answers.hides_artist(Some(&artist.artist_mbid))) {
+                return false;
+            }
+            let held = mix.iter().filter(|track| {
+                track
+                    .artist_mbid
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&artist.artist_mbid))
+            });
+            held.count() < PER_ARTIST
+        });
         // Headroom: some artists have no top recording to offer.
         for artist in artists.into_iter().take(needed.saturating_mul(2)) {
             if picks.len() >= needed {
                 break;
             }
-            let recording = self
+            let recording = match self
                 .sources
                 .top_recording(user_id, &artist.artist_mbid)
                 .await
-                .unwrap_or_else(|cause| {
-                    tracing::debug!(%cause, "personal mix: top recording unavailable");
-                    None
-                });
-            let Some(recording) = recording else {
-                continue;
+            {
+                Ok(Some(recording)) => recording,
+                Ok(None) => continue,
+                Err(error) if error.is_retriable() => {
+                    tracing::warn!(%error, "personal mix: ListenBrainz stopped answering; no more top-up reads");
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "personal mix: top recording unavailable");
+                    continue;
+                }
             };
             let Some(id) = recording.recording_mbid.clone() else {
                 continue;
@@ -696,6 +869,40 @@ impl PersonalMixBuilder {
         Ok(())
     }
 
+    /// Leave out the picks the server holds that `owner`, whose library is
+    /// restricted, does not have: a held pick stays only on a file whose
+    /// album is `added` for them, so their mix plays in full and adds
+    /// nothing (an album they have not been approved for is one Discover
+    /// offers with Ask). Picks the server lacks stay, to be asked for.
+    async fn keep_playable(
+        &self,
+        owner: &Principal,
+        mix: &mut Vec<MixTrack>,
+    ) -> Result<(), RequestsError> {
+        let files: Vec<&String> = mix
+            .iter()
+            .filter_map(|track| track.library_file_id.as_ref())
+            .collect();
+        let files =
+            serde_json::to_string(&files).map_err(|error| RequestsError::internal(&error))?;
+        let user = owner.user_id().to_owned();
+        let theirs: HashSet<String> =
+            read(&self.requests.library, "mix.files_added", move |conn| {
+                conn.prepare_cached(sql::FILES_ADDED_FOR.text())?
+                    .query_map(params![user, files], |row| row.get(0))?
+                    .collect()
+            })
+            .await?;
+        mix.retain(|track| {
+            !track.in_library
+                || track
+                    .library_file_id
+                    .as_ref()
+                    .is_some_and(|file| theirs.contains(file))
+        });
+        Ok(())
+    }
+
     /// Create the mix playlist or replace its entries.
     async fn write_playlist(
         &self,
@@ -744,7 +951,9 @@ impl PersonalMixBuilder {
             .map_err(store_fault)?
         {
             Written::Done(_) => Ok(playlist_id),
-            Written::Missing => Err(RequestsError::internal(&"mix playlist deleted mid-build")),
+            Written::Missing | Written::Refused => {
+                Err(RequestsError::internal(&"mix playlist deleted mid-build"))
+            }
         }
     }
 
@@ -757,29 +966,19 @@ impl PersonalMixBuilder {
         Ok(self.requests.mixes.state(user_id).await? == Some(ApprovalState::Approved))
     }
 
-    /// Request up to [`MAX_AUTO_REQUESTS`] missing albums under the
-    /// standing grant, never one the user hid. A quota or storage refusal
-    /// ends the walk: every further ask would be refused the same way.
-    async fn request_missing(
-        &self,
-        user_id: &str,
-        role: Role,
-        name: Option<String>,
-        mix: &[MixTrack],
-        feedback: &Feedback,
-    ) -> u32 {
+    /// Request up to [`MAX_AUTO_REQUESTS`] missing albums of `mix`, which
+    /// holds nothing the user hid, under the standing grant. A quota or
+    /// storage refusal ends the walk: every further ask would be refused the
+    /// same way.
+    async fn request_missing(&self, principal: &Principal, mix: &[MixTrack]) -> u32 {
         let service = RequestsService::new(&self.requests);
-        let principal = Principal::acting_for(user_id, role, name);
         let mut requested = 0u32;
         let mut seen: HashSet<&str> = HashSet::new();
         for track in mix {
             if requested as usize >= MAX_AUTO_REQUESTS {
                 break;
             }
-            if track.in_library
-                || hidden(feedback, track)
-                || !seen.insert(track.release_group_mbid.as_str())
-            {
+            if track.in_library || !seen.insert(track.release_group_mbid.as_str()) {
                 continue;
             }
             let intake = AlbumIntake {
@@ -793,11 +992,14 @@ impl PersonalMixBuilder {
                 auto_download_artist: false,
                 made_from: Some(MadeFrom::WeeklyMix),
             };
-            match service.request_album_granted(&principal, &intake).await {
+            match service.request_album_granted(principal, &intake).await {
                 Ok(response) if response.task_id.is_some() => requested += 1,
                 Ok(_) => {}
                 Err(RequestsError::QuotaExceeded { .. } | RequestsError::StorageFull { .. }) => {
-                    tracing::info!(user_id, "personal mix: request quota reached; stopping");
+                    tracing::info!(
+                        user_id = principal.user_id(),
+                        "personal mix: request quota reached; stopping"
+                    );
                     break;
                 }
                 Err(error) => {
@@ -808,36 +1010,6 @@ impl PersonalMixBuilder {
         }
         requested
     }
-
-    /// The mix owner's role and the name their requests show.
-    async fn owner_of(
-        &self,
-        user_id: &str,
-    ) -> Result<Option<(Role, Option<String>)>, RequestsError> {
-        let user_id = user_id.to_owned();
-        let row: Option<(String, Option<String>)> = self
-            .requests
-            .library
-            .db()
-            .read("mix.owner", move |conn| {
-                conn.query_row(super::sql::MIX_OWNER.text(), [user_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()
-                .map_err(DbError::from)
-            })
-            .await
-            .map_err(|error| RequestsError::internal(&error))?;
-        Ok(row.map(|(role, name)| (Role::from_stored(&role), name)))
-    }
-}
-
-/// Whether the user told Discover to hide the track's album or artist.
-fn hidden(feedback: &Feedback, track: &MixTrack) -> bool {
-    feedback.hides_album(
-        Some(&track.release_group_mbid),
-        track.artist_mbid.as_deref(),
-    )
 }
 
 /// The first distinct artist MBIDs, in mix order.

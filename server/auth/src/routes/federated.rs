@@ -38,9 +38,9 @@ use droppedneedle_kernel::extract::{ValidJson, ValidQuery};
 
 use super::error::AuthRouteError;
 use super::models::{
-    AuthProvidersBody, FederatedUserView, JellyfinLoginBody, OidcAuthorizeBody, OidcCallbackQuery,
-    OidcExchangeBody, PlexConnectPollResult, PlexLinkPollResult, PlexLoginPollBody,
-    PlexLoginPollResult, PlexPinBody, PlexStartBody, TransportDto,
+    AuthProvidersBody, JellyfinLoginBody, OidcAuthorizeBody, OidcCallbackQuery, OidcExchangeBody,
+    PlexConnectPollResult, PlexLinkPollResult, PlexLoginPollBody, PlexLoginPollResult, PlexPinBody,
+    PlexStartBody, TransportDto,
 };
 use crate::federated::settings::SignInSettings;
 
@@ -56,14 +56,29 @@ pub const PLEX_NOT_CONFIGURED: &str = "Plex is not configured by the administrat
 /// needs the code from the server log.
 pub const SETUP_CODE_REQUIRED: &str = "Finish first-admin setup with the code from the server log";
 
+/// Ask which sign-in methods are available for this app registration.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ProvidersQuery {
+    /// The app's registered client ID, for device authorization discovery.
+    pub client_id: Option<String>,
+}
+
 /// Which sign-in methods are switched on (v2 `GET /auth/providers`).
 #[utoipa::path(
     get,
     tag = "auth",
     path = "/api/v3/auth/providers",
+    params(ProvidersQuery),
     responses((status = 200, description = "Enabled sign-in methods", body = AuthProvidersBody))
 )]
-pub async fn providers_handler(State(settings): State<SignInSettings>) -> Json<AuthProvidersBody> {
+pub async fn providers_handler(
+    State(settings): State<SignInSettings>,
+    State(connect): State<crate::app_connect::AppConnectService>,
+    State(address): State<crate::app_connect::routes::DeviceVerificationAddress>,
+    ValidQuery(query): ValidQuery<ProvidersQuery>,
+    request: axum::extract::Request,
+) -> Json<AuthProvidersBody> {
     let providers = settings.enabled_providers();
     Json(AuthProvidersBody {
         local: providers.local,
@@ -72,6 +87,11 @@ pub async fn providers_handler(State(settings): State<SignInSettings>) -> Json<A
         oidc: providers.oidc,
         oidc_auto_redirect: providers.oidc_auto_redirect,
         min_password_length: providers.min_password_length,
+        device_authorization: query
+            .client_id
+            .as_deref()
+            .is_some_and(|id| connect.device_authorization(id))
+            && address.verification_uri(&request).is_some(),
     })
 }
 
@@ -484,19 +504,23 @@ pub struct PlexRouteState {
     /// The saved public addresses: a sign-in from a stated `https` one gets
     /// a `Secure` cookie. None is stated by default.
     pub stated: StatedAddresses,
+    /// Account rows, for the signed-in user's answer.
+    pub accounts: Users,
 }
 
 impl PlexRouteState {
-    /// Wire the state from the store, client, links and sessions.
+    /// Wire the state from the store, client, links, sessions and accounts.
     pub fn new(
         users: FederatedUsers,
         client: PlexTv,
         links: MediaLinks,
         sessions: Sessions,
+        accounts: Users,
         base_path: &str,
         checks: &CallerChecks,
     ) -> Self {
         Self {
+            accounts,
             journey: PlexJourney::new(users, client, links, sessions),
             base_path: base_path.to_owned(),
             trusted_proxies: checks.trusted_proxies.clone(),
@@ -633,9 +657,10 @@ pub async fn plex_poll_login_handler(
         })
         .into_response()),
         Ok(PlexPoll::Complete((user, raw_token))) => {
+            let user = login_user(&state.accounts, &user.id).await?;
             let body_value = serde_json::to_value(PlexLoginPollResult {
                 completed: true,
-                user: Some(FederatedUserView::from(&user)),
+                user: Some(user),
                 token: None,
             })
             .map_err(|cause| AuthRouteError::internal(&cause))?;

@@ -12,7 +12,7 @@ async fn check_albums_names_the_guess_and_settling_clears_looks_wrong() {
     let music = app.config.root_app_dir.join("music");
     plant(&music, "album-g/01.flac", "flac_full_01.flac");
     plant(&music, "album-g/02.flac", "flac_full_02.flac");
-    let paused_at = rig.pause_identification().await;
+    rig.recall_tagged();
     app.add_library_folder("music", &music).await;
     let track_id = rig
         .scan_store
@@ -21,11 +21,6 @@ async fn check_albums_names_the_guess_and_settling_clears_looks_wrong() {
         .expect("track indexed");
     let album = track_album(app, &headers, &track_id).await;
     let fit = tagged_release(&rig.identify_store, &album);
-    rig.identify.set_recall(RecallResult {
-        releases: vec![fit.clone()],
-        ..RecallResult::default()
-    });
-    rig.resume_identification(paused_at).await;
     rig.identified(&album, 1).await;
     let candidates = json!([{
         "candidate_key": format!("release:{}", fit.id),
@@ -217,9 +212,19 @@ async fn library_journey_choose_edition() {
     let music = app.config.root_app_dir.join("music");
     plant(&music, "album-e/01.flac", "flac_full_01.flac");
     plant(&music, "album-e/02.flac", "flac_full_02.flac");
-    // Identification waits until the journey has scripted MusicBrainz for
-    // the album the scan finds.
-    let paused_at = rig.pause_identification().await;
+    // MusicBrainz also has another edition of the group holding only the
+    // first song.
+    rig.identify.recall_from(|facts| {
+        let fit = tagged_from(facts);
+        let mut other = fit.clone();
+        other.id = OTHER.to_owned();
+        other.tracks.truncate(1);
+        other.tracks[0].id = "other-track-0".to_owned();
+        RecallResult {
+            releases: vec![fit, other],
+            ..RecallResult::default()
+        }
+    });
     app.add_library_folder("music", &music).await;
     let track_id = {
         rig.scan_store
@@ -229,16 +234,6 @@ async fn library_journey_choose_edition() {
     };
     let album = track_album(app, &headers, &track_id).await;
     let fit = tagged_release(&rig.identify_store, &album);
-    // Another edition of the group holding only the first song.
-    let mut other = fit.clone();
-    other.id = OTHER.to_owned();
-    other.tracks.truncate(1);
-    other.tracks[0].id = "other-track-0".to_owned();
-    rig.identify.set_recall(RecallResult {
-        releases: vec![fit.clone(), other.clone()],
-        ..RecallResult::default()
-    });
-    rig.resume_identification(paused_at).await;
     rig.identified(&album, 1).await;
     let edition = format!("/api/v3/library/albums/{album}/edition");
     let (_, body) = app.call("GET", &edition, &headers, None).await;
@@ -462,7 +457,7 @@ async fn custom_edition_is_sealed_on_the_album_and_undone() {
     let auth = app.login_admin().await;
     let headers = [("authorization", auth.as_str())];
     let music = app.config.root_app_dir.join("music");
-    let (album, fit, _) = identified_album(&rig, &music, "album-c").await;
+    let (album, fit) = identified_album(&rig, &music, "album-c").await;
     let edition = format!("/api/v3/library/albums/{album}/edition");
     let custom = format!("{edition}/custom");
     let db = app.db();
@@ -618,7 +613,7 @@ async fn leave_unmanaged_on_the_album_and_undo() {
     let auth = app.login_admin().await;
     let headers = [("authorization", auth.as_str())];
     let music = app.config.root_app_dir.join("music");
-    let (album, fit, _) = identified_album(&rig, &music, "album-l").await;
+    let (album, fit) = identified_album(&rig, &music, "album-l").await;
     let track = rig
         .scan_store
         .track_at("music", "album-l/01.flac")
@@ -813,7 +808,7 @@ async fn edition_status_says_what_happens_next() {
     let auth = app.login_admin().await;
     let headers = [("authorization", auth.as_str())];
     let music = app.config.root_app_dir.join("music");
-    let (album, fit, control) = identified_album(&rig, &music, "album-s").await;
+    let (album, fit) = identified_album(&rig, &music, "album-s").await;
     let edition = format!("/api/v3/library/albums/{album}/edition");
     let status = || edition_status(app, &headers, &edition);
 
@@ -849,18 +844,9 @@ async fn edition_status_says_what_happens_next() {
     .await;
     assert_eq!(status().await["placing"], Value::Null);
 
-    // "Let DroppedNeedle choose" while identification is paused: the job
+    // "Let DroppedNeedle choose" while identification is held: the job
     // stays open and the status says so until it has run.
-    let (code, body) = app
-        .call(
-            "POST",
-            "/api/v3/library/identification/pause",
-            &headers,
-            Some(json!({"expected_revision": control})),
-        )
-        .await;
-    assert_eq!(code, StatusCode::OK, "{body}");
-    let paused_at = body["row_revision"].as_u64().expect("revision");
+    rig.hold_identification().await;
     let (code, body) = app
         .call(
             "DELETE",
@@ -875,7 +861,7 @@ async fn edition_status_says_what_happens_next() {
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["identifying"], json!(true), "{body}");
     assert_eq!(status().await["identifying"], json!(true));
-    rig.resume_identification(paused_at).await;
+    rig.release_identification();
     rig.identified(&album, 1).await;
     assert_eq!(status().await["identifying"], json!(false));
 
@@ -1280,7 +1266,7 @@ async fn edition_plan_pairs_another_version() {
     let auth = app.login_admin().await;
     let headers = [("authorization", auth.as_str())];
     let music = app.config.root_app_dir.join("music");
-    let (album, fit, control) = identified_album(&rig, &music, "album-p").await;
+    let (album, fit) = identified_album(&rig, &music, "album-p").await;
     let mut other = fit.clone();
     other.id = OTHER.to_owned();
     other.date = Some("2004-05-01".to_owned());
@@ -1407,17 +1393,7 @@ async fn edition_plan_pairs_another_version() {
     plant(&music, "album-v/01.flac", "flac_full_01.flac");
     plant(&music, "album-v/02.flac", "flac_full_02.flac");
     plant(&music, "album-v/03.flac", "flac_full_02.flac");
-    // Paused at the revision the resume above left, which the idle
-    // activity feed no longer shows.
-    let (status, body) = app
-        .call(
-            "POST",
-            "/api/v3/library/identification/pause",
-            &headers,
-            Some(json!({"expected_revision": control})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    rig.hold_identification().await;
     app.scan_library().await;
     let tracks: Vec<String> = ["01", "02", "03"]
         .iter()
@@ -1496,9 +1472,9 @@ async fn library_journey_catalog_corrections() {
     plant(&music, "a/01.flac", "flac_full_01.flac");
     plant(&music, "a/02.flac", "flac_full_02.flac");
     plant(&music, "b/01.flac", "flac_full_01.flac");
-    // Nothing is scripted at MusicBrainz, so identification stays paused:
-    // the journey is about what a person does with the album.
-    rig.pause_identification().await;
+    // Nothing is scripted at MusicBrainz, so identification is held: the
+    // journey is about what a person does with the album.
+    rig.hold_identification().await;
     app.add_library_folder("music", &music).await;
     let scan = || async {
         app.scan_library().await;
@@ -1511,6 +1487,14 @@ async fn library_journey_catalog_corrections() {
     let album_a = store.album_for_track(&a1).unwrap().expect("album a");
     let album_b = store.album_for_track(&b1).unwrap().expect("album b");
     assert_ne!(album_a, album_b, "copies in two folders are two albums");
+    // One person added album A, another asked for it.
+    app.seed(&format!(
+        "{} INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+         VALUES ('h', '{album_a}', 'added', 10), ('q', '{album_a}', 'asked', 10);",
+        people(&["h", "q", "q2", "r", "m", "r2", "r3", "p"])
+    ))
+    .await;
+    let db = app.db();
 
     // Split track 2 off album A.
     let selection = json!({"track_ids": [a2], "title": "Bonus"});
@@ -1552,6 +1536,11 @@ async fn library_journey_catalog_corrections() {
         store.album_for_track(&a2).unwrap().as_deref(),
         Some(album_new.as_str())
     );
+    assert_eq!(
+        libraries_holding(&db, &album_new),
+        ["h added"],
+        "the song takes its album to whoever added it; an ask stays behind"
+    );
     let (status, replay) = app.call("POST", &split, &headers, Some(apply)).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay["target_album_id"], json!(album_new));
@@ -1565,6 +1554,11 @@ async fn library_journey_catalog_corrections() {
 
     // Reset grouping sends the track back to album A; the split album is
     // retired into it.
+    app.seed(&format!(
+        "INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+         VALUES ('q2', '{album_new}', 'asked', 10), ('r', '{album_new}', 'removed', 10);"
+    ))
+    .await;
     let selection = json!({"track_ids": [a2]});
     let (status, preview) = app
         .call(
@@ -1594,7 +1588,6 @@ async fn library_journey_catalog_corrections() {
         store.album_for_track(&a2).unwrap().as_deref(),
         Some(album_a.as_str())
     );
-    let db = app.db();
     let retired_into = |album: &str| -> Option<String> {
         db.query_row(
             "SELECT retired_into_album_id FROM local_albums WHERE id = ?1",
@@ -1604,6 +1597,16 @@ async fn library_journey_catalog_corrections() {
         .expect("album row")
     };
     assert_eq!(retired_into(&album_new).as_deref(), Some(album_a.as_str()));
+    assert_eq!(
+        libraries_holding(&db, &album_a),
+        ["h added", "q asked", "q2 asked"],
+        "an ask moves with the retired album; a removal does not"
+    );
+    assert_eq!(
+        libraries_holding(&db, &album_new),
+        ["h added", "r removed"],
+        "the retired album keeps what it had but the ask"
+    );
 
     // Album B carries a chosen edition, album A none: merging B into A
     // moves the edition onto A.
@@ -1625,7 +1628,12 @@ async fn library_journey_catalog_corrections() {
          VALUES ('listener', 'album', '{album_b}', 'Album B'); \
          INSERT INTO library_play_history (id, user_id, local_album_id, track_name, \
          artist_name, played_at) VALUES ('play-1', 'listener', '{album_b}', 'Song', \
-         'Artist', 1767225600000);"
+         'Artist', 1767225600000); \
+         INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+         VALUES ('m', '{album_b}', 'added', 10), ('r2', '{album_a}', 'removed', 5), \
+         ('r2', '{album_b}', 'added', 10), ('r3', '{album_a}', 'removed', 20), \
+         ('r3', '{album_b}', 'added', 10), ('p', '{album_a}', 'asked', 10), \
+         ('p', '{album_b}', 'added', 10);"
     ))
     .await;
     let selection = json!({"track_ids": [b1], "target_album_id": album_a});
@@ -1682,6 +1690,20 @@ async fn library_journey_catalog_corrections() {
         Some(album_a.as_str())
     );
     assert_eq!(retired_into(&album_b).as_deref(), Some(album_a.as_str()));
+    assert_eq!(
+        libraries_holding(&db, &album_a),
+        [
+            "h added",
+            "m added",
+            "p added",
+            "q asked",
+            "q2 asked",
+            "r2 added",
+            "r3 removed"
+        ],
+        "the merged album joins its holders' libraries over a removal older than it \
+         and over an ask, never over a newer removal"
+    );
     let pinned: String = db
         .query_row(
             "SELECT release_mbid FROM local_album_external_identities WHERE local_album_id = ?1",
@@ -2969,6 +2991,8 @@ async fn the_scan_loop_sweeps_album_art_when_a_publish_asks() {
                 }],
                 extras: Vec::new(),
                 actor: None,
+                holders: Vec::new(),
+                require_tag_write: false,
             })
             .expect("imported")
             .album_id
@@ -3217,7 +3241,7 @@ async fn library_management_preview_apply_undo() {
     assert!(music.join(&dest_dir).join("rip.log").exists());
     assert!(!music.join("incoming/cover.jpg").exists());
     let results = management
-        .results(&handle.job_id, -1, 100, None)
+        .results(&handle.job_id, -1, 100, None, false)
         .expect("results");
     assert!(
         results
@@ -3299,9 +3323,7 @@ async fn library_journey_identity_repair_and_preparation() {
     let music = app.config.root_app_dir.join("music");
     plant(&music, "album-r/01.flac", "flac_full_01.flac");
     plant(&music, "album-r/02.flac", "flac_full_02.flac");
-    // Identification waits until the journey has scripted MusicBrainz for
-    // the album the scan finds.
-    let paused_at = rig.pause_identification().await;
+    rig.recall_tagged();
     let run_id = app.add_library_folder("music", &music).await;
     let run_path = format!("/api/v3/library/scan/runs/{run_id}");
     let track_id = {
@@ -3313,11 +3335,6 @@ async fn library_journey_identity_repair_and_preparation() {
     let album = track_album(app, &headers, &track_id).await;
     let release = tagged_release(&rig.identify_store, &album);
     let scripted = &rig.identify;
-    scripted.set_recall(RecallResult {
-        releases: vec![release.clone()],
-        ..RecallResult::default()
-    });
-    rig.resume_identification(paused_at).await;
     rig.identified(&album, 1).await;
 
     // Scan diagnostics: a redacted download, never a full path.
@@ -3451,74 +3468,57 @@ async fn library_journey_identity_repair_and_preparation() {
         .expect("restored");
     assert_eq!(restored.release_mbid.as_deref(), Some(release.id.as_str()));
 
-    // Preparation: the album has its exact release, so the report is
-    // ready or offers to place the files. Dismissing it changes nothing.
+    // Preparation (service-level): the album has its exact release, so the
+    // report is ready or offers to place the files. Dismissing it changes nothing.
     scripted.set_recall(RecallResult {
         releases: vec![release.clone()],
         ..RecallResult::default()
     });
-    let (_, estimate) = app
-        .call(
-            "GET",
-            "/api/v3/library/management/identity-preparations/estimate?root_id=music",
-            &headers,
-            None,
-        )
-        .await;
-    assert_eq!(estimate["album_count"], json!(1), "{estimate}");
-    assert_eq!(estimate["selected_root_count"], json!(1));
-    let (_, job) = app
-        .call(
-            "POST",
-            "/api/v3/library/management/identity-preparations",
-            &headers,
-            Some(json!({"idempotency_key": "prep-1"})),
-        )
-        .await;
-    let prep_path = format!(
-        "/api/v3/library/management/identity-preparations/{}",
-        job["id"].as_str().expect("id")
+    let repairs = app.state().library_services.repairs.clone();
+    let repair_job_id = job_path.rsplit_once('/').expect("job id").1.to_owned();
+    let (prep_id, finding) = prepare_identities(app, "prep-1").await;
+    let wrong_purpose = tokio::task::spawn_blocking({
+        let repairs = repairs.clone();
+        move || {
+            repairs.findings(
+                &repair_job_id,
+                droppedneedle_library::repairs::models::Purpose::ManagementReadiness,
+                100,
+                None,
+                None,
+            )
+        }
+    })
+    .await
+    .expect("findings join");
+    assert!(wrong_purpose.is_err(), "a repair is not a preparation");
+    assert!(
+        matches!(
+            finding.finding_code,
+            droppedneedle_library::repairs::models::FindingCode::Ready
+                | droppedneedle_library::repairs::models::FindingCode::MappingReady
+        ),
+        "{finding:?}"
     );
-    let as_preparation = job_path.replace("identity-repairs", "management/identity-preparations");
-    let (status, _) = app
-        .call("GET", &format!("{as_preparation}/findings"), &headers, None)
-        .await;
+    let discarded = discard_preparation(app, &prep_id).await;
     assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "a repair is not a preparation"
+        discarded.terminal_code.as_deref(),
+        Some("IDENTITY_PREPARATION_DISCARDED")
     );
-    let ready = settle_repair(app, &headers, &prep_path).await;
-    assert_eq!(ready["state"], json!("ready"), "{ready}");
-    let (_, findings) = app
-        .call("GET", &format!("{prep_path}/findings"), &headers, None)
-        .await;
-    let code = findings["items"][0]["finding_code"]
-        .as_str()
-        .expect("finding");
-    assert!(matches!(code, "ready" | "mapping_ready"), "{findings}");
-    let (status, body) = app
-        .call(
-            "POST",
-            &format!("{prep_path}/discard"),
-            &headers,
-            Some(json!({"expected_row_revision": ready["row_revision"]})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body["terminal_code"],
-        json!("IDENTITY_PREPARATION_DISCARDED")
-    );
-    let (_, list) = app
-        .call(
-            "GET",
-            "/api/v3/library/management/identity-preparations?limit=5",
-            &headers,
-            None,
-        )
-        .await;
-    assert_eq!(list["items"].as_array().map(Vec::len), Some(1), "{list}");
+    let (prep_list, _) = tokio::task::spawn_blocking({
+        let repairs = repairs.clone();
+        move || {
+            repairs.history(
+                droppedneedle_library::repairs::models::Purpose::ManagementReadiness,
+                5,
+                None,
+            )
+        }
+    })
+    .await
+    .expect("history join")
+    .expect("history");
+    assert_eq!(prep_list.len(), 1);
 
     // Automatic edition acceptance: with the profile switch on, an album
     // without an exact edition gets the one edition that clearly fits,
@@ -3590,15 +3590,18 @@ async fn library_journey_identity_repair_and_preparation() {
     };
     // An album a person took the match off is left alone: the report
     // still suggests the edition, held by the gate.
-    let held_by_person = |item: &Value, why: &str| {
+    let held_by_person = |item: &droppedneedle_library::repairs::models::FindingRow, why: &str| {
         assert_eq!(
-            item["finding_code"],
-            json!("exact_release_suggested"),
-            "{why}: {item}"
+            item.finding_code,
+            droppedneedle_library::repairs::models::FindingCode::ExactReleaseSuggested,
+            "{why}: {item:?}"
         );
         assert_eq!(
-            item["suggested_edition"]["auto_gate"],
-            json!("PERSON_DECLINED"),
+            item.payload
+                .summary
+                .as_ref()
+                .and_then(|summary| summary.auto_gate.as_deref()),
+            Some("PERSON_DECLINED"),
             "{why}"
         );
         assert!(
@@ -3612,13 +3615,13 @@ async fn library_journey_identity_repair_and_preparation() {
         [&album],
     )
     .await;
-    let (detached_path, item) = prepare_identities(app, &headers, "prep-detached").await;
+    let (detached_id, item) = prepare_identities(app, "prep-detached").await;
     held_by_person(&item, "detached");
     assert_eq!(
         match_state().as_deref(),
         Some("unmatched:DETACHED_BY_PERSON")
     );
-    discard_preparation(app, &headers, &detached_path).await;
+    discard_preparation(app, &detached_id).await;
     app.seed_with(
         "UPDATE library_album_match_state SET reason_code = 'NO_CANDIDATE' \
          WHERE local_album_id = ?1",
@@ -3626,13 +3629,19 @@ async fn library_journey_identity_repair_and_preparation() {
     )
     .await;
 
-    let (auto_path, item) = prepare_identities(app, &headers, "prep-auto").await;
+    let (auto_id, item) = prepare_identities(app, "prep-auto").await;
     assert_eq!(
-        item["apply_result"],
-        json!("EDITION_AUTO_ACCEPTED"),
-        "{item}"
+        item.apply_result,
+        Some(droppedneedle_library::repairs::models::ApplyResult::EditionAutoAccepted),
+        "{item:?}"
     );
-    assert_eq!(item["suggested_edition"]["auto_gate"], json!("AUTO_ACCEPT"));
+    assert_eq!(
+        item.payload
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.auto_gate.as_deref()),
+        Some("AUTO_ACCEPT")
+    );
     let accepted = rig
         .identify_store
         .album_identity(&album)
@@ -3641,15 +3650,16 @@ async fn library_journey_identity_repair_and_preparation() {
     assert_eq!(accepted.release_mbid.as_deref(), Some(release.id.as_str()));
     // A confident acceptance is applied as confirmed: no flag remains.
     assert_eq!(match_state(), None);
-    let undo = &item["automatic_undo"];
+    let (expected_album_revision, expected_identity_revision) =
+        item.automatic_undo.expect("automatic undo revisions");
     let (status, body) = app
         .call(
             "POST",
             &format!("/api/v3/library/albums/{album}/undo-automatic-edition"),
             &headers,
             Some(json!({
-                "expected_album_revision": undo["expected_album_revision"],
-                "expected_identity_revision": undo["expected_identity_revision"],
+                "expected_album_revision": expected_album_revision,
+                "expected_identity_revision": expected_identity_revision,
             })),
         )
         .await;
@@ -3662,8 +3672,8 @@ async fn library_journey_identity_repair_and_preparation() {
     );
 
     // The undo stays undone: the next preparation does not accept again.
-    discard_preparation(app, &headers, &auto_path).await;
-    let (_, item) = prepare_identities(app, &headers, "prep-after-undo").await;
+    discard_preparation(app, &auto_id).await;
+    let (_, item) = prepare_identities(app, "prep-after-undo").await;
     held_by_person(&item, "undone");
     assert_eq!(
         match_state().as_deref(),
@@ -3672,40 +3682,95 @@ async fn library_journey_identity_repair_and_preparation() {
     rig.stop().await;
 }
 
-/// Run a Prepare identities report to ready; its path and first finding.
-async fn prepare_identities(app: &TestApp, headers: &[(&str, &str)], key: &str) -> (String, Value) {
-    let (_, job) = app
-        .call(
-            "POST",
-            "/api/v3/library/management/identity-preparations",
-            headers,
-            Some(json!({"idempotency_key": key})),
-        )
-        .await;
-    let path = format!(
-        "/api/v3/library/management/identity-preparations/{}",
-        job["id"].as_str().expect("id")
-    );
-    let ready = settle_repair(app, headers, &path).await;
-    assert_eq!(ready["state"], json!("ready"), "{ready}");
-    let (_, findings) = app
-        .call("GET", &format!("{path}/findings"), headers, None)
-        .await;
-    (path, findings["items"][0].clone())
+/// Wait for a preparation job to settle via the service.
+async fn settle_preparation(
+    app: &TestApp,
+    job_id: &str,
+) -> droppedneedle_library::jobs::OperationJob {
+    use droppedneedle_library::jobs::OperationState;
+    use droppedneedle_library::repairs::models::Purpose;
+    let repairs = app.state().library_services.repairs.clone();
+    let job_id = job_id.to_owned();
+    app.until("the preparation job settles", || {
+        let repairs = repairs.clone();
+        let job_id = job_id.clone();
+        async move {
+            let (items, _) = tokio::task::spawn_blocking(move || {
+                repairs.history(Purpose::ManagementReadiness, 50, None)
+            })
+            .await
+            .expect("history join")
+            .expect("history");
+            let found = items
+                .into_iter()
+                .find(|item| item.detail.job.id == job_id)?;
+            (!matches!(
+                found.detail.job.state,
+                OperationState::Queued | OperationState::Running
+            ))
+            .then_some(found.detail.job)
+        }
+    })
+    .await
 }
 
-/// Dismiss a Prepare identities report, so another can start.
-async fn discard_preparation(app: &TestApp, headers: &[(&str, &str)], path: &str) {
-    let job = settle_repair(app, headers, path).await;
-    let (status, body) = app
-        .call(
-            "POST",
-            &format!("{path}/discard"),
-            headers,
-            Some(json!({"expected_row_revision": job["row_revision"]})),
+/// Run a Prepare identities report to ready via the service; its job id and
+/// first finding.
+async fn prepare_identities(
+    app: &TestApp,
+    key: &str,
+) -> (String, droppedneedle_library::repairs::models::FindingRow) {
+    use droppedneedle_library::jobs::OperationState;
+    use droppedneedle_library::repairs::models::{MANAGEMENT_MAPPING_VERSION, Purpose};
+    let owner: String = app
+        .db()
+        .query_row(
+            "SELECT id FROM auth_users WHERE role = 'admin'",
+            [],
+            |row| row.get(0),
         )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+        .expect("owner");
+    let repairs = app.state().library_services.repairs.clone();
+    let key = key.to_owned();
+    let job = tokio::task::spawn_blocking(move || {
+        repairs.create(
+            Purpose::ManagementReadiness,
+            &owner,
+            &key,
+            Vec::new(),
+            None,
+            MANAGEMENT_MAPPING_VERSION.to_owned(),
+        )
+    })
+    .await
+    .expect("create join")
+    .expect("preparation created");
+    let ready = settle_preparation(app, &job.id).await;
+    assert_eq!(ready.state, OperationState::Ready, "{ready:?}");
+    let repairs = app.state().library_services.repairs.clone();
+    let job_id = job.id.clone();
+    let page = tokio::task::spawn_blocking(move || {
+        repairs.findings(&job_id, Purpose::ManagementReadiness, 100, None, None)
+    })
+    .await
+    .expect("findings join")
+    .expect("findings");
+    (job.id, page.items.into_iter().next().expect("finding"))
+}
+
+/// Dismiss a Prepare identities report via the service, so another can start.
+async fn discard_preparation(
+    app: &TestApp,
+    job_id: &str,
+) -> droppedneedle_library::jobs::OperationJob {
+    let job = settle_preparation(app, job_id).await;
+    let repairs = app.state().library_services.repairs.clone();
+    let id = job.id.clone();
+    let rev = job.row_revision;
+    tokio::task::spawn_blocking(move || repairs.discard(&id, rev))
+        .await
+        .expect("discard join")
+        .expect("preparation discarded")
 }
 
 /// Library Management tools end to end, every write through the
@@ -4630,16 +4695,33 @@ async fn library_management_custom_edition_journey() {
     use droppedneedle_library::management::models::{Selection, SelectionKind};
     use droppedneedle_library::management::service::{Management, PreviewRequest};
     use droppedneedle_library::management::settings as lm;
-    use droppedneedle_library::tags::{TagField, read_fields};
+    use droppedneedle_library::tags::{TagEdit, TagField, read_fields, save_tags};
 
     let (scratch, library, music) = bare_library("lib-management-custom").await;
     let file = plant(&music, "custom/sealed track.flac", "management_full.flac");
+    let file2 = plant(&music, "custom/sealed track 2.flac", "management_full.flac");
+    save_tags(
+        &file2,
+        &[
+            TagEdit::new(TagField::Title, vec!["Second Track".to_owned()]),
+            TagEdit::new(TagField::TrackNumber, vec!["2".to_owned()]),
+            TagEdit::new(TagField::Genre, vec!["Jazz".to_owned()]),
+            TagEdit::new(TagField::MusicBrainzReleaseTrackId, Vec::new()),
+            TagEdit::new(TagField::MusicBrainzRecordingId, Vec::new()),
+        ],
+    )
+    .expect("second track tagged");
     add_music_root(&library, &music).await;
     let track = library
         .scan_store
         .track_at("music", "custom/sealed track.flac")
         .unwrap()
         .expect("track indexed");
+    let track2 = library
+        .scan_store
+        .track_at("music", "custom/sealed track 2.flac")
+        .unwrap()
+        .expect("second track indexed");
     let album = library
         .scan_store
         .album_for_track(&track)
@@ -4684,16 +4766,19 @@ async fn library_management_custom_edition_journey() {
         "UPDATE local_album_external_identities SET release_mbid = NULL, \
          row_revision = row_revision + 1 WHERE local_album_id = '{album}'; \
          UPDATE local_track_external_identities SET release_mbid = NULL, \
-         release_track_mbid = NULL WHERE local_track_id = '{track}'; \
+         release_track_mbid = NULL WHERE local_track_id IN ('{track}', '{track2}'); \
          INSERT INTO library_custom_edition_manifests (id, local_album_id, version, \
          release_group_mbid, album_title, album_artist_name, artist_mbid, album_metadata_json, \
          source_album_revision, input_revision, content_hash, sealed_by_user_id, sealed_at) \
          VALUES ('manifest-1', '{album}', 1, 'group-1', 'Sealed Album', 'Sealed Artist', NULL, \
-         '{{\"year\": 2001}}', 1, 'input', 'hash', 'admin', 0); \
+         '{{\"year\": 2001, \"primary_genre\": \"Electronic; Ambient\"}}', 1, 'input', 'hash', 'admin', 0); \
          INSERT INTO library_custom_edition_tracks (manifest_id, ordinal, local_track_id, \
          source_track_revision, stat_revision, tag_revision, title, artist_name, album_title, \
-         album_artist_name, disc_number, track_number) VALUES ('manifest-1', 0, '{track}', 1, \
-         's', 't', 'Sealed Title', 'Sealed Artist', 'Sealed Album', 'Sealed Artist', 1, 1); \
+         album_artist_name, disc_number, track_number, metadata_json) VALUES \
+         ('manifest-1', 0, '{track}', 1, 's', 't', 'Sealed Title', 'Sealed Artist', 'Sealed Album', \
+         'Sealed Artist', 1, 1, '{{\"genre\": \"Electronic; Ambient\"}}'), \
+         ('manifest-1', 1, '{track2}', 1, 's2', 't2', 'Sealed Second', 'Sealed Artist', 'Sealed Album', \
+         'Sealed Artist', 1, 2, '{{\"genre\": \"Jazz\"}}'); \
          INSERT INTO library_custom_edition_active (local_album_id, manifest_id, activated_at) \
          VALUES ('{album}', 'manifest-1', 0);"
     ))
@@ -4705,6 +4790,87 @@ async fn library_management_custom_edition_journey() {
             .store()
             .get::<droppedneedle_kernel::runtime_config::sections::LibraryManagement>()
             .expect("settings read"),
+    );
+    // Verify the organizer's genre filter matches any track genre in
+    // local_track_genres rather than the joined primary_genre scalar.
+    let filter_preview = management
+        .create_preview(
+            PreviewRequest {
+                selection: Selection {
+                    kind: SelectionKind::Filter,
+                    ids: Vec::new(),
+                    catalog_filter: Some(
+                        droppedneedle_library::management::models::CatalogFilter {
+                            genre: Some("ambient".to_owned()),
+                            ..Default::default()
+                        },
+                    ),
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                expected_settings_revision: revision.clone(),
+                expected_policy_revision: library.core.policy_revision().expect("policy revision"),
+                idempotency_key: Some("custom-filter-genre".to_owned()),
+                target_root_id: None,
+                overrides: None,
+                include_organized: true,
+                fetch_online: true,
+                stale_rules_only: false,
+            },
+            "admin",
+        )
+        .expect("filter preview");
+    assert!(management_step(&library).await, "filter planning runs");
+    let filtered_items = management
+        .items(&filter_preview.job_id, -1, 10, &Default::default())
+        .expect("filtered items")
+        .items;
+    assert_eq!(
+        filtered_items.len(),
+        2,
+        "organizer genre filter must find the album by its second track genre in local_track_genres"
+    );
+    // An accented genre query must fold via fold_text just like local_track_genres.folded_name.
+    db().execute(
+        "INSERT INTO local_track_genres (local_track_id, position, name, folded_name, source) \
+         VALUES (?1, 9, 'Électro', 'electro', 'local')",
+        [&track],
+    )
+    .expect("seed accented genre");
+    let accented_preview = management
+        .create_preview(
+            PreviewRequest {
+                selection: Selection {
+                    kind: SelectionKind::Filter,
+                    ids: Vec::new(),
+                    catalog_filter: Some(
+                        droppedneedle_library::management::models::CatalogFilter {
+                            genre: Some("Électro".to_owned()),
+                            ..Default::default()
+                        },
+                    ),
+                },
+                profile_id: Some(lm::PICARD_ORGANIZER_PROFILE_ID.to_owned()),
+                expected_settings_revision: revision.clone(),
+                expected_policy_revision: library.core.policy_revision().expect("policy revision"),
+                idempotency_key: Some("custom-filter-accented-genre".to_owned()),
+                target_root_id: None,
+                overrides: None,
+                include_organized: true,
+                fetch_online: true,
+                stale_rules_only: false,
+            },
+            "admin",
+        )
+        .expect("accented filter preview");
+    assert!(management_step(&library).await, "accented filter runs");
+    let accented_items = management
+        .items(&accented_preview.job_id, -1, 10, &Default::default())
+        .expect("accented filtered items")
+        .items;
+    assert_eq!(
+        accented_items.len(),
+        2,
+        "organizer genre filter must fold accented queries like 'Électro' against folded_name"
     );
     let preview = |key: &str| PreviewRequest {
         selection: Selection {
@@ -4740,13 +4906,31 @@ async fn library_management_custom_edition_journey() {
             |row| row.get(0),
         )
         .expect("managed path");
+    let rel2: String = db()
+        .query_row(
+            "SELECT relative_path FROM local_tracks WHERE id = ?1",
+            [&track2],
+            |row| row.get(0),
+        )
+        .expect("second managed path");
     let fields = read_fields(track_file(&music.join(&rel))).expect("managed tags");
+    let fields2 = read_fields(track_file(&music.join(&rel2))).expect("second managed tags");
     assert_eq!(fields[&TagField::Title], vec!["Sealed Title".to_owned()]);
     assert_eq!(fields[&TagField::Album], vec!["Sealed Album".to_owned()]);
     assert_eq!(
         fields[&TagField::MusicBrainzReleaseId],
         release_id_before,
         "no release id is written for a custom edition"
+    );
+    assert_eq!(
+        fields[&TagField::Genre],
+        ["Electronic", "Ambient"],
+        "first file keeps its own genres verbatim"
+    );
+    assert_eq!(
+        fields2[&TagField::Genre],
+        ["Jazz"],
+        "second file keeps its own genre without pooling its neighbour's"
     );
 
     // A file added since the seal: the album waits for a new seal.
@@ -6357,12 +6541,14 @@ async fn conditional_path_rules_pick_first_match_or_fallback() {
                 label: "Japanese editions".to_owned(),
                 condition: "equals(release_country, \"JP\")".to_owned(),
                 template: "Japan/{album}/{title}.{ext}".to_owned(),
+                multi_disc_template: None,
             },
             PathRule {
                 id: "rule-2020".to_owned(),
                 label: "2020 releases".to_owned(),
                 condition: "equals(year, \"2020\")".to_owned(),
                 template: "Year2020/{albumartist}/{album}/{title}.{ext}".to_owned(),
+                multi_disc_template: None,
             },
         ];
     })

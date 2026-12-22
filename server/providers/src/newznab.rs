@@ -58,7 +58,7 @@ use crate::rates::{self, Rate, RateRow};
 use models::{ErrorAnswer, error_answer, parse_apilimits, parse_caps, parse_items, safe_parse};
 pub use models::{
     NewznabApiLimits, NewznabCaps, NewznabCategory, NewznabSubcategory, UsenetRelease,
-    days_from_civil, parse_rfc2822_date,
+    days_from_civil, other_error_answer, parse_rfc2822_date, release_gone,
 };
 
 /// The provider name errors carry, and the rate row every indexer's
@@ -109,6 +109,7 @@ pub static SPEC: Spec = Spec {
 static GRAB_SPEC: Spec = Spec {
     timeout: Duration::from_secs(60),
     max_body: MAX_NZB_BYTES,
+    classify: classify_grab,
     ..SPEC
 };
 
@@ -130,6 +131,31 @@ fn classify(answer: &Answer<'_>) -> Result<(), ProviderError> {
             retry_after: answer.retry_after(),
         }),
         Some(ErrorAnswer::Other { .. }) | None => Ok(()),
+    }
+}
+
+/// [`classify`] for a grab, which also reads what a refusal says about the
+/// release. Gone is [`ProviderError::NotFound`]: a 404 or 410, or another 4xx
+/// carrying `<error code="300">`. A 404 or 410 whose body is an `<error>`
+/// with another code (a limit, a refused key, a disabled indexer) speaks
+/// about the request, not the release, and stays a plain
+/// [`ProviderError::BadRequest`] with its status.
+fn classify_grab(answer: &Answer<'_>) -> Result<(), ProviderError> {
+    let verdict = classify(answer);
+    let body = answer.reply.bytes();
+    match (&verdict, answer.reply.status()) {
+        (Err(_), status @ (404 | 410)) => Err(if other_error_answer(body) {
+            ProviderError::BadRequest {
+                provider: SOURCE,
+                status,
+            }
+        } else {
+            ProviderError::NotFound { provider: SOURCE }
+        }),
+        (Err(ProviderError::BadRequest { .. }), _) if release_gone(body) => {
+            Err(ProviderError::NotFound { provider: SOURCE })
+        }
+        _ => verdict,
     }
 }
 
@@ -768,5 +794,109 @@ fn page_params(params: &mut Vec<(String, String)>, categories: &[i32], offset: u
             .collect::<Vec<_>>()
             .join(",");
         params.push(("cat".to_owned(), cats));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::test_support::ScriptedWire;
+    use crate::{ProviderError, Providers, RequestPriority};
+
+    const GONE_300: &str =
+        r#"<?xml version="1.0" encoding="UTF-8"?><error code="300" description="No such item"/>"#;
+    const KEY_100: &str =
+        r#"<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>"#;
+    const NO_SUCH_FN_202: &str =
+        r#"<?xml version="1.0"?><error code="202" description="No such function"/>"#;
+    const LIMIT_500: &str =
+        r#"<?xml version="1.0"?><error code="500" description="Request limit reached"/>"#;
+    const HTML: &str = "<html><body>Not found</body></html>";
+    const JSON: &str = r#"{"error":"gone"}"#;
+    const NZB: &str = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"/>"#;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Ok,
+        NotFound,
+        BadRequest(u16),
+        Unauthorized,
+        Forbidden,
+        RateLimited,
+        Server(u16),
+        Unavailable,
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn classify_grab_tells_gone_from_other_refusals() {
+        let cases = [
+            // 200 passes through classify_grab; sabnzbd::checked_nzb inspects the body.
+            ("200 gone", 200, GONE_300, Outcome::Ok),
+            ("200 key 100", 200, KEY_100, Outcome::Unauthorized),
+            ("200 fn 202", 200, NO_SUCH_FN_202, Outcome::Ok),
+            ("200 limit 500", 200, LIMIT_500, Outcome::RateLimited),
+            ("200 empty", 200, "", Outcome::Ok),
+            ("200 html", 200, HTML, Outcome::Ok),
+            ("200 json", 200, JSON, Outcome::Ok),
+            ("200 nzb", 200, NZB, Outcome::Ok),
+            // 400 and 409 are gone only with <error code="300">.
+            ("400 gone", 400, GONE_300, Outcome::NotFound),
+            ("409 gone", 409, GONE_300, Outcome::NotFound),
+            ("400 key 100", 400, KEY_100, Outcome::BadRequest(400)),
+            ("400 fn 202", 400, NO_SUCH_FN_202, Outcome::BadRequest(400)),
+            ("400 limit 500", 400, LIMIT_500, Outcome::BadRequest(400)),
+            ("400 empty", 400, "", Outcome::BadRequest(400)),
+            // 404 and 410 are gone unless the body is a non-300 <error>.
+            ("404 gone", 404, GONE_300, Outcome::NotFound),
+            ("404 empty", 404, "", Outcome::NotFound),
+            ("404 html", 404, HTML, Outcome::NotFound),
+            ("404 json", 404, JSON, Outcome::NotFound),
+            ("404 key 100", 404, KEY_100, Outcome::BadRequest(404)),
+            ("404 fn 202", 404, NO_SUCH_FN_202, Outcome::BadRequest(404)),
+            ("404 limit 500", 404, LIMIT_500, Outcome::BadRequest(404)),
+            ("410 gone", 410, GONE_300, Outcome::NotFound),
+            ("410 empty", 410, "", Outcome::NotFound),
+            ("410 html", 410, HTML, Outcome::NotFound),
+            ("410 json", 410, JSON, Outcome::NotFound),
+            ("410 key 100", 410, KEY_100, Outcome::BadRequest(410)),
+            ("410 fn 202", 410, NO_SUCH_FN_202, Outcome::BadRequest(410)),
+            ("410 limit 500", 410, LIMIT_500, Outcome::BadRequest(410)),
+            // Auth, rate-limit, and server errors never read as gone.
+            ("401 gone", 401, GONE_300, Outcome::Unauthorized),
+            ("401 empty", 401, "", Outcome::Unauthorized),
+            ("403 gone", 403, GONE_300, Outcome::Forbidden),
+            ("429 gone", 429, GONE_300, Outcome::RateLimited),
+            ("500 gone", 500, GONE_300, Outcome::Server(500)),
+            ("503 gone", 503, GONE_300, Outcome::Unavailable),
+            ("503 empty", 503, "", Outcome::Unavailable),
+        ];
+        let wire = Arc::new(ScriptedWire::new());
+        let providers = Providers::unpaced(Arc::clone(&wire) as _);
+        for (idx, (name, status, body, expected)) in cases.into_iter().enumerate() {
+            let url = format!("http://idx-{idx}.invalid/getnzb/release.nzb");
+            wire.answer(&url, status, &[], body.as_bytes());
+            let client = providers.newznab.client(
+                &format!("idx-{idx}"),
+                "Idx",
+                &format!("http://idx-{idx}.invalid/api"),
+                "KEY",
+            );
+            let got = match client
+                .fetch_nzb(&url, RequestPriority::BackgroundSync)
+                .await
+            {
+                Ok(_) => Outcome::Ok,
+                Err(ProviderError::NotFound { .. }) => Outcome::NotFound,
+                Err(ProviderError::BadRequest { status, .. }) => Outcome::BadRequest(status),
+                Err(ProviderError::Unauthorized { .. }) => Outcome::Unauthorized,
+                Err(ProviderError::Forbidden { .. }) => Outcome::Forbidden,
+                Err(ProviderError::RateLimited { .. }) => Outcome::RateLimited,
+                Err(ProviderError::Server { status, .. }) => Outcome::Server(status),
+                Err(ProviderError::Unavailable { .. }) => Outcome::Unavailable,
+                Err(other) => panic!("{name}: unexpected error {other:?}"),
+            };
+            assert_eq!(got, expected, "{name}");
+        }
     }
 }

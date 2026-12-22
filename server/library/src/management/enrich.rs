@@ -56,6 +56,68 @@ pub enum PlanEnrichmentMode {
     LiveFetch,
 }
 
+/// An outside source planning reads, by the name a deferred file lists it
+/// under (`ItemDiff::deferred_sources`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Musicbrainz,
+    Acoustid,
+    Listenbrainz,
+    Lrclib,
+    Cover,
+    Replaygain,
+}
+
+droppedneedle_kernel::spelled!(Source {
+    Musicbrainz => "musicbrainz",
+    Acoustid => "acoustid",
+    Listenbrainz => "listenbrainz",
+    Lrclib => "lrclib",
+    Cover => "cover",
+    Replaygain => "replaygain",
+});
+
+/// The sources one plan may ask live. It reads every other source from
+/// local caches only and lists one it finds uncached as deferred.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveSources(u8);
+
+impl LiveSources {
+    const ALL_MASK: u8 = 0b0011_1111;
+    pub const ALL: Self = Self(Self::ALL_MASK);
+    pub const NONE: Self = Self(0);
+
+    pub fn of(sources: impl IntoIterator<Item = Source>) -> Self {
+        Self(
+            sources
+                .into_iter()
+                .fold(0, |bits, source| bits | 1 << source as u8),
+        )
+    }
+
+    pub fn contains(self, source: Source) -> bool {
+        self.0 & 1 << source as u8 != 0
+    }
+
+    pub fn without(self, source: Source) -> Self {
+        Self(self.0 & !(1 << source as u8))
+    }
+
+    /// The sources `self` leaves out.
+    pub fn others(self) -> Self {
+        Self(!self.0 & Self::ALL_MASK)
+    }
+
+    /// How a plan reads `source`.
+    pub fn mode(self, source: Source) -> PlanEnrichmentMode {
+        if self.contains(source) {
+            PlanEnrichmentMode::LiveFetch
+        } else {
+            PlanEnrichmentMode::LocalCacheOnly
+        }
+    }
+}
+
 /// Answer from a cache-only peek (never performs live HTTP).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CachePeek<T> {
@@ -104,18 +166,17 @@ pub trait EnrichmentPort: Send + Sync {
     ) -> BoxFuture<'a, CachePeek<Option<LyricsFound>>> {
         Box::pin(async { CachePeek::Uncached })
     }
-    /// `background` asks at background priority (automatic runs).
+    /// The cover of `release`, else of its release group. `background`
+    /// asks at background priority (automatic runs).
     fn front_cover<'a>(
         &'a self,
-        release_mbid: &'a str,
-        release_group_mbid: &'a str,
+        release: &'a Release,
         background: bool,
     ) -> BoxFuture<'a, Result<Option<Cover>, String>>;
     /// Cache-only peek for front cover art (never dials out).
     fn peek_front_cover<'a>(
         &'a self,
-        _release_mbid: &'a str,
-        _release_group_mbid: &'a str,
+        _release: &'a Release,
     ) -> BoxFuture<'a, CachePeek<Option<Cover>>> {
         Box::pin(async { CachePeek::Uncached })
     }
@@ -351,6 +412,12 @@ pub fn naming_scripts_read(pinned: &super::models::PinnedProfile, names: &[&str]
             || super::script::compile_naming(&rule.template)
                 .ok()
                 .is_some_and(|segments| segments.into_iter().any(segment_reads))
+            || rule
+                .multi_disc_template
+                .as_deref()
+                .filter(|source| !source.trim().is_empty())
+                .and_then(|source| super::script::compile_naming(source).ok())
+                .is_some_and(|segments| segments.into_iter().any(segment_reads))
     })
 }
 
@@ -536,6 +603,10 @@ pub struct AlbumExtras {
     /// release, asked for because the profile uses it: only then may it
     /// replace a cover file already beside the album.
     pub edition_cover: bool,
+    /// `cover` was read from the album's own scanned folder cover file
+    /// (for an unmatched `local:` album): embedded into tracks, never written
+    /// back as a duplicate external `cover.*`.
+    pub local_cover: bool,
     /// The library track whose plan carries the album's cover file.
     pub cover_owner: Option<String>,
     /// Whether the recording and work credits are on the release.
@@ -554,6 +625,10 @@ pub struct AlbumExtras {
     /// Library tracks whose AcoustID lookup/fingerprinting was deferred in
     /// local-only preview mode (recorded in `deferred_sources` without blocking).
     pub acoustid_deferred: std::collections::HashSet<String>,
+    /// The sources this plan did not ask, only read from local caches. One
+    /// it finds uncached is deferred, not unanswered: it is listed in
+    /// `deferred_sources` without a warning that it could not be reached.
+    pub unasked: LiveSources,
 }
 
 /// What planning gathered for one file.
@@ -582,9 +657,11 @@ pub struct ReplayGainValues {
 /// first; `automatic` runs ask at background priority. `exact_edition`
 /// says the album's match is an accepted exact release nobody marked as
 /// looking wrong: only then is the archive asked for that edition's cover.
+/// `cover_on_disk` says an external-only profile already has a folder cover,
+/// so the archive is not asked.
 ///
-/// Under [`PlanEnrichmentMode::LocalCacheOnly`], only local caches are read and
-/// any uncached enabled source is marked deferred without making network calls.
+/// A source `live` leaves out is read from local caches only and marked
+/// deferred when uncached, without a network call.
 #[allow(clippy::too_many_arguments)]
 pub fn gather(
     port: &dyn EnrichmentPort,
@@ -593,7 +670,8 @@ pub fn gather(
     release: &mut Release,
     automatic: bool,
     exact_edition: bool,
-    mode: PlanEnrichmentMode,
+    cover_on_disk: bool,
+    live: LiveSources,
     persist_side_effects: bool,
 ) -> AlbumExtras {
     use droppedneedle_kernel::runtime_config::sections::GenreSource;
@@ -604,18 +682,22 @@ pub fn gather(
         pinned,
         release,
         automatic,
-        mode,
+        live.mode(Source::Musicbrainz),
         persist_side_effects,
     );
     let mut extras = AlbumExtras {
         credits: parts.credits,
         names: parts.names,
         automatic,
+        unasked: live.others(),
         ..AlbumExtras::default()
     };
     let release = &*release;
     let artwork = &profile.artwork;
-    if !super::custom::is_local(release) && (artwork.embedded_enabled || artwork.external_enabled) {
+    if !cover_on_disk
+        && !super::custom::is_local(release)
+        && (artwork.embedded_enabled || artwork.external_enabled)
+    {
         let release_id = if super::custom::is_synthetic(release) {
             ""
         } else {
@@ -623,7 +705,7 @@ pub fn gather(
         };
         let wants_edition =
             super::planner::uses_edition_cover(profile) && exact_edition && !release_id.is_empty();
-        match mode {
+        match live.mode(Source::Cover) {
             PlanEnrichmentMode::LiveFetch => {
                 // The edition's own cover when the profile uses it.
                 let edition = if wants_edition {
@@ -639,16 +721,10 @@ pub fn gather(
                         extras.edition_cover = true;
                     }
                     // Not asked, or the archive has none: the cover the pages show.
-                    Some(None) => {
-                        match wait(port.front_cover(
-                            release_id,
-                            &release.release_group_id,
-                            automatic,
-                        )) {
-                            Some(cover) => extras.cover = cover,
-                            None => extras.cover_deferred = true,
-                        }
-                    }
+                    Some(None) => match wait(port.front_cover(release, automatic)) {
+                        Some(cover) => extras.cover = cover,
+                        None => extras.cover_deferred = true,
+                    },
                 }
             }
             PlanEnrichmentMode::LocalCacheOnly => {
@@ -664,9 +740,7 @@ pub fn gather(
                         extras.edition_cover = true;
                     }
                     CachePeek::Hit(None) | CachePeek::Off => {
-                        match wait_peek(
-                            port.peek_front_cover(release_id, &release.release_group_id),
-                        ) {
+                        match wait_peek(port.peek_front_cover(release)) {
                             CachePeek::Hit(cover) => extras.cover = cover,
                             CachePeek::Off => {}
                             CachePeek::Uncached => extras.cover_deferred = true,
@@ -679,8 +753,10 @@ pub fn gather(
     if profile.genres.enabled
         && profile.genres.sources.contains(&GenreSource::Listenbrainz)
         && !release.release_group_id.is_empty()
+        && !super::custom::is_local(release)
+        && !super::profile::genre_kept(profile)
     {
-        extras.genres.listenbrainz = match mode {
+        extras.genres.listenbrainz = match live.mode(Source::Listenbrainz) {
             PlanEnrichmentMode::LiveFetch => source_genres(wait(
                 port.listenbrainz_genres(&release.release_group_id, automatic),
             )),
@@ -721,10 +797,62 @@ fn source_genres(answer: Option<GenreAnswer>) -> super::genre::SourceGenres {
     }
 }
 
+/// The warning a file carries when LRCLIB was asked and did not answer.
+pub const LRCLIB_UNANSWERED: &str = "LRCLIB could not be reached, so no lyrics were looked up.";
+
+/// The warning a file carries when the cover was asked for and did not
+/// come.
+pub const COVER_UNANSWERED: &str =
+    "The cover could not be fetched right now, so the embedded art is left as it is.";
+
+const GENRES_UNANSWERED_KEPT: &str = "genres could not be read, so the file keeps its genres.";
+const GENRES_UNANSWERED_OTHER: &str =
+    "genres could not be read; the genres come from the other sources.";
+
+/// The warning a file carries when a genre source was asked and did not
+/// answer. `kept`: the file keeps the genres it has.
+pub fn genres_unanswered(source: &str, kept: bool) -> String {
+    let tail = if kept {
+        GENRES_UNANSWERED_KEPT
+    } else {
+        GENRES_UNANSWERED_OTHER
+    };
+    format!("{source} {tail}")
+}
+
+/// How the warning for a ReplayGain value that was not written begins when
+/// a reason is known.
+const REPLAYGAIN_NOT_WRITTEN: &str = "ReplayGain was not written: ";
+const REPLAYGAIN_UNMEASURED: &str =
+    "ReplayGain could not be measured for this file, so it was not written.";
+
+/// The warning a file carries when ReplayGain was asked for and could not
+/// be measured (`note` says why, when it is known).
+pub fn replaygain_unmeasured(note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("{REPLAYGAIN_NOT_WRITTEN}{note}"),
+        None => REPLAYGAIN_UNMEASURED.to_owned(),
+    }
+}
+
+/// Whether `warning` says a source that was asked did not answer. An
+/// apply that looks such a source up again lets a file carry it
+/// (`fill_in.rs`).
+pub fn is_unanswered_warning(warning: &str) -> bool {
+    warning == LRCLIB_UNANSWERED
+        || warning == COVER_UNANSWERED
+        || warning == REPLAYGAIN_UNMEASURED
+        || warning.starts_with(REPLAYGAIN_NOT_WRITTEN)
+        || warning
+            .strip_prefix("ListenBrainz ")
+            .or_else(|| warning.strip_prefix("Last.fm "))
+            .is_some_and(|rest| rest == GENRES_UNANSWERED_KEPT || rest == GENRES_UNANSWERED_OTHER)
+}
+
 /// What LRCLIB said about one file's lyrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LyricsAnswer {
-    /// The profile does not manage lyrics.
+    /// The profile does not manage lyrics, or local files already satisfy the rule.
     Off,
     /// LRCLIB could not be asked now.
     Deferred,
@@ -862,4 +990,24 @@ pub fn normalize_lrc(text: &str) -> String {
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     let body = lines.join("\n");
     format!("{}\n", body.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Apply tells an unanswered source from any other change by the
+    /// warning's text, so every text the planner can word it with has to
+    /// be recognised.
+    #[test]
+    fn every_unanswered_warning_is_recognised() {
+        assert!(is_unanswered_warning(&replaygain_unmeasured(None)));
+        assert!(is_unanswered_warning(&replaygain_unmeasured(Some(
+            "The album has more than 500 files, too many to measure."
+        ))));
+        assert!(is_unanswered_warning(&genres_unanswered("Last.fm", true)));
+        assert!(is_unanswered_warning(LRCLIB_UNANSWERED));
+        assert!(is_unanswered_warning(COVER_UNANSWERED));
+        assert!(!is_unanswered_warning("Something else changed."));
+    }
 }

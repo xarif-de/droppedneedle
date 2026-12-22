@@ -8,6 +8,8 @@
 	import ArtistImage from '$lib/media/ArtistImage.svelte';
 	import LocalIdentityBadge from '$lib/features/library/components/LocalIdentityBadge.svelte';
 	import EmptyState from '$lib/ui/EmptyState.svelte';
+	import LibraryViewSwitch, { readView } from './LibraryViewSwitch.svelte';
+	import NobodyEmpty from './NobodyEmpty.svelte';
 	import ListPageHeader from '$lib/ui/ListPageHeader.svelte';
 	import MediaTile from '$lib/media/MediaTile.svelte';
 	import ColumnHeading from '$lib/ui/ColumnHeading.svelte';
@@ -30,12 +32,32 @@
 		PlayStatView
 	} from '$lib/features/library/queries/types';
 	import { artistHref } from '$lib/utils/entityRoutes';
-	import { Disc3, LayoutGrid, List, Mic, Search, UsersRound, X } from 'lucide-svelte';
+	import { authStore } from '$lib/stores/authStore.svelte';
+	import {
+		Disc3,
+		LayoutGrid,
+		List,
+		Mic,
+		Search,
+		SlidersHorizontal,
+		UsersRound,
+		X
+	} from 'lucide-svelte';
+	import Button from '$lib/ui/Button.svelte';
+	import StatusChip from '$lib/ui/StatusChip.svelte';
+	import ActiveRuleStrip from '$lib/features/library/components/rules/ActiveRuleStrip.svelte';
+	import RuleFilterSheet from '$lib/features/library/components/rules/RuleFilterSheet.svelte';
+	import type { AnyRuleGroup } from '$lib/features/library/state/rules/types';
+	import { encodeRuleGroupParam, parseRuleGroupParam } from '$lib/features/library/state/rules/url';
 	import LibraryFilterMenu, {
 		type RatingMode,
 		type TracksMode
 	} from '$lib/features/library/components/LibraryFilterMenu.svelte';
-	import { rememberFilters } from '$lib/features/library/state/rememberedFilters.svelte';
+	import {
+		keepFilter,
+		keptFilter,
+		rememberFilters
+	} from '$lib/features/library/state/rememberedFilters.svelte';
 
 	interface Props {
 		mode: 'all' | 'favorites';
@@ -60,16 +82,18 @@
 		tracks: 'Tracks',
 		added: 'Date added',
 		plays: 'My plays',
+		serverPlays: 'Server plays',
 		lastPlayed: 'Last played'
 	};
 	type Column = keyof typeof columnLabels;
+	const canSeeServerPlays = $derived(authStore.isAdmin);
 	const tableLayout = $derived(page.url.searchParams.get('layout') === 'list');
 	const columns = $derived(
 		readColumns<Column>(page.url.searchParams.get('columns'), columnLabels, [
 			'releases',
 			'added',
 			'plays'
-		])
+		]).filter((column) => column !== 'serverPlays' || canSeeServerPlays)
 	);
 	// The table's columns stand side by side from a laptop's width; narrower,
 	// each row is the name over one line of the chosen columns.
@@ -82,25 +106,38 @@
 	const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 
 	const initialMode = untrack(() => mode);
+	// Each list starts on the order this browser last chose on it, read before the
+	// first render so the first load uses it. All Artists with Favourites only on keeps none.
+	const sortList = initialMode === 'favorites' ? 'favorite-artist-sort' : 'artist-sort';
+	let keptSort = $state({
+		sort: keptFilter(sortList, 'sort'),
+		order: keptFilter(sortList, 'order')
+	});
 
 	const browse = $derived.by(() => {
 		const view = page.url.searchParams.get('view') === 'contributors' ? 'contributors' : 'albums';
 		const scope: LibraryArtistScope = view === 'contributors' ? 'contributors' : 'album_artists';
 		const favorites = mode === 'favorites' || page.url.searchParams.get('favorites') === '1';
-		const rawSort = page.url.searchParams.get('sort') as Sort | null;
+		const rawSort = page.url.searchParams.get('sort');
 		const validSorts: Sort[] = [
 			...(favorites ? (['hearted'] as const) : []),
 			'my_plays',
+			...(canSeeServerPlays ? (['server_plays'] as const) : []),
 			...(scope === 'contributors'
 				? (['name', 'appearance_count', 'date_added'] as const)
 				: (['name', 'album_count', 'date_added'] as const))
 		];
-		const defaultSort: Sort = favorites ? 'hearted' : 'name';
+		const valid = (sort: string | null): sort is Sort => validSorts.some((each) => each === sort);
+		const kept = mode === 'favorites' || !favorites ? keptSort : null;
+		// A kept order goes with its kept sort, never with a sort the address names.
+		let sortBy: Sort = favorites ? 'hearted' : 'name';
+		let order = page.url.searchParams.get('order');
+		if (valid(rawSort)) sortBy = rawSort;
+		else if (kept && valid(kept.sort)) [sortBy, order] = [kept.sort, kept.order];
 		return {
 			view,
 			scope,
 			favorites,
-			defaultSort,
 			q: page.url.searchParams.get('q') ?? '',
 			minTracks: Math.max(1, Number(page.url.searchParams.get('min_tracks')) || 1),
 			tracksMode: (page.url.searchParams.get('tracks_mode') === 'below'
@@ -110,20 +147,30 @@
 			ratingMode: (page.url.searchParams.get('rating_mode') === 'at_most'
 				? 'atMost'
 				: 'atLeast') as RatingMode,
-			sortBy: rawSort && validSorts.includes(rawSort) ? rawSort : defaultSort,
-			sortOrder: page.url.searchParams.get('order') === 'desc' ? 'desc' : 'asc'
+			sortBy,
+			sortOrder: order === 'desc' ? 'desc' : 'asc'
 		} as const;
 	});
 
-	const labels = $derived(
-		browse.scope === 'contributors' ? { ...columnLabels, tracks: 'Appearances' } : columnLabels
-	);
+	const labels = $derived.by((): Partial<Record<Column, string>> => {
+		const out: Partial<Record<Column, string>> = {
+			...columnLabels,
+			...(browse.scope === 'contributors' ? { tracks: 'Appearances' } : {})
+		};
+		if (!canSeeServerPlays) delete out.serverPlays;
+		return out;
+	});
 	// The columns a heading sorts by; the others have no server order.
 	const columnSort = $derived<Partial<Record<Column, ArtistSort>>>({
 		releases: browse.scope === 'album_artists' ? 'album_count' : 'appearance_count',
 		added: 'date_added',
-		plays: 'my_plays'
+		plays: 'my_plays',
+		serverPlays: 'server_plays'
 	});
+	const ruleGroup = $derived(parseRuleGroupParam(page.url.searchParams.get('rules'), 'artists'));
+	const encodedRuleGroup = $derived(encodeRuleGroupParam(ruleGroup));
+	let rulesOpen = $state(false);
+
 	const params = $derived({
 		sortBy: browse.sortBy,
 		sortOrder: browse.sortOrder,
@@ -134,20 +181,21 @@
 		rating: browse.rating,
 		ratingMode: browse.ratingMode === 'atMost' ? ('at_most' as const) : ('at_least' as const),
 		favorites: browse.favorites,
+		...(encodedRuleGroup ? { ruleGroup: encodedRuleGroup } : {}),
 		// Asked for with the table whatever its columns, so ticking one keeps the list in place.
-		includePlayStats: tableLayout
+		includePlayStats: tableLayout,
+		includeServerPlays: tableLayout && canSeeServerPlays
 	});
-	rememberFilters(initialMode === 'favorites' ? 'favorite-artists' : 'artists', [
-		'min_tracks',
-		'tracks_mode',
-		'rating',
-		'rating_mode',
-		'layout',
-		'columns'
-	]);
-	const filtered = $derived(browse.minTracks > 1 || browse.rating > 0);
+	rememberFilters(
+		initialMode === 'favorites' ? 'favorite-artists' : 'artists',
+		['min_tracks', 'tracks_mode', 'rating', 'rating_mode', 'layout', 'columns'],
+		{ skipRestoreWhen: ['rules'] }
+	);
+	const filtered = $derived(browse.minTracks > 1 || browse.rating > 0 || ruleGroup !== null);
 
-	const artistParams = $derived(libraryArtistParams(params, BLOCK));
+	// Favourites are always the caller's own.
+	const view = $derived(mode === 'all' ? readView(page.url.searchParams) : undefined);
+	const artistParams = $derived(libraryArtistParams({ ...params, view }, BLOCK));
 	const named = $derived(browse.sortBy === 'name');
 
 	let range = $state<VirtualRange>({ start: 0, end: 0, top: 0 });
@@ -181,13 +229,24 @@
 		return blocks[offsets.indexOf(at)]?.data?.play_stats?.[artist.id];
 	}
 
+	function serverPlaysAt(index: number, artist: ArtistView): number | undefined {
+		const at = Math.floor(index / BLOCK) * BLOCK;
+		const totals = blocks[offsets.indexOf(at)]?.data?.server_plays;
+		return totals ? (totals[artist.id] ?? 0) : undefined;
+	}
+
 	function counted(count: number, one: string, many: string): string {
 		return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 	}
 
 	// A column's value in the table, or with its words on a narrow row,
 	// where an unknown value is left out.
-	function cell(column: Column, artist: ArtistView, plays: PlayStatView | undefined): string {
+	function cell(
+		column: Column,
+		artist: ArtistView,
+		plays: PlayStatView | undefined,
+		serverPlays: number | undefined
+	): string {
 		const leads = browse.scope === 'album_artists';
 		const table = wide.current;
 		switch (column) {
@@ -212,6 +271,11 @@
 				return table
 					? plays.play_count.toLocaleString()
 					: counted(plays.play_count, 'play', 'plays');
+			case 'serverPlays':
+				if (serverPlays === undefined) return '';
+				return table
+					? serverPlays.toLocaleString()
+					: `Server plays ${serverPlays.toLocaleString()}`;
 			case 'lastPlayed': {
 				if (!plays) return '';
 				if (plays.last_played == null) return table ? 'Never' : 'Never played';
@@ -309,10 +373,11 @@
 	}
 
 	function setSort(sort: Sort, order: 'asc' | 'desc'): void {
-		setParams({
-			sort: sort === browse.defaultSort ? null : sort,
-			order: order === 'asc' ? null : order
-		});
+		setParams({ sort, order: order === 'asc' ? null : order });
+		if (mode === 'favorites' || !browse.favorites) {
+			keptSort = { sort, order };
+			keepFilter(sortList, { sort, order });
+		}
 	}
 
 	function resetFilters(): void {
@@ -325,6 +390,25 @@
 			...(mode === 'all' && browse.favorites ? { sort: null, order: null } : {})
 		});
 	}
+
+	function applyRules(next: AnyRuleGroup | null): void {
+		setParams({ rules: encodeRuleGroupParam(next) });
+	}
+
+	function removeRuleAt(index: number): void {
+		if (!ruleGroup) return;
+		const remaining = ruleGroup.rules.filter((_, i) => i !== index);
+		setParams({
+			rules:
+				remaining.length > 0
+					? encodeRuleGroupParam({ match: ruleGroup.match, rules: remaining })
+					: null
+		});
+	}
+
+	function clearRules(): void {
+		setParams({ rules: null });
+	}
 </script>
 
 <ListPageHeader
@@ -333,7 +417,12 @@
 	ticket={mode === 'favorites' ? 'DN / CC 3.2 - FAV' : 'DN / CC 3.2 - ART'}
 	backHref={withBasePath('/library')}
 	backLabel="Back to library"
+	below={mode === 'all' ? viewSwitch : undefined}
 />
+
+{#snippet viewSwitch()}
+	<LibraryViewSwitch value={view} onchange={(show) => setParams({ show })} />
+{/snippet}
 
 <main class="px-4 pb-10 sm:px-6 lg:px-8">
 	{@render tabs?.()}
@@ -368,9 +457,15 @@
 					/>
 				{/if}
 			</div>
-			<div class="ml-auto flex min-w-0 items-center gap-2">
+			<div
+				class="ml-auto flex min-w-0 items-center gap-2 max-sm:gap-1.5 {tableLayout
+					? 'max-sm:flex-wrap'
+					: ''}"
+			>
 				<select
-					class="select dn-toolbar__select min-w-0 max-sm:flex-1"
+					class="select dn-toolbar__select min-w-0 max-sm:pe-7 max-sm:text-sm {tableLayout
+						? 'max-sm:basis-full'
+						: 'max-sm:flex-1'}"
 					value="{browse.sortBy}:{browse.sortOrder}"
 					onchange={handleSortChange}
 					aria-label="Sort artists"
@@ -387,6 +482,10 @@
 					{/if}
 					<option value="my_plays:desc">Most played by me</option>
 					<option value="my_plays:asc">Least played by me</option>
+					{#if canSeeServerPlays}
+						<option value="server_plays:desc">Most played on server</option>
+						<option value="server_plays:asc">Least played on server</option>
+					{/if}
 					<option value="date_added:desc">Recently added</option>
 					<option value="date_added:asc">Oldest added</option>
 				</select>
@@ -426,8 +525,39 @@
 						: undefined}
 					onReset={resetFilters}
 				/>
+				<Button
+					variant="outline"
+					size="md"
+					icon={SlidersHorizontal}
+					class="relative overflow-visible"
+					aria-label={ruleGroup
+						? `Smart filters, ${ruleGroup.rules.length} active`
+						: 'Smart filters'}
+					onclick={() => (rulesOpen = true)}
+				>
+					<span class="max-sm:sr-only">Rules</span>
+					{#if ruleGroup}
+						<StatusChip
+							tone="action"
+							size="xs"
+							class="tabular-nums max-sm:absolute max-sm:-top-1.5 max-sm:-right-1.5"
+						>
+							{ruleGroup.rules.length}
+						</StatusChip>
+					{/if}
+				</Button>
 			</div>
 		{/snippet}
+
+		{#if ruleGroup}
+			<ActiveRuleStrip
+				entity="artists"
+				group={ruleGroup}
+				onedit={() => (rulesOpen = true)}
+				onremove={removeRuleAt}
+				onclear={clearRules}
+			/>
+		{/if}
 
 		<p class="mb-4 font-mono text-xs tracking-wider text-muted uppercase">
 			{browse.scope === 'album_artists'
@@ -460,21 +590,25 @@
 				{/if}
 			{/snippet}
 			{#snippet empty()}
-				<EmptyState
-					icon={Mic}
-					title={browse.q || filtered
-						? 'No matching artists'
-						: browse.favorites
-							? 'No favourite artists yet'
-							: 'Nothing in this view yet'}
-					description={browse.q || filtered
-						? 'Try a different search or filter.'
-						: browse.favorites
-							? 'Tap the heart on an artist to add them here.'
-							: browse.scope === 'album_artists'
-								? 'Album artists appear here as releases are added to your library.'
-								: 'Track-level guests and featured artists will appear here.'}
-				/>
+				{#if view === 'nobody' && !browse.q && !filtered}
+					<NobodyEmpty />
+				{:else}
+					<EmptyState
+						icon={Mic}
+						title={browse.q || filtered
+							? 'No matching artists'
+							: browse.favorites
+								? 'No favourite artists yet'
+								: 'Nothing in this view yet'}
+						description={browse.q || filtered
+							? 'Try a different search or filter.'
+							: browse.favorites
+								? 'Tap the heart on an artist to add them here.'
+								: browse.scope === 'album_artists'
+									? 'Album artists appear here as releases are added to your library.'
+									: 'Track-level guests and featured artists will appear here.'}
+					/>
+				{/if}
 			{/snippet}
 			<div class="flex items-start gap-2">
 				<div class="min-w-0 flex-1" class:overflow-x-auto={tableLayout && wide.current}>
@@ -493,7 +627,7 @@
 							{#each columns as column (column)}
 								{@const sort = columnSort[column]}
 								<ColumnHeading
-									label={labels[column]}
+									label={labels[column] ?? columnLabels[column]}
 									order={sort && sort === browse.sortBy ? browse.sortOrder : undefined}
 									onsort={sort ? () => sortByColumn(sort) : undefined}
 								/>
@@ -520,6 +654,7 @@
 							{@const artist = artistAt(index)}
 							{#if tableLayout && artist}
 								{@const plays = playsAt(index, artist)}
+								{@const serverPlays = serverPlaysAt(index, artist)}
 								{#if wide.current}
 									<div
 										role="presentation"
@@ -536,13 +671,13 @@
 										</div>
 										{#each columns as column (column)}
 											<div role="cell" class="truncate font-mono text-xs tabular-nums text-muted">
-												{cell(column, artist, plays)}
+												{cell(column, artist, plays, serverPlays)}
 											</div>
 										{/each}
 									</div>
 								{:else}
 									{@const shown = columns
-										.map((column) => cell(column, artist, plays))
+										.map((column) => cell(column, artist, plays, serverPlays))
 										.filter(Boolean)}
 									<div role="presentation" class="flex h-14 flex-col justify-center px-3">
 										<div role="cell" class="min-w-0">
@@ -641,3 +776,11 @@
 		</QueryBoundary>
 	</Tabs>
 </main>
+
+<RuleFilterSheet
+	bind:open={rulesOpen}
+	entity="artists"
+	activeGroup={ruleGroup}
+	baseArtistParams={artistParams}
+	onapply={applyRules}
+/>

@@ -19,8 +19,12 @@
 	import IconButton from '$lib/ui/IconButton.svelte';
 	import SampleButton from '$lib/features/discover/components/SampleButton.svelte';
 	import LibraryBadge from '$lib/features/album/components/LibraryBadge.svelte';
+	import PlaceMark from '$lib/features/album/components/PlaceMark.svelte';
+	import AddToLibraryButton from '$lib/features/library/components/AddToLibraryButton.svelte';
+	import { notMine } from '$lib/features/library/state/place';
 	import { getLibraryMembershipQuery } from '$lib/features/library/queries/LibraryQueries.svelte';
 	import type { ReleaseGroup } from '$lib/features/album/queries/types';
+	import type { DiscographyReleaseKind } from '$lib/features/downloads/state/discographyDownload.svelte';
 	import { albumHref } from '$lib/utils/entityRoutes';
 	import { trackCountLabel } from '$lib/utils/trackCount';
 
@@ -36,7 +40,7 @@
 		totalCount?: number | null;
 		onrequest: (id: string, title?: string) => void;
 		onremoved: () => void;
-		ondownloadall: (releases: ReleaseGroup[], type: string) => void;
+		ondownloadall: (kind: DiscographyReleaseKind) => void;
 		onloadmore: () => void;
 	}
 
@@ -58,9 +62,21 @@
 
 	const kinds = $derived(
 		[
-			{ id: 'albums' as const, label: 'Albums', one: 'album', type: 'Album', releases: albums },
-			{ id: 'eps' as const, label: 'EPs', one: 'EP', type: 'EP', releases: eps },
-			{ id: 'singles' as const, label: 'Singles', one: 'single', type: 'Single', releases: singles }
+			{
+				id: 'albums' as const,
+				label: 'Albums',
+				one: 'album',
+				type: 'Album' as const,
+				releases: albums
+			},
+			{ id: 'eps' as const, label: 'EPs', one: 'EP', type: 'EP' as const, releases: eps },
+			{
+				id: 'singles' as const,
+				label: 'Singles',
+				one: 'single',
+				type: 'Single' as const,
+				releases: singles
+			}
 		].filter((kind) => kind.releases.length > 0)
 	);
 
@@ -73,6 +89,8 @@
 	const membership = $derived(membershipQuery.data);
 	const ownedIds = $derived(new Set(membership?.owned_ids ?? []));
 	const requestedIds = $derived(new Set(membership?.requested_ids ?? []));
+	// Where each held group stands in the caller's library, by lowercase id.
+	const places = $derived(new Map((membership?.places ?? []).map((held) => [held.id, held])));
 	// What the library holds of each owned group, by lowercase id.
 	const heldTracks = $derived(
 		new Map((membership?.held_tracks ?? []).map((group) => [group.id, group]))
@@ -124,7 +142,7 @@
 					</Button>
 				{/each}
 			</div>
-			{#if missing > 0}
+			{#if missing > 0 || hasMore}
 				<Button
 					variant="ghost"
 					size="sm"
@@ -132,7 +150,7 @@
 					class="dn-disco__all"
 					title="Download all {current.label.toLowerCase()}"
 					aria-label="Download all {current.label.toLowerCase()}"
-					onclick={() => ondownloadall(current.releases, current.type)}
+					onclick={() => ondownloadall(current.type)}
 				>
 					Download all
 				</Button>
@@ -144,6 +162,11 @@
 				{@const held = heldTracks.get(release.id.toLowerCase())}
 				{@const owned = isOwned(release)}
 				{@const requested = isRequested(release)}
+				{@const where = places.get(release.id.toLowerCase())}
+				{@const place = owned
+					? (where?.place ?? (membership ? 'yours' : release.place))
+					: undefined}
+				{@const heldId = where?.local_album_id ?? release.local_album_id}
 				<li class="dn-disco__item">
 					<MediaTile title={release.title} href={albumHref(release.id)} titleAs="h3">
 						{#snippet art()}
@@ -164,7 +187,9 @@
 									</span>{/if}{trackCountLabel(held.held, held.expected)}{/if}
 						{/snippet}
 						{#snippet overlay()}
-							{#if owned || requested}
+							{#if notMine(place)}
+								<PlaceMark {place} class="absolute top-2 right-2" />
+							{:else if owned || requested}
 								<LibraryBadge
 									status={owned ? 'library' : 'requested'}
 									musicbrainzId={release.id}
@@ -194,6 +219,10 @@
 											onclick={() => request(release)}
 										/>
 									{/if}
+								</div>
+							{:else if place === 'on_server' && heldId}
+								<div class="dn-disco__tools">
+									<AddToLibraryButton title={release.title} albumId={heldId} />
 								</div>
 							{/if}
 						{/snippet}

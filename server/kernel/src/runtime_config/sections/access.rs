@@ -316,6 +316,50 @@ impl Section for PublicAddress {
     }
 }
 
+// --- new_accounts ---------------------------------------------------------
+
+/// Which albums a person's library shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryMode {
+    /// Every album the server holds, except those the person removed.
+    Whole,
+    /// Only the albums the person added.
+    Own,
+}
+
+crate::spelled!(LibraryMode {
+    Whole => "whole",
+    Own => "own",
+});
+
+/// What a new account starts with. Read once, when an account is made, by
+/// every way one is made (an admin, a federated sign-in); changing it never
+/// touches existing accounts. The first admin and accounts carried from v2
+/// always start with the whole library and adds that never wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct NewAccounts {
+    /// Which albums a new account's library shows.
+    pub library_mode: LibraryMode,
+    /// Whether a new account's adds from the server wait for an admin.
+    /// Only a plain user's do; trusted people and admins never wait.
+    pub adds_need_approval: bool,
+}
+
+impl Default for NewAccounts {
+    fn default() -> Self {
+        Self {
+            library_mode: LibraryMode::Own,
+            adds_need_approval: false,
+        }
+    }
+}
+
+impl Section for NewAccounts {
+    const KEY: &'static str = "new_accounts";
+}
+
 // --- connect_apps ---------------------------------------------------------
 
 /// Inbound Connect Apps config. Both protocols default off.
@@ -418,6 +462,12 @@ pub struct AppConnectClient {
     /// Credential shown at consent and issued after the PKCE exchange.
     #[serde(default)]
     pub credential_kind: AppConnectCredentialKind,
+    /// Let this native API client ask for device approval by short code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_authorization: bool,
+    /// Let this app's signed-in device sessions approve its own short codes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_app_approval: bool,
 }
 
 /// Native app sign-in ("app connect"): the apps that may get a
@@ -443,6 +493,16 @@ impl AppConnect {
                     .redirect_uris
                     .iter()
                     .any(|listed| listed == redirect_uri)
+        })
+    }
+
+    /// The native API registration that opted into device authorization.
+    #[must_use]
+    pub fn device_client(&self, client_id: &str) -> Option<&AppConnectClient> {
+        self.clients.iter().find(|client| {
+            client.client_id == client_id
+                && client.device_authorization
+                && client.credential_kind == AppConnectCredentialKind::DeviceSession
         })
     }
 
@@ -540,7 +600,21 @@ impl Section for AppConnect {
                     ),
                 ));
             }
-            if client.redirect_uris.is_empty()
+            if client.device_authorization
+                && client.credential_kind != AppConnectCredentialKind::DeviceSession
+            {
+                return Err(app_connect_error(
+                    "device_authorization",
+                    format!("{id:?} must use device sessions to enable device authorization"),
+                ));
+            }
+            if client.in_app_approval && !client.device_authorization {
+                return Err(app_connect_error(
+                    "in_app_approval",
+                    format!("{id:?} must enable device authorization to allow in-app approval"),
+                ));
+            }
+            if (client.redirect_uris.is_empty() && !client.device_authorization)
                 || client.redirect_uris.len() > MAX_APP_CONNECT_REDIRECTS
             {
                 return Err(app_connect_error(
@@ -656,6 +730,8 @@ mod tests {
             client_id: client_id.to_owned(),
             name: name.to_owned(),
             credential_kind: AppConnectCredentialKind::AppPassword,
+            device_authorization: false,
+            in_app_approval: false,
             redirect_uris: redirects.iter().map(|&uri| uri.to_owned()).collect(),
         }
     }
@@ -722,6 +798,23 @@ mod tests {
         assert!(refused(vec![app("a", "A", ok), app("a", "B", ok)]));
         let nine: Vec<AppConnectClient> = (0..9).map(|n| app(&format!("a{n}"), "A", ok)).collect();
         assert!(refused(nine.clone()));
+
+        // in_app_approval requires device_authorization (and therefore device_session).
+        let mut no_device_auth = app("a", "A", ok);
+        no_device_auth.credential_kind = AppConnectCredentialKind::DeviceSession;
+        no_device_auth.in_app_approval = true;
+        assert!(refused(vec![no_device_auth]));
+        let mut wrong_kind = app("a", "A", ok);
+        wrong_kind.device_authorization = true;
+        wrong_kind.in_app_approval = true;
+        assert!(refused(vec![wrong_kind]));
+        let mut valid_in_app = app("a", "A", &[]);
+        valid_in_app.credential_kind = AppConnectCredentialKind::DeviceSession;
+        valid_in_app.device_authorization = true;
+        valid_in_app.in_app_approval = true;
+        assert!(!refused(vec![valid_in_app]));
+        let plain_json = serde_json::to_value(app("a", "A", ok)).unwrap();
+        assert!(plain_json.get("in_app_approval").is_none());
 
         // A file edited by hand keeps only the apps a save would accept.
         let mut edited = AppConnect {

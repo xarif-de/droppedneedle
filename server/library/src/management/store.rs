@@ -23,9 +23,9 @@ use super::models::{
 };
 use super::reasons::{self, ItemReason};
 use super::sql::{
-    self, ActivationPreflightAlbumRow, AlbumDisplayMetaRow, AlbumScopeRow, AppliedBundle,
-    BundleJournalState, ItemRow, LiveUndo, PreviewBundleItemRow, RefreshJobs, SnapshotRow,
-    TrackStateRow, UndoCountsRow, WorkOutcome, WritableBundle,
+    self, ActivationPreflightAlbumRow, AlbumDisplayMetaRow, AlbumFolderArtwork, AlbumScopeRow,
+    AppliedBundle, BundleJournalState, ItemRow, LiveUndo, PreviewBundleItemRow, RefreshJobs,
+    SnapshotRow, TrackStateRow, UndoCountsRow, WorkOutcome, WritableBundle,
 };
 use crate::clock::at_secs;
 use crate::jobs::{
@@ -453,6 +453,21 @@ fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlannedItem> {
     })
 }
 
+/// One page of planned files, cutting `limit + 1` fetched rows.
+fn page_of(mut items: Vec<PlannedItem>, limit: i64) -> ItemPage {
+    let has_more = items.len() as i64 > limit;
+    items.truncate(usize::try_from(limit).unwrap_or(0));
+    ItemPage {
+        next_after_ordinal: if has_more {
+            items.last().map(|item| item.ordinal)
+        } else {
+            None
+        },
+        has_more,
+        items,
+    }
+}
+
 /// One page of planned files after `after_ordinal`.
 pub fn items_page(
     conn: &Connection,
@@ -479,18 +494,8 @@ pub fn items_page(
         ],
         map_item,
     )?;
-    let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    let has_more = items.len() as i64 > limit;
-    items.truncate(usize::try_from(limit).unwrap_or(0));
-    Ok(ItemPage {
-        next_after_ordinal: if has_more {
-            items.last().map(|item| item.ordinal)
-        } else {
-            None
-        },
-        has_more,
-        items,
-    })
+    let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(page_of(items, limit))
 }
 
 /// Every planned file of one album bundle.
@@ -510,6 +515,9 @@ pub struct PreviewBucketCounts {
     pub ready: i64,
     pub needs_call: i64,
     pub organized: i64,
+    pub deferred: i64,
+    pub stale: i64,
+    pub deferred_no_change: i64,
 }
 
 /// Count album bundles in each review bucket for `job_id` without view filters.
@@ -525,6 +533,9 @@ pub fn preview_album_bucket_counts(
                 ready: row.get(0)?,
                 needs_call: row.get(1)?,
                 organized: row.get(2)?,
+                deferred: row.get(3)?,
+                stale: row.get(4)?,
+                deferred_no_change: row.get(5)?,
             })
         },
     )
@@ -721,10 +732,23 @@ pub fn failed_live_albums(conn: &Connection, job_id: &str) -> rusqlite::Result<V
     rows.collect()
 }
 
-/// True when `album_id` is live, has an accepted match, is not excluded, and
-/// is not taken over.
+/// Distinct live album ids with at least one blocked or stale plan item in `job_id`.
+pub fn blocked_live_albums(conn: &Connection, job_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(sql::BLOCKED_LIVE_ALBUMS.text())?;
+    let rows = stmt.query_map(params![job_id], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// True when `album_id` is live, has an accepted match or unflagged custom
+/// edition, is not excluded, is not taken over, and has no non-deferred queue error.
 pub fn album_clean_confirmed(conn: &Connection, album_id: &str) -> rusqlite::Result<bool> {
     conn.prepare_cached(sql::ALBUM_CLEAN_CONFIRMED.text())?
+        .query_row(params![album_id], |row| row.get(0))
+}
+
+/// True when `album_id` currently has an active `SOURCES_DEFERRED` automatic retry row.
+pub fn album_has_deferred_retry(conn: &Connection, album_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(sql::ALBUM_HAS_DEFERRED_RETRY.text())?
         .query_row(params![album_id], |row| row.get(0))
 }
 
@@ -763,6 +787,32 @@ pub fn other_writable_bundle_items(
         }
     }
     Ok(groups)
+}
+
+/// Hand `each` the items of every bundle `job_id` applies, one bundle at
+/// a time, so a large job is never held in memory at once.
+pub fn each_applied_bundle(
+    conn: &Connection,
+    job_id: &str,
+    mut each: impl FnMut(&[PlannedItem]),
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(sql::APPLIED_BUNDLE_ITEMS.text())?;
+    let mut bundle: Vec<PlannedItem> = Vec::new();
+    for item in stmt.query_map(params![job_id], map_item)? {
+        let item = item?;
+        if bundle
+            .first()
+            .is_some_and(|first| first.bundle_ordinal != item.bundle_ordinal)
+        {
+            each(&bundle);
+            bundle.clear();
+        }
+        bundle.push(item);
+    }
+    if !bundle.is_empty() {
+        each(&bundle);
+    }
+    Ok(())
 }
 
 /// Highest plan item ordinal currently present in `job_id` (or -1 if none).
@@ -1133,39 +1183,52 @@ pub fn discard(
     jobs::discard_preview(tx, job_id, expected_revision, now)
 }
 
-/// Result rows of an applied job, with each album's work outcome.
+/// Result rows of an applied job, with each album's work outcome. When
+/// `failed` is true, pages only files of failed work rows and ignores `scope`.
 pub fn results(
     conn: &Connection,
     job_id: &str,
     after_ordinal: i64,
     limit: i64,
     scope: Option<ItemScope>,
+    failed: bool,
 ) -> rusqlite::Result<ResultPage> {
-    let filter = ItemFilter {
-        scope,
-        ..ItemFilter::default()
+    let page = if failed {
+        let mut statement = conn.prepare_cached(sql::FAILED_ITEMS_PAGE.text())?;
+        let rows = statement.query_map(params![job_id, after_ordinal, limit + 1], map_item)?;
+        page_of(rows.collect::<rusqlite::Result<Vec<_>>>()?, limit)
+    } else {
+        let filter = ItemFilter {
+            scope,
+            ..ItemFilter::default()
+        };
+        items_page(conn, job_id, after_ordinal, limit, &filter)?
     };
-    let page = items_page(conn, job_id, after_ordinal, limit, &filter)?;
-    let mut work = conn.prepare_cached(sql::WORK_RESULT.text())?;
+    let mut ordinals: Vec<i64> = page.items.iter().map(|item| item.bundle_ordinal).collect();
+    ordinals.sort_unstable();
+    ordinals.dedup();
+    let mut outcomes: HashMap<i64, WorkOutcome> = HashMap::with_capacity(ordinals.len());
+    if !ordinals.is_empty() {
+        let json_ordinals = serde_json::to_string(&ordinals).unwrap_or_else(|_| "[]".to_owned());
+        let mut work = conn.prepare_cached(sql::WORK_RESULTS.text())?;
+        let rows = work.query_map(params![job_id, json_ordinals], WorkOutcome::read)?;
+        for row in rows {
+            let row = row?;
+            outcomes.insert(row.ordinal, row);
+        }
+    }
     let mut raw = Vec::with_capacity(page.items.len());
     let mut bundle_ids: Vec<String> = Vec::new();
     for plan in page.items {
-        let row = work
-            .query_row(params![job_id, plan.bundle_ordinal], WorkOutcome::read)
-            .optional()?;
-        let (work_state, failure, result, bundle_id) = match row {
-            Some(WorkOutcome {
-                state,
-                failure_code: code,
-                result_json,
-                bundle_id,
-            }) => {
-                let mut result: serde_json::Value = result_json
+        let (work_state, failure, result, bundle_id) = match outcomes.get(&plan.bundle_ordinal) {
+            Some(work) => {
+                let mut result: serde_json::Value = work
+                    .result_json
                     .as_deref()
                     .and_then(|text| serde_json::from_str(text).ok())
                     .unwrap_or(serde_json::Value::Null);
                 // The bundle is shown with the album's outcome.
-                if let Some(bundle_id) = &bundle_id {
+                if let Some(bundle_id) = &work.bundle_id {
                     if !bundle_ids.contains(bundle_id) {
                         bundle_ids.push(bundle_id.clone());
                     }
@@ -1180,13 +1243,13 @@ pub fn results(
                     .get("reason")
                     .and_then(|value| serde_json::from_value::<ItemReason>(value.clone()).ok())
                     .or_else(|| {
-                        code.map(|code| ItemReason {
+                        work.failure_code.clone().map(|code| ItemReason {
                             code,
                             message: String::new(),
                             action: String::new(),
                         })
                     });
-                (state.into(), failure, result, bundle_id)
+                (work.state.into(), failure, result, work.bundle_id.clone())
             }
             None => {
                 let failure = if plan.eligibility.writes() {
@@ -1494,6 +1557,9 @@ pub struct ManagedMark<'a> {
     /// lyrics, a cover, AcoustID): it is recorded `managed`, not
     /// `succeeded`, so it does not count as organized.
     pub sources_deferred: bool,
+    /// The folder cover's content hash (or the written external cover's
+    /// `blob_sha256`) that this track was organized against.
+    pub applied_folder_artwork_hash: Option<&'a str>,
 }
 
 /// Record that a profile run wrote (or left as it wanted) one file.
@@ -1521,6 +1587,7 @@ pub fn mark_managed(
             } else {
                 "succeeded"
             },
+            mark.applied_folder_artwork_hash,
         ],
     )?;
     tx.execute(
@@ -1635,6 +1702,9 @@ pub struct TrackState {
     /// The release and release track the file was written from.
     pub applied_release_mbid: Option<String>,
     pub applied_release_track_mbid: Option<String>,
+    /// The scanned folder cover content hash this track was last organized
+    /// against.
+    pub applied_folder_artwork_hash: Option<String>,
 }
 
 impl TrackState {
@@ -1678,8 +1748,62 @@ pub fn track_state(conn: &Connection, track_id: &str) -> rusqlite::Result<Option
             last_operation_job_id: row.last_operation_job_id,
             applied_release_mbid: row.applied_release_mbid,
             applied_release_track_mbid: row.applied_release_track_mbid,
+            applied_folder_artwork_hash: row.applied_folder_artwork_hash,
         })
     })
+}
+
+/// A scanned folder cover row on an album.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderArtwork {
+    pub version: i64,
+    pub content_hash: String,
+}
+
+/// Read an album's scanned `source = 'folder'` artwork version and content hash.
+pub fn album_folder_artwork(
+    conn: &Connection,
+    album_id: &str,
+) -> rusqlite::Result<Option<FolderArtwork>> {
+    conn.query_row(
+        crate::management::sql::ALBUM_FOLDER_ARTWORK.text(),
+        params![album_id],
+        AlbumFolderArtwork::read,
+    )
+    .optional()
+    .map(|row| {
+        row.map(|row| FolderArtwork {
+            version: row.version,
+            content_hash: row.content_hash,
+        })
+    })
+}
+
+/// Read an album's scanned `source = 'folder'` artwork file path (`source_locator`).
+pub fn album_folder_artwork_file(
+    conn: &Connection,
+    album_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        crate::management::sql::ALBUM_FOLDER_ARTWORK_FILE.text(),
+        params![album_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Advance only `applied_folder_artwork_hash` on a managed track whose row
+/// revision still matches `expected_row_revision`.
+pub fn advance_folder_artwork_hash(
+    tx: &Transaction<'_>,
+    track_id: &str,
+    folder_artwork_hash: &str,
+    expected_row_revision: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        crate::management::sql::ADVANCE_FOLDER_ARTWORK_HASH.text(),
+        params![track_id, folder_artwork_hash, expected_row_revision],
+    )
 }
 
 /// Save (or drop) the overrides a tag edit asked to keep. Safe to run

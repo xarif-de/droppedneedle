@@ -588,7 +588,10 @@ async fn a_member_with_no_chosen_name_stays_editable() {
 /// songs; a member who may not edit changes nothing. Name, visibility,
 /// cover, members and delete stay the owner's, though a name sent back as
 /// it is (as apps do with every save) is no change. Taking the right away
-/// takes the edits with it.
+/// takes the edits with it. Adding a song, the playlists the caller may
+/// change that hold another copy of its verified recording are named, with
+/// the library album of the copy: never the same file, a copy of a
+/// detached album, a list only readable to them or one the app keeps.
 #[tokio::test]
 async fn editors_change_songs_and_only_songs() {
     let rig = Rig::open().await;
@@ -723,6 +726,166 @@ async fn editors_change_songs_and_only_songs() {
             after["tracks"].as_array().map(Vec::len)
         ),
         (Some("Road Trip"), Some(false), Some(1))
+    );
+
+    rig.runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "seed copies",
+            |tx| {
+                tx.execute_batch(
+                    "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, updated_at) VALUES ('art-c', 'Copies', 'copies', 'group', 1, 1); \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, album_artist_id, grouping_source, created_at, updated_at) VALUES \
+              ('alb-x', 'r1', 'gx', 'Original', 'original', 'art-c', 'automatic', 1, 1), \
+              ('alb-y', 'r1', 'gy', 'Remaster', 'remaster', 'art-c', 'automatic', 1, 1), \
+              ('alb-d', 'r1', 'gd', 'Detached', 'detached', 'art-c', 'automatic', 1, 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, album_title, album_title_folded, file_format, availability, ingest_source, imported_at, membership_source) VALUES \
+              ('trk-x', 'alb-x', 'r1', '/m/x.flac', 'x.flac', 'hx', 1, 1, 'sx', 'Song', 'song', 'Original', 'original', 'flac', 'indexed', 'scan', 1, 'automatic'), \
+              ('trk-old', 'alb-x', 'r1', '/m/old.flac', 'old.flac', 'hold', 1, 1, 'sold', 'Song', 'song', 'Original', 'original', 'flac', 'missing', 'scan', 1, 'automatic'), \
+              ('trk-y', 'alb-y', 'r1', '/m/y.flac', 'y.flac', 'hy', 1, 1, 'sy', 'Song', 'song', 'Tagged Remaster', 'tagged remaster', 'flac', 'indexed', 'scan', 1, 'automatic'), \
+              ('trk-d', 'alb-d', 'r1', '/m/d.flac', 'd.flac', 'hd', 1, 1, 'sd', 'Song', 'song', 'Detached', 'detached', 'flac', 'indexed', 'scan', 1, 'automatic'); \
+             INSERT INTO local_track_aliases (alias, local_track_id, created_at) VALUES ('trk-old', 'trk-x', 1); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, release_group_mbid, release_mbid, decision_source, selected_at) VALUES \
+              ('alb-x', 'musicbrainz', 'gx', 'rel-x', 'manual', 1), ('alb-y', 'musicbrainz', 'gy', 'rel-y', 'manual', 1), ('alb-d', 'musicbrainz', 'gd', 'rel-d', 'manual', 1); \
+             INSERT INTO library_album_match_state (local_album_id, state, reason_code, updated_at) VALUES ('alb-d', 'unmatched', 'DETACHED_BY_PERSON', 1); \
+             INSERT INTO local_track_external_identities (local_track_id, provider, recording_mbid, release_mbid, release_track_mbid, decision_source, selected_at) VALUES \
+              ('trk-x', 'musicbrainz', 'cccccccc-0000-4000-8000-000000000001', 'rel-x', 'rt-x', 'manual', 1), \
+              ('trk-y', 'musicbrainz', 'cccccccc-0000-4000-8000-000000000001', 'rel-y', 'rt-y', 'manual', 1), \
+              ('trk-d', 'musicbrainz', 'cccccccc-0000-4000-8000-000000000001', 'rel-d', 'rt-d', 'manual', 1); \
+             INSERT INTO catalog_playlists (id, name, created_at, updated_at, source_ref, user_id, is_public) VALUES \
+              ('pl-1', 'Linked', 1, 1, NULL, 'u-ada', 0), \
+              ('pl-2', 'Unlinked', 1, 1, NULL, 'u-ada', 0), \
+              ('pl-3', 'Stale', 1, 1, NULL, 'u-ada', 0), \
+              ('pl-4', 'Same file', 1, 1, NULL, 'u-ada', 0), \
+              ('pl-5', 'Shared to edit', 1, 1, NULL, 'u-bob', 0), \
+              ('pl-6', 'Public', 1, 1, NULL, 'u-bob', 1), \
+              ('pl-7', 'For apps', 1, 1, 'discover-list:week', 'u-ada', 0), \
+              ('pl-8', 'On rotation', 1, 1, NULL, 'u-ada', 0); \
+             INSERT INTO catalog_playlist_members (playlist_id, user_id, can_edit, added_at) VALUES ('pl-5', 'u-ada', 1, 1); \
+             INSERT INTO catalog_rotation_lists (user_id, idea, playlist_id) VALUES ('u-ada', 'five_stars', 'pl-8'); \
+             INSERT INTO catalog_playlist_tracks (id, playlist_id, position, track_name, artist_name, album_name, source_type, created_at, library_file_id, recording_mbid) VALUES \
+              ('e-1', 'pl-1', 0, 'Song', 'Copies', 'Remaster', 'local', 1, 'trk-y', NULL), \
+              ('e-2', 'pl-2', 0, 'Song', 'Copies', 'Elsewhere', 'spotify', 1, NULL, 'CCCCCCCC-0000-4000-8000-000000000001'), \
+              ('e-3', 'pl-3', 0, 'Song', 'Copies', 'Detached', 'local', 1, 'trk-d', 'cccccccc-0000-4000-8000-000000000001'), \
+              ('e-4', 'pl-4', 0, 'Song', 'Copies', 'Original', 'local', 1, 'trk-x', NULL), \
+              ('e-5', 'pl-5', 0, 'Song', 'Copies', 'Remaster', 'local', 1, 'trk-y', NULL), \
+              ('e-6', 'pl-6', 0, 'Song', 'Copies', 'Remaster', 'local', 1, 'trk-y', NULL), \
+              ('e-7', 'pl-7', 0, 'Song', 'Copies', 'Remaster', 'local', 1, 'trk-y', NULL), \
+              ('e-8', 'pl-8', 0, 'Song', 'Copies', 'Remaster', 'local', 1, 'trk-y', NULL);",
+                )?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+        .await
+        .unwrap();
+    let asked = |file: Option<&str>, recording: Option<&str>| {
+        json!({"track_name": "Song", "artist_name": "Copies", "album_name": "Asked",
+            "local_track_id": file, "recording_mbid": recording})
+    };
+    let (status, checked) = call(
+        &app,
+        Method::POST,
+        "/api/v3/playlists/check-tracks",
+        Some(ADA),
+        Some(json!({"tracks": [
+            // A missing track answers for the track it continued into.
+            asked(Some("trk-old"), None),
+            asked(None, Some("CCCCCCCC-0000-4000-8000-000000000001")),
+            asked(Some("trk-d"), None),
+        ]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    let held = |id: &str, album: Option<&str>| json!({"playlist_id": id, "album_title": album});
+    assert_eq!(
+        checked["other_copies"],
+        json!({
+            "0": [held("pl-1", Some("Remaster")), held("pl-2", None), held("pl-5", Some("Remaster"))],
+            "1": [
+                held("pl-1", Some("Remaster")),
+                held("pl-2", None),
+                held("pl-4", Some("Original")),
+                held("pl-5", Some("Remaster")),
+            ],
+        })
+    );
+
+    // Songs put in a person's own list join the owner's library, a
+    // collaborator's included; one from an album they removed leaves it
+    // out. Taking a song back out of the list keeps its album.
+    let db = rig.runtime.db();
+    db.write(
+        droppedneedle_kernel::db::Lane::Foreground,
+        "seed removal",
+        |tx| {
+            tx.execute(
+                "INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+                 VALUES ('u-ada', 'alb-x', 'removed', 1)",
+                [],
+            )?;
+            Ok::<_, droppedneedle_kernel::db::DbError>(())
+        },
+    )
+    .await
+    .unwrap();
+    let local = |file: &str| {
+        json!({"track_name": "Song", "artist_name": "Copies", "album_name": "Any",
+            "source_type": "local", "track_source_id": file})
+    };
+    let mut entries = Vec::new();
+    for (list, file) in [
+        (id.as_str(), "trk-x"),
+        (id.as_str(), "trk-y"),
+        ("pl-5", "trk-d"),
+    ] {
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &format!("/api/v3/playlists/{list}/tracks"),
+            Some(ADA),
+            Some(json!({"tracks": [local(file)]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list} {file}: {body}");
+        entries.push(
+            body["tracks"][0]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+    }
+    let holdings = || async {
+        db.read("holdings", |conn| {
+            let mut statement = conn.prepare(
+                "SELECT user_id || ' ' || local_album_id || ' ' || state \
+                 FROM library_user_albums ORDER BY user_id, local_album_id",
+            )?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok::<Vec<String>, droppedneedle_kernel::db::DbError>(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap()
+    };
+    let held = [
+        "u-ada alb-x removed",
+        "u-ada alb-y added",
+        "u-bob alb-d added",
+    ];
+    assert_eq!(holdings().await, held);
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        &format!("{tracks}/{}", entries[1]),
+        Some(ADA),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        holdings().await,
+        held,
+        "the album stays once its song leaves"
     );
 }
 
@@ -1099,13 +1262,13 @@ async fn playlist_entry_covers_only_from_known_addresses() {
     assert_eq!(list["playlists"][0]["cover_urls"], json!(kept));
 }
 
-/// A library entry stored with no cover reads its album's own art, else
-/// that album's release group's cover, else none. A stored cover stays, and
-/// an entry that does not play from the library takes nothing.
+/// A playlist and its mosaic use the current album for linked tracks,
+/// including entries that already have a saved cover, and fall back to the
+/// saved cover when the linked track goes missing or its album is retired.
 #[tokio::test]
-async fn a_library_entry_with_no_cover_reads_its_albums() {
+async fn linked_playlist_entries_and_mosaics_use_preferred_album_cover() {
     let kept = "/api/v3/covers/release-group/0f1e2d3c-1234-4abc-9def-0123456789ab?size=250";
-    let group = "/api/v3/covers/release-group/8a7b6c5d-1234-4abc-9def-0123456789ab?size=250";
+    let linked = "/api/v3/covers/album/alb-a?size=250";
     let rig = Rig::open().await;
     rig.seed_library().await;
     rig.seed_owned_album("8A7B6C5D-1234-4ABC-9DEF-0123456789AB")
@@ -1131,6 +1294,9 @@ async fn a_library_entry_with_no_cover_reads_its_albums() {
         )
         .await;
         let tracks = detail["tracks"].as_array().cloned().unwrap_or_default();
+        assert_eq!(detail["cover_urls"][0], tracks[0]["cover_url"]);
+        let (_, list) = call(&app, Method::GET, "/api/v3/playlists", Some(ADA), None).await;
+        assert_eq!(list["playlists"][0]["cover_urls"], detail["cover_urls"]);
         tracks
             .iter()
             .map(|track| track["cover_url"].clone())
@@ -1144,13 +1310,13 @@ async fn a_library_entry_with_no_cover_reads_its_albums() {
          created_at) VALUES ('e-kept', 'pl-old', 0, 'T', 'A', 'B', 'alb-a', 'trk-a1', \
          '{kept}', 'local', 1), ('e-own', 'pl-old', 1, 'T', 'A', 'B', 'alb-a', 'trk-a2', \
          '', 'local', 1), ('e-none', 'pl-old', 2, 'T', 'A', 'B', 'alb-1', 'trk-9', NULL, \
-         'local', 1), ('e-away', 'pl-old', 3, 'T', 'A', 'B', 'alb-a', NULL, NULL, 'local', 1);"
+         'local', 1), ('e-away', 'pl-old', 3, 'T', 'A', 'B', 'alb-a', NULL, '{kept}', 'local', 1);"
     ))
     .await
     .unwrap();
     assert_eq!(
         covers().await,
-        [json!(kept), json!(group), Value::Null, Value::Null]
+        [json!(linked), json!(linked), Value::Null, json!(kept)]
     );
 
     seed(
@@ -1160,12 +1326,40 @@ async fn a_library_entry_with_no_cover_reads_its_albums() {
     )
     .await
     .unwrap();
-    let own = json!("/api/v3/library/albums/alb-a/artwork?size=250&v=3");
-    assert_eq!(covers().await, [json!(kept), own, Value::Null, Value::Null]);
+    let own = json!("/api/v3/covers/album/alb-a?size=250&v=3");
+    assert_eq!(
+        covers().await,
+        [own.clone(), own.clone(), Value::Null, json!(kept)]
+    );
+
+    // When a linked track goes missing, fall back to its saved cover_url
+    // rather than pointing at the dead local copy.
+    seed("UPDATE local_tracks SET availability = 'missing' WHERE id = 'trk-a1';".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(covers().await, [json!(kept), own, Value::Null, json!(kept)]);
+
+    // When the album itself is retired, fall back to the saved cover_url (or
+    // null when empty) instead of emitting a broken /api/v3/covers/album/... URL.
+    seed("UPDATE local_albums SET retired_into_album_id = 'alb-1' WHERE id = 'alb-a';".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(
+        covers().await,
+        [json!(kept), Value::Null, Value::Null, json!(kept)]
+    );
 }
 
+/// Hearts and ratings are each person's own. Rating every copy writes the
+/// caller's rating to each playable copy of the track's verified recording
+/// at once, and clears them the same way: never a missing copy, another
+/// recording or another person's rating. An unverified track rates only
+/// itself; an album or artist cannot ask for copies. Sharing ratings across
+/// copies is a switch of the caller's own: on, it converges their rated
+/// copies and every later rating reaches each verified copy; off keeps
+/// their stars.
 #[tokio::test]
-async fn favorites_stay_per_user() {
+async fn favorites_and_ratings_stay_per_user() {
     let rig = Rig::open().await;
     rig.seed_library().await;
     let app = rig.app();
@@ -1197,6 +1391,281 @@ async fn favorites_stay_per_user() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Song on Original and Remaster, the same recording; a missing copy on
+    // Remaster; Other, another recording.
+    rig.runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "seed copies",
+            |tx| {
+                tx.execute_batch(
+                    "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, album_artist_id, grouping_source, created_at, updated_at) VALUES \
+              ('alb-x', 'r1', 'gx', 'Original', 'original', 'art-1', 'automatic', 1, 1), \
+              ('alb-y', 'r1', 'gy', 'Remaster', 'remaster', 'art-1', 'automatic', 1, 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, album_title, album_title_folded, file_format, availability, ingest_source, imported_at, membership_source) VALUES \
+              ('trk-x', 'alb-x', 'r1', '/m/x.flac', 'x.flac', 'hx', 1, 1, 'sx', 'Song', 'song', 'Original', 'original', 'flac', 'indexed', 'scan', 1, 'automatic'), \
+              ('trk-o', 'alb-x', 'r1', '/m/o.flac', 'o.flac', 'ho', 1, 1, 'so', 'Other', 'other', 'Original', 'original', 'flac', 'indexed', 'scan', 1, 'automatic'), \
+              ('trk-y', 'alb-y', 'r1', '/m/y.flac', 'y.flac', 'hy', 1, 1, 'sy', 'Song', 'song', 'Remaster', 'remaster', 'flac', 'indexed', 'scan', 1, 'automatic'), \
+              ('trk-gone', 'alb-y', 'r1', '/m/g.flac', 'g.flac', 'hg', 1, 1, 'sg', 'Song', 'song', 'Remaster', 'remaster', 'flac', 'missing', 'scan', 1, 'automatic'); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, release_group_mbid, release_mbid, decision_source, selected_at) VALUES \
+              ('alb-x', 'musicbrainz', 'gx', 'rel-x', 'manual', 1), ('alb-y', 'musicbrainz', 'gy', 'rel-y', 'manual', 1); \
+             INSERT INTO local_track_external_identities (local_track_id, provider, recording_mbid, release_mbid, release_track_mbid, decision_source, selected_at) VALUES \
+              ('trk-x', 'musicbrainz', 'cccccccc-0000-4000-8000-000000000001', 'rel-x', 'rt-x', 'manual', 1), \
+              ('trk-o', 'musicbrainz', 'cccccccc-0000-4000-8000-000000000002', 'rel-x', 'rt-o', 'manual', 1), \
+              ('trk-y', 'musicbrainz', 'cccccccc-0000-4000-8000-000000000001', 'rel-y', 'rt-y', 'manual', 1), \
+              ('trk-gone', 'musicbrainz', 'cccccccc-0000-4000-8000-000000000001', 'rel-y', 'rt-g', 'manual', 1);",
+                )?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+        .await
+        .unwrap();
+    let rate = |who: Identity, kind: &str, item: &str, body: Value| {
+        let app = app.clone();
+        let uri = format!("/api/v3/ratings/{kind}/{item}");
+        async move { call(&app, Method::PUT, &uri, Some(who), Some(body)).await }
+    };
+    let ratings = || -> Vec<(String, String, i64)> {
+        rig.runtime.db().rows(
+            "SELECT user_id, item_id, rating FROM catalog_user_ratings ORDER BY user_id, item_id",
+            [],
+        )
+    };
+    let row = |user: &str, item: &str, rating: i64| (user.to_owned(), item.to_owned(), rating);
+    for (who, item, rating) in [(BOB, "trk-y", 3), (ADA, "trk-o", 2)] {
+        let (status, body) = rate(who, "track", item, json!({"rating": rating})).await;
+        assert_eq!(
+            (status, body["recording_copy_ids"].clone()),
+            (StatusCode::OK, json!([]))
+        );
+    }
+    let (status, body) = rate(
+        ADA,
+        "track",
+        "trk-x",
+        json!({"rating": 4, "include_recording_copies": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["recording_copy_ids"], json!(["trk-x", "trk-y"]));
+    assert_eq!(
+        ratings(),
+        [
+            row("u-ada", "trk-o", 2),
+            row("u-ada", "trk-x", 4),
+            row("u-ada", "trk-y", 4),
+            row("u-bob", "trk-y", 3),
+        ]
+    );
+    let (status, body) = rate(
+        ADA,
+        "track",
+        "trk-y",
+        json!({"rating": 0, "include_recording_copies": true}),
+    )
+    .await;
+    assert_eq!(
+        (status, body["recording_copy_ids"].clone()),
+        (StatusCode::OK, json!(["trk-x", "trk-y"]))
+    );
+    assert_eq!(
+        ratings(),
+        [row("u-ada", "trk-o", 2), row("u-bob", "trk-y", 3)]
+    );
+    let (status, body) = rate(
+        ADA,
+        "track",
+        "trk-9",
+        json!({"rating": 5, "include_recording_copies": true}),
+    )
+    .await;
+    assert_eq!(
+        (status, body["recording_copy_ids"].clone()),
+        (StatusCode::OK, json!([]))
+    );
+    assert_eq!(
+        ratings(),
+        [
+            row("u-ada", "trk-9", 5),
+            row("u-ada", "trk-o", 2),
+            row("u-bob", "trk-y", 3),
+        ]
+    );
+    for (kind, item) in [("album", "alb-x"), ("artist", "art-1")] {
+        let (status, _) = rate(
+            ADA,
+            kind,
+            item,
+            json!({"rating": 5, "include_recording_copies": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}");
+    }
+
+    // Sharing ratings across copies: the switch is each person's own and
+    // idempotent; turning it on reads the copies that disagree first and
+    // queues one job, which converges them to the most recently rated copy.
+    let sharing = |method: Method, body: Option<Value>| {
+        let app = app.clone();
+        async move { call(&app, method, "/api/v3/me/rating-sharing", Some(ADA), body).await }
+    };
+    let conflicts = || {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                Method::GET,
+                "/api/v3/me/rating-sharing/conflicts",
+                Some(ADA),
+                None,
+            )
+            .await
+        }
+    };
+    let shared = || -> Vec<(String, i64, i64)> {
+        rig.runtime.db().rows(
+            "SELECT item_id, rating, shared FROM catalog_user_ratings \
+             WHERE user_id = 'u-ada' AND item_kind = 'track' ORDER BY item_id",
+            [],
+        )
+    };
+    let jobs = || -> Vec<String> {
+        rig.runtime.db().column(
+            "SELECT idempotency_key FROM durable_jobs WHERE kind = 'ratings.share' \
+             AND state = 'queued' ORDER BY id",
+            [],
+        )
+    };
+    assert_eq!(
+        sharing(Method::GET, None).await,
+        (StatusCode::OK, json!({"enabled": false}))
+    );
+    rate(ADA, "track", "trk-x", json!({"rating": 2})).await;
+    rate(ADA, "track", "trk-y", json!({"rating": 5})).await;
+    assert_eq!(conflicts().await, (StatusCode::OK, json!({"conflicts": 1})));
+    for _ in 0..2 {
+        assert_eq!(
+            sharing(Method::PUT, Some(json!({"enabled": true}))).await,
+            (StatusCode::OK, json!({"enabled": true}))
+        );
+    }
+    let enabled_at: i64 = rig.runtime.db().one(
+        "SELECT enabled_at FROM catalog_rating_sharing WHERE user_id = 'u-ada'",
+        [],
+    );
+    assert_eq!(
+        jobs(),
+        [format!("u-ada:{enabled_at}")],
+        "one job per switch-on"
+    );
+    let state = rig.state();
+    let job = collections::rating_sharing::job::ShareJob {
+        user_id: "u-ada".to_owned(),
+        enabled_at,
+    };
+    let never = droppedneedle_kernel::db::CancelFlag::never();
+    for _ in 0..2 {
+        collections::rating_sharing::job::converge(&state, &job, &never)
+            .await
+            .expect("the converge runs");
+        assert_eq!(
+            shared(),
+            [
+                ("trk-9".to_owned(), 5, 0),
+                ("trk-gone".to_owned(), 5, 1),
+                ("trk-o".to_owned(), 2, 0),
+                ("trk-x".to_owned(), 5, 1),
+                ("trk-y".to_owned(), 5, 0),
+            ],
+            "the newest copy wins, again and again"
+        );
+    }
+    assert_eq!(conflicts().await, (StatusCode::OK, json!({"conflicts": 0})));
+
+    // While sharing, rating one copy rates them all and that file keeps the
+    // stars as its own; the copies flag answers the playable copies; a clear
+    // clears every copy. Bob's rating is his own throughout.
+    let (status, body) = rate(ADA, "track", "trk-x", json!({"rating": 3})).await;
+    assert_eq!(
+        (status, body["recording_copy_ids"].clone()),
+        (StatusCode::OK, json!([]))
+    );
+    assert_eq!(
+        shared()[1..],
+        [
+            ("trk-gone".to_owned(), 3, 1),
+            ("trk-o".to_owned(), 2, 0),
+            ("trk-x".to_owned(), 3, 0),
+            ("trk-y".to_owned(), 3, 1),
+        ]
+    );
+    let (status, body) = rate(
+        ADA,
+        "track",
+        "trk-y",
+        json!({"rating": 4, "include_recording_copies": true}),
+    )
+    .await;
+    assert_eq!(
+        (status, body["recording_copy_ids"].clone()),
+        (StatusCode::OK, json!(["trk-x", "trk-y"]))
+    );
+    assert_eq!(
+        shared()[1..],
+        [
+            ("trk-gone".to_owned(), 4, 1),
+            ("trk-o".to_owned(), 2, 0),
+            ("trk-x".to_owned(), 4, 1),
+            ("trk-y".to_owned(), 4, 0),
+        ]
+    );
+    rate(ADA, "track", "trk-x", json!({"rating": 0})).await;
+    assert_eq!(
+        shared(),
+        [("trk-9".to_owned(), 5, 0), ("trk-o".to_owned(), 2, 0)]
+    );
+    let saved: i64 = rig.runtime.db().one(
+        "SELECT COUNT(*) FROM catalog_recording_ratings WHERE user_id = 'u-ada'",
+        [],
+    );
+    assert_eq!(
+        saved, 1,
+        "the cleared recording's rating goes; Other's stays"
+    );
+    assert!(ratings().contains(&row("u-bob", "trk-y", 3)));
+
+    // Off keeps every copy's stars as its own and drops the job; a job from
+    // an earlier switch-on writes nothing after the next one.
+    rate(ADA, "track", "trk-y", json!({"rating": 1})).await;
+    for _ in 0..2 {
+        assert_eq!(
+            sharing(Method::PUT, Some(json!({"enabled": false}))).await,
+            (StatusCode::OK, json!({"enabled": false}))
+        );
+    }
+    assert_eq!(
+        shared(),
+        [
+            ("trk-9".to_owned(), 5, 0),
+            ("trk-gone".to_owned(), 1, 0),
+            ("trk-o".to_owned(), 2, 0),
+            ("trk-x".to_owned(), 1, 0),
+            ("trk-y".to_owned(), 1, 0),
+        ]
+    );
+    assert!(jobs().is_empty(), "turning off cancels the job");
+    rate(ADA, "track", "trk-x", json!({"rating": 2})).await;
+    sharing(Method::PUT, Some(json!({"enabled": true}))).await;
+    collections::rating_sharing::job::converge(&state, &job, &never)
+        .await
+        .expect("the stale converge runs");
+    let saved: i64 = rig.runtime.db().one(
+        "SELECT COUNT(*) FROM catalog_recording_ratings WHERE user_id = 'u-ada'",
+        [],
+    );
+    assert_eq!(saved, 0, "a job from an earlier switch-on writes nothing");
 }
 
 #[tokio::test]
@@ -1365,12 +1834,18 @@ async fn remote_playlist_import_lands_in_the_users_playlists() {
 /// owns the playlist, with no one opening it first: what apps read, as
 /// they never resolve sources themselves (#788). A playlist whose only
 /// such entry names a source it does not list (a YouTube radio save) is
-/// found too.
+/// found too. The albums join each owner's library, and an approved Spotify
+/// sync approves only the songs it took: one added to the same list by hand
+/// waits for an admin.
 #[tokio::test]
 async fn a_landing_links_every_playlist_without_a_visit() {
     use droppedneedle_catalog::collections::service::CollectionsService;
+    use droppedneedle_catalog::collections::store::playlists::{
+        NewEntry, PlaylistStore, SourceAlbum, SourceEntry, SourcePlace, Written,
+    };
     const GROUP: &str = "0a0b0c0d-0001-4000-8000-000000000001";
     const MISSING: &str = "0a0b0c0d-0001-4000-8000-000000000002";
+    const SYNCED: &str = "0a0b0c0d-0001-4000-8000-000000000003";
     let rig = Rig::open().await;
     let app = rig.app();
     let entry = |name: &str, album_id: &str, track_number: i32| {
@@ -1389,7 +1864,13 @@ async fn a_landing_links_every_playlist_without_a_visit() {
             ADA,
             json!([entry("Opener", GROUP, 1), entry("Opener", MISSING, 1)]),
         ),
-        (BOB, json!([radio_save("Second Song", GROUP, 2)])),
+        (
+            BOB,
+            json!([
+                radio_save("Second Song", GROUP, 2),
+                entry("Harbour", SYNCED, 1)
+            ]),
+        ),
     ] {
         let (_, created) = call(
             &app,
@@ -1419,8 +1900,139 @@ async fn a_landing_links_every_playlist_without_a_visit() {
     };
     assert_eq!(pass().await, 0, "nothing to link before the album lands");
 
+    // Both owners keep their own library and their adds wait for an admin,
+    // who approved the Spotify sync of both lists. Ada's takes a song she
+    // had already added by hand under the same name; Bob's takes one on the
+    // album his own "Harbour" is on.
+    let ids: Vec<String> = playlists
+        .iter()
+        .map(|(_, one)| one.rsplit('/').next().unwrap_or_default().to_owned())
+        .collect();
+    let (adas, bobs) = (ids[0].clone(), ids[1].clone());
+    rig.runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "seed restricted owners",
+            move |tx| {
+                tx.execute(
+                    "UPDATE auth_users SET library_mode = 'own', adds_need_approval = 1 \
+                     WHERE id IN ('u-ada', 'u-bob')",
+                    [],
+                )?;
+                for id in ids {
+                    tx.execute(
+                        "INSERT INTO acquire_playlist_syncs (playlist_id, enabled, enabled_at, \
+                         next_check_at, grant_state) VALUES (?1, 1, 1, 1, 'approved')",
+                        [id],
+                    )?;
+                }
+                let mut sql = format!(
+                    "INSERT INTO local_artists (id, display_name, folded_name, kind, created_at, \
+                     updated_at) VALUES ('art-s', 'Aurora', 'aurora', 'group', 1, 1); \
+                     INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+                     album_artist_id, grouping_source, created_at, updated_at) VALUES \
+                     ('alb-s', 'r1', 'gs', 'S', 's', 'art-s', 'automatic', 1, 1), \
+                     ('alb-i', 'r1', 'gi', 'I', 'i', 'art-s', 'automatic', 1, 1), \
+                     ('alb-h', 'r1', 'gh', 'H', 'h', 'art-s', 'automatic', 1, 1), \
+                     ('alb-o', 'r1', 'go', 'O', 'o', 'art-s', 'automatic', 1, 1); \
+                     INSERT INTO local_album_external_identities (local_album_id, provider, \
+                     release_group_mbid, decision_source, selected_at) VALUES \
+                     ('alb-s', 'musicbrainz', '{SYNCED}', 'automatic', 1);"
+                );
+                for (id, album, title, number) in [
+                    ("trk-s1", "alb-s", "Harbour", 1),
+                    ("trk-s2", "alb-s", "Lanterns", 2),
+                    ("trk-i", "alb-i", "Inlet", 1),
+                    ("trk-h", "alb-h", "Hollow", 1),
+                    ("trk-o", "alb-o", "Outro", 1),
+                ] {
+                    sql.push_str(&format!(
+                        "INSERT INTO local_tracks (id, local_album_id, root_id, file_path, \
+                         relative_path, path_hash, file_size_bytes, file_mtime_ns, \
+                         stat_revision, title, title_folded, album_title, album_title_folded, \
+                         disc_number, track_number, file_format, availability, ingest_source, \
+                         imported_at, membership_source) VALUES ('{id}', '{album}', 'r1', \
+                         '/m/{id}.flac', '{id}.flac', 'h-{id}', 1, 1, 's-{id}', '{title}', \
+                         '{title}', 'T', 't', 1, {number}, 'flac', 'indexed', 'scan', 1, \
+                         'automatic');"
+                    ));
+                }
+                tx.execute_batch(&sql)?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+        .await
+        .unwrap();
+    let store = PlaylistStore::new(CollectionsDb::new(
+        rig.runtime.db().clone(),
+        std::sync::Arc::new(droppedneedle_kernel::clock::SystemClock),
+    ));
+    // A song the sync takes: waiting for its album, or with its file known.
+    let take = |owner: &'static str, list: String, title: &str, album: &str, file: Option<&str>| {
+        let song = SourceEntry {
+            song_id: format!("sp-{title}"),
+            album: SourceAlbum::default(),
+            entry: NewEntry {
+                track_name: title.to_owned(),
+                artist_name: "Aurora".to_owned(),
+                album_name: "First Light".to_owned(),
+                album_id: Some(album.to_owned()),
+                source_type: file.map_or("", |_| "local").to_owned(),
+                track_source_id: file.map(str::to_owned),
+                library_file_id: file.map(str::to_owned),
+                ..NewEntry::default()
+            },
+        };
+        let store = store.clone();
+        async move {
+            match store
+                .owned_by(owner)
+                .append_from_source(&list, vec![song], SourcePlace::End)
+                .await
+                .unwrap()
+            {
+                Written::Done(taken) => (taken.added.len(), taken.seeded),
+                Written::Missing | Written::Refused => panic!("the list is {owner}'s"),
+            }
+        }
+    };
+    assert_eq!(
+        take("u-ada", adas, "Opener", GROUP, None).await,
+        (0, 1),
+        "paired with the entry she added"
+    );
+    assert_eq!(
+        take("u-bob", bobs.clone(), "Lanterns", SYNCED, None).await,
+        (1, 0)
+    );
     rig.seed_owned_album(GROUP).await;
-    assert_eq!(pass().await, 2);
+    assert_eq!(pass().await, 4);
+    let holding = || async {
+        rig.runtime
+            .db()
+            .read("holding", |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT user_id || ' ' || local_album_id || ' ' || state \
+                     FROM library_user_albums ORDER BY user_id, local_album_id",
+                )?;
+                let rows = statement.query_map([], |row| row.get(0))?;
+                Ok::<Vec<String>, droppedneedle_kernel::db::DbError>(
+                    rows.collect::<Result<_, _>>()?,
+                )
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        holding().await,
+        [
+            "u-ada alb-a asked",
+            "u-bob alb-a asked",
+            "u-bob alb-s added"
+        ],
+        "linked: the sync's own song is approved, hand-added ones wait"
+    );
     let mut files = Vec::new();
     for (user, one) in &playlists {
         let (_, detail) = call(&app, Method::GET, one, Some(*user), None).await;
@@ -1430,10 +2042,61 @@ async fn a_landing_links_every_playlist_without_a_visit() {
     }
     assert_eq!(
         files,
-        [Some("trk-a1".to_owned()), None, Some("trk-a2".to_owned())],
-        "both owners' entries for the album, and only those"
+        [
+            Some("trk-a1".to_owned()),
+            None,
+            Some("trk-a2".to_owned()),
+            Some("trk-s1".to_owned()),
+            Some("trk-s2".to_owned()),
+        ],
+        "both owners' entries for the albums, and only those"
     );
     assert_eq!(pass().await, 0, "a second pass finds nothing left to link");
+
+    // The same holds for songs whose file is known as they are written.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("{}/tracks", playlists[1].1),
+        Some(BOB),
+        Some(
+            json!({"tracks": [{"track_name": "Hollow", "artist_name": "Aurora",
+                "album_name": "H", "source_type": "local", "track_source_id": "trk-h"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        take("u-bob", bobs.clone(), "Inlet", MISSING, Some("trk-i")).await,
+        (1, 0)
+    );
+    assert_eq!(
+        holding().await,
+        [
+            "u-ada alb-a asked",
+            "u-bob alb-a asked",
+            "u-bob alb-h asked",
+            "u-bob alb-i added",
+            "u-bob alb-s added",
+        ],
+        "inserted: the sync's own song is approved, a hand-added one waits"
+    );
+
+    // With the sync turned off its approval covers nothing more.
+    rig.runtime
+        .db()
+        .write(
+            droppedneedle_kernel::db::Lane::Foreground,
+            "sync off",
+            |tx| {
+                tx.execute("UPDATE acquire_playlist_syncs SET enabled = 0", [])?;
+                Ok::<_, droppedneedle_kernel::db::DbError>(())
+            },
+        )
+        .await
+        .unwrap();
+    take("u-bob", bobs, "Outro", MISSING, Some("trk-o")).await;
+    assert!(holding().await.contains(&"u-bob alb-o asked".to_owned()));
 }
 
 /// An imported entry with no source yet links to the library's copy once

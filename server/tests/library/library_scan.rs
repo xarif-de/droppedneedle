@@ -228,21 +228,164 @@ async fn a_rescan_of_unchanged_files_offers_nothing() {
     let music = scratch.join("music");
     plant(&music, "Album/01.flac", "management_full.flac");
     plant(&music, "Album/02.mp3", "mp3_full_01.mp3");
+    let joined_path = plant(&music, "Joined/03.flac", "flac_no_tags.flac");
+    droppedneedle_library::tags::save_tags(
+        &joined_path,
+        &[
+            droppedneedle_library::tags::TagEdit::new(
+                droppedneedle_library::tags::TagField::Title,
+                vec!["Joined Track".to_owned()],
+            ),
+            droppedneedle_library::tags::TagEdit::new(
+                droppedneedle_library::tags::TagField::Artist,
+                vec!["Alpha".to_owned()],
+            ),
+            droppedneedle_library::tags::TagEdit::new(
+                droppedneedle_library::tags::TagField::Album,
+                vec!["Joined Album".to_owned()],
+            ),
+            droppedneedle_library::tags::TagEdit::new(
+                droppedneedle_library::tags::TagField::Genre,
+                vec!["Rock;Pop".to_owned()],
+            ),
+        ],
+    )
+    .expect("seed joined genre tag");
+    let joined_bytes_before = std::fs::read(&joined_path).expect("read joined file");
+    let joined_mtime_before = std::fs::metadata(&joined_path)
+        .expect("stat joined file")
+        .modified()
+        .expect("mtime");
     let library = bundle(&scratch).await;
     scan(&library).await;
+    let read_scalar_genres = || -> (Option<String>, Option<String>) {
+        library
+            .scan_store
+            .db()
+            .read_blocking("test.joined_scalars", |conn| {
+                conn.query_row(
+                    "SELECT t.genre, a.primary_genre FROM local_tracks t \
+                     JOIN local_albums a ON a.id = t.local_album_id \
+                     WHERE t.relative_path = 'Joined/03.flac'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(droppedneedle_kernel::db::DbError::from)
+            })
+            .expect("read scalar genres")
+    };
+    let scalars_before = read_scalar_genres();
+    assert_eq!(
+        scalars_before,
+        (Some("Rock;Pop".to_owned()), Some("Rock;Pop".to_owned())),
+        "local_tracks.genre and local_albums.primary_genre keep raw text"
+    );
+    // Simulate a pre-split tag_revision and joined row as an existing library
+    // would carry before a forced rescan; Rescan files must split the rows
+    // without touching the file or queueing identification, organizing or retag.
     library
         .scan_store
         .db()
-        .run_sql("DELETE FROM library_identify_jobs")
-        .expect("jobs cleared");
+        .run_sql(
+            "DELETE FROM library_identify_jobs; \
+             UPDATE local_tracks SET tag_revision = 'old-pre-split-rev' \
+             WHERE relative_path = 'Joined/03.flac'; \
+             DELETE FROM local_track_genres WHERE local_track_id IN ( \
+                 SELECT id FROM local_tracks WHERE relative_path = 'Joined/03.flac' \
+             ); \
+             INSERT INTO local_track_genres ( \
+                 local_track_id, position, name, folded_name, source, source_document_revision \
+             ) \
+             SELECT id, 0, 'Rock;Pop', 'rock;pop', 'local', 'old-pre-split-rev' \
+             FROM local_tracks WHERE relative_path = 'Joined/03.flac';",
+        )
+        .expect("jobs cleared and joined genre row seeded");
 
     let run = scan_as(&library, ScanKind::RescanFiles).await;
-    assert_eq!(count(&run, Counter::Unchanged), 2);
+    assert_eq!(count(&run, Counter::Unchanged), 3);
     assert_eq!(count(&run, Counter::IdentificationEnqueued), 0);
     assert_eq!(
         query(&library, "SELECT COUNT(*) FROM library_identify_jobs"),
         0,
         "nothing is queued"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM library_management_automatic_queue"
+        ),
+        0,
+        "rescan changing genre tag_revision must not queue organizing"
+    );
+    assert_eq!(
+        query(&library, "SELECT COUNT(*) FROM library_publish_journal"),
+        0,
+        "rescan must never write music files"
+    );
+    assert_eq!(
+        query(&library, "SELECT COUNT(*) FROM library_retag_pairs"),
+        0,
+        "rescan must not record a retag"
+    );
+    let genres: Vec<String> = library
+        .scan_store
+        .db()
+        .read_blocking("test.joined_genres", |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT g.name FROM local_track_genres g \
+                 JOIN local_tracks t ON t.id = g.local_track_id \
+                 WHERE t.relative_path = 'Joined/03.flac' ORDER BY g.position",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(droppedneedle_kernel::db::DbError::from)
+        })
+        .expect("read genres");
+    assert_eq!(genres, vec!["Rock".to_owned(), "Pop".to_owned()]);
+    assert_eq!(
+        read_scalar_genres(),
+        scalars_before,
+        "forced rescan must leave local_tracks.genre and local_albums.primary_genre identical"
+    );
+    let tag_rev_after: String = library
+        .scan_store
+        .db()
+        .read_blocking("test.joined_tag_rev", |conn| {
+            conn.query_row(
+                "SELECT tag_revision FROM local_tracks WHERE relative_path = 'Joined/03.flac'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(droppedneedle_kernel::db::DbError::from)
+        })
+        .expect("read tag_revision");
+    assert_ne!(
+        tag_rev_after, "old-pre-split-rev",
+        "rescan must update tag_revision alongside the split rows"
+    );
+    assert_eq!(
+        std::fs::read(&joined_path).expect("re-read joined file"),
+        joined_bytes_before,
+        "music file bytes must be untouched"
+    );
+    assert_eq!(
+        std::fs::metadata(&joined_path)
+            .expect("re-stat joined file")
+            .modified()
+            .expect("mtime"),
+        joined_mtime_before,
+        "music file mtime must be untouched"
+    );
+    let doc = droppedneedle_library::tags::read_document(
+        droppedneedle_library::tags::TrackFile::new(&music, &joined_path),
+    )
+    .expect("editor read");
+    assert_eq!(
+        doc.values
+            .get(&droppedneedle_library::tags::TagField::Genre)
+            .map(Vec::as_slice),
+        Some(&["Rock;Pop".to_owned()][..]),
+        "tag editor must still show raw joined tag"
     );
 }
 
@@ -1670,7 +1813,9 @@ async fn window_with_bad_files(
 
 /// One bad file costs that file only. An inventory row the store refuses:
 /// the rest of its page lands, the failure names the store error, and the
-/// scope is not trusted for missing detection. An index window holding a
+/// scope is not trusted for missing detection. An inventory page whose
+/// write runs past the budget is stored in halves: every file is listed and
+/// none is judged gone. An index window holding a
 /// file the catalog refuses and one whose write runs past the budget: the
 /// window is committed again row by row and split by path down to the slow
 /// file, which is given up; every other file lands, the run completes, both
@@ -1707,6 +1852,50 @@ async fn one_bad_file_costs_that_file_only() {
                     && failure.failure_detail.contains("refused for the test")
             }),
             "inventory: the failure names the file and the store error"
+        );
+    }
+
+    {
+        let (spin_rows, _, limits) = chunk_spin_budget();
+        let scratch = ScratchDir::new("scan-inventory-split");
+        let root = scratch.join("music");
+        std::fs::create_dir_all(&root).expect("root");
+        for n in 0..6 {
+            std::fs::write(root.join(format!("t{n:04}.flac")), b"junk").expect("plant");
+        }
+        let path = scratch.join("scan.db");
+        migrated_db(&path);
+        let db = Db::open_for_tests_with(&path, limits).expect("database opens");
+        let (coordinator, paths) = coordinator_on(db, &root, Arc::new(NullTagReader::new()));
+        coordinator.request_run(&request(&root)).expect("requested");
+        coordinator.run_once(&paths).await.expect("first scan");
+        // One slow row fits the budget, the whole page of six does not.
+        coordinator
+            .store()
+            .db()
+            .run_sql(&format!(
+                "CREATE TABLE spin (v INTEGER); \
+                 INSERT INTO spin WITH RECURSIVE n(i) AS \
+                 (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {spin_rows}) SELECT i FROM n; \
+                 CREATE TRIGGER slow_inventory BEFORE INSERT ON library_scan_inventory \
+                 BEGIN SELECT (SELECT COUNT(*) FROM spin a, spin b, spin c); END;"
+            ))
+            .expect("trigger");
+        coordinator.request_run(&request(&root)).expect("requested");
+        let run = coordinator.run_once(&paths).await.expect("driven");
+        assert_eq!(run.state.scan_state(), ScanState::Completed, "page split");
+        assert_eq!(count(&run, Counter::Total), 6, "page split");
+        assert_eq!(count(&run, Counter::Discovered), 6, "page split");
+        let failures = coordinator.store().failures(&run.id).unwrap();
+        assert!(failures.is_empty(), "page split: {failures:?}");
+        assert_eq!(
+            coordinator
+                .store()
+                .db()
+                .query_i64("SELECT COUNT(*) FROM local_tracks WHERE availability = 'indexed'")
+                .expect("count"),
+            6,
+            "page split: no file judged gone"
         );
     }
 
@@ -3132,30 +3321,23 @@ async fn retag_across_two_windows(
 /// before the scan whose warning the brief asserts.
 fn retag_warnings() -> &'static std::sync::Mutex<Vec<String>> {
     static LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
-    struct Capture;
-    impl std::io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let line = String::from_utf8_lossy(buf);
-            if line.contains("retagged album")
-                || line.contains("tracks not continued")
-                || line.contains("not placed on the album's edition")
-                || line.contains("could not be merged")
-            {
-                retag_warnings()
-                    .lock()
-                    .expect("lines")
-                    .push(line.into_owned());
-            }
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+    fn record(buf: &[u8]) {
+        let line = String::from_utf8_lossy(buf);
+        if line.contains("retagged album")
+            || line.contains("tracks not continued")
+            || line.contains("not placed on the album's edition")
+            || line.contains("could not be merged")
+        {
+            retag_warnings()
+                .lock()
+                .expect("lines")
+                .push(line.into_owned());
         }
     }
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(|| Capture)
+            .with_writer(|| crate::common::logs::FnWriter(record))
             .with_ansi(false)
             .with_max_level(tracing::level_filters::LevelFilter::WARN)
             .finish();
@@ -4096,6 +4278,7 @@ async fn a_copy_kept_apart_stays_apart_after_a_merge() {
     // The copy is merged into a new row holding its file and its match.
     rig.run(&format!(
         "CREATE TEMP TABLE renamed AS SELECT * FROM local_albums WHERE id = '{copy}'; \
+         ALTER TABLE renamed DROP COLUMN release_sort_date; \
          UPDATE renamed SET id = 'renamed', grouping_key = 'renamed', created_at = 3; \
          INSERT INTO local_albums SELECT * FROM renamed; \
          DROP TABLE renamed; \
@@ -4131,6 +4314,7 @@ async fn a_copy_join_waits_on_an_album_edit_and_its_undo_returns_aliases() {
          INSERT INTO local_album_aliases (alias, local_album_id, kind, created_at) \
          VALUES ('player-id', '{copy}', 'compat_migration', 1); \
          CREATE TEMP TABLE earlier AS SELECT * FROM local_albums WHERE id = '{copy}'; \
+         ALTER TABLE earlier DROP COLUMN release_sort_date; \
          UPDATE earlier SET id = 'earlier', grouping_key = 'earlier', \
          retired_into_album_id = '{copy}', has_indexed_track = 0; \
          INSERT INTO local_albums SELECT * FROM earlier; \
@@ -4215,6 +4399,7 @@ async fn a_joined_copy_takes_the_automatic_edition_undo_away() {
             local_track_id: rig.track_at(&first),
             provider: "musicbrainz".to_owned(),
             recording_mbid: Some(CopyRig::mbid(3, 1)),
+            release_mbid: None,
             release_track_mbid: Some(CopyRig::mbid(4, 1)),
             decision_source: DecisionSource::Automatic,
             row_revision: 1,
@@ -5814,6 +5999,62 @@ async fn albums_a_retag_joins_are_not_followed() {
         assert_eq!(retag_pairs(&rig), vec![], "{name}");
         assert_eq!(match_of(&rig, &one), matched("rel-1", "manual"), "{name}");
     }
+
+    // Chained moves in one window carry `added` holdings in file order,
+    // even when the middle album's id sorts below the first album's.
+    {
+        let mut rig = RegroupRig::new("scan-chained-holdings");
+        let anchor_1 = vec!["a/91.flac".to_owned()];
+        let anchor_2 = vec!["a/92.flac".to_owned()];
+        let anchor_3 = vec!["a/93.flac".to_owned()];
+        let (one_title, two_title, three_title) = ("One", "Two", "Three");
+        rig.tag(&anchor_1, one_title);
+        rig.tag(&anchor_2, two_title);
+        rig.tag(&anchor_3, three_title);
+        rig.scan().await;
+        let id_one = rig.album_of("a/91.flac");
+        let id_two = rig.album_of("a/92.flac");
+        let id_c = rig.album_of("a/93.flac");
+        // Put the larger id on 01.flac (A) and the smaller on 02.flac (B),
+        // so B's id sorts below A's while 01.flac still moves before 02.flac.
+        let (id_a, title_a, id_b, title_b) = if id_one > id_two {
+            (id_one, one_title, id_two, two_title)
+        } else {
+            (id_two, two_title, id_one, one_title)
+        };
+        assert!(id_b < id_a);
+        let f1 = vec!["a/01.flac".to_owned()];
+        let f2 = vec!["a/02.flac".to_owned()];
+        rig.tag(&f1, title_a);
+        rig.tag(&f2, title_b);
+        rig.scan().await;
+        assert_eq!(rig.album_of("a/01.flac"), id_a);
+        assert_eq!(rig.album_of("a/02.flac"), id_b);
+        rig.run(&format!(
+            "{PERSON} DELETE FROM library_user_albums; \
+             INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at) \
+             VALUES ('u1', '{id_a}', 'added', 1);"
+        ));
+
+        // One window moves 01.flac A -> B and 02.flac B -> C.
+        rig.tag(&f1, title_b);
+        rig.tag(&f2, three_title);
+        rig.scan().await;
+
+        assert_eq!(rig.album_of("a/01.flac"), id_b);
+        assert_eq!(rig.album_of("a/02.flac"), id_c);
+        for (label, album) in [("B", &id_b), ("C", &id_c)] {
+            assert_eq!(
+                rig.text(&format!(
+                    "SELECT state FROM library_user_albums \
+                     WHERE user_id = 'u1' AND local_album_id = '{album}'"
+                ))
+                .as_deref(),
+                Some("added"),
+                "chained scan move must carry added holding onto {label}"
+            );
+        }
+    }
 }
 
 /// A user for rows that must name a person.
@@ -6983,6 +7224,54 @@ async fn first_half_with_a_match_a_person_chose_is_left_to_them() {
     );
 }
 
+/// The half of an album a person took the match off that a first sitting
+/// retagged takes their decline when that scan ends: an automatic match
+/// found for it meanwhile goes, with the review waiting on it, and its
+/// identification leaves it alone. Otherwise half an album could be
+/// matched and written before the two are joined.
+#[tokio::test]
+async fn first_half_of_a_declined_album_keeps_the_decline() {
+    let (mut rig, files, album) = big_album("scan-across-first-half-declined").await;
+    rig.run(&format!(
+        "INSERT INTO library_album_match_state (local_album_id, state, reason_code, \
+         updated_at) VALUES ('{album}', 'unmatched', 'DETACHED_BY_PERSON', 1);"
+    ));
+    let (before, after) = (rig.before.clone(), rig.after.clone());
+    rig.tag(&files[..256], &after);
+    // Rewritten unchanged, so the scan reads the second window too.
+    rig.tag(&files[256..], &before);
+    let half = new_row(&album);
+    rig.meanwhile_sql(format!(
+        "{} {}",
+        match_sql(&half, "automatic", "rel-half"),
+        automatic_leftovers(&half, "half")
+    ));
+    rig.scan().await;
+
+    let half = rig.album_of("a/t000.flac");
+    assert_ne!(half, album);
+    let flag = |album: &str| {
+        rig.text(&format!(
+            "SELECT reason_code FROM library_album_match_state WHERE local_album_id = '{album}'"
+        ))
+    };
+    assert_eq!(flag(&half).as_deref(), Some("DETACHED_BY_PERSON"));
+    assert_eq!(flag(&album).as_deref(), Some("DETACHED_BY_PERSON"));
+    assert_eq!(match_of(&rig, &half), None);
+    assert_eq!(
+        rig.count(&format!(
+            "SELECT COUNT(*) FROM library_identify_reviews WHERE local_album_id = '{half}' \
+             AND state = 'pending'"
+        )),
+        0
+    );
+    rig.run(&format!(
+        "DELETE FROM library_identify_jobs WHERE local_album_id <> '{half}'"
+    ));
+    assert_eq!(identify_now(&rig, &half).await, "PERSON_DECLINED");
+    assert_eq!(match_of(&rig, &half), None);
+}
+
 /// Hands-off marks reach the first half of a retag once. The half of an
 /// album marked "leave unmanaged" that a first sitting retagged is left
 /// unmanaged too when that scan ends, with an audit action saying so; the
@@ -7812,6 +8101,7 @@ async fn a_store_error_holds_the_continuation_not_the_seal() {
                     local_track_id: new.clone(),
                     provider: "musicbrainz".to_owned(),
                     recording_mbid: Some("rec-x".to_owned()),
+                    release_mbid: None,
                     release_track_mbid: Some(TRACK_X.to_owned()),
                     decision_source: DecisionSource::Automatic,
                     row_revision: 1,
@@ -8711,6 +9001,7 @@ async fn a_join_waits_for_the_rest_of_the_old_album() {
                         local_track_id: row.clone(),
                         provider: "musicbrainz".to_owned(),
                         recording_mbid: Some("rec-x".to_owned()),
+                        release_mbid: None,
                         release_track_mbid: Some(format!("rt-{n}")),
                         decision_source: DecisionSource::Automatic,
                         row_revision: 1,
@@ -13217,6 +13508,18 @@ async fn confirm_held_scope_marks_vanished_tracks_missing_and_lifts_hold() {
         ),
         5
     );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_albums a
+             WHERE a.indexed_track_count != (
+                 SELECT COUNT(*) FROM local_tracks t
+                 WHERE t.local_album_id = a.id AND t.availability = 'indexed'
+             )"
+        ),
+        0,
+        "indexed_track_count matches real COUNT(*) after partial removal"
+    );
     // Hold clears on that same run without needing an extra scan.
     let (_, after_held) = library.scans.held_scopes().expect("held scopes after");
     assert!(after_held.is_empty(), "hold lifted: {after_held:?}");
@@ -13252,6 +13555,18 @@ async fn confirm_held_scope_marks_vanished_tracks_missing_and_lifts_hold() {
         ),
         0,
         "has_indexed_track trigger updates to 0 once all tracks are missing"
+    );
+    assert_eq!(
+        query(
+            &library,
+            "SELECT COUNT(*) FROM local_albums a
+             WHERE a.indexed_track_count != (
+                 SELECT COUNT(*) FROM local_tracks t
+                 WHERE t.local_album_id = a.id AND t.availability = 'indexed'
+             )"
+        ),
+        0,
+        "indexed_track_count matches real COUNT(*) once all tracks are missing"
     );
     assert!(library.scans.held_scopes().expect("empty").1.is_empty());
 }

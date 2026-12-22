@@ -214,7 +214,8 @@ macro_rules! holds_recording {
             " UNION ALL SELECT hit.id, hab.id, hab.created_at \
              FROM local_tracks hit \
              JOIN local_albums hab ON hab.id = hit.local_album_id \
-             WHERE lower(COALESCE(hit.embedded_recording_mbid, '')) ",
+             WHERE hit.embedded_recording_mbid IS NOT NULL \
+             AND lower(hit.embedded_recording_mbid) ",
             $test,
             " AND +hit.availability = 'indexed' AND NOT EXISTS (SELECT 1 \
              FROM local_track_external_identities hx \
@@ -397,6 +398,21 @@ macro_rules! owned_album {
     };
 }
 
+/// Same rule as [`owned_album!`] without the unary `+` index barrier, for
+/// queries that should read a partial covering index on live albums with
+/// indexed tracks directly.
+#[macro_export]
+macro_rules! owned_album_indexed {
+    ($album:literal) => {
+        concat!(
+            $album,
+            ".retired_into_album_id IS NULL AND ",
+            $album,
+            ".has_indexed_track = 1"
+        )
+    };
+}
+
 /// The `asked(g)` table an [`owns_group!`] list form reads,
 /// one bound lowered group per row, ready to go before its `SELECT`.
 pub fn asked_groups(len: droppedneedle_kernel::db::statement::ListLen) -> String {
@@ -404,6 +420,21 @@ pub fn asked_groups(len: droppedneedle_kernel::db::statement::ListLen) -> String
         "WITH asked(g) AS (VALUES {}) ",
         vec!["(?)"; len.get()].join(",")
     )
+}
+
+/// Filter an [`owns_group!`] query for use inside `EXISTS (...)` or
+/// `NOT EXISTS (...)`: pushes `filter` (an ` AND ...` predicate on `ogb.id`)
+/// into both arms and turns `UNION` into `UNION ALL`, avoiding SQLite's
+/// per-row `MERGE (UNION)` co-routine and its two temporary B-tree sorts
+/// while preserving the exact `EXISTS` truth value.
+pub fn owns_group_exists(owners: &str, filter: &str) -> String {
+    if filter.is_empty() {
+        return owners.to_owned();
+    }
+    match owners.split_once(" UNION SELECT ") {
+        Some((left, right)) => format!("{left}{filter} UNION ALL SELECT {right}{filter}"),
+        None => format!("SELECT 1 FROM ({owners}) o WHERE 1 = 1{filter}"),
+    }
 }
 
 droppedneedle_kernel::sql! {
@@ -415,6 +446,10 @@ droppedneedle_kernel::sql! {
     /// over from v2. Checked against
     /// [`DecisionSource::is_persons_choice`](super::DecisionSource::is_persons_choice).
     pub(crate) fragment PERSONS = (persons_choice!());
+    /// The guard of a track row write: an automatic or embedded write never
+    /// replaces a person's row; a person's write replaces any.
+    pub(super) fragment KEEPS_PERSONS_TRACK = "WHERE excluded.decision_source NOT IN " + REVISABLE + " \
+             OR local_track_external_identities.decision_source IN " + REVISABLE;
     /// The track table, read through its album index. With no planner
     /// statistics (before the first ANALYZE) the list-order index led by
     /// `availability` looks as good, and would walk every indexed track.
@@ -543,15 +578,14 @@ droppedneedle_kernel::sql! {
              OR local_album_external_identities.decision_source IN " + REVISABLE;
     /// Save a track's match, guarded like the album's.
     pub(super) SAVE_TRACK_IDENTITY = "INSERT INTO local_track_external_identities \
-             (local_track_id, provider, recording_mbid, release_track_mbid, decision_source, \
-             selected_at, row_revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             (local_track_id, provider, recording_mbid, release_mbid, release_track_mbid, \
+             decision_source, selected_at, row_revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT (local_track_id, provider) DO UPDATE SET \
-             recording_mbid = excluded.recording_mbid, \
+             recording_mbid = excluded.recording_mbid, release_mbid = excluded.release_mbid, \
              release_track_mbid = excluded.release_track_mbid, \
              decision_source = excluded.decision_source, \
-             selected_at = excluded.selected_at, row_revision = excluded.row_revision \
-             WHERE excluded.decision_source NOT IN " + REVISABLE + " \
-             OR local_track_external_identities.decision_source IN " + REVISABLE;
+             selected_at = excluded.selected_at, \
+             row_revision = excluded.row_revision " + KEEPS_PERSONS_TRACK;
     /// The album a track (`?1`) is on.
     pub(super) TRACK_ALBUM = "SELECT local_album_id FROM local_tracks WHERE id = ?1";
 
@@ -701,12 +735,13 @@ droppedneedle_kernel::sql! {
              WHERE b.id = (" + (copy_of_group!("= ?1")) + ") AND b.has_indexed_track = 1";
     /// Whether any album owns release group `?1` (lowered).
     pub(super) GROUP_OWNED = "SELECT EXISTS (" + (owns_group!("= ?1")) + ")";
-    /// Whether an indexed track is recording `?1` (lowered) on proof: its
+    /// The oldest live album holding recording `?1` (lowered) on proof: its
     /// match row (provider `?2`) names it on an album whose match is
     /// accepted, or it has no match row and its file's own tags name it. A
     /// guess's recording holds nothing.
-    pub(super) RECORDING_HELD = "SELECT EXISTS (SELECT 1 FROM ("
-        + (holds_recording!("= ?1", "?2")) + "))";
+    pub(super) RECORDING_ALBUM = "SELECT r.album_id FROM ("
+        + (holds_recording!("= ?1", "?2")) + ") r JOIN local_albums ra ON ra.id = r.album_id \
+         WHERE " + (owned_album!("ra")) + " ORDER BY r.album_created_at, r.album_id LIMIT 1";
     /// The live album a local-only album would repeat: one titled `?1` by
     /// `?2` (both folded), one that owns release group `?3` (lowered), or
     /// one the scan keyed on its release, `?4` (`mbid:` and the lowered
@@ -734,8 +769,8 @@ droppedneedle_kernel::sql! {
              row_revision FROM local_album_external_identities \
              WHERE local_album_id = ?1 AND provider = ?2";
     /// One track's match (`?1`, provider `?2`).
-    pub(super) TRACK_IDENTITY = "SELECT recording_mbid, release_track_mbid, decision_source, \
-             row_revision FROM local_track_external_identities \
+    pub(super) TRACK_IDENTITY = "SELECT recording_mbid, release_mbid, release_track_mbid, \
+             decision_source, row_revision FROM local_track_external_identities \
              WHERE local_track_id = ?1 AND provider = ?2";
     /// The album's match row (`?1`, provider `?2`), every column an undo
     /// puts back.
@@ -1095,7 +1130,7 @@ droppedneedle_kernel::sql! {
              WHERE t.local_album_id = ?1 AND t.availability = 'indexed' \
              ORDER BY h.local_track_id";
     /// Write one track row (`?1` .. `?9`); an existing row takes the next
-    /// revision.
+    /// revision, never an automatic or embedded row over a person's.
     pub(super) UPSERT_TRACK = "INSERT INTO local_track_external_identities (local_track_id, \
              provider, recording_mbid, release_mbid, release_track_mbid, medium_position, \
              release_track_position, decision_source, selected_at, row_revision) \
@@ -1106,7 +1141,7 @@ droppedneedle_kernel::sql! {
              medium_position = excluded.medium_position, \
              release_track_position = excluded.release_track_position, \
              decision_source = excluded.decision_source, selected_at = excluded.selected_at, \
-             row_revision = row_revision + 1";
+             row_revision = row_revision + 1 " + KEEPS_PERSONS_TRACK;
 
     // -----------------------------------------------------------------
     // Custom editions.
@@ -1235,6 +1270,8 @@ droppedneedle_kernel::sql! {
     pub(super) MATCH_OF = "SELECT lower(release_group_mbid), \
              lower(NULLIF(trim(release_mbid), '')), decision_source \
              FROM local_album_external_identities WHERE local_album_id = ?1 AND provider = ?2";
+    /// The album (`?1`) carries the flag a person's decline left.
+    pub(super) DECLINED = "SELECT " + (declined_flag!("?1"));
     pub(super) MANAGEMENT_QUEUED = "SELECT EXISTS(SELECT 1 \
              FROM library_management_automatic_queue WHERE local_album_id = ?1)";
     /// Move the reviews a person closed on `?1` to `?2`.
@@ -1262,6 +1299,15 @@ droppedneedle_kernel::sql! {
              WHERE local_album_id = ?1";
     pub(super) MOVE_MATCH_STATE = "UPDATE library_album_match_state SET local_album_id = ?2 \
              WHERE local_album_id = ?1";
+    /// Put the match state of `?1` on `?2` as well, in place of what `?2`
+    /// had.
+    pub(super) COPY_MATCH_STATE = "INSERT INTO library_album_match_state (local_album_id, \
+             state, reason_code, release_mbid, candidates_json, updated_at) \
+             SELECT ?2, state, reason_code, release_mbid, candidates_json, updated_at \
+             FROM library_album_match_state WHERE local_album_id = ?1 \
+             ON CONFLICT (local_album_id) DO UPDATE SET state = excluded.state, \
+             reason_code = excluded.reason_code, release_mbid = excluded.release_mbid, \
+             candidates_json = excluded.candidates_json, updated_at = excluded.updated_at";
     pub(super) SET_REMAP_ORIGIN = "UPDATE library_edition_remap_queue SET origin = ?2 \
              WHERE local_album_id = ?1";
 
@@ -1503,6 +1549,7 @@ droppedneedle_kernel::sql! {
     }
     pub(super) row TrackIdentityRow for [TRACK_IDENTITY] {
         recording_mbid: String,
+        release_mbid: Option<String>,
         release_track_mbid: Option<String>,
         decision_source: DecisionSource,
         row_revision: i64,

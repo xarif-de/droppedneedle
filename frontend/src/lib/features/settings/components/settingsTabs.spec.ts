@@ -3,8 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
 	libraryLoads: 0,
 	userLoads: 0,
-	musicbrainzLoads: 0,
-	apiKeysLoads: 0
+	metadataLoads: 0,
+	appsLoads: 0
 }));
 
 vi.mock('./SettingsLibrary.svelte', () => {
@@ -21,21 +21,22 @@ vi.mock('./SettingsUsers.svelte', () => {
 	return { default: Component };
 });
 
-vi.mock('./SettingsMusicBrainz.svelte', () => {
-	state.musicbrainzLoads += 1;
+vi.mock('./SettingsMetadata.svelte', () => {
+	state.metadataLoads += 1;
 	const Component = function () {};
 	Component.prototype = {};
 	return { default: Component };
 });
 
-vi.mock('./SettingsApiKeys.svelte', () => {
-	state.apiKeysLoads += 1;
+vi.mock('./SettingsApps.svelte', () => {
+	state.appsLoads += 1;
 	const Component = function () {};
 	Component.prototype = {};
 	return { default: Component };
 });
 
-import { isSettingsTabVisible, loadSettingsTab } from './settingsTabs';
+import { canOpenSettingsPage } from '../state/settingsPages';
+import { loadSettingsTab } from './settingsTabs';
 
 describe('settings tab loader', () => {
 	it('loads only the requested tab and never imports an unauthorized admin tab', async () => {
@@ -55,34 +56,34 @@ describe('settings tab loader', () => {
 		await expect(loadSettingsTab('users', true)).resolves.not.toBeNull();
 		expect(state.userLoads).toBe(1);
 
-		await expect(loadSettingsTab('musicbrainz', false)).resolves.toBeNull();
-		expect(state.musicbrainzLoads).toBe(0);
+		await expect(loadSettingsTab('metadata', false)).resolves.toBeNull();
+		expect(state.metadataLoads).toBe(0);
 
-		await expect(loadSettingsTab('musicbrainz', true)).resolves.not.toBeNull();
-		expect(state.musicbrainzLoads).toBe(1);
+		await expect(loadSettingsTab('metadata', true)).resolves.not.toBeNull();
+		expect(state.metadataLoads).toBe(1);
 	});
 });
 
-it('hides MusicBrainz for non-admin route tabs while retaining admin visibility', () => {
-	expect(isSettingsTabVisible('musicbrainz', false)).toBe(false);
-	expect(isSettingsTabVisible('musicbrainz', true)).toBe(true);
+it('hides Apps and keys for non-admin users and loads it only for admins', async () => {
+	expect(canOpenSettingsPage('apps', false)).toBe(false);
+	expect(canOpenSettingsPage('apps', true)).toBe(true);
+
+	await expect(loadSettingsTab('apps', false)).resolves.toBeNull();
+	expect(state.appsLoads).toBe(0);
+
+	await expect(loadSettingsTab('apps', true)).resolves.not.toBeNull();
+	expect(state.appsLoads).toBe(1);
 });
 
-it('hides API Keys for non-admin users and loads it only for admins', async () => {
-	expect(isSettingsTabVisible('api-keys', false)).toBe(false);
-	expect(isSettingsTabVisible('api-keys', true)).toBe(true);
-
-	await expect(loadSettingsTab('api-keys', false)).resolves.toBeNull();
-	expect(state.apiKeysLoads).toBe(0);
-
-	await expect(loadSettingsTab('api-keys', true)).resolves.not.toBeNull();
-	expect(state.apiKeysLoads).toBe(1);
-});
-
-it('shows a member only the tabs they can use', async () => {
-	for (const tab of ['home', 'discover']) expect(isSettingsTabVisible(tab, false)).toBe(true);
-	for (const tab of ['library', 'connect-apps', 'sidebar', 'about']) {
-		expect(isSettingsTabVisible(tab, false)).toBe(false);
+it("opens no page for a member: Settings is an admin's", async () => {
+	for (const tab of ['library', 'apps', 'home-look', 'about']) {
+		expect(canOpenSettingsPage(tab, false)).toBe(false);
 	}
+	expect(canOpenSettingsPage('home-look', true)).toBe(true);
 	await expect(loadSettingsTab('music-source', true)).resolves.toBeNull();
+});
+
+it('has no Home tab: Home is arranged on Home', async () => {
+	expect(canOpenSettingsPage('home', false)).toBe(false);
+	await expect(loadSettingsTab('home', true)).resolves.toBeNull();
 });

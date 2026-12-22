@@ -31,17 +31,20 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use self::candidates::{Candidate, CandidateRefusal, Pin};
+use self::candidates::{Candidate, CandidateNoteCode, CandidateRefusal, Pin};
 use self::store::{JobPayload, JobRow, JobStatus, JobStore, NewJob, PickRefusal, PickedTask};
 use super::dispatch::DispatchOrigin;
 use super::downloads::journal::Journal;
+use super::downloads::queue_rows::Viewer;
 use super::downloads::source_tag::SourceTag;
-use super::downloads::sources::DownloadSource;
+use super::downloads::sources::{DownloadSource, SourceError};
 use super::downloads::store::{NewTask, TaskDetails, TaskRow};
-use super::edition::library_holds;
+use super::edition::EditionMode;
+use super::reason::Reason;
 use super::requests::error::RequestsError;
 use super::requests::ledger::{WantedWatch, WatchKind, WatchState};
 use super::requests::quota::QuotaLedger;
+use super::requests::service::add_held_albums;
 use super::requests::sqlite::WantedStore;
 use super::target::{SearchTarget, Targets};
 use crate::downloads::worker::DownloadWorker;
@@ -58,7 +61,7 @@ const SOURCE_TIMEOUT: Duration = Duration::from_secs(150);
 pub enum SearchReason {
     /// No source is turned on.
     NoSources,
-    /// Every source failed to answer.
+    /// One or more sources failed to answer and no copy was found.
     SourcesFailed,
     /// The server restarted while the search ran.
     Interrupted,
@@ -98,7 +101,7 @@ impl SearchReason {
     pub fn text(self) -> &'static str {
         match self {
             Self::NoSources => "No download source is turned on.",
-            Self::SourcesFailed => "None of your download sources answered the search.",
+            Self::SourcesFailed => "No copy found, and not every download source answered.",
             Self::Interrupted => "The search stopped because DroppedNeedle restarted.",
             Self::NothingFound => "No source has this album right now.",
             Self::Expired => "This search is from an older version of DroppedNeedle.",
@@ -109,10 +112,10 @@ impl SearchReason {
     pub fn action(self) -> &'static str {
         match self {
             Self::NoSources => {
-                "Turn on slskd, SABnzbd, NZBGet, Deemix or a plugin source in Settings, Download Client."
+                "Turn on slskd, SABnzbd, NZBGet, Deemix or a plugin source in Settings, Sources."
             }
             Self::SourcesFailed => {
-                "Check that your download clients are running and reachable, then search again."
+                "Check that your download clients and indexers are running, then search again."
             }
             Self::Interrupted | Self::Expired => "Search again.",
             Self::NothingFound => {
@@ -158,8 +161,9 @@ pub struct AlbumSearch {
 pub enum StartOutcome {
     /// The search runs as this job.
     Searching(String),
-    /// The library already holds the album; nothing was searched.
-    AlreadyInLibrary,
+    /// The server already holds the album; nothing was searched, and it is
+    /// in the caller's library (or waits for an admin) now.
+    AlreadyInLibrary(droppedneedle_catalog::local::models::LibraryPlace),
 }
 
 /// One job as its owner sees it.
@@ -173,6 +177,13 @@ pub struct JobView {
 }
 
 impl JobView {
+    /// Whether this search job is explicitly pinned to a release MBID.
+    pub fn edition_pinned(&self) -> bool {
+        self.payload
+            .as_ref()
+            .is_some_and(JobPayload::edition_pinned)
+    }
+
     /// Why the job sits where it does, when that needs explaining.
     pub fn reason(&self) -> Option<SearchReason> {
         if let Some(code) = self.row.error_message.as_deref() {
@@ -261,6 +272,18 @@ impl SearchJobs {
                 "Give the artist and the album title to search for.".to_owned(),
             ));
         }
+        let release_group_mbid = normalise_mbid(ask.release_group_mbid);
+        // The held door: an album the server holds whole joins the
+        // searcher's library and nothing is searched, with or without a
+        // source to search.
+        if let Some(group) = release_group_mbid.as_deref() {
+            let held = add_held_albums(self.store.db(), principal, &[group.to_ascii_lowercase()])
+                .await
+                .map_err(|error| SearchJobError::Internal(format!("{error:?}")))?;
+            if let Some(place) = held.into_values().next() {
+                return Ok(StartOutcome::AlreadyInLibrary(place));
+            }
+        }
         if !self.worker.settings_readable() {
             return Err(SearchJobError::Conflict(
                 crate::downloads::queue::SETTINGS_UNREADABLE.to_owned(),
@@ -273,15 +296,6 @@ impl SearchJobs {
                 reason.text(),
                 reason.action()
             )));
-        }
-        let release_group_mbid = normalise_mbid(ask.release_group_mbid);
-        if let Some(group) = release_group_mbid.as_deref() {
-            let held = library_holds(self.store.db().db(), group)
-                .await
-                .map_err(|error| SearchJobError::Internal(error.to_string()))?;
-            if held {
-                return Ok(StartOutcome::AlreadyInLibrary);
-            }
         }
         let job = NewJob {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -311,21 +325,21 @@ impl SearchJobs {
     /// Ask every source, store the ranked candidates, announce.
     async fn run(self: Arc<Self>, job: NewJob) {
         // With no edition asked for, folders are ranked against the album
-        // page's edition, which a pick then only prefers.
-        let (release_mbid, release_preferred) = match job.release_mbid.clone() {
-            Some(release) => (Some(release), false),
-            None => match job.release_group_mbid.as_deref() {
-                Some(group) => {
-                    // A person is waiting on the search.
-                    let preferred = self
-                        .targets
-                        .preferred_edition(group, RequestPriority::UserInitiated)
-                        .await;
-                    let found = preferred.is_some();
-                    (preferred, found)
-                }
-                None => (None, false),
-            },
+        // page's edition in AnyOfGroup mode, which a pick then only prefers.
+        let (mut release_mbid, edition_mode) = match job.release_mbid.clone() {
+            Some(release) => (Some(release), EditionMode::Pinned),
+            None => {
+                let preferred = match job.release_group_mbid.as_deref() {
+                    Some(group) => {
+                        // A person is waiting on the search.
+                        self.targets
+                            .preferred_edition(group, RequestPriority::UserInitiated)
+                            .await
+                    }
+                    None => None,
+                };
+                (preferred, EditionMode::AnyOfGroup)
+            }
         };
         let (tracklist, barcode) = match release_mbid.as_deref() {
             Some(release) => self.targets.edition_tracklist(release).await,
@@ -339,21 +353,46 @@ impl SearchJobs {
             barcode,
             wanted: Vec::new(),
             track: None,
-            release_preferred,
+            edition_mode,
             tracklist_unread: false,
+            is_upgrade: false,
+            held_tier: None,
         };
+        let policy_revision = self.worker.policy_revision();
         let sources = self.worker.sources_now();
-        let (candidates, failed) = search_sources(&sources, &target, &job.id).await;
+        let (mut candidates, failed, _) = search_sources(&sources, &target, &job.id).await;
+        let mut tracks_total = (!target.tracklist.is_empty()).then_some(target.tracklist.len());
+        if edition_mode == EditionMode::AnyOfGroup
+            && let Some(group) = job.release_group_mbid.as_deref()
+            && let Some(fit) = review::fit_other_edition(
+                &self.targets,
+                group,
+                edition_mode,
+                |release| {
+                    release_mbid
+                        .as_deref()
+                        .is_some_and(|tried| tried.eq_ignore_ascii_case(release))
+                },
+                RequestPriority::UserInitiated,
+                &mut candidates,
+            )
+            .await
+        {
+            release_mbid = Some(fit.release_mbid);
+            tracks_total = Some(fit.tracks);
+        }
         let count = candidates.len();
-        let (status, reason) = if count == 0 && failed > 0 && failed == sources.len() {
+        let (status, reason) = if count == 0 && failed > 0 {
             (JobStatus::Failed, Some(SearchReason::SourcesFailed.code()))
         } else {
             (JobStatus::Completed, None)
         };
         let payload = JobPayload {
             release_mbid,
-            release_preferred,
-            tracks_total: (!target.tracklist.is_empty()).then_some(target.tracklist.len()),
+            release_preferred: edition_mode == EditionMode::AnyOfGroup,
+            edition_mode: Some(edition_mode),
+            tracks_total,
+            policy_revision: Some(policy_revision),
             candidates,
         };
         match self.store.finish(&job.id, status, payload, reason).await {
@@ -509,14 +548,14 @@ impl SearchJobs {
                 release_mbid: payload
                     .release_mbid
                     .clone()
-                    .filter(|_| !payload.release_preferred),
+                    .filter(|_| payload.edition_mode() == EditionMode::Pinned),
                 year: row.year,
                 ..TaskDetails::default()
             },
             preferred_release: payload
                 .release_mbid
                 .clone()
-                .filter(|_| payload.release_preferred),
+                .filter(|_| payload.edition_mode() == EditionMode::AnyOfGroup),
             username: match &candidate.pin {
                 Pin::Soulseek { username, .. } => Some(username.clone()),
                 Pin::Release { .. } => None,
@@ -524,6 +563,11 @@ impl SearchJobs {
             source,
             candidate_index: i64::try_from(candidate_index).unwrap_or(i64::MAX),
             quality_waived: candidate.waives_quality(),
+            picker: Viewer {
+                user_id: principal.user_id().to_owned(),
+                admin: principal.is_admin(),
+            },
+            searched_at: row.created_at,
         };
         match self
             .store
@@ -641,15 +685,18 @@ impl SearchJobs {
                     .await
                     .map_err(refused)?;
             }
-            Some(WatchState::Stopped) => {
-                // The person just asked: wake it whoever's watch it is.
-                self.wanted
-                    .resume(&group, &row.user_id, true, now)
-                    .await
-                    .map_err(refused)?;
-            }
-            Some(WatchState::Watching) => {}
+            Some(WatchState::Stopped | WatchState::Watching) => {}
         }
+        self.wanted
+            .keep_watching(
+                &group,
+                &row.user_id,
+                principal.user_id(),
+                row.created_at as u64,
+                now,
+            )
+            .await
+            .map_err(refused)?;
         // The watch exists now: its seen candidates hang off it.
         if !seen.is_empty() {
             self.wanted
@@ -686,29 +733,39 @@ impl SearchJobs {
 
 /// Ask every source at once for the target's album. Candidates come back
 /// grouped by source in the order given (the configured try order), each
-/// source's best first, numbered in that order. Answers the candidates and
-/// how many sources failed or timed out; a failing source only drops its
-/// own group.
+/// source's best first, numbered in that order. Answers the candidates,
+/// how many sources failed or timed out, and whether one of them was away:
+/// any failure but a source that answered without its indexers or tracklist
+/// ([`Reason::SourceUnanswered`]). A failing source only drops its own group.
 pub async fn search_sources(
     sources: &[Arc<dyn DownloadSource>],
     target: &SearchTarget,
     job_id: &str,
-) -> (Vec<Candidate>, usize) {
+) -> (Vec<Candidate>, usize, bool) {
     let searches = sources.iter().map(|source| async move {
         let found = tokio::time::timeout(SOURCE_TIMEOUT, source.search(target)).await;
         (source.tag().to_string(), found)
     });
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut failed = 0;
+    let mut source_away = false;
     for (source, found) in futures_util::future::join_all(searches).await {
         match found {
             Ok(Ok(found)) => candidates.extend(found),
             Ok(Err(error)) => {
                 failed += 1;
+                source_away |= !matches!(
+                    error,
+                    SourceError::Rejected {
+                        reason: Reason::SourceUnanswered,
+                        ..
+                    }
+                );
                 tracing::warn!(job_id, source, %error, "album search: source failed");
             }
             Err(_) => {
                 failed += 1;
+                source_away = true;
                 tracing::warn!(job_id, source, "album search: source timed out");
             }
         }
@@ -716,7 +773,7 @@ pub async fn search_sources(
     for (index, candidate) in candidates.iter_mut().enumerate() {
         candidate.view.candidate_index = index;
     }
-    (candidates, failed)
+    (candidates, failed, source_away)
 }
 
 /// Why a job can no longer be picked from.
@@ -740,35 +797,123 @@ fn source_label(source: &str) -> String {
         .map_or_else(|_| source.to_owned(), |tag| tag.label().to_owned())
 }
 
-/// The candidate a person picked for this task, when `source` is about to
-/// make its first attempt at it. Anything unreadable is logged and the
-/// source searches as usual.
-pub async fn pinned(
+/// How long a finished search job's ranked candidates stay reusable for
+/// failover and cross-source switches (15 minutes).
+pub const CANDIDATE_REUSE_TTL_SECONDS: f64 = 15.0 * 60.0;
+
+/// How a download source should use the search job linked to a task.
+#[derive(Debug, Clone)]
+pub enum JobCandidatePlan {
+    /// First attempt of the exact candidate selected for this source.
+    /// Carries `tail`: remaining non-refused, non-empty candidates for the
+    /// same source (used immediately on offline peer or filtered-out review
+    /// pick when `!task.picked_by_person`).
+    Pinned { pin: Pin, tail: Vec<Candidate> },
+    /// Failover (`source_index > 0`) or cross-source switch (`source_index == 0`
+    /// on another source that the same fresh search job already searched).
+    /// Contains only non-refused, non-empty candidates for `source` in ranked
+    /// order. Never waives quality (`handle.pinned = false`).
+    CachedFailover(Vec<Candidate>),
+    /// No usable cached plan (no job, expired past the TTL, policy revision
+    /// changed, undecodable, or empty for `source`).
+    LiveSearch,
+}
+
+/// Resolve how `source` should use the search job linked to `task`, if any.
+/// Anything unreadable is logged and the source searches live.
+pub async fn job_candidates(
     journal: &Journal,
     task: &TaskRow,
     source: &SourceTag,
     source_index: i64,
-) -> Option<Pin> {
-    if source_index != 0 {
-        return None;
-    }
-    let job_id = task.search_job_id.as_deref()?;
-    let index = usize::try_from(task.candidate_index?).ok()?;
+    current_policy_revision: Option<i64>,
+) -> JobCandidatePlan {
+    let Some(job_id) = task.search_job_id.as_deref() else {
+        return JobCandidatePlan::LiveSearch;
+    };
     let job = match JobStore::new(journal.db().clone()).get(job_id).await {
         Ok(job) => job,
         Err(error) => {
             tracing::warn!(task_id = %task.id, %error, "picked candidate unreadable; searching instead");
-            return None;
+            return JobCandidatePlan::LiveSearch;
         }
     };
-    let Some(payload) = job.and_then(|job| JobPayload::decode(&job.blob)) else {
+    let Some(job) = job else {
         tracing::warn!(task_id = %task.id, job_id, "picked candidate's search is gone; searching instead");
-        return None;
+        return JobCandidatePlan::LiveSearch;
     };
-    payload
-        .candidates
-        .into_iter()
-        .nth(index)
-        .filter(|candidate| *source == candidate.view.source)
-        .map(|candidate| candidate.pin)
+    let Some(payload) = JobPayload::decode(&job.blob) else {
+        tracing::warn!(task_id = %task.id, job_id, "picked candidate's search payload unreadable; searching instead");
+        return JobCandidatePlan::LiveSearch;
+    };
+    let job_time = job.completed_at.unwrap_or(job.updated_at);
+    let now = journal.db().now_unix_f64();
+    let policy_current =
+        current_policy_revision.is_none() || payload.policy_revision == current_policy_revision;
+    let fresh =
+        policy_current && now >= job_time && (now - job_time) <= CANDIDATE_REUSE_TTL_SECONDS;
+
+    let remaining_for_source = |skip_index: Option<usize>| -> Vec<Candidate> {
+        payload
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, candidate)| {
+                Some(*i) != skip_index
+                    && *source == candidate.view.source
+                    && candidate.is_copy()
+                    && candidate.view.note.code != CandidateNoteCode::TurnedDownBefore
+            })
+            .map(|(_, candidate)| candidate.clone())
+            .collect()
+    };
+
+    if source_index == 0 {
+        let picked_index = task
+            .candidate_index
+            .and_then(|idx| usize::try_from(idx).ok());
+        if let Some(idx) = picked_index
+            && let Some(candidate) = payload.candidates.get(idx)
+            && *source == candidate.view.source
+        {
+            if !task.picked_by_person && !policy_current {
+                return JobCandidatePlan::LiveSearch;
+            }
+            let tail = if fresh {
+                remaining_for_source(Some(idx))
+            } else {
+                Vec::new()
+            };
+            return JobCandidatePlan::Pinned {
+                pin: candidate.pin.clone(),
+                tail,
+            };
+        }
+        if fresh {
+            let list = remaining_for_source(None);
+            if !list.is_empty() {
+                return JobCandidatePlan::CachedFailover(list);
+            }
+        }
+        return JobCandidatePlan::LiveSearch;
+    }
+
+    if !fresh {
+        return JobCandidatePlan::LiveSearch;
+    }
+    let skip = task
+        .candidate_index
+        .and_then(|idx| usize::try_from(idx).ok())
+        .filter(|&idx| {
+            payload
+                .candidates
+                .get(idx)
+                .is_some_and(|candidate| *source == candidate.view.source)
+        });
+    let list = remaining_for_source(skip);
+    if list.is_empty() {
+        JobCandidatePlan::LiveSearch
+    } else {
+        JobCandidatePlan::CachedFailover(list)
+    }
 }

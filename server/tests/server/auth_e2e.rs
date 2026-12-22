@@ -336,7 +336,11 @@ impl E2e {
             p.supervisor.clone(),
             jobs.precache_trigger(),
             crate::common::bundles::covers_at(p),
-            droppedneedle::appearance::store::AppearanceStore::new(p.db.clone(), p.clock.clone()),
+            droppedneedle::appearance::store::AppearanceStore::new(
+                p.db.clone(),
+                p.clock.clone(),
+                p.ids.clone(),
+            ),
             droppedneedle::admin::disk::disk_watch(p),
             droppedneedle_kernel::problems_ring::RecentProblems::new(),
         );
@@ -357,6 +361,8 @@ impl E2e {
             providers.github_repos.clone(),
         );
         let settings = crate::common::bundles::settings_closed(p);
+        let layouts = droppedneedle::layouts::wiring::LayoutsSetup::build(p);
+        let cards = droppedneedle::cards::wiring::CardsSetup::build(p);
         let setup = Arc::new(droppedneedle::setup::SetupFinder::new(
             p.http.lan_probe().clone(),
             droppedneedle::setup::SetupCandidates::all_at("http://127.0.0.1:9"),
@@ -376,6 +382,8 @@ impl E2e {
             compat,
             admin,
             settings,
+            layouts,
+            cards,
             setup,
             jobs,
             plugins,
@@ -898,6 +906,19 @@ async fn journey_b_admin_user_lifecycle() {
     let admin_auth = bearer(admin_token.as_str());
     let admin_headers = [("authorization", admin_auth.as_str())];
 
+    // The first admin sees the whole library; a new account starts as the
+    // install's defaults say.
+    assert_eq!(admin["library_mode"], json!("whole"));
+    let (status, body, _) = call(
+        e2e.router(),
+        "PUT",
+        "/api/v3/settings/new-accounts",
+        &admin_headers,
+        Some(json!({"library_mode": "own", "adds_need_approval": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
     // Admin creates a plain user.
     let (status, body, _) = call(
         e2e.router(),
@@ -909,6 +930,10 @@ async fn journey_b_admin_user_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["role"], json!("user"));
+    assert_eq!(
+        (&body["library_mode"], &body["adds_need_approval"]),
+        (&json!("own"), &json!(true))
+    );
     let molly_id = body["id"].as_str().expect("user id").to_owned();
     assert_ne!(molly_id, admin_id);
 
@@ -1262,6 +1287,7 @@ const PUBLIC_OPERATIONS: &[(&str, &str)] = &[
     // App connect's code trade: the one-time code and its PKCE verifier
     // are the credential.
     ("POST", "/api/v3/auth/app-connect/token"),
+    ("POST", "/api/v3/auth/app-connect/device"),
     // Token-identified callbacks from MusicBrainz and Spotify.
     ("GET", "/api/v3/library/contributions/musicbrainz/callback"),
     ("GET", "/api/v3/acquire/spotify/auth/callback"),
@@ -1346,6 +1372,12 @@ const EXCEPTIONS: &[(&str, &str, Exception, &str)] = &[
         "/api/v3/events/stream",
         Exception::StatusOnly,
         "the live event stream never ends",
+    ),
+    (
+        "GET",
+        "/api/v3/covers/album/{album_id}",
+        Exception::Raw,
+        "covers answer image bytes",
     ),
     (
         "GET",

@@ -11,7 +11,8 @@
 //! - `activity.changed`: [`revisions::start`], from the durable library
 //!   revisions (scans bump `scan`, identification bumps `identification`,
 //!   catalog writes bump `catalog`), read after the database commits.
-//! - `snapshot`: the presence registry, on every presence change.
+//! - `snapshot`: the presence registry, when the list changes and every few
+//!   seconds while something plays.
 //! - `wanted_*`, `auto_download_enqueued`, `request_imported`: the
 //!   acquisition flows, through their tick sink.
 //! - `playlist_imported`: the Spotify playlist import.
@@ -20,6 +21,8 @@
 //! - `downloads.changed`: [`downloads::start`], from the durable download
 //!   activity revision.
 //! - `cache.sync`: the library image precache, as it moves.
+//! - `jam_changed`, `jam_notice`: the Jam service, from inside the write
+//!   that changes a Jam ([`EventHub::notify_on_commit`]).
 //! - `concerts_new`, `personal_mix_refreshed`, `drop_import_updated`:
 //!   their features call [`EventHub::notify`] with the matching
 //!   [`UserNotice`].
@@ -30,17 +33,23 @@
 pub mod downloads;
 mod follow;
 pub mod hub;
+pub mod jam;
 pub mod model;
 pub mod revisions;
 pub(crate) mod sql;
 
 pub use hub::{EventHub, Subscription};
+pub use jam::{
+    JamAsk, JamChanged, JamFade, JamNotice, JamNoticeKind, JamPerson, JamPersonState, JamPlaying,
+    JamSong, JamSteerAction, PlayQueueTrack,
+};
 
 /// The event loops on the supervisor, always on from boot.
 pub const LOOPS: &[&str] = &[revisions::JOB_NAME, downloads::JOB_NAME];
 pub use model::{
     ActivityChanged, AutoDownloadEnqueued, CacheSyncProgress, ConcertsNew, DownloadProgress,
-    DownloadsChanged, DropImportUpdated, Event, NowPlayingEntry, NowPlayingSnapshot,
-    PersonalMixRefreshed, PlaylistImported, PlaylistSyncChanged, RequestImported, RequestsDecided,
+    DownloadsChanged, DropImportUpdated, Event, LayoutPolicyChanged, LayoutSharedChanged,
+    LibraryChangeReason, LibraryChanged, NowPlayingEntry, NowPlayingSnapshot, PersonalMixRefreshed,
+    PlayQueueChanged, PlaylistImported, PlaylistSyncChanged, RequestImported, RequestsDecided,
     SearchJobUpdated, StreamEvent, StreamHello, UserNotice, WantedNotice, new_event_id,
 };

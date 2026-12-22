@@ -22,9 +22,11 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use droppedneedle_acquire::db::AcquireDb;
 use droppedneedle_acquire::downloads::journal::Journal;
+use droppedneedle_acquire::downloads::sources::SourceError;
 use droppedneedle_acquire::downloads::store::NewTask;
 use droppedneedle_acquire::downloads::{DownloadSource, SourceHandle, SourceTag};
 use droppedneedle_acquire::plugin_source::{PluginDownloadSource, ReleasePolicy};
+use droppedneedle_acquire::reason::Reason;
 use droppedneedle_acquire::slskd::{
     DownloadPolicy, ReqwestSlskdHttp, SlskdClient, SlskdRepository,
 };
@@ -156,6 +158,7 @@ async fn slskd_conforms() {
             poll_interval: Duration::from_millis(10),
             ..DownloadPolicy::default()
         },
+        Arc::new(droppedneedle_kernel::clock::SystemClock),
     );
     let journal = journal_with_task("t-slskd", "Portishead", "Dummy").await;
     let source = Arc::new(SlskdSource::new(
@@ -391,7 +394,6 @@ async fn a_usenet_job_stays_with_the_client_that_took_it() {
         droppedneedle_acquire::test_support::deemix_wiring(
             &rig.settings,
             journal.db().clock().clone(),
-            &Providers::closed(),
         )
         .expect("deemix wiring"),
     );
@@ -448,6 +450,22 @@ async fn a_usenet_job_stays_with_the_client_that_took_it() {
         .expect("task inserts");
     let next = source.enqueue("t-next", 0).await.expect("enqueues");
     assert_eq!(next.nzo_id, "nzo-test-1", "SABnzbd took it: {next:?}");
+    rig.sab
+        .queue_job(&next.nzo_id, &next.job_name, "Queued", "10", "10", "0");
+    let parked = source.poll(&next).await.expect("SABnzbd queue reads");
+    assert!(parked.queued_at_client && !parked.has_active_transfer);
+    let absent = SourceHandle {
+        nzo_id: "nzo-absent".into(),
+        job_name: "absent-job".into(),
+        ..next.clone()
+    };
+    assert!(
+        !source
+            .poll(&absent)
+            .await
+            .expect("idle poll")
+            .queued_at_client
+    );
 
     rig.save(None, Some((&rig.sab_base, true)));
     let source = usenet();
@@ -810,32 +828,45 @@ async fn a_copy_turned_down_as_not_better_is_not_picked_again() {
     );
 }
 
-/// A discography pack whose title names the album ties with the right
-/// release on title and file count (this indexer sends no file count), and
-/// the indexer lists it first. The search lists the album before it, which
-/// is the order the automatic pick and the search review follow, and the
-/// pack is still there to pick.
+/// A pack of albums whose title names the album, and no edition marker such
+/// as "discography" or "box set", ties with the right release on title, and
+/// the indexer lists it first. The right release reports 45 files (the audio,
+/// PAR2 files and RAR volumes), a count that fits no ten-track list, and the
+/// indexer sends none for the pack. The search lists the album before it,
+/// which is the order the automatic pick and the search review follow, and
+/// the pack is still there to pick. A release far larger than the album can
+/// be in any format is listed last, refused for that reason, for a person to
+/// pick.
 #[tokio::test]
 async fn a_pack_listed_first_comes_after_the_album_it_ties_with() {
     use droppedneedle_acquire::downloads::plan::ExpectedTrack;
+    use droppedneedle_acquire::search_jobs::candidates::{CandidateRefusal, CandidateTier};
 
     const MIB: u64 = 1024 * 1024;
     let mock = SabnzbdMock::new();
     let (sab, _sab_server) = serve_loopback(mock.router()).await.expect("mock serves");
-    let item = |title: &str, size: u64| {
+    let item = |title: &str, size: u64, files: Option<u32>| {
+        let files = files
+            .map(|files| format!(r#"<newznab:attr name="files" value="{files}"/>"#))
+            .unwrap_or_default();
         format!(
             r#"<item><title>{title}</title><guid>{title}</guid>
    <enclosure url="{sab}/nzb/good" length="{size}" type="application/x-nzb"/>
    <newznab:attr name="category" value="3040"/>
-   <newznab:attr name="size" value="{size}"/></item>"#
+   <newznab:attr name="size" value="{size}"/>{files}</item>"#
         )
     };
     let body = format!(
         r#"<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
- <channel>{}{}</channel>
+ <channel>{}{}{}</channel>
 </rss>"#,
-        item("Portishead - Dummy [Discography] [FLAC]", 2400 * MIB),
-        item("Portishead - Dummy (1994) [FLAC]", 340 * MIB),
+        item("Portishead - Dummy [WEB] [FLAC]", 9000 * MIB, None),
+        item(
+            "Portishead - Dummy + Third + Portishead [FLAC]",
+            1100 * MIB,
+            None,
+        ),
+        item("Portishead - Dummy (1994) [FLAC]", 340 * MIB, Some(45)),
     );
     let (indexer, _indexer_server) = serve_loopback(Router::new().route(
         "/api",
@@ -878,12 +909,19 @@ async fn a_pack_listed_first_comes_after_the_album_it_ties_with() {
         titles,
         [
             "Portishead - Dummy (1994) [FLAC]",
-            "Portishead - Dummy [Discography] [FLAC]",
+            "Portishead - Dummy + Third + Portishead [FLAC]",
+            "Portishead - Dummy [WEB] [FLAC]",
         ]
     );
     assert!(
-        listed.iter().all(|candidate| !candidate.is_refused()),
-        "the size only orders: the download settings set no limit"
+        listed[..2].iter().all(|candidate| !candidate.is_refused()),
+        "the size only orders what the album can weigh: the download settings set no limit"
+    );
+    assert_eq!(listed[2].view.tier, CandidateTier::Refused);
+    assert_eq!(
+        listed[2].view.refusal,
+        vec![CandidateRefusal::TooLargeForAlbum],
+        "nothing weighs 9000 MiB at 40 minutes, in any format"
     );
 }
 
@@ -909,8 +947,10 @@ fn album(artist: &str, title: &str) -> SearchTarget {
         barcode: None,
         wanted: Vec::new(),
         track: None,
-        release_preferred: false,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
         tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
     }
 }
 
@@ -918,9 +958,10 @@ fn album(artist: &str, title: &str) -> SearchTarget {
 /// carrying an NZB link.
 async fn answers(who: &str, indexer: &dyn Indexer) {
     let target = album("Radiohead", "In Rainbows");
-    let hits = indexer.search(&IndexerQuery::Album(&target), USER).await;
-    assert!(!hits.is_empty(), "{who}: the indexer answers");
-    for hit in &hits {
+    let search = indexer.search(&IndexerQuery::Album(&target), USER).await;
+    assert!(search.complete, "{who}: a healthy indexer is complete");
+    assert!(!search.hits.is_empty(), "{who}: the indexer answers");
+    for hit in &search.hits {
         assert_eq!(hit.source, SourceTag::Usenet, "{who}");
         assert!(!hit.usenet.nzb_url.is_empty(), "{who}: {:?}", hit.usenet);
     }
@@ -942,37 +983,31 @@ fn public_grab_http() -> reqwest::Client {
         .clone()
 }
 
-/// A refused key is no releases, never a failure.
+/// A refused key is no releases and marks the search incomplete.
 async fn refused(who: &str, indexer: &dyn Indexer) {
     let target = album("Radiohead", "In Rainbows");
+    let search = indexer.search(&IndexerQuery::Album(&target), USER).await;
     assert!(
-        indexer
-            .search(&IndexerQuery::Album(&target), USER)
-            .await
-            .is_empty(),
-        "{who}: a refused key finds nothing"
+        search.hits.is_empty() && !search.complete,
+        "{who}: a refused key finds nothing and is incomplete"
     );
 }
 
-/// A 429 is no releases, and the indexer sits out for the `Retry-After`
-/// it was given.
+/// A 429 is no releases and incomplete, and the indexer sits out for the
+/// `Retry-After` it was given.
 async fn limited(who: &str, indexer: &dyn Indexer, searches: impl Fn() -> usize) {
     let target = album("Radiohead", "In Rainbows");
+    let first = indexer.search(&IndexerQuery::Album(&target), USER).await;
     assert!(
-        indexer
-            .search(&IndexerQuery::Album(&target), USER)
-            .await
-            .is_empty(),
-        "{who}: a 429 finds nothing"
+        first.hits.is_empty() && !first.complete,
+        "{who}: a 429 finds nothing and is incomplete"
     );
     let asked = searches();
     assert!(asked > 0, "{who}: the indexer was asked");
+    let second = indexer.search(&IndexerQuery::Album(&target), USER).await;
     assert!(
-        indexer
-            .search(&IndexerQuery::Album(&target), USER)
-            .await
-            .is_empty(),
-        "{who}: a limited indexer finds nothing"
+        second.hits.is_empty() && !second.complete,
+        "{who}: a limited indexer finds nothing and stays incomplete"
     );
     assert_eq!(
         searches(),
@@ -1028,6 +1063,15 @@ async fn prowlarr_on(scenario: ProwlarrScenario) -> Rig<ProwlarrIndexer, Prowlar
 
 /// Newznab and Prowlarr each answer, take a refused key as no releases,
 /// and sit out a 429 for its `Retry-After`.
+fn rejected_reason<T: std::fmt::Debug>(res: Result<T, SourceError>) -> Reason {
+    match res {
+        Err(SourceError::Rejected { reason, .. }) => reason,
+        other => panic!("expected SourceError::Rejected, got {other:?}"),
+    }
+}
+
+/// Nothing turned on is complete and empty; a silent indexer beats empty,
+/// loses to a hit, and an empty search stays NoSource.
 #[tokio::test]
 async fn indexers_conform() {
     let (indexer, _, _server) = newznab_on(NewznabScenario::DrunkenSlug).await;
@@ -1051,6 +1095,94 @@ async fn indexers_conform() {
     })
     .await;
     limited("prowlarr", &indexer, || mock.calls().len()).await;
+
+    // Nothing turned on is complete and empty, for both indexers, with no server.
+    let target = album("Radiohead", "In Rainbows");
+    let empty_newznab = NewznabIndexer::new(Vec::new(), WAIT, WAIT);
+    let empty_prowlarr = ProwlarrIndexer::new(None, vec![3040], false, WAIT, Duration::ZERO, WAIT);
+    for (who, indexer) in [
+        ("newznab none", &empty_newznab as &dyn Indexer),
+        ("prowlarr none", &empty_prowlarr as &dyn Indexer),
+    ] {
+        let search = indexer.search(&IndexerQuery::Album(&target), USER).await;
+        assert!(search.hits.is_empty() && search.complete, "{who}");
+    }
+
+    // UsenetSource search and enqueue with a fake indexer: silent + empty,
+    // silent + hit and all empty.
+    use droppedneedle_acquire::usenet::indexer::IndexerSearch;
+    use droppedneedle_acquire::usenet::newznab::{IndexerResult, UsenetRelease};
+    struct FakeIndexer(Vec<IndexerResult>, bool);
+    impl Indexer for FakeIndexer {
+        fn search<'a>(
+            &'a self,
+            _: &'a IndexerQuery<'a>,
+            _: RequestPriority,
+        ) -> futures_util::future::BoxFuture<'a, IndexerSearch> {
+            let (hits, complete) = (self.0.clone(), self.1);
+            Box::pin(async move { IndexerSearch { hits, complete } })
+        }
+    }
+    let (sab_base, _sab_server) = serve_loopback(SabnzbdMock::new().router())
+        .await
+        .expect("sab");
+    let sab_dir = ScratchDir::new("usenet-fake-indexer");
+    let hit = IndexerResult {
+        source: SourceTag::Usenet,
+        usenet: UsenetRelease {
+            indexer_id: "fake".into(),
+            indexer_name: "Fake".into(),
+            guid: "g1".into(),
+            title: "Radiohead - In Rainbows [FLAC]".into(),
+            nzb_url: "https://example.test/in-rainbows.nzb".into(),
+            size_bytes: 300_000_000,
+            category_ids: vec![3040],
+            grabs: None,
+            files: None,
+            usenet_date: None,
+            password: 0,
+        },
+    };
+    let mk = |hits, complete| -> Arc<dyn Indexer> { Arc::new(FakeIndexer(hits, complete)) };
+    let journal = journal_with_task("t-fake", "Radiohead", "In Rainbows").await;
+    let targets = no_targets(&journal).await;
+    for (label, indexers, expected) in [
+        (
+            "silent + empty",
+            vec![mk(vec![], false), mk(vec![], true)],
+            Some(Reason::SourceUnanswered),
+        ),
+        (
+            "silent + hit",
+            vec![mk(vec![], false), mk(vec![hit], true)],
+            None,
+        ),
+        ("all empty", vec![mk(vec![], true)], Some(Reason::NoSource)),
+    ] {
+        let source = UsenetSource::new(
+            sab_queue(&sab_base, &sab_dir).into(),
+            indexers,
+            test_policy(),
+            journal.clone(),
+            None,
+            targets.clone(),
+        );
+        let (s, e) = (
+            source.search(&target).await,
+            source.enqueue("t-fake", 0).await,
+        );
+        match expected {
+            None => assert!(s.is_ok_and(|h| !h.is_empty()) && e.is_ok(), "{label}"),
+            Some(Reason::SourceUnanswered) => {
+                assert_eq!(rejected_reason(s), Reason::SourceUnanswered, "{label}");
+                assert_eq!(rejected_reason(e), Reason::SourceUnanswered, "{label}");
+            }
+            Some(r) => {
+                assert!(s.is_ok_and(|h| h.is_empty()), "{label}");
+                assert_eq!(rejected_reason(e), r, "{label}");
+            }
+        }
+    }
 }
 
 /// slskd and Prowlarr take their key in a header and SABnzbd in the query,
@@ -1100,12 +1232,8 @@ async fn a_redirect_takes_no_key_elsewhere() {
         journal.clone(),
         no_targets(&journal).await,
         crate::common::bundles::idle_host_over(&db).await,
-        droppedneedle_acquire::test_support::deemix_wiring(
-            &settings,
-            db.clock().clone(),
-            &Providers::closed(),
-        )
-        .expect("deemix wiring"),
+        droppedneedle_acquire::test_support::deemix_wiring(&settings, db.clock().clone())
+            .expect("deemix wiring"),
     );
     let repo = clients
         .current()
@@ -1227,6 +1355,8 @@ class UsenetFeed:
         return ServiceStatus(status="ok")
 
     async def search_album(self, artist_name, album_title, year=None, track_count=None, *, timeout=30.0):
+        if album_title == "Boom":
+            raise RuntimeError("usenet feed down")
         return [
             IndexerResult(
                 source="usenet",
@@ -1255,7 +1385,7 @@ display_name = "Fault client"
 version = "1.0.0"
 api_version = 2
 entrypoint = "plugin:FaultClient"
-capabilities = ["download_client"]
+capabilities = ["download_client", "indexer"]
 description = "Fails every poll."
 author = "DroppedNeedle tests"
 
@@ -1263,6 +1393,10 @@ author = "DroppedNeedle tests"
 id = "download_client"
 source = "fault-client"
 display_name = "Fault client"
+
+[[capability]]
+id = "indexer"
+target_source = "plugin:fault-client"
 "#;
 
 const FAULT_CLIENT_PLUGIN: &str = r#"from droppedneedle_plugin import DownloadFailure, ServiceStatus, TaskHandle
@@ -1277,6 +1411,11 @@ class FaultClient:
 
     async def health_check(self) -> ServiceStatus:
         return ServiceStatus(status="ok")
+
+    async def search_album(self, artist_name, album_title, year=None, track_count=None, *, timeout=30.0):
+        if album_title == "Boom":
+            raise RuntimeError("plugin indexer down")
+        return []
 
     async def enqueue(self, request) -> TaskHandle:
         return TaskHandle(plugin_token=request.payload)
@@ -1474,13 +1613,110 @@ async fn plugins_conform() {
             .is_file()
     );
 
+    // A refused release counts toward NothingAllowed only while untried; once
+    // this download already tried it, failover ends as NoSource.
+    let strict_journal = journal_with_task("t-refused", "Test Artist", "Fixtures").await;
+    let strict = PluginDownloadSource::new(
+        rig.host.clone(),
+        "plugin:local-folder-client".to_owned(),
+        strict_journal.clone(),
+        ReleasePolicy {
+            usenet: UsenetPolicy::v2_defaults(),
+            ignored_terms: vec!["Fixtures".to_owned()],
+            required_terms: Vec::new(),
+            auto_accept: 0.70,
+            manual_min: 0.50,
+        },
+        no_targets(&strict_journal).await,
+    );
+    assert_eq!(
+        rejected_reason(strict.enqueue("t-refused", 0).await),
+        Reason::NothingAllowed
+    );
+    let mut tried_handle = SourceHandle::new(SourceTag::plugin("local-folder-client"));
+    tried_handle.release_identity = rig
+        ._dir
+        .join("music-source/Test Artist - Fixtures.flac")
+        .to_string_lossy()
+        .into_owned();
+    let tried_json = serde_json::to_string(&tried_handle).expect("handle encodes");
+    strict_journal
+        .run("test.seed_tried", move |store| {
+            store.insert_attempt(
+                "t-refused-a0",
+                "t-refused",
+                "plugin:local-folder-client",
+                0,
+                "",
+                &tried_json,
+                AttemptState::Complete,
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("tried attempt seeds");
+    assert_eq!(
+        rejected_reason(strict.enqueue("t-refused", 1).await),
+        Reason::NoSource
+    );
+
     // The plugin indexer feeding Usenet, on the same running host: only
-    // the release SABnzbd can fetch comes back.
+    // the release SABnzbd can fetch comes back, and a failing plugin indexer
+    // marks the search incomplete.
     let indexers = PluginIndexers::new(rig.host.clone());
     answers("plugin indexer", &indexers).await;
     let target = album("Radiohead", "In Rainbows");
-    let hits = indexers.search(&IndexerQuery::Album(&target), USER).await;
-    assert_eq!(hits.len(), 1, "a release without an NZB link is dropped");
+    let search = indexers.search(&IndexerQuery::Album(&target), USER).await;
+    assert!(search.complete);
+    assert_eq!(
+        search.hits.len(),
+        1,
+        "a release without an NZB link is dropped"
+    );
+
+    let boom = album("Radiohead", "Boom");
+    let failed_feed = indexers.search(&IndexerQuery::Album(&boom), USER).await;
+    assert!(failed_feed.hits.is_empty() && !failed_feed.complete);
+
+    // A failing plugin source answers Rejected(SourceUnanswered) on search and
+    // enqueue; a clean empty stays Ok([]) / NoSource.
+    let fault_journal = journal_with_task("t-fault-boom", "Radiohead", "Boom").await;
+    fault_journal
+        .run("test.seed_empty", |store| {
+            store.insert_task(
+                &NewTask {
+                    id: "t-fault-empty".into(),
+                    user_id: "u1".into(),
+                    artist_name: "Radiohead".into(),
+                    album_title: "Empty".into(),
+                    release_group_mbid: "rg-empty".into(),
+                    origin: "user".into(),
+                    retry_count: 0,
+                },
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("empty task seeds");
+    let fault_source = plugin_client(&rig, "fault-client", fault_journal).await;
+    assert_eq!(
+        rejected_reason(fault_source.search(&boom).await),
+        Reason::SourceUnanswered
+    );
+    assert_eq!(
+        rejected_reason(fault_source.enqueue("t-fault-boom", 0).await),
+        Reason::SourceUnanswered
+    );
+    assert!(
+        fault_source
+            .search(&album("Radiohead", "Empty"))
+            .await
+            .is_ok_and(|h| h.is_empty())
+    );
+    assert_eq!(
+        rejected_reason(fault_source.enqueue("t-fault-empty", 0).await),
+        Reason::NoSource
+    );
 
     // A plugin client's own word on whose fault a failure was.
     let worker_db = AcquireDb::scratch().expect("scratch db");
@@ -1540,14 +1776,18 @@ async fn plugins_conform() {
     )
     .await;
 
-    worker.run_once(1).await;
+    // One poll round fails each over.
+    worker.poll_once().await;
 
     let mut blocked: Vec<String> = journal
-        .read("test.quarantine", |store| store.list_quarantine())
+        .read_quarantine_set(
+            journal.db().now_unix_f64(),
+            droppedneedle_acquire::downloads::QUARANTINE_TTL_SECONDS,
+        )
         .await
         .expect("blocklist reads")
         .into_iter()
-        .map(|row| row.identity)
+        .map(|(_, identity)| identity)
         .collect();
     blocked.sort();
     assert_eq!(blocked, ["release-source", "release-unknown"]);
@@ -1594,6 +1834,8 @@ enum GrabAnswer {
     Nzb,
     /// A 429 with this `Retry-After`, then a real NZB.
     FirstPaced(u64),
+    /// This status and body, whatever the grab.
+    Fixed(StatusCode, &'static str),
 }
 
 /// A Newznab feed at `/api` listing one release, its grab link counting
@@ -1655,6 +1897,10 @@ async fn one_release_feed(title: &str, limits: &str, grab: GrabAnswer) -> Feed {
                                 NZB.to_owned(),
                             )
                                 .into_response(),
+                            GrabAnswer::Fixed(status, body) => {
+                                (status, [(header::CONTENT_TYPE, "application/xml")], body)
+                                    .into_response()
+                            }
                         }
                     }
                 }
@@ -1798,6 +2044,11 @@ async fn nzb_paced_retry_after_survives_the_source_seam() {
         feed.grabs.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "a capped grab is never sent"
+    );
+    // A manual search / review at a grab cap answers Rejected(SourceUnanswered).
+    assert_eq!(
+        rejected_reason(source.search(&album("Portishead", "Dummy")).await),
+        Reason::SourceUnanswered
     );
 
     let nzbget = NzbgetMock::new();
@@ -2058,6 +2309,694 @@ async fn paced_grabs_fall_over_and_pace_the_task_when_every_indexer_is_capped() 
         0,
         "no capped grab is sent"
     );
+}
+
+/// What an indexer answers for a release it no longer has.
+const GONE_300: &str =
+    r#"<?xml version="1.0" encoding="UTF-8"?><error code="300" description="No such item"/>"#;
+
+/// Indexer error that is not "no such item".
+const LIMIT_500: &str =
+    r#"<?xml version="1.0"?><error code="500" description="Request limit reached"/>"#;
+
+const FIRST_CHOICE: &str = "Portishead - Dummy (1994) [FLAC]";
+const SECOND_CHOICE: &str = "Portishead - Dummy (1994) [FLAC] [Remaster]";
+
+/// The Usenet client a walk hands its NZB to.
+enum Client {
+    Sabnzbd(SabnzbdMock),
+    Nzbget(NzbgetMock),
+}
+
+impl Client {
+    /// NZBs handed to the client so far.
+    fn handed_over(&self) -> usize {
+        match self {
+            Client::Sabnzbd(mock) => mock.state().add_file_requests.len(),
+            Client::Nzbget(mock) => mock.calls_to("append").len(),
+        }
+    }
+}
+
+/// Wraps an indexer and counts every `Indexer::search` call, independent of
+/// the inner indexer's search cache.
+struct CountedIndexer {
+    inner: NewznabIndexer,
+    searches: Arc<AtomicUsize>,
+}
+
+impl Indexer for CountedIndexer {
+    fn search<'a>(
+        &'a self,
+        query: &'a IndexerQuery<'a>,
+        priority: RequestPriority,
+    ) -> futures_util::future::BoxFuture<'a, droppedneedle_acquire::usenet::indexer::IndexerSearch>
+    {
+        self.searches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.search(query, priority)
+    }
+
+    fn grab_client(&self, indexer_id: &str) -> Option<NewznabClient> {
+        self.inner.grab_client(indexer_id)
+    }
+
+    fn grab_wait(&self) -> Option<Duration> {
+        self.inner.grab_wait()
+    }
+}
+
+fn counted_indexer(
+    id: &str,
+    client: NewznabClient,
+    priority: u32,
+) -> (Arc<dyn Indexer>, Arc<AtomicUsize>) {
+    let searches = Arc::new(AtomicUsize::new(0));
+    let indexer = Arc::new(CountedIndexer {
+        inner: NewznabIndexer::new(
+            vec![NewznabIndexerEntry {
+                client,
+                id: id.to_owned(),
+                name: id.to_owned(),
+                categories: vec![3040],
+                enabled: true,
+                priority,
+                limit: 100,
+            }],
+            WAIT,
+            WAIT,
+        ),
+        searches: Arc::clone(&searches),
+    }) as Arc<dyn Indexer>;
+    (indexer, searches)
+}
+
+/// A source over two indexers, each listing one release: the first choice
+/// answers its grab as `first` says, the second choice as `second` says.
+struct Pair {
+    source: UsenetSource,
+    journal: Arc<Journal>,
+    first: Feed,
+    second: Feed,
+    first_searches: Arc<AtomicUsize>,
+    second_searches: Arc<AtomicUsize>,
+    client: Client,
+    _servers: Vec<droppedneedle_testkit::usenet::ServerGuard>,
+    _dir: ScratchDir,
+}
+
+async fn pair(task_id: &str, first: GrabAnswer, second: GrabAnswer, nzbget: bool) -> Pair {
+    pair_with(task_id, first, second, "", nzbget).await
+}
+
+/// [`pair`] with the `<newznab:apilimits>` line the second indexer advertises.
+async fn pair_with(
+    task_id: &str,
+    first: GrabAnswer,
+    second: GrabAnswer,
+    second_limits: &str,
+    nzbget: bool,
+) -> Pair {
+    let clock = Arc::new(ManualClock::at(1_700_000_000_000));
+    let newznab = newznab_on_clock(&clock);
+    let first = one_release_feed(FIRST_CHOICE, "", first).await;
+    let second = one_release_feed(SECOND_CHOICE, second_limits, second).await;
+    let dir = ScratchDir::new("gone-pair");
+    let (client, queue, server) = if nzbget {
+        let mock = NzbgetMock::new();
+        let (base, server) = serve_loopback(mock.router()).await.expect("nzbget serves");
+        let queue = nzbget_queue(&base, dir.join("nzbget"));
+        (Client::Nzbget(mock), queue, server)
+    } else {
+        let mock = SabnzbdMock::new();
+        let (base, server) = serve_loopback(mock.router()).await.expect("sab serves");
+        let queue = sab_queue(&base, &dir);
+        (Client::Sabnzbd(mock), queue, server)
+    };
+    let journal = journal_with_task(task_id, "Portishead", "Dummy").await;
+    let (first_idx, first_searches) = counted_indexer(
+        "first",
+        newznab.client("first", "First", &format!("{}/api", first.base), "NZKEY"),
+        1,
+    );
+    let (second_idx, second_searches) = counted_indexer(
+        "second",
+        newznab.client("second", "Second", &format!("{}/api", second.base), "NZKEY"),
+        2,
+    );
+    let source = UsenetSource::new(
+        queue.into(),
+        vec![first_idx, second_idx],
+        test_policy(),
+        Arc::clone(&journal),
+        None,
+        no_targets(&journal).await,
+    );
+    Pair {
+        source,
+        journal,
+        first,
+        second,
+        first_searches,
+        second_searches,
+        client,
+        _servers: vec![server],
+        _dir: dir,
+    }
+}
+
+impl Pair {
+    /// How many times each indexer's `search` method was called.
+    fn searches(&self) -> (usize, usize) {
+        (
+            self.first_searches
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.second_searches
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// Zero the search counters before measuring one enqueue call.
+    fn reset_searches(&self) {
+        self.first_searches
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.second_searches
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many times each indexer was asked for its NZB.
+    fn grabs(&self) -> (usize, usize) {
+        let count = |feed: &Feed| feed.grabs.load(std::sync::atomic::Ordering::SeqCst);
+        (count(&self.first), count(&self.second))
+    }
+
+    /// The blocklist rows, as the Settings page lists them.
+    async fn blocked(&self) -> Vec<droppedneedle_acquire::downloads::store::QuarantineRow> {
+        self.journal
+            .read_quarantine_page(None, 50)
+            .await
+            .expect("quarantine reads")
+            .0
+    }
+}
+
+/// A release its indexer no longer has (code 300 under any 2xx or 4xx
+/// that is not a refused key or a limit, or a plain 404 or 410) is
+/// blocklisted as a failed download of the task's album, for 7 days, and
+/// the walk takes the next release, through SABnzbd and NZBGet alike.
+#[tokio::test]
+async fn a_release_gone_at_its_indexer_is_blocklisted_and_the_next_one_taken() {
+    use droppedneedle_acquire::downloads::quarantine::QuarantineReason;
+
+    let cases = [
+        ("300 under 200", StatusCode::OK, GONE_300, false),
+        ("NZBGet, 410", StatusCode::GONE, "", true),
+    ];
+    for (name, status, body, nzbget) in cases {
+        let rig = pair(
+            "t-gone",
+            GrabAnswer::Fixed(status, body),
+            GrabAnswer::Nzb,
+            nzbget,
+        )
+        .await;
+        let handle = rig.source.enqueue("t-gone", 0).await.expect(name);
+        assert_eq!(
+            handle.release_identity,
+            usenet_identity(SECOND_CHOICE, FEED_SIZE),
+            "{name}: the second release is handed over"
+        );
+        assert!(!handle.pinned, "{name}");
+        assert_eq!(rig.searches(), (1, 1), "{name}: one search per indexer");
+        assert_eq!(rig.grabs(), (1, 1), "{name}");
+        assert_eq!(
+            rig.client.handed_over(),
+            1,
+            "{name}: one NZB reaches the client"
+        );
+        let rows = rig.blocked().await;
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.source, "usenet", "{name}");
+        assert_eq!(
+            row.identity,
+            usenet_identity(FIRST_CHOICE, FEED_SIZE),
+            "{name}"
+        );
+        assert_eq!(row.release_group_mbid.as_deref(), Some("rg-1"), "{name}");
+        assert_eq!(
+            row.reason,
+            QuarantineReason::DownloadFailed.as_str(),
+            "{name}"
+        );
+        assert_eq!(row.reason_code, Some(Reason::DownloadFailed), "{name}");
+        // A retry of the album lifts the block, as for any failed download.
+        let cleared = rig
+            .journal
+            .run("test.retry", |store| {
+                store.delete_quarantine_for_album("rg-1")
+            })
+            .await
+            .expect("retry clears");
+        assert_eq!(cleared, 1, "{name}");
+    }
+}
+
+/// Every release gone: the task is rejected as a failed download, so the
+/// worker moves to the next source or settles it, never a 15-minute wait.
+/// A paced or capped indexer keeps the wait, and non-gone errors block
+/// nothing.
+#[tokio::test]
+async fn gone_releases_reject_the_task_unless_an_indexer_paced() {
+    let gone = GrabAnswer::Fixed(StatusCode::OK, GONE_300);
+    let rig = pair("t-all-gone", gone, gone, false).await;
+    let error = rig
+        .source
+        .enqueue("t-all-gone", 0)
+        .await
+        .expect_err("nothing is left");
+    assert!(
+        matches!(
+            error,
+            SourceError::Rejected {
+                reason: Reason::DownloadFailed,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(rig.searches(), (1, 1), "one search per indexer");
+    assert_eq!(rig.grabs(), (1, 1));
+    assert_eq!(rig.client.handed_over(), 0);
+    assert_eq!(rig.blocked().await.len(), 2, "both are blocklisted");
+
+    let rig = pair(
+        "t-gone-paced",
+        gone,
+        GrabAnswer::Fixed(StatusCode::TOO_MANY_REQUESTS, ""),
+        false,
+    )
+    .await;
+    let error = rig
+        .source
+        .enqueue("t-gone-paced", 0)
+        .await
+        .expect_err("one is gone, one is paced");
+    assert!(matches!(error, SourceError::Paced { .. }), "{error:?}");
+    assert_eq!(rig.searches(), (1, 1), "one search per indexer");
+    assert_eq!(
+        rig.blocked().await.len(),
+        1,
+        "only the gone release is blocklisted"
+    );
+
+    // One indexer is at its grab cap before the search (and so lists
+    // nothing): the task waits for the cap, and the cap is not asked.
+    let capped = r#"<newznab:apilimits apiCurrent="1" apiMax="100" grabCurrent="1" grabMax="1"/>"#;
+    let rig = pair_with(
+        "t-cap",
+        GrabAnswer::Fixed(StatusCode::NOT_FOUND, ""),
+        GrabAnswer::Nzb,
+        capped,
+        false,
+    )
+    .await;
+    let _ = rig.source.search(&album("Portishead", "Dummy")).await;
+    rig.reset_searches();
+    let error = rig
+        .source
+        .enqueue("t-cap", 0)
+        .await
+        .expect_err("the cap has to be waited out");
+    assert!(
+        matches!(
+            error,
+            SourceError::Paced {
+                retry_after: Some(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(rig.searches(), (1, 1), "one search per indexer");
+    assert_eq!(rig.grabs(), (1, 0), "the capped indexer is not asked");
+    assert_eq!(rig.blocked().await.len(), 1, "the gone release is blocked");
+
+    // Representative non-gone failures blocklist nothing, even with 404 or
+    // code 300.
+    for (name, status, body) in [
+        ("404 limit 500", StatusCode::NOT_FOUND, LIMIT_500),
+        ("401 gone 300", StatusCode::UNAUTHORIZED, GONE_300),
+    ] {
+        let rig = pair(
+            "t-other",
+            GrabAnswer::Fixed(status, body),
+            GrabAnswer::Fixed(status, body),
+            false,
+        )
+        .await;
+        let error = rig
+            .source
+            .enqueue("t-other", 0)
+            .await
+            .expect_err("the grab fails");
+        assert!(
+            matches!(error, SourceError::Unavailable(_)),
+            "{name}: {error:?}"
+        );
+        assert_eq!(rig.searches(), (1, 1), "{name}: one search per indexer");
+        assert!(rig.blocked().await.is_empty(), "{name}");
+    }
+}
+
+/// Link the pick of the release titled `title` to `task`, as the search
+/// review (or a person) makes it from the source's own listing.
+async fn pick_listed(
+    source: &UsenetSource,
+    journal: &Arc<Journal>,
+    task: &str,
+    title: &str,
+    by_person: bool,
+) {
+    use droppedneedle_acquire::search_jobs::store::{JobPayload, JobStatus, JobStore, NewJob};
+
+    let listed = source
+        .search(&album("Portishead", "Dummy"))
+        .await
+        .expect("searches");
+    let index = listed
+        .iter()
+        .position(|candidate| candidate.view.title == title)
+        .expect("the release is listed");
+    let jobs = JobStore::new(journal.db().clone());
+    jobs.insert(NewJob {
+        id: "job-1".to_owned(),
+        user_id: "u1".to_owned(),
+        artist_name: "Portishead".to_owned(),
+        album_title: "Dummy".to_owned(),
+        year: None,
+        release_group_mbid: Some("rg-1".to_owned()),
+        release_mbid: None,
+    })
+    .await
+    .expect("job inserts");
+    let payload = JobPayload {
+        candidates: listed,
+        ..JobPayload::default()
+    };
+    assert!(
+        jobs.finish("job-1", JobStatus::Completed, payload, None)
+            .await
+            .expect("job finishes")
+    );
+    let id = task.to_owned();
+    journal
+        .run("test.pick", move |store| {
+            store.link_candidate(
+                &id,
+                "usenet",
+                None,
+                "job-1",
+                i64::try_from(index).expect("index"),
+                by_person,
+                1_700_000_001.0,
+            )
+        })
+        .await
+        .expect("pick links");
+}
+
+/// A pick the automatic review made, gone at its indexer, is blocklisted
+/// and the walk takes another release, unpinned, reusing the same album
+/// search. One a person picked is blocklisted and rejected: no other
+/// Usenet release in its place. If the review's pick was the only release,
+/// the task fails as a failed download.
+#[tokio::test]
+async fn a_picked_release_gone_at_its_indexer_falls_through_only_for_the_review() {
+    for by_person in [false, true] {
+        let task = if by_person { "t-person" } else { "t-review" };
+        let gone = GrabAnswer::Fixed(StatusCode::GONE, "");
+        let rig = pair(task, gone, GrabAnswer::Nzb, false).await;
+        pick_listed(&rig.source, &rig.journal, task, FIRST_CHOICE, by_person).await;
+        rig.reset_searches();
+
+        let result = rig.source.enqueue(task, 0).await;
+        assert_eq!(
+            rig.searches(),
+            (1, 1),
+            "person={by_person}: one search per indexer"
+        );
+        assert_eq!(rig.blocked().await.len(), 1, "person={by_person}");
+        if by_person {
+            let error = result.expect_err("a person's pick is not swapped");
+            assert!(
+                matches!(
+                    error,
+                    SourceError::Rejected {
+                        reason: Reason::DownloadFailed,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(rig.grabs(), (1, 0), "no other release is fetched");
+            assert_eq!(rig.client.handed_over(), 0);
+        } else {
+            let handle = result.expect("the review's pick falls through");
+            assert_eq!(
+                handle.release_identity,
+                usenet_identity(SECOND_CHOICE, FEED_SIZE)
+            );
+            assert!(!handle.pinned, "the new release is no pick");
+            assert_eq!(rig.grabs(), (1, 1), "the gone release is asked once");
+            assert_eq!(rig.client.handed_over(), 1);
+        }
+    }
+
+    // The review's pick was the only release and it is gone: the task is
+    // rejected as a failed download, not as having no source.
+    let clock = Arc::new(ManualClock::at(1_700_000_000_000));
+    let newznab = newznab_on_clock(&clock);
+    let feed = one_release_feed(FIRST_CHOICE, "", GrabAnswer::Fixed(StatusCode::GONE, "")).await;
+    let dir = ScratchDir::new("gone-solo");
+    let mock = SabnzbdMock::new();
+    let (base, _server) = serve_loopback(mock.router()).await.expect("sab serves");
+    let journal = journal_with_task("t-solo", "Portishead", "Dummy").await;
+    let (only_idx, only_searches) = counted_indexer(
+        "only",
+        newznab.client("only", "Only", &format!("{}/api", feed.base), "NZKEY"),
+        1,
+    );
+    let source = UsenetSource::new(
+        sab_queue(&base, &dir).into(),
+        vec![only_idx],
+        test_policy(),
+        Arc::clone(&journal),
+        None,
+        no_targets(&journal).await,
+    );
+    pick_listed(&source, &journal, "t-solo", FIRST_CHOICE, false).await;
+    only_searches.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let error = source
+        .enqueue("t-solo", 0)
+        .await
+        .expect_err("nothing is left");
+    assert!(
+        matches!(
+            error,
+            SourceError::Rejected {
+                reason: Reason::DownloadFailed,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(only_searches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(feed.grabs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(mock.state().add_file_requests.is_empty());
+}
+
+/// A track task: the album's release is gone, the one for the title alone
+/// is there. The same call takes it, as a failover would, instead of
+/// settling the task as failed.
+#[tokio::test]
+async fn a_gone_album_release_leaves_the_title_release_to_the_same_call() {
+    use crate::common::acquire::FixedAlbums;
+    use droppedneedle_acquire::target::Targets;
+    use droppedneedle_acquire::target::lookup::{AlbumRelease, AlbumTrack, ReleaseCandidate};
+    use droppedneedle_acquire::usenet::indexer::IndexerSearch;
+    use droppedneedle_acquire::usenet::newznab::{IndexerResult, UsenetRelease};
+
+    /// An indexer listing one set of releases for an album query and
+    /// another for a title query, counting calls of each.
+    struct Split {
+        albums: Vec<IndexerResult>,
+        tracks: Vec<IndexerResult>,
+        album_searches: Arc<AtomicUsize>,
+        track_searches: Arc<AtomicUsize>,
+    }
+    impl Indexer for Split {
+        fn search<'a>(
+            &'a self,
+            query: &'a IndexerQuery<'a>,
+            _: RequestPriority,
+        ) -> futures_util::future::BoxFuture<'a, IndexerSearch> {
+            let hits = match query {
+                IndexerQuery::Album(_) => {
+                    self.album_searches
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.albums.clone()
+                }
+                IndexerQuery::Track { .. } => {
+                    self.track_searches
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.tracks.clone()
+                }
+            };
+            Box::pin(async move {
+                IndexerSearch {
+                    hits,
+                    complete: true,
+                }
+            })
+        }
+    }
+    let hit = |title: &str, url: String, size: u64| IndexerResult {
+        source: SourceTag::Usenet,
+        usenet: UsenetRelease {
+            indexer_id: "fake".into(),
+            indexer_name: "Fake".into(),
+            guid: title.into(),
+            title: title.into(),
+            nzb_url: url,
+            size_bytes: size,
+            category_ids: vec![3040],
+            grabs: None,
+            files: None,
+            usenet_date: None,
+            password: 0,
+        },
+    };
+    const REC: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const REL: &str = "cccccccc-0000-4000-8000-000000000001";
+    const RG: &str = "dddddddd-0000-4000-8000-000000000001";
+    let mock = SabnzbdMock::new();
+    let (base, _server) = serve_loopback(mock.router()).await.expect("sab serves");
+    let dir = ScratchDir::new("gone-title");
+    let journal = journal_with_task("t-other", "Portishead", "Dummy").await;
+    journal
+        .run("test.track", |store| {
+            store.insert_track_task(
+                &NewTask {
+                    id: "t-track".to_owned(),
+                    user_id: "u1".to_owned(),
+                    artist_name: "Portishead".to_owned(),
+                    album_title: "Roads".to_owned(),
+                    release_group_mbid: String::new(),
+                    origin: "user".to_owned(),
+                    retry_count: 0,
+                },
+                REC,
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("track task seeds");
+    let mut albums = FixedAlbums::default();
+    albums.recordings.insert(
+        REC.to_owned(),
+        vec![ReleaseCandidate {
+            id: REL.to_owned(),
+            status: Some("Official".to_owned()),
+            date: Some("1994-08-22".to_owned()),
+            release_group_mbid: RG.to_owned(),
+            primary_type: Some("Album".to_owned()),
+            secondary_types: Vec::new(),
+        }],
+    );
+    albums.releases.insert(
+        REL.to_owned(),
+        AlbumRelease {
+            id: REL.to_owned(),
+            title: "Dummy".to_owned(),
+            release_group_mbid: RG.to_owned(),
+            artist: "Portishead".to_owned(),
+            various_artists: false,
+            year: Some(1994),
+            barcode: None,
+            tracks: (1..=10)
+                .map(|n| AlbumTrack {
+                    disc: 1,
+                    position: n,
+                    title: if n == 1 {
+                        "Roads".to_owned()
+                    } else {
+                        format!("T{n}")
+                    },
+                    duration_seconds: Some(300.0),
+                    recording_mbid: format!("aaaaaaaa-0000-4000-8000-{n:012}"),
+                    release_track_mbid: format!("bbbbbbbb-0000-4000-8000-{n:012}"),
+                    isrcs: Vec::new(),
+                })
+                .collect(),
+        },
+    );
+    let targets = Arc::new(Targets::new(
+        journal.clone(),
+        Arc::new(albums),
+        crate::common::bundles::closed_catalog(journal.db().db()).await,
+    ));
+    let album_searches = Arc::new(AtomicUsize::new(0));
+    let track_searches = Arc::new(AtomicUsize::new(0));
+    let source = UsenetSource::new(
+        sab_queue(&base, &dir).into(),
+        vec![Arc::new(Split {
+            albums: vec![hit(
+                FIRST_CHOICE,
+                format!("{base}/nzb/missing"),
+                300_000_000,
+            )],
+            tracks: vec![hit(
+                "Portishead - Roads [FLAC]",
+                format!("{base}/nzb/good"),
+                30_000_000,
+            )],
+            album_searches: Arc::clone(&album_searches),
+            track_searches: Arc::clone(&track_searches),
+        })],
+        test_policy(),
+        journal.clone(),
+        None,
+        targets,
+    );
+
+    let handle = source
+        .enqueue("t-track", 0)
+        .await
+        .expect("the title's release is taken in the same call");
+    assert_eq!(
+        album_searches.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one album search"
+    );
+    assert_eq!(
+        track_searches.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one track search"
+    );
+    assert_eq!(
+        handle.release_identity,
+        usenet_identity("Portishead - Roads [FLAC]", 30_000_000)
+    );
+    assert_eq!(mock.state().add_file_requests.len(), 1);
+    let rows = journal
+        .read_quarantine_page(None, 10)
+        .await
+        .expect("quarantine reads")
+        .0;
+    assert_eq!(rows.len(), 1, "only the album's release is blocked");
+    assert_eq!(rows[0].identity, usenet_identity(FIRST_CHOICE, 300_000_000));
 }
 
 fn nzbget_queue(base: &str, mount: PathBuf) -> UsenetQueue {
@@ -2424,6 +3363,7 @@ fn slskd_source_for(
             poll_interval: Duration::from_millis(10),
             ..DownloadPolicy::default()
         },
+        journal.db().clock().clone(),
     );
     SlskdSource::new(Arc::new(repo), journal, targets)
 }
@@ -2508,6 +3448,73 @@ async fn slskd_discard_removes_enqueued_files_and_empty_folders_while_keeping_si
         "unrelated sibling kept"
     );
     assert!(shared_dir.is_dir(), "non-empty folder kept");
+}
+
+// Two attempts fetched the same track, and slskd filed each as a numbered
+// copy (`{name}_{ticks}{ext}`) beside the other. The first attempt's
+// cleanup removes the copy its landing read and leaves the second's, which
+// that attempt may not have landed yet (#897).
+#[tokio::test]
+async fn slskd_discard_removes_only_the_copy_its_landing_read() {
+    use droppedneedle_acquire::downloads::AttemptState;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-discard-own-copy");
+    let mount = dir.join("downloads");
+    let journal = journal_with_task("t-slskd-copies", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+
+    let album = mount.join("Dummy (1994)");
+    std::fs::create_dir_all(&album).expect("album dir");
+    let first = album.join("01 Mysterons_639000000000000001.flac");
+    let second = album.join("01 Mysterons_639000000000000002.flac");
+    std::fs::write(&first, b"flac-data").expect("first copy");
+    std::fs::write(&second, b"flac-data").expect("second copy");
+    let remote = r"@@music\Dummy (1994)\01 Mysterons.flac".to_owned();
+    mock.inject_transfer("peer", &remote, 9, "Completed, Succeeded", None, None);
+
+    let handle = |job: &str| SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![remote.clone()],
+        sizes: vec![9],
+        job_name: job.to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let (own, other) = (handle("slskd-own"), handle("slskd-other"));
+    for (id, attempt) in [("a-own", &own), ("a-other", &other)] {
+        let (id, job) = (id.to_owned(), attempt.job_name.clone());
+        let json = serde_json::to_string(attempt).expect("handle encodes");
+        journal
+            .run("test.attempt", move |store| {
+                store.insert_attempt(
+                    &id,
+                    "t-slskd-copies",
+                    "soulseek",
+                    0,
+                    &job,
+                    &json,
+                    AttemptState::InUse,
+                    1.0,
+                )
+            })
+            .await
+            .expect("attempt journals");
+    }
+
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets);
+    let landed = source.landed(&own).await.expect("lands");
+    assert_eq!(
+        landed
+            .files
+            .iter()
+            .map(|file| file.path.as_path())
+            .collect::<Vec<_>>(),
+        [first.as_path()]
+    );
+
+    assert!(source.discard(&own).await.expect("discard succeeds"));
+    assert!(!first.exists(), "the copy this attempt read is removed");
+    assert!(second.is_file(), "the other attempt's copy stays");
 }
 
 #[cfg(unix)]
@@ -2941,12 +3948,15 @@ fn acquire_source_gates() {
     let lines = acquire_code();
     // The one conversion.
     let tag_file = "downloads/source_tag.rs";
-    // Allowed lines, with the reason: Prowlarr's `protocol` field is
-    // Prowlarr's own wire value, not our stored text.
-    let allowed = [(
-        "usenet/prowlarr.rs",
-        "if !release.protocol.eq_ignore_ascii_case(\"usenet\") {",
-    )];
+    // Allowed lines, with the reason: Prowlarr's `protocol` field and slskd's
+    // 500 error bodies are third-party wire values, not our stored text.
+    let allowed = [
+        (
+            "usenet/prowlarr.rs",
+            "if !release.protocol.eq_ignore_ascii_case(\"usenet\") {",
+        ),
+        ("slskd/client.rs", "|| lower.contains(\"soulseek\")"),
+    ];
     let found: Vec<String> = lines
         .iter()
         .filter(|(file, _, code)| {
@@ -2972,4 +3982,827 @@ fn acquire_source_gates() {
         "Usenet backend matched outside the wiring:\n{}",
         found.join("\n")
     );
+}
+
+#[tokio::test]
+async fn slskd_progress_verifies_audio_on_disk_when_transfers_vanish() {
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-disk-fallback");
+    let mount = dir.join("downloads");
+    let album = mount.join("Album");
+    std::fs::create_dir_all(&album).expect("album dir");
+    std::fs::write(album.join("01 One.flac"), b"1234567890").expect("track 1");
+    std::fs::write(album.join("02 Two.flac"), b"abcdefghijkl").expect("track 2");
+
+    let journal = journal_with_task("t-disk-fallback", "Artist", "Album").await;
+    let targets = no_targets(&journal).await;
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone());
+
+    let f1 = r"@@music\Album\01 One.flac".to_owned();
+    let f2 = r"@@music\Album\02 Two.flac".to_owned();
+    // 0 transfers in slskd, distinct exact-size non-symlink audio files on disk -> completed!
+    let handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![f1.clone(), f2.clone()],
+        sizes: vec![10, 12],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let progress = source.poll(&handle).await.expect("poll succeeds");
+    assert!(progress.all_terminal, "disk fallback marks terminal");
+    assert!(progress.all_succeeded, "disk fallback marks succeeded");
+    assert_eq!(progress.files_completed, 2);
+    assert_eq!(progress.files_failed, 0);
+    assert_eq!(progress.downloaded_bytes, 22);
+    assert_eq!(progress.total_bytes, Some(22));
+    assert_eq!(progress.succeeded_filenames, vec![f1.clone(), f2.clone()]);
+
+    // Short handle.sizes (sizes.len() < filenames.len()) must fail closed.
+    let short_sizes = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![f1.clone(), f2.clone()],
+        sizes: vec![10],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let p_short = source.poll(&short_sizes).await.expect("poll succeeds");
+    assert!(!p_short.all_terminal, "short sizes must not upgrade");
+
+    // Truncated file under {mount}/{username}/ must fail closed.
+    let user_dir = mount.join("trunc_peer/StubAlbum");
+    std::fs::create_dir_all(&user_dir).expect("user dir");
+    std::fs::write(user_dir.join("01 Stub.flac"), b"short").expect("stub");
+    let stub_handle = SourceHandle {
+        username: "trunc_peer".to_owned(),
+        filenames: vec![r"@@music\StubAlbum\01 Stub.flac".to_owned()],
+        sizes: vec![100],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let p_stub = source.poll(&stub_handle).await.expect("poll succeeds");
+    assert!(!p_stub.all_terminal, "truncated file must not upgrade");
+
+    // Two distinct handle filenames resolving to the same single file on disk must fail closed.
+    let dup_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![
+            r"@@music\Album\01 One.flac".to_owned(),
+            r"@@other\Album\01 One.flac".to_owned(),
+        ],
+        sizes: vec![10, 10],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let p_dup = source.poll(&dup_handle).await.expect("poll succeeds");
+    assert!(
+        !p_dup.all_terminal,
+        "duplicate resolved path must not upgrade"
+    );
+
+    // Live Queued, Remotely transfers for all audio files must NOT trigger disk fallback
+    // even when exact-size files already exist on disk.
+    mock.inject_transfer_progress("peer", &f1, 10, 0, "Queued, Remotely", None, None);
+    mock.inject_transfer_progress("peer", &f2, 12, 0, "Queued, Remotely", None, None);
+    let p_queued = source.poll(&handle).await.expect("poll succeeds");
+    assert!(
+        !p_queued.all_terminal,
+        "queued live transfers must not complete prematurely from files on disk"
+    );
+    assert!(!p_queued.all_succeeded);
+
+    // An explicit transfer failure must NOT be overwritten into all_succeeded by disk fallback.
+    mock.reset();
+    mock.inject_transfer_progress("peer", &f1, 10, 0, "Completed, Errored", None, None);
+    let p_failed = source.poll(&handle).await.expect("poll succeeds");
+    assert!(
+        !p_failed.all_succeeded,
+        "explicit transfer failure must not be overwritten into all_succeeded"
+    );
+}
+
+#[tokio::test]
+async fn slskd_discard_skips_files_owned_by_active_sibling_attempt() {
+    use droppedneedle_acquire::downloads::AttemptState;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-discard-sibling");
+    let mount = dir.join("downloads");
+    let album = mount.join("Album");
+    std::fs::create_dir_all(&album).expect("album dir");
+    let track1 = album.join("01.flac");
+    let track2 = album.join("02.flac");
+    std::fs::write(&track1, b"123456").expect("track 1");
+    std::fs::write(&track2, b"abcdef").expect("track 2");
+
+    let journal = journal_with_task("t-sibling", "Artist", "Album").await;
+    let targets = no_targets(&journal).await;
+
+    // Cross-peer sibling with empty job_name: peerB holds Music\Album\01.flac under {mount}/Album/01.flac.
+    let sibling_cross = SourceHandle {
+        username: "peerB".to_owned(),
+        filenames: vec![r"FLAC\Album\01.flac".to_owned()],
+        sizes: vec![6],
+        job_name: String::new(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    // Same-peer sibling with empty job_name holding 02.flac.
+    let sibling_same = SourceHandle {
+        username: "peerA".to_owned(),
+        filenames: vec![r"Music\Album\02.flac".to_owned()],
+        sizes: vec![6],
+        job_name: String::new(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    for (id, sib) in [
+        ("a-sib-cross", &sibling_cross),
+        ("a-sib-same", &sibling_same),
+    ] {
+        let id = id.to_owned();
+        let json = serde_json::to_string(sib).expect("encode");
+        journal
+            .run("test.seed_sib", move |store| {
+                store.insert_attempt(
+                    &id,
+                    "t-sibling",
+                    "soulseek",
+                    1,
+                    "",
+                    &json,
+                    AttemptState::InUse,
+                    2.0,
+                )
+            })
+            .await
+            .expect("insert sibling");
+    }
+
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets);
+    // Attempt 1 (peerA, empty job_name, no stored_paths) discards: must NOT delete either sibling file.
+    let attempt1 = SourceHandle {
+        username: "peerA".to_owned(),
+        filenames: vec![
+            r"Music\Album\01.flac".to_owned(),
+            r"Music\Album\02.flac".to_owned(),
+        ],
+        sizes: vec![6, 6],
+        job_name: String::new(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&attempt1).await.expect("discard succeeds"));
+    assert!(
+        track1.is_file(),
+        "cross-peer sibling file in shared leaf dir must not be deleted"
+    );
+    assert!(
+        track2.is_file(),
+        "same-peer sibling file must not be deleted"
+    );
+}
+
+#[tokio::test]
+async fn soulseek_and_usenet_enforce_ignored_terms_required_terms_and_max_size_mb() {
+    use droppedneedle_acquire::downloads::SourceError;
+    use droppedneedle_acquire::reason::Reason;
+    use droppedneedle_acquire::search_jobs::candidates::{CandidateRefusal, CandidateTier};
+    use droppedneedle_acquire::search_jobs::store::{JobPayload, JobStatus, JobStore, NewJob};
+    use droppedneedle_kernel::runtime_config::sections::DownloadPolicy as SavedPolicy;
+
+    let mb = 1024 * 1024_i64;
+    let saved_slskd = SavedPolicy {
+        max_size_mb: 100,
+        ignored_terms: vec!["  Vinyl  ".to_owned(), String::new()],
+        required_terms: vec!["  WEB  ".to_owned()],
+        ..SavedPolicy::default()
+    };
+    let slskd_policy = DownloadPolicy {
+        search_timeout: Duration::from_secs(2),
+        completion_grace: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(10),
+        ..DownloadPolicy::from_saved(&saved_slskd)
+    };
+
+    // --- Soulseek ---
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let peer_entry = |peer: &str, path: &str, size: i64| {
+        json!({
+            "username": peer,
+            "hasFreeUploadSlot": true,
+            "uploadSpeed": 1_000_000,
+            "queueLength": 0,
+            "fileCount": 1,
+            "lockedFileCount": 0,
+            "lockedFiles": [],
+            "token": 1,
+            "files": [{
+                "filename": path,
+                "size": size,
+                "extension": "flac",
+                "bitDepth": 16,
+                "sampleRate": 44_100,
+                "length": 300
+            }]
+        })
+    };
+    let clean = peer_entry(
+        "clean-peer",
+        r"D:\Share\Vinyl\Portishead\Dummy (WEB)\01 Mysterons.flac",
+        30 * mb,
+    );
+    let ignored_leaf = peer_entry(
+        "ignored-leaf",
+        r"D:\Share\Portishead\Dummy (WEB) (Vinyl Rip)\01 Mysterons.flac",
+        30 * mb,
+    );
+    let ignored_file = peer_entry(
+        "ignored-file",
+        r"D:\Share\Portishead\Dummy (WEB)\01 Mysterons (Vinyl).flac",
+        30 * mb,
+    );
+    let missing_req = peer_entry(
+        "missing-req",
+        r"D:\Share\WEB\Portishead\Dummy (CD)\01 Mysterons.flac",
+        30 * mb,
+    );
+    let over_cap = peer_entry(
+        "over-cap",
+        r"D:\Share\Portishead\Dummy (WEB)\01 Mysterons.flac",
+        150 * mb,
+    );
+
+    mock.script_responses(vec![
+        over_cap.clone(),
+        ignored_leaf.clone(),
+        ignored_file.clone(),
+        missing_req.clone(),
+        clean.clone(),
+    ]);
+
+    let dir = ScratchDir::new("policy-terms-size");
+    let mount = dir.join("downloads");
+    std::fs::create_dir_all(&mount).expect("mount");
+    let make_slskd = |policy: DownloadPolicy, journal: Arc<Journal>, targets| {
+        let repo = SlskdRepository::new(
+            SlskdClient::new(ReqwestSlskdHttp::new(
+                reqwest::Client::new(),
+                &mock.base_url(),
+                MOCK_API_KEY,
+            )),
+            &mock.base_url(),
+            MOCK_API_KEY,
+            mount.clone(),
+            policy,
+            Arc::new(ManualClock::at(1_700_000_000_000)),
+        );
+        SlskdSource::new(Arc::new(repo), journal, targets)
+    };
+
+    let journal = journal_with_task("t-slskd-auto", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+    let source = make_slskd(slskd_policy.clone(), journal.clone(), targets.clone());
+
+    // Manual search: clean candidate first, refused candidates after with exact codes.
+    let target = SearchTarget {
+        artist: "Portishead".to_owned(),
+        album_title: "Dummy".to_owned(),
+        year: Some(1994),
+        tracklist: Vec::new(),
+        barcode: None,
+        wanted: Vec::new(),
+        track: None,
+        edition_mode: droppedneedle_acquire::edition::EditionMode::Pinned,
+        tracklist_unread: false,
+        is_upgrade: false,
+        held_tier: None,
+    };
+    let listed = source.search(&target).await.expect("manual search");
+    assert_eq!(listed.len(), 5);
+    assert_eq!(listed[0].view.username.as_deref(), Some("clean-peer"));
+    assert!(!listed[0].is_refused());
+    let refused_by_peer: HashMap<&str, (CandidateTier, Vec<CandidateRefusal>)> = listed[1..]
+        .iter()
+        .map(|cand| {
+            (
+                cand.view.username.as_deref().unwrap_or_default(),
+                (cand.view.tier, cand.view.refusal.clone()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        refused_by_peer["over-cap"],
+        (CandidateTier::Refused, vec![CandidateRefusal::OverSizeCap])
+    );
+    assert_eq!(
+        refused_by_peer["ignored-leaf"],
+        (CandidateTier::Refused, vec![CandidateRefusal::IgnoredTerm])
+    );
+    assert_eq!(
+        refused_by_peer["ignored-file"],
+        (CandidateTier::Refused, vec![CandidateRefusal::IgnoredTerm])
+    );
+    assert_eq!(
+        refused_by_peer["missing-req"],
+        (
+            CandidateTier::Refused,
+            vec![CandidateRefusal::RequiredTermMissing]
+        )
+    );
+
+    // Automatic enqueue skips all refused folders and picks clean-peer.
+    let handle = source.enqueue("t-slskd-auto", 0).await.expect("auto pick");
+    assert_eq!(handle.username, "clean-peer");
+
+    // Confirmed manual pick of a refused Soulseek candidate succeeds.
+    let jobs = JobStore::new(journal.db().clone());
+    jobs.insert(NewJob {
+        id: "job-slskd-refused".to_owned(),
+        user_id: "u1".to_owned(),
+        artist_name: "Portishead".to_owned(),
+        album_title: "Dummy".to_owned(),
+        year: Some(1994),
+        release_group_mbid: Some("rg-1".to_owned()),
+        release_mbid: None,
+    })
+    .await
+    .expect("job inserts");
+    let refused_idx = listed
+        .iter()
+        .position(|c| c.view.username.as_deref() == Some("ignored-leaf"))
+        .expect("ignored-leaf listed");
+    jobs.finish(
+        "job-slskd-refused",
+        JobStatus::Completed,
+        JobPayload {
+            candidates: listed.clone(),
+            ..JobPayload::default()
+        },
+        None,
+    )
+    .await
+    .expect("job finishes");
+    journal
+        .run("test.seed_manual_slskd", move |store| {
+            store.insert_task(
+                &NewTask {
+                    id: "t-slskd-manual".to_owned(),
+                    user_id: "u1".to_owned(),
+                    artist_name: "Portishead".to_owned(),
+                    album_title: "Dummy".to_owned(),
+                    release_group_mbid: "rg-1".to_owned(),
+                    origin: "user".to_owned(),
+                    retry_count: 0,
+                },
+                1_700_000_000.0,
+            )?;
+            store.link_candidate(
+                "t-slskd-manual",
+                &SourceTag::Soulseek.to_string(),
+                Some("ignored-leaf"),
+                "job-slskd-refused",
+                refused_idx as i64,
+                true,
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("manual task links");
+    let manual_handle = source
+        .enqueue("t-slskd-manual", 0)
+        .await
+        .expect("confirmed manual pick succeeds");
+    assert_eq!(manual_handle.username, "ignored-leaf");
+    assert!(manual_handle.pinned);
+
+    // Cached Soulseek failover refuses a cached candidate that fails a tightened policy.
+    let loose_source = make_slskd(
+        DownloadPolicy {
+            search_timeout: Duration::from_secs(2),
+            completion_grace: Duration::from_secs(2),
+            poll_interval: Duration::from_millis(10),
+            ..DownloadPolicy::default()
+        },
+        journal.clone(),
+        targets.clone(),
+    );
+    let loose_listed = loose_source.search(&target).await.expect("loose search");
+    // Place a distinct initial candidate at index 0, followed by all 4 disallowed
+    // peers and clean-peer last, so failover walks every policy-refused peer
+    // before accepting clean-peer without falling back to a live search.
+    let mut initial = loose_listed
+        .iter()
+        .find(|c| c.view.username.as_deref() == Some("over-cap"))
+        .expect("over-cap candidate")
+        .clone();
+    initial.view.username = Some("initial-peer".to_owned());
+    if let droppedneedle_acquire::search_jobs::candidates::Pin::Soulseek { username, .. } =
+        &mut initial.pin
+    {
+        *username = "initial-peer".to_owned();
+    }
+    let mut failover_candidates = vec![initial];
+    for wanted_peer in [
+        "over-cap",
+        "ignored-leaf",
+        "ignored-file",
+        "missing-req",
+        "clean-peer",
+    ] {
+        failover_candidates.push(
+            loose_listed
+                .iter()
+                .find(|c| c.view.username.as_deref() == Some(wanted_peer))
+                .unwrap_or_else(|| panic!("missing {wanted_peer} candidate"))
+                .clone(),
+        );
+    }
+    for (idx, cand) in failover_candidates.iter_mut().enumerate() {
+        cand.view.candidate_index = idx;
+    }
+    jobs.insert(NewJob {
+        id: "job-slskd-failover".to_owned(),
+        user_id: "u1".to_owned(),
+        artist_name: "Portishead".to_owned(),
+        album_title: "Dummy".to_owned(),
+        year: Some(1994),
+        release_group_mbid: Some("rg-1".to_owned()),
+        release_mbid: None,
+    })
+    .await
+    .expect("failover job inserts");
+    jobs.finish(
+        "job-slskd-failover",
+        JobStatus::Completed,
+        JobPayload {
+            candidates: failover_candidates,
+            ..JobPayload::default()
+        },
+        None,
+    )
+    .await
+    .expect("failover job finishes");
+    journal
+        .run("test.seed_failover_slskd", move |store| {
+            store.insert_task(
+                &NewTask {
+                    id: "t-slskd-failover".to_owned(),
+                    user_id: "u1".to_owned(),
+                    artist_name: "Portishead".to_owned(),
+                    album_title: "Dummy".to_owned(),
+                    release_group_mbid: "rg-1".to_owned(),
+                    origin: "user".to_owned(),
+                    retry_count: 0,
+                },
+                1_700_000_000.0,
+            )?;
+            store.link_candidate(
+                "t-slskd-failover",
+                &SourceTag::Soulseek.to_string(),
+                Some("initial-peer"),
+                "job-slskd-failover",
+                0,
+                false,
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("failover task links");
+    // Reset mock with empty responses and build a fresh SlskdSource (empty 5-min
+    // search cache) so any fallback to live search fails with NoSource instead of
+    // silently passing. cached_soulseek_allowed must skip over-cap, ignored-leaf,
+    // ignored-file, and missing-req, then accept clean-peer directly from cache.
+    mock.reset();
+    let failover_source = make_slskd(slskd_policy.clone(), journal.clone(), targets.clone());
+    let failover_handle = failover_source
+        .enqueue("t-slskd-failover", 1)
+        .await
+        .expect("cached failover picks only allowed peer without live search");
+    assert_eq!(failover_handle.username, "clean-peer");
+    assert!(!failover_handle.pinned);
+    assert!(
+        mock.search_texts().is_empty(),
+        "cached failover must not trigger a live slskd search, got {:?}",
+        mock.search_texts()
+    );
+
+    // When only refused folders exist on Soulseek, automatic enqueue rejects with NothingAllowed.
+    mock.reset();
+    mock.script_responses(vec![
+        over_cap.clone(),
+        ignored_leaf.clone(),
+        missing_req.clone(),
+    ]);
+    let only_refused_journal = journal_with_task("t-slskd-none", "Portishead", "Dummy").await;
+    let only_refused_source = make_slskd(
+        slskd_policy.clone(),
+        only_refused_journal.clone(),
+        no_targets(&only_refused_journal).await,
+    );
+    let err = only_refused_source
+        .enqueue("t-slskd-none", 0)
+        .await
+        .expect_err("only refused folders");
+    assert!(
+        matches!(
+            err,
+            SourceError::Rejected {
+                reason: Reason::NothingAllowed,
+                ..
+            }
+        ),
+        "expected NothingAllowed, got {err:?}"
+    );
+
+    // Huge max_size_mb = u64::MAX does not overflow on Soulseek.
+    let huge_slskd = make_slskd(
+        DownloadPolicy {
+            max_size_mb: u64::MAX,
+            ..DownloadPolicy::default()
+        },
+        only_refused_journal.clone(),
+        no_targets(&only_refused_journal).await,
+    );
+    let huge_listed = huge_slskd.search(&target).await.expect("u64::MAX search");
+    assert!(huge_listed.iter().all(|c| !c.is_refused()));
+
+    // --- Usenet ---
+    let sab = SabnzbdMock::new();
+    let (sab_base, _sab_server) = serve_loopback(sab.router()).await.expect("sab serves");
+    let nzb_url = format!("{sab_base}/nzb/good");
+    let build_feed = |items: Vec<(&str, &str, u64)>| {
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+ <channel>
+  <newznab:response offset="0" total="4"/>"#,
+        );
+        for (title, guid, size) in items {
+            xml.push_str(&format!(
+                r#"
+  <item>
+   <title>{title}</title>
+   <guid>{guid}</guid>
+   <enclosure url="{nzb_url}" length="{size}" type="application/x-nzb"/>
+   <newznab:attr name="category" value="3040"/>
+   <newznab:attr name="size" value="{size}"/>
+   <newznab:attr name="files" value="12"/>
+  </item>"#
+            ));
+        }
+        xml.push_str("\n </channel>\n</rss>");
+        Router::new().route(
+            "/api",
+            get(move || {
+                let body = xml.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/rss+xml")],
+                        body,
+                    )
+                }
+            }),
+        )
+    };
+    let (feed_base, _feed_server) = serve_loopback(build_feed(vec![
+        (
+            "Portishead - Dummy (1994) [WEB] [Vinyl] [FLAC]",
+            "u-ignored",
+            300 * 1024 * 1024,
+        ),
+        (
+            "Portishead - Dummy (1994) [CD] [FLAC]",
+            "u-missing",
+            300 * 1024 * 1024,
+        ),
+        (
+            "Portishead - Dummy (1994) [WEB] [FLAC] 24bit",
+            "u-oversize",
+            700 * 1024 * 1024,
+        ),
+        (
+            "Portishead - Dummy (1994) [WEB] [FLAC]",
+            "u-clean",
+            300 * 1024 * 1024,
+        ),
+    ]))
+    .await
+    .expect("feed serves");
+
+    let usenet_policy = UsenetPolicy {
+        max_size_mb: 500,
+        ignored_terms: vec!["vinyl".to_owned()],
+        required_terms: vec!["web".to_owned()],
+        ..test_policy()
+    };
+    let build_usenet = |feed_url: &str, policy: UsenetPolicy, journal: Arc<Journal>, targets| {
+        let entry = NewznabIndexerEntry {
+            client: newznab_indexers().client("idx", "Idx", &format!("{feed_url}/api"), "KEY"),
+            id: "idx".to_owned(),
+            name: "Idx".to_owned(),
+            categories: vec![3000, 3040],
+            enabled: true,
+            priority: 1,
+            limit: 100,
+        };
+        let indexer: Arc<dyn Indexer> = Arc::new(NewznabIndexer::new(
+            vec![entry],
+            Duration::from_secs(60),
+            WAIT,
+        ));
+        let sab_client = SabnzbdClient::new(
+            reqwest::Client::new(),
+            grab_http(),
+            public_grab_http(),
+            &sab_base,
+            "SABKEY",
+            1,
+            Duration::from_millis(10),
+        );
+        let sab_queue = Arc::new(SabnzbdQueue::new(
+            sab_client,
+            &sab_base,
+            "SABKEY",
+            mount.clone(),
+            policy.clone(),
+        ));
+        UsenetSource::new(
+            UsenetClients::new(UsenetQueue::Sabnzbd(sab_queue), None),
+            vec![indexer],
+            policy,
+            journal,
+            None,
+            targets,
+        )
+    };
+
+    let u_journal = journal_with_task("t-usenet-auto", "Portishead", "Dummy").await;
+    let u_targets = no_targets(&u_journal).await;
+    let u_source = build_usenet(
+        &feed_base,
+        usenet_policy.clone(),
+        u_journal.clone(),
+        u_targets.clone(),
+    );
+
+    // Manual search: clean release first, 3 refused releases after with exact codes.
+    let u_listed = u_source.search(&target).await.expect("usenet search");
+    assert_eq!(u_listed.len(), 4);
+    assert_eq!(
+        u_listed[0].view.title,
+        "Portishead - Dummy (1994) [WEB] [FLAC]"
+    );
+    assert!(!u_listed[0].is_refused());
+    let u_refused: HashMap<&str, (CandidateTier, Vec<CandidateRefusal>)> = u_listed[1..]
+        .iter()
+        .map(|cand| {
+            (
+                cand.view.title.as_str(),
+                (cand.view.tier, cand.view.refusal.clone()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        u_refused["Portishead - Dummy (1994) [WEB] [Vinyl] [FLAC]"],
+        (CandidateTier::Refused, vec![CandidateRefusal::IgnoredTerm])
+    );
+    assert_eq!(
+        u_refused["Portishead - Dummy (1994) [CD] [FLAC]"],
+        (
+            CandidateTier::Refused,
+            vec![CandidateRefusal::RequiredTermMissing]
+        )
+    );
+    assert_eq!(
+        u_refused["Portishead - Dummy (1994) [WEB] [FLAC] 24bit"],
+        (CandidateTier::Refused, vec![CandidateRefusal::OverSizeCap])
+    );
+
+    // Automatic enqueue skips refused releases and picks the clean release.
+    let u_handle = u_source
+        .enqueue("t-usenet-auto", 0)
+        .await
+        .expect("usenet auto pick");
+    assert_eq!(
+        u_handle.release_identity,
+        usenet_identity("Portishead - Dummy (1994) [WEB] [FLAC]", 300 * 1024 * 1024)
+    );
+
+    // Confirmed manual pick of a refused Usenet candidate succeeds.
+    let u_jobs = JobStore::new(u_journal.db().clone());
+    u_jobs
+        .insert(NewJob {
+            id: "job-usenet-refused".to_owned(),
+            user_id: "u1".to_owned(),
+            artist_name: "Portishead".to_owned(),
+            album_title: "Dummy".to_owned(),
+            year: Some(1994),
+            release_group_mbid: Some("rg-1".to_owned()),
+            release_mbid: None,
+        })
+        .await
+        .expect("usenet job inserts");
+    let u_refused_idx = u_listed
+        .iter()
+        .position(|c| c.view.title == "Portishead - Dummy (1994) [WEB] [Vinyl] [FLAC]")
+        .expect("vinyl release listed");
+    u_jobs
+        .finish(
+            "job-usenet-refused",
+            JobStatus::Completed,
+            JobPayload {
+                candidates: u_listed.clone(),
+                ..JobPayload::default()
+            },
+            None,
+        )
+        .await
+        .expect("usenet job finishes");
+    u_journal
+        .run("test.seed_manual_usenet", move |store| {
+            store.insert_task(
+                &NewTask {
+                    id: "t-usenet-manual".to_owned(),
+                    user_id: "u1".to_owned(),
+                    artist_name: "Portishead".to_owned(),
+                    album_title: "Dummy".to_owned(),
+                    release_group_mbid: "rg-1".to_owned(),
+                    origin: "user".to_owned(),
+                    retry_count: 0,
+                },
+                1_700_000_000.0,
+            )?;
+            store.link_candidate(
+                "t-usenet-manual",
+                &SourceTag::Usenet.to_string(),
+                None,
+                "job-usenet-refused",
+                u_refused_idx as i64,
+                true,
+                1_700_000_000.0,
+            )
+        })
+        .await
+        .expect("manual usenet task links");
+    let u_manual = u_source
+        .enqueue("t-usenet-manual", 0)
+        .await
+        .expect("confirmed manual usenet pick succeeds");
+    assert!(u_manual.pinned);
+    assert_eq!(
+        u_manual.release_identity,
+        usenet_identity(
+            "Portishead - Dummy (1994) [WEB] [Vinyl] [FLAC]",
+            300 * 1024 * 1024
+        )
+    );
+
+    // When only refused Usenet releases exist, automatic enqueue rejects with NothingAllowed.
+    let (only_refused_feed, _only_refused_server) = serve_loopback(build_feed(vec![
+        (
+            "Portishead - Dummy (1994) [WEB] [Vinyl] [FLAC]",
+            "u-ignored",
+            300 * 1024 * 1024,
+        ),
+        (
+            "Portishead - Dummy (1994) [CD] [FLAC]",
+            "u-missing",
+            300 * 1024 * 1024,
+        ),
+        (
+            "Portishead - Dummy (1994) [WEB] [FLAC] 24bit",
+            "u-oversize",
+            700 * 1024 * 1024,
+        ),
+    ]))
+    .await
+    .expect("refused feed serves");
+    let u_none_journal = journal_with_task("t-usenet-none", "Portishead", "Dummy").await;
+    let u_none_source = build_usenet(
+        &only_refused_feed,
+        usenet_policy,
+        u_none_journal.clone(),
+        no_targets(&u_none_journal).await,
+    );
+    let u_err = u_none_source
+        .enqueue("t-usenet-none", 0)
+        .await
+        .expect_err("only refused usenet releases");
+    assert!(
+        matches!(
+            u_err,
+            SourceError::Rejected {
+                reason: Reason::NothingAllowed,
+                ..
+            }
+        ),
+        "expected NothingAllowed, got {u_err:?}"
+    );
+
+    // Huge max_size_mb = u64::MAX does not overflow on Usenet.
+    let huge_usenet = build_usenet(
+        &only_refused_feed,
+        UsenetPolicy {
+            max_size_mb: u64::MAX,
+            ..test_policy()
+        },
+        u_none_journal.clone(),
+        no_targets(&u_none_journal).await,
+    );
+    let huge_u_listed = huge_usenet.search(&target).await.expect("u64::MAX usenet");
+    assert!(huge_u_listed.iter().all(|c| !c.is_refused()));
 }

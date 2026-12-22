@@ -1,5 +1,6 @@
 import { browser } from '$app/environment';
 import { clearPersistedQueryCache } from '$lib/queries/IndexedDbPersister.svelte';
+import { clearStoredMuxCursor } from '$lib/queries/events/MuxEventStream';
 import { forgetStoredMusicBrainzSourceScopes } from '$lib/queries/musicbrainz/sourceScope.svelte';
 import { queryClient } from '$lib/queries/QueryClient';
 import { authStore, LAST_USER_ID_KEY } from '$lib/stores/authStore.svelte';
@@ -19,6 +20,23 @@ const registeredSessionResets = new Set<SessionReset>();
 export function registerUserSessionReset(reset: SessionReset): () => void {
 	registeredSessionResets.add(reset);
 	return () => registeredSessionResets.delete(reset);
+}
+
+type LastWord = () => Promise<unknown>;
+const registeredLastWords = new Set<LastWord>();
+const LAST_WORDS_MS = 1000;
+
+/** Register what the server has to hear while the person is still signed in. */
+export function registerLastWord(say: LastWord): () => void {
+	registeredLastWords.add(say);
+	return () => registeredLastWords.delete(say);
+}
+
+/** Send them, before the call that signs the person out. A server that hangs does not hold that up. */
+export async function sayLastWords(): Promise<void> {
+	if (registeredLastWords.size === 0) return;
+	const said = Promise.allSettled([...registeredLastWords].map((say) => say()));
+	await Promise.race([said, new Promise((resolve) => setTimeout(resolve, LAST_WORDS_MS))]);
 }
 
 function runCleanupLeg(failures: unknown[], cleanup: () => void): void {
@@ -41,6 +59,7 @@ export async function clearUserSessionState(options: SessionCleanupOptions = {})
 	if (browser && clearLastUserId) {
 		runCleanupLeg(failures, () => localStorage.removeItem(LAST_USER_ID_KEY));
 	}
+	runCleanupLeg(failures, clearStoredMuxCursor);
 	runCleanupLeg(failures, forgetStoredMusicBrainzSourceScopes);
 	runCleanupLeg(failures, () => queryClient.clear());
 	if (clearAuth) runCleanupLeg(failures, () => authStore.clear());

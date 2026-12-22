@@ -78,6 +78,15 @@ impl Stream {
         assert!(!name.is_empty(), "an event frame: {frame:?}");
         (name, data)
     }
+
+    /// The next event, which waits for changes to gather: time skips ahead
+    /// to when they go out.
+    async fn gathered(&mut self) -> (String, Value) {
+        tokio::time::pause();
+        let event = self.event().await;
+        tokio::time::resume();
+        event
+    }
 }
 
 #[tokio::test]
@@ -85,6 +94,14 @@ async fn events_stream_journey_presence_notices_and_replay() {
     let e2e = E2e::open("events-stream").await;
     let state = e2e.state();
     let hub = state.events.clone();
+    tokio::spawn(
+        state
+            .media
+            .playback
+            .presence
+            .clone()
+            .run(Default::default()),
+    );
     let app = create_app(state);
 
     let (_, admin_token) =
@@ -129,9 +146,9 @@ async fn events_stream_journey_presence_notices_and_replay() {
         Some(json!({"track_name": "Meridian Dawn", "artist_name": "The Tests"})),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     for stream in [&mut admin, &mut molly] {
-        let (name, data) = stream.event().await;
+        let (name, data) = stream.gathered().await;
         assert_eq!(name, "snapshot");
         assert_eq!(data["sessions"].as_array().expect("sessions").len(), 1);
     }
@@ -160,7 +177,7 @@ async fn events_stream_journey_presence_notices_and_replay() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let (name, data) = admin.event().await;
+    let (name, data) = admin.gathered().await;
     assert_eq!(name, "snapshot", "the admin never sees molly's notice");
     assert_eq!(data["sessions"].as_array().expect("sessions").len(), 0);
 
@@ -192,4 +209,31 @@ async fn events_stream_journey_presence_notices_and_replay() {
             .is_none(),
         "closing the hub ends the stream with no notice replayed"
     );
+
+    // A heartbeat is answered with the boot and the newest event meant for
+    // its sender, so a page can tell that its stream has died.
+    hub.notify(
+        &molly_id,
+        UserNotice::PlaylistImported(PlaylistImported {
+            playlist_id: "playlist-2".to_owned(),
+            event_id: "import-2".to_owned(),
+        }),
+    );
+    let mut newest = Vec::new();
+    for token in [&admin_token, &molly_token] {
+        let auth = format!("Bearer {token}");
+        let (status, body, _) = call(
+            app.clone(),
+            "POST",
+            "/api/v3/now-playing",
+            &[("authorization", auth.as_str())],
+            Some(json!({"track_name": "Meridian Dawn", "artist_name": "The Tests"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["epoch"], epoch);
+        newest.push(body["seq"].as_u64().expect("newest event"));
+    }
+    assert_eq!(newest[0], late_seq, "molly's notice is not the admin's");
+    assert!(newest[1] > late_seq, "it is molly's");
 }

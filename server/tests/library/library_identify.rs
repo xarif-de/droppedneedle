@@ -16,7 +16,7 @@ use identify::models::IdentifyJob;
 use identify::models::JobState;
 use identify::models::{
     AlbumIdentity, AutomaticSeal, DecisionSource, IdentificationOutcome, IdentifyKind,
-    IdentityBrief, LocalAlbumFacts, LocalTrackFacts, RecallResult, ReviewState, TrackIdentity,
+    LocalAlbumFacts, LocalTrackFacts, RecallResult, ReviewState, TrackIdentity,
 };
 use identify::queue::{
     LEASE_SECONDS, PRIORITY_HISTORICAL_BACKLOG, PRIORITY_NEW_OR_CHANGED, PRIORITY_REVIEW_RETRY,
@@ -286,9 +286,7 @@ async fn automatic_identity_is_revisable() {
         .expect("identity");
     assert_eq!(identity.release_group_mbid.as_deref(), Some(GROUP_B));
     assert_eq!(identity.decision_source, DecisionSource::Automatic);
-    let brief = rig.service.identity_brief("album-1").unwrap();
-    assert!(brief.revisable);
-    assert_eq!(brief.protected_source, None);
+    assert!(identity.decision_source.is_revisable());
 }
 
 #[tokio::test]
@@ -385,9 +383,7 @@ async fn a_persons_match_survives_rescan() {
             assert_eq!(report.reason_code, "CHOSEN_EDITION_KEPT");
             assert_eq!(identity.row_revision, saved as u64);
             assert_eq!(report.review_id, None);
-            let brief: IdentityBrief = rig.service.identity_brief("album-1").unwrap();
-            assert!(!brief.revisable);
-            assert_eq!(brief.protected_source, Some(DecisionSource::Manual));
+            assert!(!identity.decision_source.is_revisable());
         }
     }
 }
@@ -493,6 +489,7 @@ async fn automatic_pass_skips_protected_track_rows() {
             local_track_id: "t2".to_owned(),
             provider: "musicbrainz".to_owned(),
             recording_mbid: Some(RECORDING_2.to_owned()),
+            release_mbid: None,
             release_track_mbid: None,
             decision_source: DecisionSource::Manual,
             row_revision: 7,
@@ -621,28 +618,6 @@ async fn review_approve_seals_manual_and_holds() {
         .expect("identity");
     assert_eq!(held.release_group_mbid.as_deref(), Some(GROUP_A));
     assert_eq!(held.decision_source, DecisionSource::Manual);
-}
-
-#[test]
-fn review_reject_keeps_tagged() {
-    let rig = rig_with_recall(RecallResult::default());
-    rig.seed_album(&album_facts("album-1", &[("t1", Some(RECORDING_1))]));
-    file_edition_review(&rig, "rev-1", "album-1");
-    let review = "rev-1";
-    assert!(rig.service.reject_candidates(review, "curator-1").unwrap());
-    assert!(!rig.service.reject_candidates(review, "curator-1").unwrap());
-    assert_eq!(
-        rig.service
-            .approve_candidate(review, "curator-1", &key(GROUP_A, RELEASE_A1)),
-        Ok(false)
-    );
-    assert_eq!(
-        rig.store.get(review).unwrap().expect("review").state,
-        ReviewState::Rejected
-    );
-    assert!(rig.store.album_identity("album-1").unwrap().is_none());
-    assert!(!rig.service.review_is_pending(review).unwrap());
-    assert!(rig.service.pending_reviews("album-1").unwrap().is_empty());
 }
 
 /// A live release needs confirmation: when the files carry no
@@ -798,6 +773,51 @@ fn queue_claims_by_priority() {
         .expect("claim");
     assert_eq!(first.id, "job-auto");
     assert_eq!(first.priority, PRIORITY_NEW_OR_CHANGED);
+
+    // Across live states the claim takes priority, then age, then insert
+    // order: a due deferred job and a running job whose lease lapsed
+    // compete with queued ones, and a deferred job not yet due waits. The
+    // deferred and queued jobs share an age, so insert order decides
+    // between states too.
+    let now = 120_000;
+    for (id, state, not_before, created) in [
+        ("job-deferred", "deferred", now - 1, 25),
+        ("job-waits", "deferred", now + 1, 10),
+        ("job-queued", "queued", 0, 25),
+        ("job-tie-b", "queued", 0, 40),
+        ("job-tie-a", "queued", 0, 40),
+    ] {
+        rig.db
+            .execute(
+                "INSERT INTO library_identify_jobs (id, local_album_id, kind, priority, state, \
+                 not_before_at, input_revision, idempotency_key, created_at, updated_at) \
+                 VALUES (?1, 'album-a', 'automatic', ?2, ?3, ?4, 'r', ?1, ?5, ?5)",
+                params![id, PRIORITY_NEW_OR_CHANGED, state, not_before, created],
+            )
+            .unwrap();
+    }
+    rig.db
+        .execute(
+            "UPDATE library_identify_jobs SET created_at = 30 WHERE id = 'job-auto'",
+            [],
+        )
+        .unwrap();
+    let order: Vec<String> =
+        std::iter::from_fn(|| rig.store.claim(now, LEASE_SECONDS * 1000).unwrap())
+            .map(|job| job.id)
+            .collect();
+    assert_eq!(
+        order,
+        [
+            "job-deferred",
+            "job-queued",
+            "job-auto",
+            "job-tie-b",
+            "job-tie-a",
+            "job-manual",
+            "job-backlog",
+        ]
+    );
 }
 
 #[test]
@@ -2441,6 +2461,7 @@ fn a_continuation_backlog_moves_in_bounded_turns() {
             local_track_id: "t1".to_owned(),
             provider: "musicbrainz".to_owned(),
             recording_mbid: Some(RECORDING_1.to_owned()),
+            release_mbid: None,
             release_track_mbid: Some("rt-1".to_owned()),
             decision_source: DecisionSource::Automatic,
             row_revision: 1,
@@ -3267,6 +3288,7 @@ fn resealing_an_unchanged_match_writes_nothing() {
                 local_track_id: (*file).to_owned(),
                 provider: "musicbrainz".to_owned(),
                 recording_mbid: Some((*recording).to_owned()),
+                release_mbid: None,
                 release_track_mbid: Some(format!("rt-{file}")),
                 decision_source: DecisionSource::Automatic,
                 row_revision: 0,
@@ -3383,6 +3405,7 @@ fn resealing_the_held_release_keeps_its_bookkeeping_and_revisions() {
                 local_track_id: (*file).to_owned(),
                 provider: "musicbrainz".to_owned(),
                 recording_mbid: Some((*recording).to_owned()),
+                release_mbid: None,
                 release_track_mbid: Some(format!("rt-{file}")),
                 decision_source: DecisionSource::Automatic,
                 row_revision: 0,
@@ -3496,6 +3519,7 @@ fn an_automatic_placement_never_takes_a_persons_track() {
             local_track_id: "t2".to_owned(),
             provider: "musicbrainz".to_owned(),
             recording_mbid: Some(RECORDING_2.to_owned()),
+            release_mbid: None,
             release_track_mbid: Some("rt-t2".to_owned()),
             decision_source: DecisionSource::Automatic,
             row_revision: 1,
@@ -3538,6 +3562,7 @@ fn an_admin_undo_keeps_the_persons_undo() {
                     local_track_id: track.to_owned(),
                     provider: "musicbrainz".to_owned(),
                     recording_mbid: Some(RECORDING_1.to_owned()),
+                    release_mbid: None,
                     release_track_mbid: Some(format!("rt-{track}")),
                     decision_source: DecisionSource::Automatic,
                     row_revision: 1,
@@ -3644,6 +3669,7 @@ fn an_admin_undo_keeps_the_persons_undo() {
             local_track_id: "t3".to_owned(),
             provider: "musicbrainz".to_owned(),
             recording_mbid: Some(RECORDING_1.to_owned()),
+            release_mbid: None,
             release_track_mbid: Some("rt-t3".to_owned()),
             decision_source: DecisionSource::Automatic,
             row_revision: 1,
@@ -3780,7 +3806,9 @@ fn an_automatic_edition_undo_outlives_a_later_track() {
 
 /// A download landing on an album a person detached, or on a guess the
 /// files' tags contradict, keeps the album's row and flag as they are: the
-/// landing adds its files and their recordings only.
+/// landing adds its files and their recordings only, dropping a placement
+/// left from an earlier match. A landing on an album with no flag places
+/// its file on the release it names.
 #[test]
 fn a_landing_keeps_a_detach_and_a_named_group_flag() {
     use droppedneedle_library::identity::{ImportedFile, ReleaseIdentity, adopt_import};
@@ -3798,6 +3826,7 @@ fn a_landing_keeps_a_detach_and_a_named_group_flag() {
     // would otherwise take as confirming it.
     tagged_album(&rig, "album-1", "t1", GROUP_A);
     tagged_album(&rig, "album-2", "t2", GROUP_B);
+    tagged_album(&rig, "album-3", "t3", GROUP_A);
     rig.run(&format!(
         "INSERT INTO library_album_match_state (local_album_id, state, reason_code, \
          candidates_json, updated_at) VALUES \
@@ -3805,9 +3834,21 @@ fn a_landing_keeps_a_detach_and_a_named_group_flag() {
          ('album-2', 'unconfirmed', 'NAMED_GROUP_DIFFERS', '[]', 0); \
          INSERT INTO local_album_external_identities (local_album_id, provider, \
          release_group_mbid, release_mbid, decision_source, selected_at, row_revision) \
-         VALUES ('album-2', 'musicbrainz', '{GROUP_A}', '{RELEASE_A1}', 'automatic', 0, 1);"
+         VALUES ('album-2', 'musicbrainz', '{GROUP_A}', '{RELEASE_A1}', 'automatic', 0, 1); \
+         INSERT INTO local_track_external_identities (local_track_id, provider, \
+         recording_mbid, release_mbid, release_track_mbid, decision_source, selected_at, \
+         row_revision) VALUES ('t2', 'musicbrainz', '{RECORDING_1}', '{RELEASE_A1}', \
+         'rt-old', 'automatic', 0, 1);"
     ));
-    for (album, track) in [("album-1", "t1"), ("album-2", "t2")] {
+    for (album, track, placed) in [
+        ("album-1", "t1", "- - -/- automatic 1"),
+        ("album-2", "t2", "- - -/- automatic 2"),
+        (
+            "album-3",
+            "t3",
+            &format!("{RELEASE_A1} rt-landed -/- automatic 1"),
+        ),
+    ] {
         let before: Vec<String> = rig
             .identity_tables(album)
             .into_iter()
@@ -3828,16 +3869,19 @@ fn a_landing_keeps_a_detach_and_a_named_group_flag() {
         });
         assert_eq!(adopted, Ok(()));
         let tables = rig.identity_tables(album);
+        assert!(
+            tables.contains(&format!("track {track} {RECORDING_1} {placed}")),
+            "{album}: {tables:?}"
+        );
+        if album == "album-3" {
+            continue;
+        }
         let after: Vec<String> = tables
             .iter()
             .filter(|line| !line.starts_with("track "))
             .cloned()
             .collect();
         assert_eq!(after, before, "{album}");
-        assert!(
-            tables.contains(&format!("track {track} {RECORDING_1} - - -/- automatic 1")),
-            "{album}: {tables:?}"
-        );
     }
 }
 
@@ -3863,6 +3907,7 @@ fn no_revisable_row_is_left_on_a_release_the_album_left() {
         local_track_id: file.to_owned(),
         provider: "musicbrainz".to_owned(),
         recording_mbid: Some(recording.to_owned()),
+        release_mbid: None,
         release_track_mbid: Some(format!("rt-{file}")),
         decision_source: DecisionSource::Automatic,
         row_revision: 1,
@@ -4112,6 +4157,7 @@ fn album_history_lists_sealed_editions_and_a_withdrawn_match() {
                     local_track_id: "t1".to_owned(),
                     provider: "musicbrainz".to_owned(),
                     recording_mbid: Some(RECORDING_1.to_owned()),
+                    release_mbid: None,
                     release_track_mbid: Some("rt-t1".to_owned()),
                     decision_source: DecisionSource::Automatic,
                     row_revision: 1,
@@ -4859,6 +4905,7 @@ async fn person_commands_leave_what_their_rule_says() {
                         local_track_id: track.to_owned(),
                         provider: "musicbrainz".to_owned(),
                         recording_mbid: Some(RECORDING_1.to_owned()),
+                        release_mbid: None,
                         release_track_mbid: Some(format!("rt-{track}")),
                         decision_source: DecisionSource::Automatic,
                         row_revision: 1,
@@ -6213,4 +6260,210 @@ async fn cached_musicbrainz_reuses_provider_cache_across_methods() {
             .map(|s| s.url.as_str())
             .collect::<Vec<_>>()
     );
+
+    // A 200 that does not decode (e.g. headerless HTML) is Unanswered, not
+    // Refused, and is never kept in ProviderCacheStore: a following valid
+    // JSON reply succeeds.
+    const REL_DECODE: &str = "66666666-6666-4666-8666-666666666666";
+    const ART_DECODE: &str = "77777777-7777-4777-8777-777777777777";
+    wire.answer(&format!("{MB}/release/{REL_DECODE}"), 200, &[], "not json");
+    wire.answer(
+        &format!("{MB}/release/{REL_DECODE}"),
+        200,
+        &json,
+        format!(
+            r#"{{"id":"{REL_DECODE}","title":"Kid A","date":"2000-10-02","artist-credit":[{{"name":"Radiohead","joinphrase":"","artist":{{"id":"{ART_DECODE}","name":"Radiohead"}}}}],"release-group":{{"id":"{RG}","title":"Kid A","primary-type":"Album","secondary-types":[]}},"media":[{{"position":1,"track-count":1,"tracks":[{{"id":"55555555-5555-4555-8555-555555555556","position":1,"title":"Everything","recording":{{"id":"{REC}","title":"Everything"}}}}]}}]}}"#
+        ),
+    );
+    wire.answer(&format!("{MB}/artist/{ART_DECODE}"), 200, &[], "not json");
+    wire.answer(
+        &format!("{MB}/artist/{ART_DECODE}"),
+        200,
+        &json,
+        format!(r#"{{"id":"{ART_DECODE}","name":"Radiohead"}}"#),
+    );
+    assert!(
+        mb.release_answer(REL_DECODE).await.is_err(),
+        "undecodable 200 release must be Unanswered, not Refused"
+    );
+    assert!(
+        mb.canonical_artist(ART_DECODE).await.is_err(),
+        "undecodable 200 artist must be Unanswered, not Refused"
+    );
+    assert!(
+        matches!(
+            mb.release_answer(REL_DECODE).await,
+            Ok(ReleaseAnswer::Found(_))
+        ),
+        "undecodable 200 release was not cached"
+    );
+    assert!(
+        matches!(
+            mb.canonical_artist(ART_DECODE).await,
+            Ok(ArtistAnswer::Current { .. })
+        ),
+        "undecodable 200 artist was not cached"
+    );
+
+    // A 200 HTML web page is also Unanswered (with 30 s retry-after) and not
+    // kept in ProviderCacheStore. Use a fresh un-rested Providers over the
+    // same cache for the follow-up so the test does not wait 30 s.
+    const REL_PAGE: &str = "88888888-8888-4888-8888-888888888888";
+    const PAGE: &[(&str, &str)] = &[("content-type", "text/html; charset=utf-8")];
+    wire.answer(
+        &format!("{MB}/release/{REL_PAGE}"),
+        200,
+        PAGE,
+        "<title>Verifying your browser</title>",
+    );
+    wire.answer(
+        &format!("{MB}/release/{REL_PAGE}"),
+        200,
+        &json,
+        format!(
+            r#"{{"id":"{REL_PAGE}","title":"Amnesiac","date":"2001-06-04","artist-credit":[{{"name":"Radiohead","joinphrase":"","artist":{{"id":"{ARTIST}","name":"Radiohead"}}}}],"release-group":{{"id":"{RG}","title":"Amnesiac","primary-type":"Album","secondary-types":[]}},"media":[{{"position":1,"track-count":1,"tracks":[{{"id":"55555555-5555-4555-8555-555555555557","position":1,"title":"Packt","recording":{{"id":"{REC}","title":"Packt"}}}}]}}]}}"#
+        ),
+    );
+    let page_providers = Providers::unpaced(wire.clone());
+    let page_mb = CachedMusicBrainz::new(
+        &page_providers.musicbrainz,
+        LiveSource::new(store.live(), MB, MB),
+        providers.cache.clone(),
+        RequestPriority::BackgroundSync,
+    );
+    let page_err = page_mb
+        .release_answer(REL_PAGE)
+        .await
+        .expect_err("200 HTML page must be Unanswered");
+    assert_eq!(page_err.retry_after_secs, Some(30.0));
+    assert!(
+        matches!(
+            mb.release_answer(REL_PAGE).await,
+            Ok(ReleaseAnswer::Found(_))
+        ),
+        "200 HTML page was not cached"
+    );
+
+    // A genuine JSON 400 refusal and a valid JSON answer with a wrong-typed
+    // field both stay Refused and ARE kept in ProviderCacheStore (a second
+    // call does not hit the wire).
+    const REL_BAD: &str = "99999999-9999-4999-8999-999999999999";
+    const ART_BAD: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const REL_SHAPE: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const ART_SHAPE: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    wire.answer(
+        &format!("{MB}/release/{REL_BAD}"),
+        400,
+        &json,
+        r#"{"error":"Invalid mbid."}"#,
+    );
+    wire.answer(
+        &format!("{MB}/artist/{ART_BAD}"),
+        400,
+        &json,
+        r#"{"error":"Invalid mbid."}"#,
+    );
+    wire.answer(
+        &format!("{MB}/release/{REL_SHAPE}"),
+        200,
+        &json,
+        format!(r#"{{"id":"{REL_SHAPE}","media":"not-a-list"}}"#),
+    );
+    wire.answer(
+        &format!("{MB}/artist/{ART_SHAPE}"),
+        200,
+        &json,
+        r#"{"id":123,"name":"Wrong"}"#,
+    );
+    assert!(
+        matches!(
+            mb.release_answer(REL_BAD).await,
+            Ok(ReleaseAnswer::Refused(_))
+        ),
+        "JSON 400 release is Refused"
+    );
+    assert!(
+        matches!(
+            mb.canonical_artist(ART_BAD).await,
+            Ok(ArtistAnswer::Refused(_))
+        ),
+        "JSON 400 artist is Refused"
+    );
+    assert!(
+        matches!(
+            mb.release_answer(REL_SHAPE).await,
+            Ok(ReleaseAnswer::Refused(_))
+        ),
+        "wrong-typed 200 release is Refused"
+    );
+    assert!(
+        matches!(
+            mb.canonical_artist(ART_SHAPE).await,
+            Ok(ArtistAnswer::Refused(_))
+        ),
+        "wrong-typed 200 artist is Refused"
+    );
+    let sent_after_refusal = wire.sent().len();
+    assert!(
+        matches!(
+            mb.release_answer(REL_BAD).await,
+            Ok(ReleaseAnswer::Refused(_))
+        ),
+        "kept JSON 400 release stays Refused"
+    );
+    assert!(
+        matches!(
+            mb.canonical_artist(ART_BAD).await,
+            Ok(ArtistAnswer::Refused(_))
+        ),
+        "kept JSON 400 artist stays Refused"
+    );
+    assert!(
+        matches!(
+            mb.release_answer(REL_SHAPE).await,
+            Ok(ReleaseAnswer::Refused(_))
+        ),
+        "kept wrong-typed release stays Refused"
+    );
+    assert!(
+        matches!(
+            mb.canonical_artist(ART_SHAPE).await,
+            Ok(ArtistAnswer::Refused(_))
+        ),
+        "kept wrong-typed artist stays Refused"
+    );
+    assert_eq!(
+        wire.sent().len(),
+        sent_after_refusal,
+        "genuine JSON 400 and wrong-typed refusals are kept in ProviderCacheStore"
+    );
+
+    // named_group_editions and canonical_release_group propagate Decode,
+    // Forbidden, and Unauthorized as errors (never setting the group aside
+    // as cached None).
+    const RG_ERR: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    for (label, status, body) in [
+        ("decode", 200, "not json"),
+        ("forbidden", 403, r#"{"error":"forbidden"}"#),
+        ("unauthorized", 401, r#"{"error":"unauthorized"}"#),
+    ] {
+        let err_wire = Arc::new(ScriptedWire::new());
+        err_wire.answer(&format!("{MB}/release"), status, &[], body);
+        err_wire.answer(&format!("{MB}/release-group/{RG_ERR}"), status, &[], body);
+        let err_providers = Providers::unpaced(err_wire);
+        let err_mb = CachedMusicBrainz::new(
+            &err_providers.musicbrainz,
+            LiveSource::new(store.live(), MB, MB),
+            providers.cache.clone(),
+            RequestPriority::BackgroundSync,
+        );
+        assert!(
+            err_mb.named_group_editions(RG_ERR).await.is_err(),
+            "named_group_editions must error on {label}"
+        );
+        assert!(
+            err_mb.canonical_release_group(RG_ERR).await.is_err(),
+            "canonical_release_group must error on {label}"
+        );
+    }
 }

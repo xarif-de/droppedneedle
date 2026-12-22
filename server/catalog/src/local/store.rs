@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row};
 use tokio::sync::watch;
 
 use super::sql;
-use super::stores::{AlbumRecord, ArtistRecord, GenreRecord, StoreError, TrackRecord};
+use super::stores::{AlbumRecord, ArtistRecord, StoreError, TrackRecord, WindowTrack};
 
 /// The local catalog. `Clone` is cheap; clones share the database and the
 /// remembered totals.
@@ -161,20 +161,187 @@ impl MissingKey {
 /// pass that catches up, before it answers the kept list.
 const WAIT_FOR_NEWER: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// List totals counted at one catalog revision, by list and filter. Every
-/// catalog write moves the revision, which drops them all.
+/// What is remembered at one catalog revision, by list, filter and view.
+/// Every catalog write moves the revision, which drops it all.
 #[derive(Debug, Default)]
 struct Totals {
     revision: i64,
     counted: HashMap<String, Vec<u64>>,
-    /// The album counts per primary format, once counted at the revision.
-    formats: Option<Vec<(String, u64)>>,
-    /// The library's genres, once counted at the revision.
-    genres: Option<Vec<GenreRecord>>,
+    tallies: HashMap<String, Vec<Tally>>,
+    genre_probes: HashMap<String, u64>,
+    owned_albums: Option<Arc<[(String, String)]>>,
+}
+
+impl Totals {
+    /// Move the memo to `revision` if it is newer; `false` when `revision`
+    /// is older than what is kept.
+    fn advance(&mut self, revision: i64) -> bool {
+        if revision < self.revision {
+            return false;
+        }
+        if self.revision != revision {
+            *self = Self {
+                revision,
+                ..Self::default()
+            };
+        }
+        true
+    }
+
+    /// What `slot` remembers under `key` at `revision`.
+    fn recall<T: Clone>(
+        &mut self,
+        revision: i64,
+        slot: fn(&mut Self) -> &mut HashMap<String, T>,
+        key: &str,
+    ) -> Option<T> {
+        if self.revision != revision {
+            return None;
+        }
+        slot(self).get(key).cloned()
+    }
+
+    /// Remember `value` under `key` at `revision`, unless a later revision
+    /// is already kept. A person's key (`u:<user>:<generation> ...`) drops
+    /// that person's keys of other generations, which nothing reads again.
+    /// At `cap` the personal keys go first; everyone's stay until the
+    /// revision moves, unless they alone fill the slot.
+    fn keep<T>(
+        &mut self,
+        revision: i64,
+        slot: fn(&mut Self) -> &mut HashMap<String, T>,
+        cap: usize,
+        key: String,
+        value: T,
+    ) {
+        if !self.advance(revision) {
+            return;
+        }
+        let kept = slot(self);
+        if let Some((person, generation)) = personal(&key) {
+            kept.retain(|other, _| {
+                personal(other).is_none_or(|(of, at)| of != person || at == generation)
+            });
+        }
+        if kept.len() >= cap {
+            kept.retain(|other, _| personal(other).is_none());
+            if kept.len() >= cap {
+                kept.clear();
+            }
+        }
+        kept.insert(key, value);
+    }
+}
+
+/// The person and the generation a personal memo key is kept under.
+fn personal(key: &str) -> Option<(&str, &str)> {
+    let generation = key.strip_prefix("u:")?.split(' ').next()?;
+    let (person, _) = generation.split_once(':')?;
+    Some((person, generation))
 }
 
 /// Most totals remembered at one revision; past this they are dropped.
 const TOTALS_CAP: usize = 256;
+
+/// Most tallies (genres, formats) remembered at one revision, each a few
+/// hundred names at most: three for each of some twenty people.
+const TALLIES_CAP: usize = 64;
+
+/// Most per-genre track probes remembered at one revision, isolated from the
+/// shared totals slot so genre filters never evict everyone's totals.
+const GENRE_PROBES_CAP: usize = 64;
+
+/// One named group of a grouped count: a genre's tracks and albums, a
+/// format's albums, a file format's tracks and bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tally {
+    /// What the group is told apart by.
+    pub(crate) key: String,
+    /// The name it shows.
+    pub(crate) name: String,
+    pub(crate) first: u64,
+    pub(crate) second: u64,
+}
+
+/// Shared handle to the per-revision memo, passed into read closures so a
+/// single WAL snapshot can recall or populate cached counts without an extra
+/// pooled read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CatalogMemo(Arc<Mutex<Totals>>);
+
+impl CatalogMemo {
+    /// Remembered owned library albums `(album_id, group_mbid)` at `revision`.
+    pub(crate) fn recall_owned_albums(&self, revision: i64) -> Option<Arc<[(String, String)]>> {
+        let memo = lock(&self.0);
+        if memo.revision != revision {
+            return None;
+        }
+        memo.owned_albums.clone()
+    }
+
+    /// Remember `owners` at `revision`, unless a later revision is already kept.
+    pub(crate) fn keep_owned_albums(&self, revision: i64, owners: Arc<[(String, String)]>) {
+        let mut memo = lock(&self.0);
+        if !memo.advance(revision) {
+            return;
+        }
+        memo.owned_albums = Some(owners);
+    }
+
+    /// Remembered counted vector under `key` at `revision`.
+    pub(crate) fn recall_counted(&self, revision: i64, key: &str) -> Option<Vec<u64>> {
+        lock(&self.0).recall(revision, |memo| &mut memo.counted, key)
+    }
+
+    /// Remember `value` under `key` at `revision`.
+    pub(crate) fn keep_counted(&self, revision: i64, key: String, value: Vec<u64>) {
+        lock(&self.0).keep(revision, |memo| &mut memo.counted, TOTALS_CAP, key, value);
+    }
+
+    /// Remembered tallies under `key` at `revision`.
+    pub(crate) fn recall_tallies(&self, revision: i64, key: &str) -> Option<Vec<Tally>> {
+        lock(&self.0).recall(revision, |memo| &mut memo.tallies, key)
+    }
+
+    /// Remember `value` tallies under `key` at `revision`.
+    pub(crate) fn keep_tallies(&self, revision: i64, key: String, value: Vec<Tally>) {
+        lock(&self.0).keep(revision, |memo| &mut memo.tallies, TALLIES_CAP, key, value);
+    }
+
+    /// Live track count of `folded_genre` at `revision`, from the warm genres
+    /// tally if remembered, else from a previous per-genre probe at `revision`.
+    pub(crate) fn genre_tracks(&self, revision: i64, folded_genre: &str) -> Option<u64> {
+        let memo = lock(&self.0);
+        if memo.revision != revision {
+            return None;
+        }
+        if let Some(genres) = memo.tallies.get("library.genres") {
+            return Some(
+                genres
+                    .iter()
+                    .find(|tally| tally.key == folded_genre)
+                    .map_or(0, |tally| tally.first),
+            );
+        }
+        memo.genre_probes.get(folded_genre).copied()
+    }
+
+    /// Remember a per-genre track probe at `revision` in its own bounded slot,
+    /// skipping storage when the full `library.genres` tally is already warm.
+    pub(crate) fn keep_genre_tracks(&self, revision: i64, folded_genre: &str, tracks: u64) {
+        let mut memo = lock(&self.0);
+        if !memo.advance(revision) {
+            return;
+        }
+        if memo.tallies.contains_key("library.genres") {
+            return;
+        }
+        if memo.genre_probes.len() >= GENRE_PROBES_CAP {
+            memo.genre_probes.clear();
+        }
+        memo.genre_probes.insert(folded_genre.to_owned(), tracks);
+    }
+}
 
 impl LocalCatalog {
     /// Reads over `db`.
@@ -314,6 +481,11 @@ impl LocalCatalog {
         &self.db
     }
 
+    /// Shared handle to the per-revision memo.
+    pub(crate) fn catalog_memo(&self) -> CatalogMemo {
+        CatalogMemo(Arc::clone(&self.totals))
+    }
+
     /// The totals `key` names at the catalog revision now: remembered from
     /// an earlier page, else counted by `count` in a read named `name`.
     pub(crate) async fn totals<F>(
@@ -325,47 +497,73 @@ impl LocalCatalog {
     where
         F: FnOnce(&Connection) -> rusqlite::Result<Vec<u64>> + Send + 'static,
     {
-        let revision: i64 = self
-            .read("library.catalog.revision", |conn| {
-                scalar(conn, sql::CATALOG_REVISION.text(), &[])
-            })
-            .await?;
-        {
-            let memo = self
-                .totals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if memo.revision == revision
-                && let Some(counted) = memo.counted.get(&key)
-            {
-                return Ok(counted.clone());
+        self.totals_at(None, key, name, count).await
+    }
+
+    /// [`LocalCatalog::totals`], reusing `revision` when the caller already
+    /// read `catalog_revision` in this request.
+    pub(crate) async fn totals_at<F>(
+        &self,
+        revision: Option<i64>,
+        key: String,
+        name: &'static str,
+        count: F,
+    ) -> Result<Vec<u64>, StoreError>
+    where
+        F: FnOnce(&Connection) -> rusqlite::Result<Vec<u64>> + Send + 'static,
+    {
+        self.memoised_at(
+            revision,
+            key,
+            name,
+            |memo| &mut memo.counted,
+            TOTALS_CAP,
+            count,
+        )
+        .await
+    }
+
+    /// One slot of the memo at `revision` (or the catalog revision now when
+    /// absent), `cap` keys wide.
+    async fn memoised_at<T, F>(
+        &self,
+        revision: Option<i64>,
+        key: String,
+        name: &'static str,
+        slot: fn(&mut Totals) -> &mut HashMap<String, T>,
+        cap: usize,
+        count: F,
+    ) -> Result<T, StoreError>
+    where
+        T: Clone + Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let revision = match revision {
+            Some(revision) => revision,
+            None => {
+                self.read("library.catalog.revision", |conn| {
+                    scalar(conn, sql::CATALOG_REVISION.text(), &[])
+                })
+                .await?
             }
+        };
+        if let Some(counted) = self.memo().recall(revision, slot, &key) {
+            return Ok(counted);
         }
         let counted = self.read(name, count).await?;
-        let mut memo = self
-            .totals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if memo.revision != revision {
-            *memo = Totals {
-                revision,
-                ..Totals::default()
-            };
-        } else if memo.counted.len() >= TOTALS_CAP {
-            memo.counted.clear();
-        }
-        memo.counted.insert(key, counted.clone());
+        self.memo().keep(revision, slot, cap, key, counted.clone());
         Ok(counted)
+    }
+
+    fn memo(&self) -> std::sync::MutexGuard<'_, Totals> {
+        lock(&self.totals)
     }
 
     /// Drop every remembered total, as a catalog write does: the timings
     /// read the counts cold this way.
     #[cfg(test)]
     pub(crate) fn forget_totals(&self) {
-        *self
-            .totals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Totals::default();
+        *self.memo() = Totals::default();
     }
 
     /// Drop the missing-tracks counts, as a catalog write does: the timings
@@ -373,86 +571,6 @@ impl LocalCatalog {
     #[cfg(test)]
     pub(crate) fn forget_missing(&self) {
         self.missing.send_modify(|state| state.last = None);
-    }
-
-    /// The album counts per primary format at the catalog revision now:
-    /// remembered from an earlier ask, else counted by `count`.
-    pub(crate) async fn format_totals<F>(&self, count: F) -> Result<Vec<(String, u64)>, StoreError>
-    where
-        F: FnOnce(&Connection) -> rusqlite::Result<Vec<(String, u64)>> + Send + 'static,
-    {
-        let revision: i64 = self
-            .read("library.catalog.revision", |conn| {
-                scalar(conn, sql::CATALOG_REVISION.text(), &[])
-            })
-            .await?;
-        {
-            let memo = self
-                .totals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if memo.revision == revision
-                && let Some(formats) = &memo.formats
-            {
-                return Ok(formats.clone());
-            }
-        }
-        let counted = self.read("library.albums.formats", count).await?;
-        let mut memo = self
-            .totals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if revision < memo.revision {
-            return Ok(counted);
-        }
-        if memo.revision != revision {
-            *memo = Totals {
-                revision,
-                ..Totals::default()
-            };
-        }
-        memo.formats = Some(counted.clone());
-        Ok(counted)
-    }
-
-    /// The library's genres at the catalog revision now: remembered from an
-    /// earlier ask, else counted by `count`.
-    pub(crate) async fn genres_cached<F>(&self, count: F) -> Result<Vec<GenreRecord>, StoreError>
-    where
-        F: FnOnce(&Connection) -> rusqlite::Result<Vec<GenreRecord>> + Send + 'static,
-    {
-        let revision: i64 = self
-            .read("library.catalog.revision", |conn| {
-                scalar(conn, sql::CATALOG_REVISION.text(), &[])
-            })
-            .await?;
-        {
-            let memo = self
-                .totals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if memo.revision == revision
-                && let Some(genres) = &memo.genres
-            {
-                return Ok(genres.clone());
-            }
-        }
-        let counted = self.read("library.genres", count).await?;
-        let mut memo = self
-            .totals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if revision < memo.revision {
-            return Ok(counted);
-        }
-        if memo.revision != revision {
-            *memo = Totals {
-                revision,
-                ..Totals::default()
-            };
-        }
-        memo.genres = Some(counted.clone());
-        Ok(counted)
     }
 
     /// One pooled read named `name`. A busy database answers
@@ -485,6 +603,11 @@ impl LocalCatalog {
         .map_err(|error| StoreError::Internal(format!("{name} task failed: {error}")))?
         .map_err(|error| StoreError::db(name, error))
     }
+}
+
+/// The memo, kept usable after a panic elsewhere: it holds only counts.
+fn lock(memo: &Mutex<Totals>) -> std::sync::MutexGuard<'_, Totals> {
+    memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Every row of `text` over `values`, mapped.
@@ -607,6 +730,14 @@ pub(crate) fn track_row(row: &Row<'_>) -> rusqlite::Result<TrackRecord> {
     })
 }
 
+/// The two columns a served app window reads from a track projection row.
+pub(crate) fn window_row(row: &Row<'_>) -> rusqlite::Result<WindowTrack> {
+    Ok(WindowTrack {
+        id: row.get("id")?,
+        duration_seconds: row.get("duration_seconds")?,
+    })
+}
+
 /// An artist's indexed credited tracks, appearance albums and appearance
 /// tracks.
 pub(crate) type Credits = (u64, u64, u64);
@@ -627,4 +758,30 @@ pub(crate) fn artist_row(row: &Row<'_>) -> rusqlite::Result<ArtistRecord> {
         date_added: row.get("date_added")?,
         disambiguation: row.get("disambiguation")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// People changing their libraries never push everyone's totals out:
+    /// a person keeps one generation, and the cap drops personal keys
+    /// first.
+    #[test]
+    fn personal_keys_never_clear_everyones() {
+        let slot: fn(&mut Totals) -> &mut HashMap<String, Vec<u64>> = |memo| &mut memo.counted;
+        let mut memo = Totals::default();
+        memo.keep(1, slot, TOTALS_CAP, "genres".to_owned(), vec![7]);
+        for stamp in 0..TOTALS_CAP * 2 {
+            let key = format!("u:ann:{stamp}:true:true Mine genres");
+            memo.keep(1, slot, TOTALS_CAP, key, vec![1]);
+            assert_eq!(memo.counted.len(), 2, "ann keeps one generation");
+        }
+        for person in 0..TOTALS_CAP * 2 {
+            let key = format!("u:p{person}:1:false:true Mine genres");
+            memo.keep(1, slot, TOTALS_CAP, key, vec![1]);
+        }
+        assert_eq!(memo.recall(1, slot, "genres"), Some(vec![7]));
+        assert_eq!(memo.recall(2, slot, "genres"), None, "a write drops it");
+    }
 }

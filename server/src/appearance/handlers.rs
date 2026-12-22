@@ -1,16 +1,26 @@
 //! Thin appearance handlers. The one `From<AppearanceError> for ApiError`
 //! here gives the service's errors a status.
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
 use droppedneedle_auth::{Admin, User};
 use droppedneedle_kernel::error::{ApiError, Unavailable};
 use droppedneedle_kernel::extract::ValidJson;
 use droppedneedle_kernel::runtime_config::sections::Appearance;
 
 use super::check::Limit;
-use super::models::{AppearanceImported, AppearanceUpdate, CssRefusal, CssSave, MyAppearance};
+use super::models::{
+    AdminCssTheme, AdminCssThemeSummary, AppearanceImported, AppearanceUpdate, CssRefusal, CssSave,
+    CssTheme, CssThemeCreate, CssThemeFork, CssThemeSummary, CssThemeUpdate, MyAppearance,
+    SharedCssThemeSummary,
+};
 use super::service::{self, AppearanceError};
+use super::store::MAX_CSS_THEMES;
 use super::wiring::AppearanceSetup;
+use crate::settings::models::OperationResult;
 use droppedneedle_kernel::db::DbError;
 
 /// A sheet the check refuses.
@@ -19,6 +29,18 @@ pub const CUSTOM_CSS_REFUSED: &str = "CUSTOM_CSS_REFUSED";
 pub const CUSTOM_CSS_TOO_LONG: &str = "CUSTOM_CSS_TOO_LONG";
 /// People's own CSS is turned off on this server.
 pub const CUSTOM_CSS_TURNED_OFF: &str = "CUSTOM_CSS_TURNED_OFF";
+/// No theme of the caller's has that id.
+pub const CSS_THEME_NOT_FOUND: &str = "CSS_THEME_NOT_FOUND";
+/// A theme name is empty, holds a control character, or is too long.
+pub const CSS_THEME_NAME_INVALID: &str = "CSS_THEME_NAME_INVALID";
+/// The caller already holds a theme under that folded name.
+pub const CSS_THEME_NAME_TAKEN: &str = "CSS_THEME_NAME_TAKEN";
+/// The caller already holds the most themes allowed.
+pub const CSS_THEME_LIMIT_REACHED: &str = "CSS_THEME_LIMIT_REACHED";
+/// A theme's sheet is empty or only whitespace.
+pub const CSS_THEME_EMPTY: &str = "CSS_THEME_EMPTY";
+/// An admin has disabled the theme, so it cannot be shared again.
+pub const CSS_THEME_DISABLED: &str = "CSS_THEME_DISABLED";
 
 impl From<AppearanceError> for ApiError {
     fn from(error: AppearanceError) -> Self {
@@ -39,6 +61,36 @@ impl From<AppearanceError> for ApiError {
                 StatusCode::FORBIDDEN,
                 CUSTOM_CSS_TURNED_OFF,
                 "Custom CSS is turned off on this server.",
+            ),
+            AppearanceError::ThemeNotFound => ApiError::new(
+                StatusCode::NOT_FOUND,
+                CSS_THEME_NOT_FOUND,
+                "No CSS theme with that id.",
+            ),
+            AppearanceError::ThemeNameInvalid => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                CSS_THEME_NAME_INVALID,
+                "That name is not allowed. Use 1 to 64 characters with no control characters.",
+            ),
+            AppearanceError::ThemeNameTaken => ApiError::new(
+                StatusCode::CONFLICT,
+                CSS_THEME_NAME_TAKEN,
+                "You already have a theme with that name.",
+            ),
+            AppearanceError::ThemeLimitReached => ApiError::new(
+                StatusCode::CONFLICT,
+                CSS_THEME_LIMIT_REACHED,
+                format!("You already have {MAX_CSS_THEMES} CSS themes. Delete one first."),
+            ),
+            AppearanceError::ThemeCssEmpty => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                CSS_THEME_EMPTY,
+                "A theme's CSS cannot be empty.",
+            ),
+            AppearanceError::ThemeDisabled => ApiError::new(
+                StatusCode::CONFLICT,
+                CSS_THEME_DISABLED,
+                "An admin has disabled this theme, so it cannot be shared again.",
             ),
             AppearanceError::Store(error @ DbError::Busy { .. }) => ApiError::unavailable(
                 Unavailable::ServerBusy,
@@ -62,7 +114,7 @@ pub async fn get_my_appearance(
     State(setup): State<AppearanceSetup>,
     User(caller): User,
 ) -> Result<Json<MyAppearance>, ApiError> {
-    service::read(&setup.store, &setup.section, caller.user_id())
+    service::read(&setup.store, setup.site(), caller.user_id())
         .await
         .map(Json)
         .map_err(ApiError::from)
@@ -88,7 +140,7 @@ pub async fn put_my_appearance(
 ) -> Result<Json<MyAppearance>, ApiError> {
     service::save(
         &setup.store,
-        &setup.section,
+        setup.site(),
         &setup.rules,
         caller.user_id(),
         body,
@@ -118,7 +170,7 @@ pub async fn import_my_appearance(
 ) -> Result<Json<AppearanceImported>, ApiError> {
     service::import(
         &setup.store,
-        &setup.section,
+        setup.site(),
         &setup.rules,
         caller.user_id(),
         body,
@@ -186,5 +238,362 @@ pub async fn put_site_appearance(
         .save(body)
         .await
         .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// List your CSS themes, alphabetical by name. Summaries never hold a sheet.
+#[utoipa::path(
+    get,
+    tag = "users",
+    path = "/api/v3/me/appearance/css-themes",
+    responses((status = 200, description = "Own CSS themes, alphabetical", body = Vec<CssThemeSummary>))
+)]
+pub async fn list_my_css_themes(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+) -> Result<Json<Vec<CssThemeSummary>>, ApiError> {
+    service::list_themes(&setup.store, caller.user_id())
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Read one of your CSS themes in full. Another person's id answers 404,
+/// as an unknown one does.
+#[utoipa::path(
+    get,
+    tag = "users",
+    path = "/api/v3/me/appearance/css-themes/{theme_id}",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "Own CSS theme", body = CssTheme),
+        (status = 404, description = "No theme of yours has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn get_my_css_theme(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+    Path(theme_id): Path<String>,
+) -> Result<Json<CssTheme>, ApiError> {
+    service::get_theme(&setup.store, caller.user_id(), &theme_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Snapshot CSS as a new theme of yours, under a name no other theme of
+/// yours folds to.
+#[utoipa::path(
+    post,
+    tag = "users",
+    path = "/api/v3/me/appearance/css-themes",
+    request_body = CssThemeCreate,
+    responses(
+        (status = 200, description = "The new theme", body = CssTheme),
+        (status = 400, description = "The name is invalid (`CSS_THEME_NAME_INVALID`), the CSS empty (`CSS_THEME_EMPTY`), refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`)"),
+        (status = 403, description = "Custom CSS is turned off on this server (`CUSTOM_CSS_TURNED_OFF`)"),
+        (status = 409, description = "The folded name is taken (`CSS_THEME_NAME_TAKEN`) or the theme limit is reached (`CSS_THEME_LIMIT_REACHED`)"),
+    )
+)]
+pub async fn create_my_css_theme(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+    ValidJson(body): ValidJson<CssThemeCreate>,
+) -> Result<Json<CssTheme>, ApiError> {
+    service::create_theme(
+        &setup.store,
+        &setup.site(),
+        &setup.rules,
+        caller.user_id(),
+        body,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// Change one of your themes: a field left out keeps its value, and an
+/// update that changes nothing writes nothing.
+#[utoipa::path(
+    put,
+    tag = "users",
+    path = "/api/v3/me/appearance/css-themes/{theme_id}",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    request_body = CssThemeUpdate,
+    responses(
+        (status = 200, description = "The theme as stored", body = CssTheme),
+        (status = 400, description = "The name is invalid (`CSS_THEME_NAME_INVALID`), the CSS empty (`CSS_THEME_EMPTY`), refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`)"),
+        (status = 403, description = "Custom CSS is turned off on this server (`CUSTOM_CSS_TURNED_OFF`)"),
+        (status = 404, description = "No theme of yours has that id (`CSS_THEME_NOT_FOUND`)"),
+        (status = 409, description = "The folded name is taken (`CSS_THEME_NAME_TAKEN`) or the theme is disabled by an admin (`CSS_THEME_DISABLED`)"),
+    )
+)]
+pub async fn update_my_css_theme(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+    Path(theme_id): Path<String>,
+    ValidJson(body): ValidJson<CssThemeUpdate>,
+) -> Result<Json<CssTheme>, ApiError> {
+    service::update_theme(
+        &setup.store,
+        &setup.site(),
+        &setup.rules,
+        caller.user_id(),
+        &theme_id,
+        body,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// Delete one of your themes. Your current CSS and its saves stay.
+#[utoipa::path(
+    delete,
+    tag = "users",
+    path = "/api/v3/me/appearance/css-themes/{theme_id}",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "Deleted", body = OperationResult),
+        (status = 404, description = "No theme of yours has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn delete_my_css_theme(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+    Path(theme_id): Path<String>,
+) -> Result<Json<OperationResult>, ApiError> {
+    service::delete_theme(&setup.store, caller.user_id(), &theme_id)
+        .await
+        .map(|()| Json(OperationResult { success: true }))
+        .map_err(ApiError::from)
+}
+
+/// Apply one of your themes as your CSS, through the usual save. The
+/// theme itself is unchanged, and its sheet is checked again first.
+#[utoipa::path(
+    post,
+    tag = "users",
+    path = "/api/v3/me/appearance/css-themes/{theme_id}/apply",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "Your appearance with the theme applied", body = MyAppearance),
+        (status = 400, description = "The stored sheet is now refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`)"),
+        (status = 403, description = "Custom CSS is turned off on this server (`CUSTOM_CSS_TURNED_OFF`)"),
+        (status = 404, description = "No theme of yours has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn apply_my_css_theme(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+    Path(theme_id): Path<String>,
+) -> Result<Json<MyAppearance>, ApiError> {
+    service::apply_theme(
+        &setup.store,
+        setup.site(),
+        &setup.rules,
+        caller.user_id(),
+        &theme_id,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// List the CSS themes other people on this server have shared,
+/// alphabetical by name. The caller's own shared themes stay in their own
+/// list. Summaries never hold a sheet, a login username, a user id or an email.
+#[utoipa::path(
+    get,
+    tag = "users",
+    path = "/api/v3/me/appearance/shared-css-themes",
+    responses((status = 200, description = "Shared CSS themes, alphabetical", body = Vec<SharedCssThemeSummary>))
+)]
+pub async fn list_shared_css_themes(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+) -> Result<Json<Vec<SharedCssThemeSummary>>, ApiError> {
+    service::list_shared_themes(&setup.store, caller.user_id())
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Apply one shared CSS theme as your CSS, through the usual save. The
+/// shared theme itself is unchanged.
+#[utoipa::path(
+    post,
+    tag = "users",
+    path = "/api/v3/me/appearance/shared-css-themes/{theme_id}/apply",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "Your appearance with the shared theme applied", body = MyAppearance),
+        (status = 400, description = "The stored sheet is now refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`)"),
+        (status = 403, description = "Custom CSS is turned off on this server (`CUSTOM_CSS_TURNED_OFF`)"),
+        (status = 404, description = "No shared theme has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn apply_shared_css_theme(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+    Path(theme_id): Path<String>,
+) -> Result<Json<MyAppearance>, ApiError> {
+    service::apply_shared_theme(
+        &setup.store,
+        setup.site(),
+        &setup.rules,
+        caller.user_id(),
+        &theme_id,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// Fork one shared CSS theme as a new private theme of yours. Left out,
+/// the copy takes the shared theme's name; the original is unchanged.
+#[utoipa::path(
+    post,
+    tag = "users",
+    path = "/api/v3/me/appearance/shared-css-themes/{theme_id}/fork",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    request_body = CssThemeFork,
+    responses(
+        (status = 200, description = "The new private theme", body = CssTheme),
+        (status = 400, description = "The name is invalid (`CSS_THEME_NAME_INVALID`), the stored sheet empty (`CSS_THEME_EMPTY`), refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`)"),
+        (status = 403, description = "Custom CSS is turned off on this server (`CUSTOM_CSS_TURNED_OFF`)"),
+        (status = 404, description = "No shared theme has that id (`CSS_THEME_NOT_FOUND`)"),
+        (status = 409, description = "The folded name is taken (`CSS_THEME_NAME_TAKEN`) or the theme limit is reached (`CSS_THEME_LIMIT_REACHED`)"),
+    )
+)]
+pub async fn fork_shared_css_theme(
+    State(setup): State<AppearanceSetup>,
+    User(caller): User,
+    Path(theme_id): Path<String>,
+    ValidJson(body): ValidJson<CssThemeFork>,
+) -> Result<Json<CssTheme>, ApiError> {
+    service::fork_shared_theme(
+        &setup.store,
+        &setup.site(),
+        &setup.rules,
+        caller.user_id(),
+        &theme_id,
+        body,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// List every shared CSS theme for moderation, disabled ones included,
+/// alphabetical by name. Private themes are never listed.
+#[utoipa::path(
+    get,
+    tag = "admin",
+    path = "/api/v3/admin/css-themes",
+    responses((status = 200, description = "Shared CSS themes, alphabetical", body = Vec<AdminCssThemeSummary>))
+)]
+pub async fn list_admin_css_themes(
+    State(setup): State<AppearanceSetup>,
+    caller: Admin,
+) -> Result<Json<Vec<AdminCssThemeSummary>>, ApiError> {
+    service::list_admin_themes(&setup.store, &caller)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Read one shared CSS theme in full for review, disabled or not. A private
+/// or unknown id answers 404.
+#[utoipa::path(
+    get,
+    tag = "admin",
+    path = "/api/v3/admin/css-themes/{theme_id}",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "Shared CSS theme", body = AdminCssTheme),
+        (status = 404, description = "No shared theme has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn get_admin_css_theme(
+    State(setup): State<AppearanceSetup>,
+    caller: Admin,
+    Path(theme_id): Path<String>,
+) -> Result<Json<AdminCssTheme>, ApiError> {
+    service::get_admin_theme(&setup.store, &caller, &theme_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Disable one shared theme: it leaves every shared list and answers 404
+/// to everyone but its owner, and cannot be shared again until re-enabled.
+/// Disabling twice changes nothing the second time, and nobody's current
+/// CSS or save history is touched.
+#[utoipa::path(
+    post,
+    tag = "admin",
+    path = "/api/v3/admin/css-themes/{theme_id}/disable",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "The theme as it stands", body = AdminCssTheme),
+        (status = 404, description = "No shared theme has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn disable_admin_css_theme(
+    State(setup): State<AppearanceSetup>,
+    caller: Admin,
+    Path(theme_id): Path<String>,
+) -> Result<Json<AdminCssTheme>, ApiError> {
+    service::disable_admin_theme(&setup.store, &caller, &theme_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Re-enable one disabled shared theme: it returns to every shared list.
+/// Enabling twice changes nothing the second time, and nobody's current
+/// CSS or save history is touched.
+#[utoipa::path(
+    post,
+    tag = "admin",
+    path = "/api/v3/admin/css-themes/{theme_id}/enable",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "The theme as it stands", body = AdminCssTheme),
+        (status = 404, description = "No shared theme has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn enable_admin_css_theme(
+    State(setup): State<AppearanceSetup>,
+    caller: Admin,
+    Path(theme_id): Path<String>,
+) -> Result<Json<AdminCssTheme>, ApiError> {
+    service::enable_admin_theme(&setup.store, &caller, &theme_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// Delete one shared theme. Nobody's current CSS or save history changes;
+/// a private or unknown id answers 404.
+#[utoipa::path(
+    delete,
+    tag = "admin",
+    path = "/api/v3/admin/css-themes/{theme_id}",
+    params(("theme_id" = String, Path, description = "The theme's id")),
+    responses(
+        (status = 200, description = "Deleted", body = OperationResult),
+        (status = 404, description = "No shared theme has that id (`CSS_THEME_NOT_FOUND`)"),
+    )
+)]
+pub async fn delete_admin_css_theme(
+    State(setup): State<AppearanceSetup>,
+    caller: Admin,
+    Path(theme_id): Path<String>,
+) -> Result<Json<OperationResult>, ApiError> {
+    service::delete_admin_theme(&setup.store, &caller, &theme_id)
+        .await
+        .map(|()| Json(OperationResult { success: true }))
         .map_err(ApiError::from)
 }

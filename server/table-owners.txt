@@ -93,6 +93,44 @@
 # local_artists, whichever area makes it. The partial index
 # idx_local_albums_owned_leader on local_albums belongs to that refresh.
 #
+# Kept by triggers (trg_local_track_isrcs_*), not by code: no code writes
+# local_track_isrcs. The database rewrites its rows inside the transaction
+# of every write to local_track_edition_tags and cascades on local_tracks
+# delete.
+#
+# Kept by triggers (trg_media_server_play_*), not by code: no code writes
+# media_server_play_counts. The database updates its counts inside the
+# transaction of every write to library_play_history, track album moves on
+# local_tracks, and account deletions on auth_users.
+#
+# Kept by triggers (trg_track_recordings_*), not by code: no code writes
+# library_track_recordings. The database rewrites its rows inside the
+# transaction of every write to local_track_external_identities,
+# local_album_external_identities, library_album_match_state,
+# library_custom_edition_active, track album moves on local_tracks and
+# album retirements on local_albums. The partial index
+# idx_catalog_playlist_tracks_unlinked_recording on catalog_playlist_tracks
+# came with it and belongs to catalog.
+#
+# Rating sharing is kept partly by triggers and partly by code. When
+# library_track_recordings changes, trg_track_recordings_rating_* converge
+# catalog_recording_ratings and write or put back catalog_user_ratings
+# track rows with shared = 1; trg_recording_ratings_* spread a recording
+# rating onto its copies. Catalog code (collections/rating_sharing/) writes
+# both tables too; the rating-writer gate in source_gates.rs lists every
+# file allowed to.
+#
+# Each person's library (library_user_albums) is kept solely by library
+# code (holdings/). Every path that changes local_tracks.local_album_id
+# carries `added` rows once per (old_album, new_album) pair through
+# follow_moved_albums or follow_album. The holdings-writer and
+# track-album-move gates in source_gates.rs and persist_schema.rs list
+# every file and statement allowed to do either. Per-person counts and
+# monotonic change revisions live in library_user_stats, kept by
+# trg_library_user_stats_{insert,update,delete} on library_user_albums;
+# rebuilding library_user_albums must recreate those triggers and
+# re-backfill library_user_stats.
+#
 # Add a table here in the commit that creates it and remove it in the
 # commit that drops it: the schema tests fail when this list and the
 # migrated schema disagree.
@@ -118,8 +156,14 @@ plugin_library_writes
 plugin_tick_state
 
 [app]
+app_card_feeds
+app_css_themes
+app_custom_card_state
+app_custom_cards
 app_custom_css_saves
+app_page_layouts
 app_section_prefs
+app_shared_page_layouts
 app_user_appearances
 
 [compat]
@@ -138,6 +182,10 @@ media_imported_listens
 media_navidrome_folder_preferences
 media_playback_events
 media_scrobble_status
+media_scrobbler_links
+media_scrobbler_sends
+media_scrobblers
+media_server_play_counts
 user_listening_prefs
 
 [tool]
@@ -146,6 +194,7 @@ import_progress
 import_runs
 
 [acquire]
+acquire_album_waits
 acquire_discovery_batch_items
 acquire_discovery_batches
 acquire_edition_acquires
@@ -179,12 +228,11 @@ wanted_watches
 [catalog]
 catalog_artist_albums
 catalog_artist_event_checks
+catalog_artist_event_resolutions
+catalog_artist_event_source_ids
 catalog_artist_genres
 catalog_artist_listeners
 catalog_artist_neighbours
-catalog_artist_skiddle_ids
-catalog_artist_skiddle_resolutions
-catalog_artist_tm_attractions
 catalog_background_read_days
 catalog_band_links
 catalog_cached_pages
@@ -200,6 +248,9 @@ catalog_event_cities
 catalog_event_seen_marks
 catalog_fact_fetches
 catalog_genre_artwork_revisions
+catalog_jam_people
+catalog_jam_songs
+catalog_jams
 catalog_known_release_groups
 catalog_later_albums
 catalog_live_event_feed
@@ -215,8 +266,11 @@ catalog_playlist_placements
 catalog_playlist_source_songs
 catalog_playlist_tracks
 catalog_playlists
+catalog_rating_sharing
+catalog_recording_ratings
 catalog_rotation_lists
 catalog_rotation_prefs
+catalog_smart_playlist_creates
 catalog_smart_playlists
 catalog_stated_artists
 catalog_taste_artists
@@ -310,7 +364,9 @@ library_sound_analyses
 library_track_hand_matches
 library_track_management_identity
 library_track_management_state
-library_work_control
+library_track_recordings
+library_user_albums
+library_user_stats
 local_album_aliases
 local_album_artists
 local_album_artwork
@@ -328,6 +384,7 @@ local_track_artists
 local_track_edition_tags
 local_track_external_identities
 local_track_genres
+local_track_isrcs
 local_track_lyrics
 local_tracks
 local_tracks_fts

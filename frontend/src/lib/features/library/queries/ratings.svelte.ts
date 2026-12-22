@@ -70,23 +70,30 @@ export type TrackRatings = ReadonlyMap<string, number>;
 // read in pieces of this many.
 const TRACK_PIECE = 500;
 
-// A change to a cached rating lookup's data, for a store that reads the cache.
+// A change to a cached rating lookup's data, for a store that reads the cache:
+// an answer, a cancelled read put back, or a lookup let go. A read that starts
+// or fails changes none, and the player would ask again the moment one fails.
 const followRatings = createSubscriber((update) =>
 	queryClient.getQueryCache().subscribe((event) => {
 		if (event.query.queryKey[1] !== RatingQueryKeyFactory.feature) return;
-		if (event.type === 'updated' || event.type === 'removed') update();
+		const changed =
+			event.type === 'updated'
+				? event.action.type === 'success' || event.action.type === 'setState'
+				: event.type === 'removed';
+		if (changed) update();
 	})
 );
 
 // What the caller's cached lookups say of these tracks, from any page that
-// read them; where two disagree, the newer answer wins.
-function knownRatings(trackIds: readonly string[]): TrackRatings {
+// read them; where two disagree, the newer answer wins. `freshOnly` skips
+// lookups a rating change marked stale, so they are read again.
+function knownRatings(trackIds: readonly string[], freshOnly = true): TrackRatings {
 	const wanted = new Set(trackIds);
 	const known: [string, number][] = [];
 	const lookups = queryClient
 		.getQueryCache()
 		.findAll({ queryKey: RatingQueryKeyFactory.user(authStore.user?.id) })
-		.filter((query) => query.state.data !== undefined)
+		.filter((query) => query.state.data !== undefined && (!freshOnly || !query.state.isInvalidated))
 		.sort((a, b) => a.state.dataUpdatedAt - b.state.dataUpdatedAt);
 	for (const query of lookups) {
 		const ids = query.queryKey[KEY_POSITION.track];
@@ -113,15 +120,34 @@ function missingPieces(trackIds: readonly string[]) {
 
 /**
  * The cached ratings of these tracks, without reading any. Read inside a
- * derived or an effect, it follows the cache.
+ * derived or an effect, it follows the cache, and stale stars stay shown
+ * while they are read again.
  */
 export function cachedTrackRatings(trackIds: readonly string[]): TrackRatings {
 	followRatings();
-	return knownRatings(trackIds);
+	return knownRatings(trackIds, false);
 }
 
-/** Starts reading the ratings of the tracks no lookup holds yet. */
+// A prefetched lookup has no observer to read it again once a rating change
+// marks it stale. This wakes the effect that warmed it on that mark only, so
+// a failed read cannot start a retry loop.
+const followInvalidation = createSubscriber((update) =>
+	queryClient.getQueryCache().subscribe((event) => {
+		if (
+			event.type === 'updated' &&
+			event.action.type === 'invalidate' &&
+			event.query.queryKey[1] === RatingQueryKeyFactory.feature
+		)
+			update();
+	})
+);
+
+/**
+ * Starts reading the ratings of the tracks no fresh lookup holds. Called
+ * inside an effect, it runs again when a rating change marks them stale.
+ */
 export function warmTrackRatings(trackIds: readonly string[]): void {
+	followInvalidation();
 	for (const options of missingPieces(trackIds)) void queryClient.prefetchQuery(options);
 }
 
@@ -136,6 +162,8 @@ interface RateVars {
 	itemId: string;
 	/** 1 to 5, or 0 to clear. */
 	rating: number;
+	/** A track: rate every playable copy of its verified recording alike. */
+	includeRecordingCopies?: boolean;
 }
 
 function lookupHolds(key: QueryKey, { kind, itemId }: RateVars): boolean {
@@ -162,13 +190,17 @@ export function createSetRatingMutation() {
 	return createAppMutation(() => ({
 		mutationKey: SET_RATING,
 		scope: { id: 'ratings' },
-		mutationFn: ({ kind, itemId, rating }: RateVars) =>
-			api.v3.PUT(v3('/api/v3/ratings/{kind}/{item_id}', { path: { kind, item_id: itemId } }), {
-				rating
-			}),
+		mutationFn: ({ kind, itemId, rating, includeRecordingCopies }: RateVars) =>
+			api.v3.PUT(
+				v3('/api/v3/ratings/{kind}/{item_id}', { path: { kind, item_id: itemId } }),
+				includeRecordingCopies ? { rating, include_recording_copies: true } : { rating }
+			),
 		onMutate: async (vars: RateVars) => {
-			const root = RatingQueryKeyFactory.user(authStore.user?.id);
+			const user = authStore.user?.id;
+			const root = RatingQueryKeyFactory.user(user);
 			await queryClient.cancelQueries({ queryKey: root });
+			// Another account signed in meanwhile: its stars are not this click's.
+			if (authStore.user?.id !== user) return;
 			const previous = queryClient
 				.getQueriesData<RatingLookup>({ queryKey: root })
 				.filter(([key, data]) => data && lookupHolds(key, vars));

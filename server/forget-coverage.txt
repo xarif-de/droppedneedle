@@ -51,16 +51,26 @@ catalog_user_favorites kept: hearts on artists, albums and songs
 catalog_user_favorite_names kept: the names shown with those hearts
 catalog_user_ratings kept: ratings on artists, albums and songs
 catalog_playlists kept: their playlists, except the ones Discover kept for their apps, which go
+catalog_smart_playlist_creates kept: retry receipts for saved playlists
 catalog_smart_playlists kept: playlist rules the listener saved
 catalog_playlist_members kept: playlists shared with them
 catalog_playlist_folders kept: the folders they made for their playlists
 catalog_playlist_placements kept: where they filed their playlists in those folders
 catalog_rotation_lists kept: their lists on rotation, built from plays and marks, which Forget keeps
 catalog_rotation_prefs kept: whether they want lists on rotation, a person's setting
+catalog_rating_sharing kept: their choice to share ratings across copies
+catalog_recording_ratings kept: ratings of songs, kept like catalog_user_ratings
 library_album_looks_wrong kept: albums they marked as looking wrong
+library_user_albums kept: the person's library (albums added, asked for or removed)
+library_user_stats kept: counts and change revision of the person's library, derived from library_user_albums
 catalog_new_release_seen_marks kept: when they last looked at new releases, for the unseen count
 catalog_event_seen_marks kept: when they last looked at concerts, for the unseen count
 catalog_event_cities kept: the cities they asked for concerts in
+
+# A Jam reads as gone 8 hours after its last change. Its rows go when the
+# next one starts or is joined.
+catalog_jam_people kept: the Jam they are in and the ones that invite them
+catalog_jams kept: the Jam they host
 
 # Requests and downloads.
 request_history kept: requests, which the library and the request list need
@@ -75,6 +85,7 @@ download_tasks kept: their downloads
 drop_import_jobs kept: their uploads
 search_jobs kept: their manual album searches
 wanted_watches kept: albums they are waiting for
+acquire_album_waits kept: what they asked for that is still to land
 user_quotas kept: their request quota
 
 # Account, sign-in, links and settings.
@@ -87,11 +98,19 @@ spotify_auth_requests kept: a Spotify sign-in under way, gone when it expires
 user_connections kept: their ListenBrainz, Last.fm and media server links
 user_listening_prefs kept: their scrobbling and listening settings
 media_scrobble_status kept: scrobble delivery health for their linked Last.fm and ListenBrainz accounts
+media_scrobbler_links kept: their own links and delivery health for admin-listed scrobble servers
+media_scrobbler_sends kept: counted plays still waiting to reach their scrobble servers (plays are kept)
 compat_user_settings kept: their music app settings
 media_navidrome_folder_preferences kept: the Navidrome folders they chose
 app_section_prefs kept: which Discover and Home sections they switched off
+app_page_layouts kept: their customizable page layout preferences, not listening history
+app_shared_page_layouts kept: the admin shared house layout; updated_by_user_id clears via SET NULL
 app_user_appearances kept: their theme and look
 app_custom_css_saves kept: their saved custom CSS
+app_css_themes kept: their saved CSS themes
+app_custom_cards kept: user-authored custom cards and admin house cards; personal cards cascade on account delete
+app_custom_card_state kept: per-card widget preferences and state chosen by the user; cascades on account delete
+app_card_feeds kept: admin-configured external card feeds; updated_by_user_id clears via SET NULL
 
 # A change counter.
 download_activity_user_revisions not_personal
@@ -116,7 +135,6 @@ library_recycle_bin_empties kept: who did a library or admin task, for its histo
 library_scan_confirmed_scopes kept: who did a library or admin task, for its history
 library_scan_runs kept: who did a library or admin task, for its history
 library_track_hand_matches kept: who did a library or admin task, for its history
-library_work_control kept: who did a library or admin task, for its history
 local_album_external_identities kept: who did a library or admin task, for its history
 local_artist_external_identities kept: who did a library or admin task, for its history
 local_entity_source_links kept: who did a library or admin task, for its history

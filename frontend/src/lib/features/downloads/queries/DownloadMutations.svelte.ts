@@ -1,6 +1,6 @@
 import { v3 } from '$lib/api/v3/endpoint';
 import { api } from '$lib/api/client';
-import { isAlreadyInLibrary } from '$lib/api/errors';
+import { errorMessage, isAlreadyInLibrary } from '$lib/api/errors';
 import type { components } from '$lib/api/v3/openapi';
 import type { IntakeResponse, TrackIntakeResponse } from '$lib/features/requests/queries/types';
 import { authStore } from '$lib/stores/authStore.svelte';
@@ -15,14 +15,17 @@ import {
 	requestStatusCopy
 } from '$lib/features/downloads/components/acquisitionLabels';
 import { albumRequestOutcome } from '$lib/features/downloads/queries/requestOutcome';
+import { placeToast } from '$lib/features/library/state/place';
 import { DownloadQueryKeyFactory } from '$lib/features/downloads/queries/DownloadQueryKeyFactory';
 import {
 	albumStatusChanged,
 	anyDownloadChanged,
+	anyFollowChanged,
 	anyRequestChanged,
 	applyEffects,
 	createAppMutation,
 	downloadsChanged,
+	libraryPlacesChanged,
 	searchResultsChanged
 } from '$lib/queries/effects';
 
@@ -63,10 +66,6 @@ function noSourceReady(): boolean {
 	return status !== undefined && !status.download_client;
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-	return err instanceof Error && err.message ? err.message : fallback;
-}
-
 // An accepted, dispatched or duplicate album answer may have created tasks or
 // history rows, in the caller's views and the admin's.
 const requestSurface = () => [anyDownloadChanged(), anyRequestChanged()];
@@ -105,13 +104,17 @@ export function createRequestAlbumMutation() {
 				return { ...data, success: false };
 			}
 
-			if (data.success) {
-				libraryStore.addRequested(input.release_group_mbid);
-			}
 			if (!data.success) {
 				toastStore.show({ message: data.message || 'Request failed', type: 'error' });
 				return data;
 			}
+			// The server already held it: it joined the caller's library (or
+			// waits for an admin) and nothing downloads.
+			if (data.place) {
+				toastStore.show(placeToast([data.place]));
+				return data;
+			}
+			libraryStore.addRequested(input.release_group_mbid);
 			if (data.status === 'cancelling') {
 				toastStore.show({
 					message: data.message || 'Request is being cancelled',
@@ -129,71 +132,132 @@ export function createRequestAlbumMutation() {
 			});
 			return data;
 		},
-		effects: requestSurface
+		effects: (result, input) => [
+			...requestSurface(),
+			...(result.place ? [libraryPlacesChanged(authStore.user?.id)] : []),
+			...(input.monitor_artist || input.auto_download_artist ? [anyFollowChanged()] : [])
+		]
 	}));
 }
 
 export type BatchAlbumItem = components['schemas']['BatchItem'];
+
+/** Matches the server's per-request batch intake bound. */
+export const BATCH_MAX_ITEMS = 500;
 
 export interface BatchRequestResult {
 	success: boolean;
 	requested: number;
 	skipped: number;
 	overflow: number;
+	/** Albums the server already held, which joined the caller's library instead. */
+	added?: number;
+	submittedIds?: string[];
 	error?: string;
 }
 
 // Discography/discovery bulk requests. Counts are rendered verbatim by
 // batchRequestCopy - skipped and over-limit albums are never claimed as queued.
+// Lists over BATCH_MAX_ITEMS are sent sequentially in 500-item chunks so the
+// server keeps each transaction bounded.
 export function createRequestBatchMutation() {
 	return createAppMutation(() => ({
 		mutationFn: async (input: {
 			items: BatchAlbumItem[];
 			monitorArtist?: boolean;
 			autoDownloadArtist?: boolean;
+			onProgress?: (completed: number, total: number) => void;
 		}): Promise<BatchRequestResult> => {
 			const initiatingUserId = authStore.user?.id;
-			try {
-				const response = await api.v3.POST(v3('/api/v3/requests/batches'), {
-					items: input.items,
-					monitor_artist: input.monitorArtist === true,
-					auto_download_artist: input.autoDownloadArtist === true
-				});
-				if (!initiatingUserId || authStore.user?.id !== initiatingUserId) {
-					return {
-						success: false,
-						requested: response.requested,
-						skipped: response.skipped,
-						overflow: response.overflow
-					};
-				}
-				if (response.success) {
-					for (const item of input.items) {
-						libraryStore.addRequested(item.musicbrainz_id);
+			const total = input.items.length;
+			let requested = 0;
+			let skipped = 0;
+			let overflow = 0;
+			let added = 0;
+			let anySucceeded = false;
+			const submittedIds: string[] = [];
+
+			for (
+				let offset = 0, chunkIndex = 0;
+				offset < total;
+				offset += BATCH_MAX_ITEMS, chunkIndex += 1
+			) {
+				const chunk = input.items.slice(offset, offset + BATCH_MAX_ITEMS);
+				try {
+					const response = await api.v3.POST(v3('/api/v3/requests/batches'), {
+						items: chunk,
+						monitor_artist: chunkIndex === 0 && input.monitorArtist === true,
+						auto_download_artist: chunkIndex === 0 && input.autoDownloadArtist === true
+					});
+					if (!initiatingUserId || authStore.user?.id !== initiatingUserId) {
+						return {
+							success: false,
+							requested: requested + response.requested,
+							skipped: skipped + response.skipped,
+							overflow: overflow + response.overflow,
+							submittedIds
+						};
 					}
+					requested += response.requested;
+					skipped += response.skipped;
+					overflow += response.overflow;
+					added += response.added;
+					if (response.success) {
+						anySucceeded = true;
+						for (const item of chunk) {
+							libraryStore.addRequested(item.musicbrainz_id);
+							submittedIds.push(item.musicbrainz_id);
+						}
+					}
+					input.onProgress?.(Math.min(offset + chunk.length, total), total);
+				} catch (err) {
+					if (!initiatingUserId || authStore.user?.id !== initiatingUserId) {
+						return { success: false, requested, skipped, overflow, submittedIds };
+					}
+					const detail =
+						err instanceof Error && err.message ? err.message : 'Network error occurred';
+					const message =
+						requested > 0 || skipped > 0
+							? `${batchRequestCopy(requested, skipped, overflow, added)}. Stopped early: ${detail}`
+							: detail;
+					toastStore.show({ message, type: 'error' });
+					return { success: false, requested, skipped, overflow, submittedIds, error: detail };
 				}
-				toastStore.show({
-					message: batchRequestCopy(response.requested, response.skipped, response.overflow),
-					type: 'info'
-				});
-				return {
-					success: response.success,
-					requested: response.requested,
-					skipped: response.skipped,
-					overflow: response.overflow
-				};
-			} catch (err) {
-				const detail = err instanceof Error && err.message ? err.message : 'Network error occurred';
-				toastStore.show({ message: detail, type: 'error' });
-				return { success: false, requested: 0, skipped: 0, overflow: 0, error: detail };
 			}
+
+			toastStore.show({
+				message: batchRequestCopy(requested, skipped, overflow, added),
+				type: 'info'
+			});
+			return {
+				success: anySucceeded,
+				requested,
+				skipped,
+				overflow,
+				added,
+				submittedIds
+			};
 		},
-		effects: (result) => (result.error === undefined ? requestSurface() : [])
+		effects: (result, input) =>
+			result.error === undefined ||
+			result.requested > 0 ||
+			result.skipped > 0 ||
+			result.overflow > 0
+				? [
+						...requestSurface(),
+						...(result.added ? [libraryPlacesChanged(authStore.user?.id)] : []),
+						...(input.monitorArtist || input.autoDownloadArtist ? [anyFollowChanged()] : [])
+					]
+				: []
 	}));
 }
 
 // A requested song shows as requested in search.
-const trackRequested = () => [...tasks(), searchResultsChanged(authStore.user?.id)];
+const trackRequested = (data: TrackIntakeResponse) => [
+	...tasks(),
+	searchResultsChanged(authStore.user?.id),
+	...(data.place ? [libraryPlacesChanged(authStore.user?.id)] : [])
+];
 
 export function createRequestTrackMutation() {
 	return createAppMutation(() => ({
@@ -210,6 +274,10 @@ export function createRequestTrackMutation() {
 				release_mbid: input.release_id ?? null
 			}),
 		onSuccess: (data: TrackIntakeResponse) => {
+			if (data.place) {
+				toastStore.show(placeToast([data.place]));
+				return;
+			}
 			toastStore.show({
 				message:
 					data.status === 'awaiting_approval'
@@ -305,15 +373,29 @@ export function retryJoinedRunning(taskId: string, answeredId: string): boolean 
 	return answered?.user_id !== source.user_id;
 }
 
+export type RetryDownloadInput = string | { taskId: string; dropEditionPin?: boolean };
+
 export function createRetryDownloadMutation() {
 	return createAppMutation(() => ({
-		effects: tasks,
-		mutationFn: (id: string) =>
-			api.v3.POST(v3('/api/v3/downloads/tasks/{task_id}/retry', { path: { task_id: id } })),
+		effects: (_data, input: RetryDownloadInput) => {
+			const dropEditionPin = typeof input !== 'string' && Boolean(input.dropEditionPin);
+			return dropEditionPin ? [...tasks(), anyRequestChanged()] : tasks();
+		},
+		mutationFn: (input: RetryDownloadInput) => {
+			const taskId = typeof input === 'string' ? input : input.taskId;
+			const dropEditionPin = typeof input !== 'string' && Boolean(input.dropEditionPin);
+			return api.v3.POST(
+				v3('/api/v3/downloads/tasks/{task_id}/retry', {
+					path: { task_id: taskId },
+					query: dropEditionPin ? { drop_edition_pin: true } : undefined
+				})
+			);
+		},
 		// After the lists refreshed, so a retry that joined a running download says so.
-		onSettled: (data, _error, id) => {
+		onSettled: (data, _error, input) => {
 			if (!data) return;
-			const message = retryJoinedRunning(id, data.task_id)
+			const taskId = typeof input === 'string' ? input : input.taskId;
+			const message = retryJoinedRunning(taskId, data.task_id)
 				? 'Already downloading.'
 				: 'Download retry initiated';
 			toastStore.show({ message, type: 'info' });
@@ -332,15 +414,36 @@ function pluralDownloads(n: number): string {
 export function createClearFinishedMutation() {
 	return createAppMutation(() => ({
 		effects: tasks,
-		mutationFn: () => api.v3.POST(v3('/api/v3/downloads/clear')),
-		onSuccess: (data: { cleared: number }) => {
-			toastStore.show({
-				message: data.cleared > 0 ? `Cleared ${pluralDownloads(data.cleared)}` : 'Nothing to clear',
-				type: 'info'
-			});
+		mutationFn: (releaseGroupMbid: string | void) =>
+			api.v3.POST(
+				v3('/api/v3/downloads/clear', {
+					query:
+						typeof releaseGroupMbid === 'string'
+							? { release_group_mbid: releaseGroupMbid }
+							: undefined
+				})
+			),
+		onSuccess: (data: { cleared: number }, releaseGroupMbid: string | void) => {
+			const message =
+				typeof releaseGroupMbid === 'string'
+					? data.cleared > 0
+						? 'Notice dismissed'
+						: "This download isn't finished yet, so its notice stays."
+					: data.cleared > 0
+						? `Cleared ${pluralDownloads(data.cleared)}`
+						: 'Nothing to clear';
+			toastStore.show({ message, type: 'info' });
 		},
-		onError: (err: unknown) =>
-			toastStore.show({ message: errorMessage(err, 'Failed to clear downloads'), type: 'error' })
+		onError: (err: unknown, releaseGroupMbid: string | void) =>
+			toastStore.show({
+				message: errorMessage(
+					err,
+					typeof releaseGroupMbid === 'string'
+						? 'Failed to dismiss notice'
+						: 'Failed to clear downloads'
+				),
+				type: 'error'
+			})
 	}));
 }
 

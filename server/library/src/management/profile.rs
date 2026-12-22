@@ -2,6 +2,7 @@
 //! the album's chosen edition, the profile's field modes, and its tagging
 //! scripts) and the path its naming script gives it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::models::{FieldMutation, ManagementError, PinnedProfile, Revisions};
@@ -12,8 +13,9 @@ use crate::matching::model::{Release, ReleaseTrack};
 use crate::publish::{TagDocument, TagTarget, TagUpdate, TagUpdates};
 use crate::tags::{TagEdit, TagField, picard, save};
 use droppedneedle_kernel::runtime_config::sections::{
-    FieldMode, LibraryManagement, LibraryManagementProfile, LibraryManagementRootAssignment,
-    LibraryManagementRootOverrides, MultiDiscNamingMode, TaggingScript,
+    FieldMode, GenreMode, LibraryManagement, LibraryManagementProfile,
+    LibraryManagementRootAssignment, LibraryManagementRootOverrides, LyricsManagementSettings,
+    MultiDiscNamingMode, PathCompatibilitySettings, TaggingScript,
 };
 
 /// Freeze the profile a manual preview runs with: the stored profile with
@@ -217,6 +219,35 @@ pub fn pin_assignment(
     })
 }
 
+/// Path compatibility settings for `root_id`'s assigned profile, or the
+/// default profile when unassigned. Returns defaults when no profile is set up
+/// (empty profile id) and fails closed if a non-empty profile id is missing.
+/// Looks up the profile directly without calling [`pin_assignment`], so
+/// unrelated script errors and profile hashing do not affect import naming.
+pub fn root_path_compatibility(
+    stored: &LibraryManagement,
+    root_id: &str,
+) -> Result<PathCompatibilitySettings, ManagementError> {
+    let assignment = root_assignment(stored, root_id);
+    let profile_id = assignment
+        .profile_id
+        .as_deref()
+        .unwrap_or(&stored.default_profile_id);
+    if profile_id.is_empty() {
+        return Ok(PathCompatibilitySettings::default());
+    }
+    stored
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .map(|profile| profile.organization.compatibility.clone())
+        .ok_or_else(|| {
+            ManagementError::Invalid(format!(
+                "Library Management profile {profile_id:?} was not found"
+            ))
+        })
+}
+
 /// The revisions `profile` had before a default-only migration: the same
 /// profile with each older default sidecar list put back. Empty unless
 /// it carries the current default list.
@@ -343,9 +374,11 @@ pub fn seal_revision(revision: &str) -> u64 {
 
 /// One path rule's condition and template compiled once per job.
 pub struct CompiledPathRule {
+    pub id: String,
     pub name: String,
     pub condition: Result<script::Expr, script::ScriptFault>,
     pub template: Result<Vec<script::Segment>, script::ScriptFault>,
+    pub multi_disc_template: Option<Result<Vec<script::Segment>, script::ScriptFault>>,
 }
 
 /// Tagging scripts, naming templates, and path rules compiled once per job.
@@ -354,6 +387,101 @@ pub struct CompiledScripts {
     pub naming: Result<Vec<script::Segment>, script::ScriptFault>,
     pub multi_disc_naming: Option<Result<Vec<script::Segment>, script::ScriptFault>>,
     pub path_rules: Vec<CompiledPathRule>,
+}
+
+/// One compiled rule passed into [`select_naming_template`].
+pub(crate) struct NamingRuleCandidate<'a, E> {
+    pub index: usize,
+    pub id: &'a str,
+    pub label: &'a str,
+    pub condition: Result<&'a script::Expr, &'a E>,
+    pub template: Result<&'a [script::Segment], &'a E>,
+    pub multi_disc_template: Option<Result<&'a [script::Segment], &'a E>>,
+}
+
+/// Which naming template [`select_naming_template`] picked for a track.
+pub(crate) struct SelectedNamingTemplate<'a, E> {
+    pub matched_rule_index: Option<usize>,
+    pub matched_rule_id: Option<&'a str>,
+    pub matched_rule_label: Option<&'a str>,
+    pub used_multi_disc: bool,
+    pub template_name: &'a str,
+    pub template: Result<&'a [script::Segment], &'a E>,
+}
+
+/// Failure while evaluating a rule condition during [`select_naming_template`].
+pub(crate) enum RuleConditionFault<'a, E> {
+    Compile {
+        rule_name: &'a str,
+        fault: &'a E,
+    },
+    Eval {
+        rule_name: &'a str,
+        fault: script::ScriptFault,
+    },
+}
+
+/// Evaluate compiled path rules in order and pick the active template,
+/// honoring `multi_disc_template` on a matching rule and `multi_disc_naming`
+/// on fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_naming_template<'a, E>(
+    rules: &[NamingRuleCandidate<'a, E>],
+    default_name: &'a str,
+    default_template: Result<&'a [script::Segment], &'a E>,
+    multi_disc_name: Option<&'a str>,
+    multi_disc_template: Option<Result<&'a [script::Segment], &'a E>>,
+    variables: &Variables,
+    multi_disc: bool,
+    skip_uncompiled_conditions: bool,
+    budget: &mut script::Budget,
+) -> Result<SelectedNamingTemplate<'a, E>, RuleConditionFault<'a, E>> {
+    for rule in rules {
+        let expr = match rule.condition {
+            Ok(expr) => expr,
+            Err(fault) => {
+                if skip_uncompiled_conditions {
+                    continue;
+                }
+                return Err(RuleConditionFault::Compile {
+                    rule_name: rule.label,
+                    fault,
+                });
+            }
+        };
+        let truthy = script::evaluate(expr, variables, budget)
+            .map_err(|fault| RuleConditionFault::Eval {
+                rule_name: rule.label,
+                fault,
+            })?
+            .truthy();
+        if truthy {
+            let (used_multi_disc, template) = match rule.multi_disc_template {
+                Some(multi) if multi_disc => (true, multi),
+                _ => (false, rule.template),
+            };
+            return Ok(SelectedNamingTemplate {
+                matched_rule_index: Some(rule.index),
+                matched_rule_id: Some(rule.id),
+                matched_rule_label: Some(rule.label),
+                used_multi_disc,
+                template_name: rule.label,
+                template,
+            });
+        }
+    }
+    let (used_multi_disc, template_name, template) = match multi_disc_template {
+        Some(multi) if multi_disc => (true, multi_disc_name.unwrap_or(default_name), multi),
+        _ => (false, default_name, default_template),
+    };
+    Ok(SelectedNamingTemplate {
+        matched_rule_index: None,
+        matched_rule_id: None,
+        matched_rule_label: None,
+        used_multi_disc,
+        template_name,
+        template,
+    })
 }
 
 impl CompiledScripts {
@@ -379,10 +507,17 @@ impl CompiledScripts {
                 } else {
                     rule.label.clone()
                 };
+                let multi_disc_template = rule
+                    .multi_disc_template
+                    .as_deref()
+                    .filter(|source| !source.trim().is_empty())
+                    .map(script::compile_naming);
                 CompiledPathRule {
+                    id: rule.id.clone(),
                     name,
                     condition: script::compile_expression(&rule.condition, 1, 1),
                     template: script::compile_naming(&rule.template),
+                    multi_disc_template,
                 }
             })
             .collect();
@@ -392,6 +527,51 @@ impl CompiledScripts {
             multi_disc_naming,
             path_rules,
         }
+    }
+
+    /// Select the active compiled naming template for `variables` and `multi_disc`.
+    pub(crate) fn select_template<'a>(
+        &'a self,
+        pinned: &'a PinnedProfile,
+        variables: &Variables,
+        multi_disc: bool,
+        budget: &mut script::Budget,
+    ) -> Result<
+        SelectedNamingTemplate<'a, script::ScriptFault>,
+        RuleConditionFault<'a, script::ScriptFault>,
+    > {
+        let candidates: Vec<NamingRuleCandidate<'a, script::ScriptFault>> = self
+            .path_rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| NamingRuleCandidate {
+                index,
+                id: rule.id.as_str(),
+                label: rule.name.as_str(),
+                condition: rule.condition.as_ref(),
+                template: rule.template.as_ref().map(Vec::as_slice),
+                multi_disc_template: rule
+                    .multi_disc_template
+                    .as_ref()
+                    .map(|res| res.as_ref().map(Vec::as_slice)),
+            })
+            .collect();
+        select_naming_template(
+            &candidates,
+            &pinned.naming_script.name,
+            self.naming.as_ref().map(Vec::as_slice),
+            pinned
+                .multi_disc_naming_script
+                .as_ref()
+                .map(|script| script.name.as_str()),
+            self.multi_disc_naming
+                .as_ref()
+                .map(|res| res.as_ref().map(Vec::as_slice)),
+            variables,
+            multi_disc,
+            false,
+            budget,
+        )
     }
 }
 
@@ -750,6 +930,27 @@ pub struct FileInput<'a> {
     pub lyrics: &'a super::enrich::LyricsAnswer,
 }
 
+/// Whether preserved fields keep the file's genres untouched.
+pub(super) fn genre_kept(profile: &LibraryManagementProfile) -> bool {
+    profile
+        .metadata
+        .preserve_fields
+        .iter()
+        .any(|name| name == "genre")
+}
+
+/// Whether the plain-lyrics rule is already met without asking LRCLIB: plain
+/// lyrics are off, or "Preserve existing" is on and the file has lyrics.
+pub(super) fn plain_lyrics_met(settings: &LyricsManagementSettings, doc: &TagDocument) -> bool {
+    !settings.enabled
+        || !settings.write_plain
+        || (settings.preserve_existing
+            && doc
+                .managed
+                .field_or_spelling(TagField::Lyrics)
+                .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty())))
+}
+
 /// Plan the tags for one file from its edition, the profile and its
 /// scripts. `writable` is false for containers the writer cannot tag:
 /// their tags are left as they are and the plan says so.
@@ -781,39 +982,48 @@ pub fn plan_tags(
     let before = desired.clone();
     let mut warnings = Vec::new();
     let mut deferred: Vec<String> = Vec::new();
-    let genre_kept = profile
-        .metadata
-        .preserve_fields
-        .iter()
-        .any(|name| name == "genre");
+    let genre_kept = genre_kept(profile);
     let local = super::custom::is_local(release);
+    let custom = super::custom::is_custom(release);
+    const LOCAL_SKIPPED_MBIDS: [TagField; 7] = [
+        TagField::MusicBrainzReleaseId,
+        TagField::MusicBrainzReleaseTrackId,
+        TagField::MusicBrainzReleaseGroupId,
+        TagField::MusicBrainzRecordingId,
+        TagField::MusicBrainzArtistId,
+        TagField::MusicBrainzAlbumArtistId,
+        TagField::MusicBrainzWorkId,
+    ];
+    let mut section_fields: BTreeSet<TagField> = BTreeSet::new();
     if !local && profile.genres.enabled && !genre_kept {
+        section_fields.insert(TagField::Genre);
         let existing = desired.get("genre").cloned().unwrap_or_default();
-        let constrained = matches!(format, "m4a" | "aac" | "wav");
-        let genre_settings =
-            if constrained && profile.genres.write_primary_only_for_constrained_formats {
-                let mut capped = profile.genres.clone();
-                capped.maximum_count = 1;
-                Some(capped)
-            } else {
-                None
-            };
-        let projection = super::genre::project(
-            genre_settings.as_ref().unwrap_or(&profile.genres),
-            release,
-            &extras.genres,
-            &existing,
-        );
+        let mut genre_settings = Cow::Borrowed(&profile.genres);
+        if matches!(format, "m4a" | "aac" | "wav")
+            && profile.genres.write_primary_only_for_constrained_formats
+        {
+            genre_settings.to_mut().maximum_count = 1;
+        }
+        if custom {
+            // A custom edition keeps its files' genres.
+            genre_settings.to_mut().mode = GenreMode::FillMissing;
+        }
+        let projection = super::genre::project(&genre_settings, release, &extras.genres, &existing);
         for source in &projection.deferred {
+            // A plan that did not ask the source only lists it as deferred.
+            if *source == "listenbrainz"
+                && extras.unasked.contains(super::enrich::Source::Listenbrainz)
+            {
+                continue;
+            }
             let name = match *source {
                 "listenbrainz" => "ListenBrainz",
                 _ => "Last.fm",
             };
-            warnings.push(if projection.preserved_existing {
-                format!("{name} genres could not be read, so the file keeps its genres.")
-            } else {
-                format!("{name} genres could not be read; the genres come from the other sources.")
-            });
+            warnings.push(super::enrich::genres_unanswered(
+                name,
+                projection.preserved_existing,
+            ));
         }
         deferred = projection
             .deferred
@@ -826,12 +1036,10 @@ pub fn plan_tags(
     }
     let lyrics_settings = &profile.enrichment.lyrics;
     if lyrics_settings.enabled && lyrics_settings.write_plain {
-        let has = desired
-            .get(TagField::Lyrics.name())
-            .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()));
-        if let super::enrich::LyricsAnswer::Found(found) = lyrics
+        section_fields.insert(TagField::Lyrics);
+        if !plain_lyrics_met(lyrics_settings, doc)
+            && let super::enrich::LyricsAnswer::Found(found) = lyrics
             && let Some(plain) = &found.plain
-            && !(lyrics_settings.preserve_existing && has)
         {
             desired.insert(TagField::Lyrics.name().to_owned(), vec![plain.clone()]);
         }
@@ -842,15 +1050,35 @@ pub fn plan_tags(
         .get(track_id)
         .map(String::as_str)
         .or(extras.replaygain_note.as_deref());
-    replaygain(
+    section_fields.extend(replaygain(
         profile,
         file_extras.and_then(|extra| extra.replaygain.as_ref()),
         replaygain_note,
+        extras.unasked.contains(super::enrich::Source::Replaygain)
+            && extras.replaygain_deferred.contains(track_id),
         &mut desired,
         &mut warnings,
-    )?;
+    )?);
+    // Saved overrides win over sections, the edition, and scripts. With Write
+    // tags off, apply only overrides for fields an active section answered for.
+    let mut overridden: BTreeSet<&'static str> = BTreeSet::new();
+    for (field, mode, values) in &overrides.fields {
+        if local && LOCAL_SKIPPED_MBIDS.contains(field) {
+            continue;
+        }
+        if !profile.metadata.enabled && !section_fields.contains(field) {
+            continue;
+        }
+        let name = field.name();
+        let value = match mode.as_str() {
+            "replace" => values.clone(),
+            "clear" => Vec::new(),
+            _ => before.get(name).cloned().unwrap_or_default(),
+        };
+        desired.insert(name.to_owned(), value);
+        overridden.insert(name);
+    }
     if profile.metadata.enabled {
-        let custom = super::custom::is_custom(release);
         let synthetic = super::custom::is_synthetic(release);
         let naming = artist_naming(profile, release);
         // Artist fields whose names were not fetched are left out, and
@@ -908,6 +1136,10 @@ pub fn plan_tags(
             .iter()
             .filter_map(|name| target(name).map(TagField::name))
             .collect();
+        preserved.extend(overridden);
+        if genre_kept {
+            preserved.insert(TagField::Genre.name());
+        }
         if custom {
             // A custom edition has no release behind it: the file keeps
             // whatever release ids it holds (v2's custom release claims).
@@ -917,15 +1149,7 @@ pub fn plan_tags(
         if local {
             // Unmatched local-tags planning never writes or clears MusicBrainz
             // identifiers, nor overwrites existing file tags from missing canonicals.
-            for field in [
-                TagField::MusicBrainzReleaseId,
-                TagField::MusicBrainzReleaseTrackId,
-                TagField::MusicBrainzReleaseGroupId,
-                TagField::MusicBrainzRecordingId,
-                TagField::MusicBrainzArtistId,
-                TagField::MusicBrainzAlbumArtistId,
-                TagField::MusicBrainzWorkId,
-            ] {
+            for field in LOCAL_SKIPPED_MBIDS {
                 preserved.insert(field.name());
             }
         }
@@ -1016,10 +1240,14 @@ pub fn plan_tags(
             if extras.automatic {
                 return Err(credits_unavailable());
             }
-            warnings.push(
-                "MusicBrainz credits could not be read, so the file keeps its credits and work."
-                    .to_owned(),
-            );
+            // A plan that did not ask MusicBrainz only lists it as deferred.
+            if !extras.unasked.contains(super::enrich::Source::Musicbrainz) {
+                warnings.push(
+                    "MusicBrainz credits could not be read, so the file keeps its credits and \
+                     work."
+                        .to_owned(),
+                );
+            }
         }
         if names_missing && extras.names == super::enrich::Credits::Ready {
             // Fetched just now or within the week, yet without an artist
@@ -1039,38 +1267,16 @@ pub fn plan_tags(
             if extras.automatic {
                 return Err(names_unavailable());
             }
-            warnings.push(
-                "MusicBrainz artist names could not be read, so the file keeps its artist tags."
-                    .to_owned(),
-            );
+            if !extras.unasked.contains(super::enrich::Source::Musicbrainz) {
+                warnings.push(
+                    "MusicBrainz artist names could not be read, so the file keeps its artist \
+                     tags."
+                        .to_owned(),
+                );
+            }
         }
         let mut protected: BTreeSet<String> =
             preserved.iter().map(|name| (*name).to_owned()).collect();
-        // Saved overrides win over the edition and over scripts.
-        for (field, mode, values) in &overrides.fields {
-            if local
-                && matches!(
-                    field,
-                    TagField::MusicBrainzReleaseId
-                        | TagField::MusicBrainzReleaseTrackId
-                        | TagField::MusicBrainzReleaseGroupId
-                        | TagField::MusicBrainzRecordingId
-                        | TagField::MusicBrainzArtistId
-                        | TagField::MusicBrainzAlbumArtistId
-                        | TagField::MusicBrainzWorkId
-                )
-            {
-                continue;
-            }
-            let name = field.name().to_owned();
-            let value = match mode.as_str() {
-                "replace" => values.clone(),
-                "clear" => Vec::new(),
-                _ => before.get(&name).cloned().unwrap_or_default(),
-            };
-            desired.insert(name.clone(), value);
-            protected.insert(name);
-        }
         // A script spelling of a protected field is protected too.
         for (spelling, field) in FIELD_SPELLINGS {
             if protected.contains(field.name()) {
@@ -1541,41 +1747,45 @@ fn preserved_native(name: &str) -> Vec<String> {
 
 /// Put measured ReplayGain into the file's fields as the profile's mode
 /// says: preserve never writes, fill-missing writes absent fields only,
-/// replace writes them all. Album values follow `album_aware`.
+/// replace writes them all. Album values follow `album_aware`. Returns the
+/// fields this section answers for when it runs. `unasked`: the plan did not
+/// ask for the measuring and left this file for apply, so nothing is missing
+/// yet that the file should warn about.
 fn replaygain(
     profile: &LibraryManagementProfile,
     measured: Option<&super::enrich::ReplayGainValues>,
     note: Option<&str>,
+    unasked: bool,
     desired: &mut BTreeMap<String, Vec<String>>,
     warnings: &mut Vec<String>,
-) -> Result<(), ItemReason> {
+) -> Result<&'static [TagField], ItemReason> {
     use droppedneedle_kernel::runtime_config::sections::ReplayGainMode;
+    const TRACK_FIELDS: &[TagField] =
+        &[TagField::ReplayGainTrackGain, TagField::ReplayGainTrackPeak];
+    const ALBUM_FIELDS: &[TagField] = &[
+        TagField::ReplayGainTrackGain,
+        TagField::ReplayGainTrackPeak,
+        TagField::ReplayGainAlbumGain,
+        TagField::ReplayGainAlbumPeak,
+    ];
     let settings = &profile.enrichment.replaygain;
     if !settings.enabled || settings.mode == ReplayGainMode::Preserve {
-        return Ok(());
+        return Ok(&[]);
     }
-    let mut values: Vec<(TagField, Option<&String>)> = vec![
-        (
-            TagField::ReplayGainTrackGain,
-            measured.map(|found| &found.track_gain),
-        ),
-        (
-            TagField::ReplayGainTrackPeak,
-            measured.map(|found| &found.track_peak),
-        ),
-    ];
-    if settings.album_aware {
-        values.push((
-            TagField::ReplayGainAlbumGain,
-            measured.and_then(|found| found.album_gain.as_ref()),
-        ));
-        values.push((
-            TagField::ReplayGainAlbumPeak,
-            measured.and_then(|found| found.album_peak.as_ref()),
-        ));
-    }
+    let fields = if settings.album_aware {
+        ALBUM_FIELDS
+    } else {
+        TRACK_FIELDS
+    };
     let mut missing = false;
-    for (field, value) in values {
+    for &field in fields {
+        let value = measured.and_then(|found| match field {
+            TagField::ReplayGainTrackGain => Some(&found.track_gain),
+            TagField::ReplayGainTrackPeak => Some(&found.track_peak),
+            TagField::ReplayGainAlbumGain => found.album_gain.as_ref(),
+            TagField::ReplayGainAlbumPeak => found.album_peak.as_ref(),
+            _ => None,
+        });
         let present = desired.contains_key(field.name());
         match value {
             Some(value) if settings.mode == ReplayGainMode::Replace || !present => {
@@ -1589,14 +1799,15 @@ fn replaygain(
         if settings.required {
             return Err(reasons::metadata_unavailable("ReplayGain"));
         }
-        warnings.push(match note {
-            Some(note) => format!("ReplayGain was not written: {note}"),
-            None => {
-                "ReplayGain could not be measured for this file, so it was not written.".to_owned()
-            }
-        });
+        match note {
+            Some(note) => warnings.push(super::enrich::replaygain_unmeasured(Some(note))),
+            // A file whose measuring this plan did not ask for and left for
+            // apply is only listed as deferred.
+            None if unasked => {}
+            None => warnings.push(super::enrich::replaygain_unmeasured(None)),
+        }
     }
-    Ok(())
+    Ok(fields)
 }
 
 /// Field values as the pages show them: one value as text, several as a
@@ -1607,6 +1818,21 @@ pub fn json_value(values: &[String]) -> serde_json::Value {
         [one] => serde_json::Value::String(one.clone()),
         many => serde_json::Value::from(many.to_vec()),
     }
+}
+
+/// True when `release` spans more than one medium.
+pub(crate) fn is_multi_disc(release: &Release) -> bool {
+    release.media.len() > 1
+}
+
+/// The release group's primary and secondary types in order.
+pub(crate) fn release_types(release: &Release) -> Vec<String> {
+    release
+        .primary_type
+        .iter()
+        .chain(&release.secondary_types)
+        .cloned()
+        .collect()
 }
 
 /// Facts about a file that naming reads besides its tags.
@@ -1628,6 +1854,11 @@ pub struct NamingFacts<'a> {
     /// The release's first credited artist, named as the album artist
     /// is, or empty.
     pub primary_album_artist: String,
+    /// The release group's primary and secondary types, used as fallback when
+    /// planned tags carry no `release_type`.
+    pub release_types: Vec<String>,
+    /// True when the release spans more than one medium.
+    pub is_multi_disc: bool,
 }
 
 /// How a profile names a release's artists. A custom edition, or a
@@ -1732,6 +1963,87 @@ fn initial(artist: &str) -> String {
     script::initial_bucket(artist)
 }
 
+/// Split one raw release-type string on `;`, and on `/` unless the token is
+/// `"mixtape/street"` (case-insensitive) so ID3v2.3 `/`-joined tags parse
+/// cleanly without corrupting `"Mixtape/Street"`.
+fn split_release_type_tokens(raw: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    for piece in raw.split(';') {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("mixtape/street") {
+            tokens.push(trimmed);
+            continue;
+        }
+        let parts: Vec<&str> = trimmed
+            .split('/')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut idx = 0;
+        while idx < parts.len() {
+            if idx + 1 < parts.len()
+                && parts[idx].eq_ignore_ascii_case("mixtape")
+                && parts[idx + 1].eq_ignore_ascii_case("street")
+            {
+                tokens.push("mixtape/street");
+                idx += 2;
+            } else {
+                tokens.push(parts[idx]);
+                idx += 1;
+            }
+        }
+    }
+    tokens
+}
+
+/// Classify raw release-type entries into display-cased primary and
+/// deduplicated secondary lists.
+fn classify_release_types(raw_entries: &[String]) -> (String, Vec<String>) {
+    let mut primary = String::new();
+    let mut secondary = Vec::new();
+    for entry in raw_entries {
+        for token in split_release_type_tokens(entry) {
+            let folded = token.to_ascii_lowercase();
+            let mb_primary = match folded.as_str() {
+                "album" => Some("Album"),
+                "single" => Some("Single"),
+                "ep" => Some("EP"),
+                "broadcast" => Some("Broadcast"),
+                "other" => Some("Other"),
+                _ => None,
+            };
+            if let Some(canonical) = mb_primary {
+                if primary.is_empty() {
+                    primary = canonical.to_owned();
+                }
+                continue;
+            }
+            let label = match folded.as_str() {
+                "compilation" => "Compilation".to_owned(),
+                "soundtrack" => "Soundtrack".to_owned(),
+                "spokenword" => "Spokenword".to_owned(),
+                "interview" => "Interview".to_owned(),
+                "audiobook" => "Audiobook".to_owned(),
+                "audio drama" => "Audio drama".to_owned(),
+                "live" => "Live".to_owned(),
+                "remix" => "Remix".to_owned(),
+                "dj-mix" => "DJ-mix".to_owned(),
+                "mixtape/street" => "Mixtape/Street".to_owned(),
+                "demo" => "Demo".to_owned(),
+                "field recording" => "Field recording".to_owned(),
+                _ => script::title_case(token),
+            };
+            if !secondary.iter().any(|existing| existing == &label) {
+                secondary.push(label);
+            }
+        }
+    }
+    (primary, secondary)
+}
+
 /// The variables a naming script reads, from the file's planned tags.
 pub fn naming_variables(
     fields: &BTreeMap<String, Vec<String>>,
@@ -1754,6 +2066,17 @@ pub fn naming_variables(
         albumartist.clone()
     } else {
         facts.primary_album_artist.clone()
+    };
+    let raw_release_types: &[String] = match fields.get("release_type") {
+        Some(values) if values.iter().any(|value| !value.trim().is_empty()) => values.as_slice(),
+        _ => &facts.release_types,
+    };
+    let (primary_release_type, secondary_release_types) = classify_release_types(raw_release_types);
+    let secondary_release_type = secondary_release_types.first().cloned().unwrap_or_default();
+    let display_release_type = if !secondary_release_type.is_empty() {
+        secondary_release_type.clone()
+    } else {
+        primary_release_type.clone()
     };
     let kbps = facts.bit_rate.unwrap_or(0);
     let pairs = [
@@ -1815,6 +2138,17 @@ pub fn naming_variables(
             "artist_disambiguation",
             Value::Text(facts.artist_disambiguation.clone()),
         ),
+        ("primary_release_type", Value::Text(primary_release_type)),
+        (
+            "secondary_release_types",
+            Value::List(secondary_release_types),
+        ),
+        (
+            "secondary_release_type",
+            Value::Text(secondary_release_type),
+        ),
+        ("display_release_type", Value::Text(display_release_type)),
+        ("is_multi_disc", Value::Bool(facts.is_multi_disc)),
     ];
     for (name, value) in pairs {
         variables.insert(name.to_owned(), value);
@@ -1870,7 +2204,10 @@ pub(crate) fn sidecar_patterns(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::management::enrich::{AlbumExtras, Credits, LyricsAnswer};
+    use crate::management::enrich::{
+        AlbumExtras, Credits, LiveSources, LyricsAnswer, Source, genres_unanswered,
+        replaygain_unmeasured,
+    };
     use crate::management::planner::Overrides;
     use crate::matching::model::{RecordingRelations, ReleaseRelations, RoleCredit, WorkCredit};
     use droppedneedle_kernel::runtime_config::sections::{
@@ -1892,6 +2229,8 @@ mod tests {
             album_artist_disambiguation: String::new(),
             artist_disambiguation: String::new(),
             primary_album_artist: primary_album_artist.to_owned(),
+            release_types: Vec::new(),
+            is_multi_disc: false,
         }
     }
 
@@ -2121,6 +2460,16 @@ mod tests {
         let plan = plan_credits(&pinned, &bare, 0, &unavailable).expect("planned");
         assert_eq!(value(&plan, "composer"), old("composer"));
         assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        // A plan that did not ask MusicBrainz leaves the credits alone the
+        // same way, without saying it could not read them.
+        let unasked = AlbumExtras {
+            credits: Credits::Unavailable,
+            unasked: LiveSources::of([Source::Musicbrainz]),
+            ..AlbumExtras::default()
+        };
+        let plan = plan_credits(&pinned, &bare, 0, &unasked).expect("planned");
+        assert_eq!(value(&plan, "composer"), old("composer"));
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
         let automatic = AlbumExtras {
             credits: Credits::Unavailable,
             automatic: true,
@@ -3018,10 +3367,19 @@ mod tests {
             "custom": {},
         }))
         .expect("document");
-        let plan = |pinned: &PinnedProfile, release: &Release, names: Credits, automatic: bool| {
+        let plan = |pinned: &PinnedProfile,
+                    release: &Release,
+                    names: Credits,
+                    automatic: bool,
+                    unasked: bool| {
             let extras = AlbumExtras {
                 names,
                 automatic,
+                unasked: if unasked {
+                    LiveSources::of([Source::Musicbrainz])
+                } else {
+                    LiveSources::default()
+                },
                 ..AlbumExtras::default()
             };
             plan_tags(
@@ -3053,7 +3411,7 @@ mod tests {
         let kept = vec![owned(&["Old"]); 6];
 
         // Not fetched: the artist fields stay; the title is still written.
-        let missing = plan(&canonical, &bare, Credits::Unavailable, false).expect("planned");
+        let missing = plan(&canonical, &bare, Credits::Unavailable, false, false).expect("planned");
         assert_eq!(artist_fields(&missing), kept);
         assert_eq!(value(&missing, "title"), owned(&["andata"]));
         assert_eq!(
@@ -3063,13 +3421,17 @@ mod tests {
                     .to_owned()
             ]
         );
-        let reason = plan(&canonical, &bare, Credits::Unavailable, true)
+        // A plan that did not ask MusicBrainz keeps the same tags and says nothing.
+        let unasked = plan(&canonical, &bare, Credits::Unavailable, false, true).expect("planned");
+        assert_eq!(artist_fields(&unasked), kept);
+        assert!(unasked.warnings.is_empty(), "{:?}", unasked.warnings);
+        let reason = plan(&canonical, &bare, Credits::Unavailable, true, false)
             .err()
             .expect("an automatic run waits");
         assert_eq!(reason.code, "METADATA_UNAVAILABLE");
 
         // Fetched: the MusicBrainz names are written.
-        let written = plan(&canonical, &named, Credits::Ready, true).expect("planned");
+        let written = plan(&canonical, &named, Credits::Ready, true, false).expect("planned");
         assert_eq!(value(&written, "artist"), owned(&["坂本龍一"]));
         assert_eq!(
             value(&written, "artist_sort"),
@@ -3091,7 +3453,7 @@ mod tests {
         if let Some(names) = moved.artist_names.as_mut() {
             names.artists.remove("7493b80f-de18-4f9c-a7bd-08d1ea5adcff");
         }
-        let changed = plan(&canonical, &moved, Credits::Ready, true).expect("not blocked");
+        let changed = plan(&canonical, &moved, Credits::Ready, true, false).expect("not blocked");
         assert_eq!(value(&changed, "artist"), owned(&["坂本龍一"]));
         assert_eq!(value(&changed, "album_artist"), owned(&["Old"]));
         assert_eq!(
@@ -3105,7 +3467,7 @@ mod tests {
 
         // The defaults: credited names, no names part needed.
         let credited = profile(ArtistStandardization::Credited);
-        let default = plan(&credited, &bare, Credits::NotAsked, true).expect("planned");
+        let default = plan(&credited, &bare, Credits::NotAsked, true, false).expect("planned");
         assert_eq!(value(&default, "artist"), owned(&["Ryuichi Sakamoto"]));
         assert_eq!(
             value(&default, "album_artist_sort"),
@@ -3113,7 +3475,7 @@ mod tests {
         );
         assert_eq!(
             default.desired,
-            plan(&credited, &named, Credits::NotAsked, true)
+            plan(&credited, &named, Credits::NotAsked, true, false)
                 .expect("planned")
                 .desired
         );
@@ -3363,6 +3725,425 @@ mod tests {
             plan.mutations
         );
         assert!(plan.updates.is_empty());
+
+        // A kept genre survives tagging scripts (set, append, delete) while a
+        // saved tag-editor override still wins; without the keep, scripts act.
+        let run_script = |keep: bool, source: &str, overrides: &Overrides| {
+            let mut p = pinned.clone();
+            p.profile.metadata.enabled = true;
+            p.profile.genres.enabled = keep;
+            p.profile.genres.mode = GenreMode::Replace;
+            p.profile.metadata.preserve_fields = if keep {
+                vec!["genre".to_owned()]
+            } else {
+                Vec::new()
+            };
+            p.tagging_scripts = vec![TaggingScript {
+                id: "script-genre".to_owned(),
+                name: "Genre Script".to_owned(),
+                source: source.to_owned(),
+                revision: "1".to_owned(),
+                ..TaggingScript::default()
+            }];
+            plan_tags(
+                &p,
+                &CompiledScripts::new(&p),
+                &FileInput {
+                    release: &release,
+                    track: &track,
+                    doc: &doc,
+                    format: "flac",
+                    id3v23: false,
+                    writable: true,
+                    overrides,
+                    extras: &extras,
+                    track_id: "track",
+                    lyrics: &LyricsAnswer::Off,
+                },
+            )
+            .expect("planned")
+        };
+        let original = vec!["Progressive Rock".to_owned(), "Art Rock".to_owned()];
+        for (source, unkept) in [
+            ("set genre = \"Pop\"", Some(vec!["Pop".to_owned()])),
+            (
+                "append genre = \"Jazz\"",
+                Some(vec![
+                    "Progressive Rock".to_owned(),
+                    "Art Rock".to_owned(),
+                    "Jazz".to_owned(),
+                ]),
+            ),
+            ("delete genre", None),
+        ] {
+            let kept = run_script(true, source, &Overrides::default());
+            assert_eq!(
+                kept.desired.get("genre"),
+                Some(&original),
+                "kept genre must survive `{source}`"
+            );
+            assert!(
+                !kept.mutations.iter().any(|m| m.name == "genre"),
+                "kept genre emits no mutation for `{source}`"
+            );
+            let changed = run_script(false, source, &Overrides::default());
+            assert_eq!(
+                changed.desired.get("genre"),
+                unkept.as_ref(),
+                "unkept genre must follow `{source}`"
+            );
+        }
+        let edited = Overrides {
+            fields: vec![(
+                TagField::Genre,
+                "replace".to_owned(),
+                vec!["Ambient".to_owned()],
+            )],
+            revision: 1,
+        };
+        let overridden = run_script(true, "set genre = \"Pop\"", &edited);
+        assert_eq!(
+            overridden.desired.get("genre"),
+            Some(&vec!["Ambient".to_owned()]),
+            "saved tag-editor override must still win over keep and script"
+        );
+
+        // Custom editions always project as FillMissing: files with genres keep
+        // them verbatim across Replace/Merge, aliases, casing, denylist and
+        // constrained formats with nothing deferred; a genre-less file gets
+        // ListenBrainz's genres when it answers.
+        use crate::management::genre::{Candidate, RemoteGenres, SourceGenres};
+        use droppedneedle_kernel::runtime_config::sections::{GenreAlias, GenreManagementSettings};
+
+        let custom_release = Release {
+            id: "custom:manifest-1".to_owned(),
+            tracks: vec![track.clone()],
+            ..Release::default()
+        };
+        let mut custom_pinned = pinned;
+        custom_pinned.profile.genres = GenreManagementSettings {
+            sources: vec![GenreSource::ExistingLocal, GenreSource::Listenbrainz],
+            write_primary_only_for_constrained_formats: true,
+            aliases: vec![GenreAlias {
+                source: "Rock".into(),
+                target: "classic rock".into(),
+            }],
+            preferred_casing: vec!["POP".into()],
+            denylist: vec!["Jazz".into()],
+            ..GenreManagementSettings::default()
+        };
+        let scripts = CompiledScripts::new(&custom_pinned);
+        let lb_hit = SourceGenres::Answered(vec![Candidate {
+            name: "shoegaze".into(),
+            count: Some(5),
+            curated: true,
+        }]);
+        let cases: [(&str, &str, &[&str]); 5] = [
+            ("two genres", "flac", &["Rock", "Pop"]),
+            ("single semicolon", "flac", &["Rock; Pop"]),
+            ("denied genre", "flac", &["Jazz"]),
+            ("m4a primary-only", "m4a", &["Ambient", "Drone"]),
+            ("no genre", "flac", &[]),
+        ];
+        let own = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for mode in [GenreMode::Replace, GenreMode::Merge] {
+            custom_pinned.profile.genres.mode = mode;
+            for answered in [true, false] {
+                let lb = if answered {
+                    lb_hit.clone()
+                } else {
+                    SourceGenres::Unanswered
+                };
+                let extras = AlbumExtras {
+                    genres: RemoteGenres { listenbrainz: lb },
+                    ..AlbumExtras::default()
+                };
+                for (label, format, existing) in cases {
+                    let mut doc = TagDocument::empty();
+                    if !existing.is_empty() {
+                        doc.managed
+                            .insert(TagTarget::Field(TagField::Genre), own(existing));
+                    }
+                    let plan = plan_tags(
+                        &custom_pinned,
+                        &scripts,
+                        &FileInput {
+                            release: &custom_release,
+                            track: &track,
+                            doc: &doc,
+                            format,
+                            id3v23: false,
+                            writable: true,
+                            overrides: &Overrides::default(),
+                            extras: &extras,
+                            track_id: "track",
+                            lyrics: &LyricsAnswer::Off,
+                        },
+                    )
+                    .expect("planned");
+                    let want = match (existing.is_empty(), answered) {
+                        (false, _) => own(existing),
+                        (true, true) => own(&["shoegaze"]),
+                        (true, false) => Vec::new(),
+                    };
+                    let want_deferred = if existing.is_empty() && !answered {
+                        own(&["listenbrainz"])
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(
+                        (
+                            plan.desired.get("genre").cloned().unwrap_or_default(),
+                            plan.mutations.iter().any(|m| m.name == "genre"),
+                            plan.deferred,
+                        ),
+                        (want, existing.is_empty() && answered, want_deferred),
+                        "{mode:?} / lb={answered} / {label}"
+                    );
+                }
+            }
+        }
+
+        // With Write tags off a saved value still wins over a section that is
+        // on, also when the file already holds the section's value.
+        use crate::management::enrich::{FileExtras, LyricsFound, ReplayGainValues};
+        use droppedneedle_kernel::runtime_config::sections::ReplayGainMode;
+
+        let mut off_pinned = custom_pinned;
+        off_pinned.profile.metadata.enabled = false;
+        off_pinned.profile.genres = GenreManagementSettings {
+            enabled: true,
+            mode: GenreMode::Replace,
+            sources: vec![GenreSource::Musicbrainz],
+            ..GenreManagementSettings::default()
+        };
+        off_pinned.profile.enrichment.lyrics.enabled = true;
+        off_pinned.profile.enrichment.lyrics.write_plain = true;
+        off_pinned.profile.enrichment.lyrics.preserve_existing = false;
+        off_pinned.profile.enrichment.replaygain.enabled = true;
+        off_pinned.profile.enrichment.replaygain.mode = ReplayGainMode::Replace;
+        off_pinned.profile.enrichment.replaygain.album_aware = false;
+        let off_scripts = CompiledScripts::new(&off_pinned);
+        let mut rg_extras = AlbumExtras::default();
+        rg_extras.files.insert(
+            "track".to_owned(),
+            FileExtras {
+                replaygain: Some(ReplayGainValues {
+                    track_gain: "-5.00 dB".to_owned(),
+                    track_peak: "0.900000".to_owned(),
+                    album_gain: Some("-4.00 dB".to_owned()),
+                    album_peak: Some("0.950000".to_owned()),
+                }),
+                ..FileExtras::default()
+            },
+        );
+        let found_lyrics = LyricsAnswer::Found(LyricsFound {
+            plain: Some("Section words".to_owned()),
+            synced: None,
+        });
+        let section_doc = |genre: &str, lyr: &str, rg: &str| {
+            let mut d = TagDocument::empty();
+            d.managed
+                .insert(TagTarget::Field(TagField::Title), own(&["File Title"]));
+            d.managed
+                .insert(TagTarget::Field(TagField::Genre), own(&[genre]));
+            d.managed
+                .insert(TagTarget::Field(TagField::Lyrics), own(&[lyr]));
+            d.managed
+                .insert(TagTarget::Field(TagField::ReplayGainTrackGain), own(&[rg]));
+            d.managed.insert(
+                TagTarget::Field(TagField::ReplayGainAlbumGain),
+                own(&["-1.00 dB"]),
+            );
+            d
+        };
+        let plan_off = |doc: &TagDocument, overrides: &Overrides| {
+            plan_tags(
+                &off_pinned,
+                &off_scripts,
+                &FileInput {
+                    release: &release,
+                    track: &track,
+                    doc,
+                    format: "flac",
+                    id3v23: false,
+                    writable: true,
+                    overrides,
+                    extras: &rg_extras,
+                    track_id: "track",
+                    lyrics: &found_lyrics,
+                },
+            )
+            .expect("planned")
+        };
+
+        let baseline = plan_off(
+            &section_doc("Old", "Old words", "-1.00 dB"),
+            &Overrides::default(),
+        );
+        for (field, want) in [
+            ("genre", "rock"),
+            ("lyrics", "Section words"),
+            ("replaygain_track_gain", "-5.00 dB"),
+            ("title", "File Title"),
+        ] {
+            assert_eq!(
+                baseline.desired.get(field),
+                Some(&vec![want.to_owned()]),
+                "baseline {field}"
+            );
+        }
+
+        for doc in [
+            section_doc("Old", "Old words", "-1.00 dB"),
+            section_doc("rock", "Section words", "-5.00 dB"),
+        ] {
+            for (field, mode, saved, want) in [
+                (TagField::Genre, "replace", "Ambient", Some("Ambient")),
+                (TagField::Genre, "clear", "", None),
+                (TagField::Lyrics, "replace", "My words", Some("My words")),
+                (
+                    TagField::ReplayGainTrackGain,
+                    "replace",
+                    "-7.50 dB",
+                    Some("-7.50 dB"),
+                ),
+                // No section that is on answers for these two.
+                (
+                    TagField::ReplayGainAlbumGain,
+                    "replace",
+                    "-9.00 dB",
+                    Some("-1.00 dB"),
+                ),
+                (
+                    TagField::Title,
+                    "replace",
+                    "Saved Title",
+                    Some("File Title"),
+                ),
+            ] {
+                let overrides = Overrides {
+                    fields: vec![(field, mode.to_owned(), own(&[saved]))],
+                    revision: 1,
+                };
+                assert_eq!(
+                    plan_off(&doc, &overrides).desired.get(field.name()),
+                    want.map(|value| own(&[value])).as_ref(),
+                    "{mode} {}",
+                    field.name()
+                );
+            }
+        }
+
+        let lyrics_doc: TagDocument = serde_json::from_value(serde_json::json!({
+            "managed": { "lyrics": ["Kept words"] },
+            "custom": {},
+        }))
+        .expect("document");
+        let mut lyrics_settings =
+            droppedneedle_kernel::runtime_config::sections::LyricsManagementSettings {
+                enabled: true,
+                write_plain: true,
+                write_synced: false,
+                preserve_existing: true,
+                required: false,
+            };
+        assert!(plain_lyrics_met(&lyrics_settings, &lyrics_doc));
+        lyrics_settings.preserve_existing = false;
+        assert!(!plain_lyrics_met(&lyrics_settings, &lyrics_doc));
+        lyrics_settings.preserve_existing = true;
+        let empty_lyrics: TagDocument = serde_json::from_value(serde_json::json!({
+            "managed": { "lyrics": ["   "] },
+            "custom": {},
+        }))
+        .expect("document");
+        assert!(!plain_lyrics_met(&lyrics_settings, &empty_lyrics));
+    }
+
+    /// A genre source the plan did not ask is deferred without a warning;
+    /// one it asked and did not hear from warns as well.
+    #[test]
+    fn an_unasked_genre_source_defers_without_a_warning() {
+        use crate::management::genre::{RemoteGenres, SourceGenres};
+        use droppedneedle_kernel::runtime_config::sections::{GenreMode, GenreSource};
+
+        let mut stored = settings::initial_settings();
+        for profile in &mut stored.profiles {
+            profile.metadata.enabled = false;
+            profile.genres.enabled = true;
+            profile.genres.mode = GenreMode::Replace;
+            profile.genres.sources = vec![GenreSource::Listenbrainz];
+        }
+        let pinned = pin(&stored, settings::EVERYTHING_PROFILE_ID, None).expect("pinned");
+        let scripts = CompiledScripts::new(&pinned);
+        let track = ReleaseTrack {
+            title: "Track".to_owned(),
+            disc: 1,
+            position: 1,
+            ..ReleaseTrack::default()
+        };
+        let release = Release {
+            tracks: vec![track.clone()],
+            ..Release::default()
+        };
+        let doc = TagDocument::empty();
+        let plan_with = |unasked: LiveSources, rg_deferred: bool| {
+            let extras = AlbumExtras {
+                genres: RemoteGenres {
+                    listenbrainz: SourceGenres::Unanswered,
+                },
+                unasked,
+                replaygain_deferred: if rg_deferred {
+                    ["track".to_owned()].into_iter().collect()
+                } else {
+                    Default::default()
+                },
+                ..AlbumExtras::default()
+            };
+            plan_tags(
+                &pinned,
+                &scripts,
+                &FileInput {
+                    release: &release,
+                    track: &track,
+                    doc: &doc,
+                    format: "flac",
+                    id3v23: false,
+                    writable: true,
+                    overrides: &Overrides::default(),
+                    extras: &extras,
+                    track_id: "track",
+                    lyrics: &LyricsAnswer::Off,
+                },
+            )
+            .expect("planned")
+        };
+        let not_asked = plan_with(LiveSources::ALL, true);
+        let asked_but_silent = plan_with(LiveSources::default(), false);
+        let not_deferred = plan_with(LiveSources::ALL, false);
+        assert_eq!(not_asked.deferred, vec!["listenbrainz".to_owned()]);
+        assert!(not_asked.warnings.is_empty(), "{:?}", not_asked.warnings);
+        assert_eq!(asked_but_silent.deferred, vec!["listenbrainz".to_owned()]);
+        assert!(
+            asked_but_silent
+                .warnings
+                .contains(&genres_unanswered("ListenBrainz", false)),
+            "{:?}",
+            asked_but_silent.warnings
+        );
+        // The profile also writes ReplayGain: unmeasured and left for apply, it is not a warning either.
+        assert!(
+            asked_but_silent
+                .warnings
+                .contains(&replaygain_unmeasured(None))
+        );
+        // Not asked but also not left for apply (no value, no note): nothing will
+        // measure it, so the file still says so.
+        assert!(
+            not_deferred.warnings.contains(&replaygain_unmeasured(None)),
+            "{:?}",
+            not_deferred.warnings
+        );
     }
 
     /// Merge on a constrained format with `write_primary_only_for_constrained_formats`
@@ -3476,6 +4257,8 @@ mod tests {
             album_artist_disambiguation: String::new(),
             artist_disambiguation: String::new(),
             primary_album_artist: String::new(),
+            release_types: Vec::new(),
+            is_multi_disc: false,
         };
         let vars = naming_variables(&fields, &facts);
         assert_eq!(
@@ -3639,5 +4422,389 @@ mod tests {
                 .any(|t| matches!(t, TagTarget::Field(TagField::MusicBrainzReleaseId))),
             "no MBID update emitted"
         );
+    }
+
+    #[test]
+    fn release_type_variables_classify_all_mb_types_id3v23_fallback_and_overrides() {
+        let mut facts = naming_facts("Radiohead");
+
+        // All 5 MB primary types (case-insensitive, including "EP").
+        for (raw, expected) in [
+            ("album", "Album"),
+            ("SINGLE", "Single"),
+            ("ep", "EP"),
+            ("Broadcast", "Broadcast"),
+            ("OTHER", "Other"),
+        ] {
+            let fields = BTreeMap::from([("release_type".to_owned(), vec![raw.to_owned()])]);
+            let vars = naming_variables(&fields, &facts);
+            assert_eq!(
+                vars.get("primary_release_type"),
+                Some(&Value::Text(expected.to_owned())),
+                "primary {raw}"
+            );
+            assert_eq!(
+                vars.get("secondary_release_types"),
+                Some(&Value::List(Vec::new())),
+                "secondary list {raw}"
+            );
+            assert_eq!(
+                vars.get("secondary_release_type"),
+                Some(&Value::Text(String::new())),
+                "secondary first {raw}"
+            );
+            assert_eq!(
+                vars.get("display_release_type"),
+                Some(&Value::Text(expected.to_owned())),
+                "display {raw}"
+            );
+        }
+
+        // All 12 MB secondary types (including DJ-mix and Mixtape/Street).
+        for (raw, expected) in [
+            ("compilation", "Compilation"),
+            ("soundtrack", "Soundtrack"),
+            ("spokenword", "Spokenword"),
+            ("interview", "Interview"),
+            ("audiobook", "Audiobook"),
+            ("audio drama", "Audio drama"),
+            ("live", "Live"),
+            ("remix", "Remix"),
+            ("dj-mix", "DJ-mix"),
+            ("mixtape/street", "Mixtape/Street"),
+            ("demo", "Demo"),
+            ("field recording", "Field recording"),
+        ] {
+            let fields = BTreeMap::from([(
+                "release_type".to_owned(),
+                vec!["album".to_owned(), raw.to_owned()],
+            )]);
+            let vars = naming_variables(&fields, &facts);
+            assert_eq!(
+                vars.get("primary_release_type"),
+                Some(&Value::Text("Album".to_owned())),
+                "primary for {raw}"
+            );
+            assert_eq!(
+                vars.get("secondary_release_types"),
+                Some(&Value::List(vec![expected.to_owned()])),
+                "secondary list for {raw}"
+            );
+            assert_eq!(
+                vars.get("secondary_release_type"),
+                Some(&Value::Text(expected.to_owned())),
+                "secondary first for {raw}"
+            );
+            assert_eq!(
+                vars.get("display_release_type"),
+                Some(&Value::Text(expected.to_owned())),
+                "display for {raw}"
+            );
+        }
+
+        // ID3v2.3 `/`-joined tags split without corrupting "Mixtape/Street".
+        let id3_fields = BTreeMap::from([(
+            "release_type".to_owned(),
+            vec!["album/live".to_owned(), "mixtape/street".to_owned()],
+        )]);
+        let vars = naming_variables(&id3_fields, &facts);
+        assert_eq!(
+            vars.get("primary_release_type"),
+            Some(&Value::Text("Album".to_owned()))
+        );
+        assert_eq!(
+            vars.get("secondary_release_types"),
+            Some(&Value::List(vec![
+                "Live".to_owned(),
+                "Mixtape/Street".to_owned()
+            ]))
+        );
+        assert_eq!(
+            vars.get("display_release_type"),
+            Some(&Value::Text("Live".to_owned()))
+        );
+
+        let slashed_mixtape = BTreeMap::from([(
+            "release_type".to_owned(),
+            vec!["album/mixtape/street".to_owned()],
+        )]);
+        let vars = naming_variables(&slashed_mixtape, &facts);
+        assert_eq!(
+            vars.get("secondary_release_types"),
+            Some(&Value::List(vec!["Mixtape/Street".to_owned()]))
+        );
+
+        // Secondary-only list has empty primary and secondary as display.
+        let sec_only =
+            BTreeMap::from([("release_type".to_owned(), vec!["Compilation".to_owned()])]);
+        let vars = naming_variables(&sec_only, &facts);
+        assert_eq!(
+            vars.get("primary_release_type"),
+            Some(&Value::Text(String::new()))
+        );
+        assert_eq!(
+            vars.get("secondary_release_types"),
+            Some(&Value::List(vec!["Compilation".to_owned()]))
+        );
+        assert_eq!(
+            vars.get("secondary_release_type"),
+            Some(&Value::Text("Compilation".to_owned()))
+        );
+        assert_eq!(
+            vars.get("display_release_type"),
+            Some(&Value::Text("Compilation".to_owned()))
+        );
+
+        // Unrecognized tokens are smart title-cased and deduplicated preserving order.
+        let custom = BTreeMap::from([(
+            "release_type".to_owned(),
+            vec!["album; don't stop; LIVE; Don't Stop; live".to_owned()],
+        )]);
+        let vars = naming_variables(&custom, &facts);
+        assert_eq!(
+            vars.get("secondary_release_types"),
+            Some(&Value::List(vec![
+                "Don't Stop".to_owned(),
+                "Live".to_owned()
+            ]))
+        );
+
+        // Fallback to `facts.release_types` when `fields["release_type"]` is absent or blank
+        // ("Names and folders", disabled/preserved field, or unwritable format).
+        facts.release_types = vec!["Album".to_owned(), "Live".to_owned()];
+        facts.is_multi_disc = true;
+        let blank_tag = BTreeMap::from([("release_type".to_owned(), vec!["   ".to_owned()])]);
+        for fields in [BTreeMap::new(), blank_tag] {
+            let vars = naming_variables(&fields, &facts);
+            assert_eq!(
+                vars.get("primary_release_type"),
+                Some(&Value::Text("Album".to_owned()))
+            );
+            assert_eq!(
+                vars.get("secondary_release_types"),
+                Some(&Value::List(vec!["Live".to_owned()]))
+            );
+            assert_eq!(vars.get("is_multi_disc"), Some(&Value::Bool(true)));
+        }
+
+        // Tagging-script override in `fields["release_type"]` takes precedence over `facts`.
+        let overridden = BTreeMap::from([(
+            "release_type".to_owned(),
+            vec!["album".to_owned(), "demo".to_owned()],
+        )]);
+        facts.is_multi_disc = false;
+        let vars = naming_variables(&overridden, &facts);
+        assert_eq!(
+            vars.get("secondary_release_type"),
+            Some(&Value::Text("Demo".to_owned()))
+        );
+        assert_eq!(vars.get("is_multi_disc"), Some(&Value::Bool(false)));
+
+        // Tagging variables never expose the 5 naming-only variables.
+        let tag_vars = tagging_variables(&overridden, &Variables::new());
+        for name in [
+            "primary_release_type",
+            "secondary_release_types",
+            "secondary_release_type",
+            "display_release_type",
+            "is_multi_disc",
+        ] {
+            assert!(
+                !tag_vars.contains_key(name),
+                "tagging_variables must not expose {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_rule_multi_disc_template_selects_and_reads_variables() {
+        use crate::matching::model::{CreditedArtist, ReleaseMedium};
+        use droppedneedle_kernel::runtime_config::sections::PathRule;
+
+        let mut settings = settings::initial_settings();
+        let profile = settings
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == settings::NAMES_AND_FOLDERS_PROFILE_ID)
+            .expect("names and folders preset");
+        profile.organization.path_rules = vec![
+            PathRule {
+                id: "rule-live".to_owned(),
+                label: "Live albums".to_owned(),
+                condition: "contains(secondary_release_types, \"Live\")".to_owned(),
+                template: "Live/{albumartist}/{album}/{track:02d} - {title}.{ext}".to_owned(),
+                multi_disc_template: Some(
+                    "Live/{primary_album_artist}/{album}/{default(medium_format, \"Disc\")} {disc:02d}/{track:02d} - {title}.{ext}"
+                        .to_owned(),
+                ),
+            },
+            PathRule {
+                id: "rule-demo".to_owned(),
+                label: "Demos".to_owned(),
+                condition: "contains(secondary_release_types, \"Demo\")".to_owned(),
+                template: "Demos/{albumartist}/{album}/{track:02d} - {title}.{ext}".to_owned(),
+                multi_disc_template: None,
+            },
+        ];
+        let pinned = pin(&settings, settings::NAMES_AND_FOLDERS_PROFILE_ID, None).expect("pinned");
+        assert!(
+            super::super::enrich::naming_scripts_read(&pinned, &["primary_album_artist"]),
+            "naming_scripts_read must inspect rule.multi_disc_template"
+        );
+        let scripts = CompiledScripts::new(&pinned);
+
+        let track = ReleaseTrack {
+            title: "Folsom Prison Blues".to_owned(),
+            disc: 2,
+            position: 1,
+            absolute_position: 17,
+            ..ReleaseTrack::default()
+        };
+        let mut live_release = Release {
+            title: "At Folsom Prison".to_owned(),
+            artists: vec![CreditedArtist {
+                id: "artist-1".to_owned(),
+                name: "Johnny Cash".to_owned(),
+                ..CreditedArtist::default()
+            }],
+            primary_type: Some("Album".to_owned()),
+            secondary_types: vec!["Live".to_owned()],
+            media: vec![
+                ReleaseMedium {
+                    position: 1,
+                    format: Some("CD".to_owned()),
+                    track_count: 16,
+                    ..ReleaseMedium::default()
+                },
+                ReleaseMedium {
+                    position: 2,
+                    format: Some("CD".to_owned()),
+                    track_count: 16,
+                    ..ReleaseMedium::default()
+                },
+            ],
+            tracks: vec![track.clone()],
+            ..Release::default()
+        };
+        // Fields omit `release_type` (simulating "Names and folders" with untagged files).
+        let fields = BTreeMap::from([
+            ("album_artist".to_owned(), vec!["Johnny Cash".to_owned()]),
+            ("album".to_owned(), vec!["At Folsom Prison".to_owned()]),
+            ("title".to_owned(), vec!["Folsom Prison Blues".to_owned()]),
+            ("track_number".to_owned(), vec!["1".to_owned()]),
+            ("disc_number".to_owned(), vec!["2".to_owned()]),
+        ]);
+
+        let render = |release: &Release, disc: u32| {
+            super::super::planner::render_profile_path(&super::super::planner::RenderedPathInput {
+                pinned: &pinned,
+                scripts: &scripts,
+                release,
+                release_track: &track,
+                disc,
+                root_path: std::path::Path::new("/music"),
+                fallback_rel: "old/file.flac",
+                extension: "flac",
+                codec: "flac",
+                bit_rate: Some(1000),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                fields: &fields,
+                use_rendered_parent: true,
+            })
+            .expect("path renders")
+        };
+
+        assert_eq!(
+            render(&live_release, 2),
+            "Live/Johnny Cash/At Folsom Prison/CD 02/01 - Folsom Prison Blues.flac"
+        );
+
+        // Single-disc Live uses `rule.template`, not `multi_disc_template`.
+        live_release.media.truncate(1);
+        assert_eq!(
+            render(&live_release, 1),
+            "Live/Johnny Cash/At Folsom Prison/01 - Folsom Prison Blues.flac"
+        );
+
+        // Multi-disc Demo has `multi_disc_template: None` -> falls back to `rule.template`.
+        live_release.secondary_types = vec!["Demo".to_owned()];
+        live_release.media.push(ReleaseMedium {
+            position: 2,
+            format: Some("CD".to_owned()),
+            track_count: 10,
+            ..ReleaseMedium::default()
+        });
+        assert_eq!(
+            render(&live_release, 2),
+            "Demos/Johnny Cash/At Folsom Prison/01 - Folsom Prison Blues.flac"
+        );
+    }
+
+    #[test]
+    fn root_path_compatibility_reads_folder_profile_and_fails_closed_on_missing() {
+        use droppedneedle_kernel::runtime_config::sections::ExtensionCase;
+
+        let empty = LibraryManagement::default();
+        assert_eq!(
+            root_path_compatibility(&empty, "music").expect("unset profile uses defaults"),
+            PathCompatibilitySettings::default()
+        );
+
+        let mut stored = settings::initial_settings();
+        let default_id = stored.default_profile_id.clone();
+        let default_compat = PathCompatibilitySettings {
+            separator_replacement: "~".to_owned(),
+            extension_case: ExtensionCase::Lower,
+            ..PathCompatibilitySettings::default()
+        };
+        stored
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == default_id)
+            .expect("default profile")
+            .organization
+            .compatibility = default_compat.clone();
+
+        let mut assigned = settings::picard_style_organizer_profile();
+        assigned.id = "custom-compat".to_owned();
+        assigned.metadata.tagging_script_ids = vec!["deleted-tagging-script".to_owned()];
+        let assigned_compat = PathCompatibilitySettings {
+            separator_replacement: "-".to_owned(),
+            extension_case: ExtensionCase::Upper,
+            ..PathCompatibilitySettings::default()
+        };
+        assigned.organization.compatibility = assigned_compat.clone();
+        stored.profiles.push(assigned);
+        stored
+            .root_assignments
+            .push(LibraryManagementRootAssignment {
+                root_id: "music-custom".to_owned(),
+                profile_id: Some("custom-compat".to_owned()),
+                enabled: true,
+                ..LibraryManagementRootAssignment::default()
+            });
+        stored
+            .root_assignments
+            .push(LibraryManagementRootAssignment {
+                root_id: "music-missing".to_owned(),
+                profile_id: Some("missing-profile".to_owned()),
+                enabled: true,
+                ..LibraryManagementRootAssignment::default()
+            });
+
+        assert_eq!(
+            root_path_compatibility(&stored, "music-unassigned").expect("default profile"),
+            default_compat
+        );
+        assert_eq!(
+            root_path_compatibility(&stored, "music-custom")
+                .expect("dangling tagging script must not block compatibility lookup"),
+            assigned_compat
+        );
+        assert!(matches!(
+            root_path_compatibility(&stored, "music-missing"),
+            Err(ManagementError::Invalid(_))
+        ));
     }
 }

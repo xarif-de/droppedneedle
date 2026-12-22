@@ -56,6 +56,8 @@ pub struct Sent {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Body,
+    /// Whether the request used the direct always-blocked-filtered client.
+    pub safe_lan: bool,
 }
 
 impl Sent {
@@ -175,6 +177,7 @@ impl Wire for ScriptedWire {
                         .map(|(name, value)| ((*name).to_owned(), value.clone()))
                         .collect(),
                     body: request.body.clone(),
+                    safe_lan: prepared.safe_lan,
                 });
             match self.next(request.method, prepared.url) {
                 Some(Scripted::Answer {
@@ -239,14 +242,13 @@ impl ProviderEndpoints {
             acoustid: "http://127.0.0.1:9/acoustid".to_owned(),
             discogs: "http://127.0.0.1:9/discogs".to_owned(),
             itunes: "http://127.0.0.1:9/itunes/search".to_owned(),
-            deezer: "http://127.0.0.1:9/deezer".to_owned(),
-            deezer_links: "http://127.0.0.1:9/deezer-links".to_owned(),
             lrclib: "http://127.0.0.1:9/lrclib".to_owned(),
             wikidata: "http://127.0.0.1:9/wikidata".to_owned(),
             wikipedia: "http://127.0.0.1:9/wikipedia-{lang}".to_owned(),
             commons: "http://127.0.0.1:9/commons".to_owned(),
             ticketmaster: "http://127.0.0.1:9/ticketmaster".to_owned(),
             skiddle: "http://127.0.0.1:9/skiddle".to_owned(),
+            jambase: "http://127.0.0.1:9/jambase".to_owned(),
             geocoding: "http://127.0.0.1:9/geocoding".to_owned(),
             youtube: "http://127.0.0.1:9/youtube".to_owned(),
             youtube_oembed: "http://127.0.0.1:9/youtube-oembed".to_owned(),
@@ -256,7 +258,6 @@ impl ProviderEndpoints {
             spotify_api: "http://127.0.0.1:9/spotify".to_owned(),
             spotify_accounts: "http://127.0.0.1:9/spotify-accounts".to_owned(),
             spotify_cover_cdn: None,
-            deezer_images: "http://127.0.0.1:9".to_owned(),
             plex_tv: "http://127.0.0.1:9/plex".to_owned(),
             pwned_passwords: "http://127.0.0.1:9/range".to_owned(),
         }

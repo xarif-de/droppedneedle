@@ -1,6 +1,7 @@
 //! Intake: album, track, batch and follow asks. Winners record and
 //! maybe dispatch; duplicate asks attach to the live row.
 
+use super::held_add::{add_held_albums, all_held};
 use super::recovery::Revived;
 use super::{Dispatched, RequestsService, dispatch_fault, fresh_record, stored_dispatch};
 use crate::dispatch::{DispatchError, DispatchOrigin};
@@ -16,14 +17,12 @@ use crate::requests::ledger::{
 };
 use crate::requests::models::{
     AlbumIntake, BatchIntake, BatchIntakeResponse, BatchIntakeStatus, IntakeResponse, RequestKind,
-    TrackIntake, TrackIntakeResponse, WaitingReason,
+    TrackAsk, TrackIntake, TrackIntakeResponse, WaitingReason,
 };
 use crate::requests::quota::QuotaLedger;
-use crate::requests::sqlite::read;
 use droppedneedle_auth::Principal;
 use droppedneedle_catalog::discover::record::MadeFrom;
 use droppedneedle_kernel::events::{AutoDownloadEnqueued, UserNotice};
-use droppedneedle_library::identity::reads::recording_held;
 
 /// Batch row cap.
 const BATCH_MAX_ITEMS: usize = 500;
@@ -113,6 +112,7 @@ fn track_duplicate(existing: &RequestRecord) -> TrackIntakeResponse {
     TrackIntakeResponse {
         status,
         task_id: existing.task_id.clone(),
+        place: None,
     }
 }
 
@@ -151,6 +151,7 @@ impl RequestsService {
         let principal = Principal::acting_for(
             release.follower.user_id.clone(),
             release.follower.role,
+            release.follower.library,
             release.follower.name.clone(),
         );
         let owner = principal.user_id();
@@ -166,7 +167,7 @@ impl RequestsService {
             artist_name: release.artist_name.clone(),
             album_title: release.title.clone(),
             artist_mbid: Some(release.artist_mbid.clone()),
-            release_mbid: self.chosen_release_or_none(&key).await,
+            release_mbid: self.chosen_manual_release_or_none(&key).await,
             ..fresh_record(
                 RequestKind::Album,
                 key.clone(),
@@ -220,6 +221,9 @@ impl RequestsService {
                 principal.user_id(),
                 Some(principal.username_display().to_owned()),
                 now,
+                None,
+                // The follower's auto-download approval stands in for one.
+                true,
             )
             .await?;
         if !existing.waits_for_quota() || existing.user_id.as_deref() == Some(principal.user_id()) {
@@ -260,8 +264,8 @@ impl RequestsService {
                 }
             }
         }
-        for (record, role) in self.store.waiting_for_quota().await? {
-            let (Some(owner), Some(role)) = (record.user_id.clone(), role) else {
+        for (record, account) in self.store.waiting_for_quota().await? {
+            let (Some(owner), Some(account)) = (record.user_id.clone(), account) else {
                 tracing::info!(key = %record.key, "waiting request has no owner; cancelling it");
                 if let Err(error) = self
                     .store
@@ -278,7 +282,12 @@ impl RequestsService {
                 }
                 continue;
             };
-            let principal = Principal::acting_for(owner, role, record.requested_by_name.clone());
+            let principal = Principal::acting_for(
+                owner,
+                account.role(),
+                account.library(),
+                record.requested_by_name.clone(),
+            );
             match self.start_one(&record, &principal, now).await {
                 Ok(Some(task_id)) if record.origin == DispatchOrigin::Follow => {
                     started.push((record, task_id));
@@ -454,6 +463,12 @@ impl RequestsService {
     ) -> Result<IntakeResponse, RequestsError> {
         let role = principal.role();
         let mbid = validate_mbid(&body.musicbrainz_id)?;
+        // The held door first: an album the server holds whole joins the
+        // asker's library and downloads nothing. A granted ask (the Weekly
+        // Mix, a sync) adds nothing; it skips held albums itself.
+        if !granted && let Some(answer) = self.answer_held_album(principal, &mbid).await? {
+            return Ok(answer);
+        }
         let now = self.now_epoch();
         // Intake treats the submitted id as canonical and
         // requires real names up front.
@@ -501,6 +516,7 @@ impl RequestsService {
                     follow,
                     asked.as_deref(),
                     body.made_from,
+                    granted,
                 )
                 .await;
         }
@@ -510,7 +526,7 @@ impl RequestsService {
             .check_storage_admission(principal.user_id(), role, DispatchOrigin::User)
             .await?;
 
-        let release_mbid = self.chosen_release(&mbid).await?.or(asked.clone());
+        let release_mbid = self.chosen_manual_release(&mbid).await?.or(asked.clone());
         let needs_approval = !granted && !auto_approves(role);
         let record = RequestRecord {
             artist_name,
@@ -544,8 +560,15 @@ impl RequestsService {
             BeginOutcome::Existing(winner)
                 if winner.status.is_active() || winner.status == RequestStatus::Cancelling =>
             {
-                self.attach_album(principal, &winner, follow, asked.as_deref(), body.made_from)
-                    .await
+                self.attach_album(
+                    principal,
+                    &winner,
+                    follow,
+                    asked.as_deref(),
+                    body.made_from,
+                    granted,
+                )
+                .await
             }
             BeginOutcome::Existing(_) => Ok(IntakeResponse {
                 success: false,
@@ -553,6 +576,7 @@ impl RequestsService {
                 musicbrainz_id: mbid,
                 status: RequestStatus::Failed,
                 task_id: None,
+                place: None,
             }),
             BeginOutcome::Won(won) => {
                 self.announce_created(&won);
@@ -563,6 +587,7 @@ impl RequestsService {
                         musicbrainz_id: mbid,
                         status: RequestStatus::AwaitingApproval,
                         task_id: None,
+                        place: None,
                     });
                 }
                 let task_id = self
@@ -573,33 +598,42 @@ impl RequestsService {
         }
     }
 
-    /// Ask for one exact recording.
+    /// Join `principal` to the live song row `existing`, `granted` when a
+    /// standing grant covers the ask. A person's own ask marks it to
+    /// download first and wakes the worker.
+    async fn join_track(
+        &self,
+        principal: &Principal,
+        existing: &RequestRecord,
+        direct_at: Option<i64>,
+        granted: bool,
+        now: u64,
+    ) -> Result<TrackIntakeResponse, RequestsError> {
+        let name = Some(principal.username_display().to_owned());
+        let user = principal.user_id();
+        let kind = RequestKind::Track;
+        if self
+            .store
+            .attach_requester(kind, &existing.key, user, name, now, direct_at, granted)
+            .await?
+        {
+            self.dispatch.journal().wake_worker();
+        }
+        Ok(track_duplicate(existing))
+    }
+
+    /// Ask for one exact recording. A synced playlist's ask
+    /// ([`TrackAsk::GrantedImport`]) skips the per-request approval wait;
+    /// quotas and storage still apply.
     pub async fn request_track(
         &self,
         principal: &Principal,
         body: &TrackIntake,
-    ) -> Result<TrackIntakeResponse, RequestsError> {
-        self.intake_track(principal, body, false).await
-    }
-
-    /// Ask for one exact recording under a standing grant (a synced
-    /// playlist's approved requests): no per-request approval wait, quotas
-    /// and storage still apply.
-    pub async fn request_track_granted(
-        &self,
-        principal: &Principal,
-        body: &TrackIntake,
-    ) -> Result<TrackIntakeResponse, RequestsError> {
-        self.intake_track(principal, body, true).await
-    }
-
-    async fn intake_track(
-        &self,
-        principal: &Principal,
-        body: &TrackIntake,
-        granted: bool,
+        ask: TrackAsk,
     ) -> Result<TrackIntakeResponse, RequestsError> {
         let role = principal.role();
+        let granted = ask == TrackAsk::GrantedImport;
+        let direct_at = (ask == TrackAsk::Listener).then(|| self.library.clock().now_ms());
         let mbid = validate_mbid(&body.recording_mbid)?;
         if let Some(rg) = body.release_group_mbid.as_deref() {
             validate_mbid(rg)?;
@@ -619,26 +653,21 @@ impl RequestsService {
         })?;
         let album_title = meaningful_name(body.album_title.as_deref())
             .unwrap_or_else(|| "Single track".to_owned());
+        // The held door first: a song the server holds puts its album in
+        // the asker's library and downloads nothing. A synced playlist's
+        // ask adds nothing; its link to the file brings the album.
+        if let Some(answer) = self.answer_held_song(principal, &mbid, granted).await? {
+            return Ok(answer);
+        }
         let now = self.now_epoch();
 
         if let Some(existing) = self.store.get(RequestKind::Track, &mbid).await?
             && (existing.status.is_active() || existing.status == RequestStatus::Cancelling)
         {
-            self.store
-                .attach_requester(
-                    RequestKind::Track,
-                    &mbid,
-                    principal.user_id(),
-                    Some(principal.username_display().to_owned()),
-                    now,
-                )
-                .await?;
-            return Ok(track_duplicate(&existing));
+            return self
+                .join_track(principal, &existing, direct_at, granted, now)
+                .await;
         }
-        if self.library_holds(&mbid).await? {
-            return Err(RequestsError::AlreadyInLibrary);
-        }
-
         let gate = self.quota.request_gate(principal.user_id(), role, 1)?;
         self.quota
             .check_storage_admission(principal.user_id(), role, DispatchOrigin::User)
@@ -650,6 +679,7 @@ impl RequestsService {
             album_title,
             artist_mbid: body.artist_mbid.clone(),
             release_mbid: body.release_mbid.clone(),
+            direct_at,
             track_title: Some(track_title),
             duration_seconds: body.duration_seconds,
             track_release_group_mbid: body.release_group_mbid.clone(),
@@ -671,20 +701,13 @@ impl RequestsService {
             BeginOutcome::Existing(winner)
                 if winner.status.is_active() || winner.status == RequestStatus::Cancelling =>
             {
-                self.store
-                    .attach_requester(
-                        RequestKind::Track,
-                        &mbid,
-                        principal.user_id(),
-                        Some(principal.username_display().to_owned()),
-                        now,
-                    )
-                    .await?;
-                Ok(track_duplicate(&winner))
+                self.join_track(principal, &winner, direct_at, granted, now)
+                    .await
             }
             BeginOutcome::Existing(_) => Ok(TrackIntakeResponse {
                 status: RequestStatus::Queued,
                 task_id: None,
+                place: None,
             }),
             BeginOutcome::Won(won) => {
                 self.announce_created(&won);
@@ -692,6 +715,7 @@ impl RequestsService {
                     return Ok(TrackIntakeResponse {
                         status: RequestStatus::AwaitingApproval,
                         task_id: None,
+                        place: None,
                     });
                 }
                 // A track row always has its owner, so no actor stands in.
@@ -699,22 +723,10 @@ impl RequestsService {
                 Ok(TrackIntakeResponse {
                     status: RequestStatus::Queued,
                     task_id,
+                    place: None,
                 })
             }
         }
-    }
-
-    /// Whether the library holds the recording `mbid` on proof, as the
-    /// identity rules read it: a guessed match never refuses an ask. A read
-    /// that fails is never taken as no.
-    pub(super) async fn library_holds(&self, mbid: &str) -> Result<bool, RequestsError> {
-        let recording = mbid.to_owned();
-        read(
-            &self.library,
-            "acquire.requests.recording_held",
-            move |conn| recording_held(conn, &recording),
-        )
-        .await
     }
 
     /// Ask for a batch of albums: raw dupes and
@@ -725,6 +737,17 @@ impl RequestsService {
         &self,
         principal: &Principal,
         body: &BatchIntake,
+    ) -> Result<BatchIntakeResponse, RequestsError> {
+        self.file_batch(principal, body, true).await
+    }
+
+    /// [`Self::request_batch`], through the held door when `door`: an Add
+    /// that just judged its albums files the rest without judging again.
+    pub(super) async fn file_batch(
+        &self,
+        principal: &Principal,
+        body: &BatchIntake,
+        door: bool,
     ) -> Result<BatchIntakeResponse, RequestsError> {
         let (user_id, role) = (principal.user_id(), principal.role());
         let name = principal.username_display().to_owned();
@@ -750,7 +773,7 @@ impl RequestsService {
         // store, so canon equals the validated id; invalid ids are
         // skipped.
         let mut seen_canonical = std::collections::HashSet::new();
-        let mut normalized = Vec::new();
+        let mut normalized: Vec<(String, _)> = Vec::new();
         for item in raw_items {
             let Ok(mbid) = validate_mbid(&item.musicbrainz_id) else {
                 duplicate_count = duplicate_count.saturating_add(1);
@@ -777,6 +800,23 @@ impl RequestsService {
             .collect();
         let follow_for = |mbid: &str| follows.get(&mbid.to_lowercase()).cloned();
 
+        // The held door first, before the quota: albums the server holds
+        // whole join the asker's library and download nothing.
+        let keys: Vec<String> = normalized
+            .iter()
+            .map(|(mbid, _)| mbid.to_lowercase())
+            .collect();
+        let held = if door {
+            add_held_albums(&self.library, principal, &keys).await?
+        } else {
+            std::collections::HashMap::new()
+        };
+        let added = u32::try_from(held.len()).unwrap_or(u32::MAX);
+        normalized.retain(|(mbid, _)| !held.contains_key(&mbid.to_lowercase()));
+        if normalized.is_empty() && !held.is_empty() {
+            return Ok(all_held(&held, duplicate_count));
+        }
+
         let needs_approval = !auto_approves(role);
         let live = self.store.active_mbids(RequestKind::Album).await?;
         let mut new_items = Vec::new();
@@ -800,6 +840,7 @@ impl RequestsService {
                         now,
                         follow_for(mbid),
                         None,
+                        false,
                     )
                     .await?;
             }
@@ -815,6 +856,7 @@ impl RequestsService {
                 skipped,
                 overflow: 0,
                 status: BatchIntakeStatus::AlreadyRequested,
+                added,
             });
         }
 
@@ -849,12 +891,13 @@ impl RequestsService {
                 skipped,
                 overflow: 0,
                 status: BatchIntakeStatus::Failed,
+                added,
             });
         }
 
         let mut records = Vec::with_capacity(resolvable.len());
         for (mbid, item, artist_name, album_title) in &resolvable {
-            let release_mbid = self.chosen_release_or_none(mbid).await;
+            let release_mbid = self.chosen_manual_release_or_none(mbid).await;
             let record = RequestRecord {
                 artist_name: artist_name.clone(),
                 album_title: album_title.clone(),
@@ -913,6 +956,7 @@ impl RequestsService {
                     now,
                     follow_for(mbid),
                     None,
+                    false,
                 )
                 .await?;
         }
@@ -932,6 +976,7 @@ impl RequestsService {
                     skipped,
                     overflow: 0,
                     status: BatchIntakeStatus::AlreadyRequested,
+                    added,
                 });
             }
             return Ok(BatchIntakeResponse {
@@ -941,6 +986,7 @@ impl RequestsService {
                 skipped,
                 overflow: 0,
                 status: BatchIntakeStatus::Failed,
+                added,
             });
         }
         if needs_approval {
@@ -951,6 +997,7 @@ impl RequestsService {
                 skipped,
                 overflow: 0,
                 status: BatchIntakeStatus::AwaitingApproval,
+                added,
             });
         }
 
@@ -966,6 +1013,7 @@ impl RequestsService {
             } else {
                 BatchIntakeStatus::Failed
             },
+            added,
         })
     }
 
@@ -1017,7 +1065,9 @@ impl RequestsService {
             ) else {
                 continue;
             };
-            let release_mbid = self.chosen_release_or_none(&item.release_group_mbid).await;
+            let release_mbid = self
+                .chosen_manual_release_or_none(&item.release_group_mbid)
+                .await;
             let artist_mbid = Some(item.artist_mbid.trim().to_owned()).filter(|id| !id.is_empty());
             records.push(RequestRecord {
                 artist_name,
@@ -1098,6 +1148,7 @@ impl RequestsService {
         follow: Option<FollowAsk>,
         asked: Option<&str>,
         made_from: Option<MadeFrom>,
+        granted: bool,
     ) -> Result<IntakeResponse, RequestsError> {
         self.store
             .attach_following(
@@ -1107,6 +1158,7 @@ impl RequestsService {
                 self.now_epoch(),
                 follow,
                 made_from,
+                granted,
             )
             .await?;
         let switch = self.edition_switch(principal, existing, asked).await?;
@@ -1122,6 +1174,7 @@ impl RequestsService {
                 musicbrainz_id: existing.key.clone(),
                 status: RequestStatus::Downloading,
                 task_id: existing.task_id.clone(),
+                place: None,
             });
         }
         // A row waiting for its owner's quota starts on the ask of someone
@@ -1151,6 +1204,7 @@ impl RequestsService {
             musicbrainz_id: existing.key.clone(),
             status: existing.status,
             task_id: existing.task_id.clone(),
+            place: None,
         })
     }
 
@@ -1174,7 +1228,7 @@ impl RequestsService {
         {
             return Ok(None);
         }
-        Ok(match self.chosen_release(&existing.key).await? {
+        Ok(match self.chosen_manual_release(&existing.key).await? {
             Some(_) => None,
             None => Some(release),
         })
@@ -1241,5 +1295,6 @@ fn accepted(key: &str, task_id: Option<String>) -> IntakeResponse {
         musicbrainz_id: key.to_owned(),
         status,
         task_id,
+        place: None,
     }
 }

@@ -231,9 +231,8 @@ pub enum DuplicateAction {
 }
 
 /// What kind of collision a duplicate resolution settles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[schema(as = ManagementCollisionKind)]
 pub enum CollisionKind {
     SamePathSameContent,
     SamePathDifferentContent,
@@ -425,6 +424,10 @@ pub struct JobIntent {
     /// so post-queue `enabled: false` checks still apply during planning and staleness checks.
     #[serde(default)]
     pub enforce_enabled_roots: bool,
+    /// Subset kind (`"failed"` or `"blocked"`) recorded by `replan_subset` so
+    /// replaying the same idempotency key across the two endpoints is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replan_subset_kind: Option<String>,
 }
 
 /// Mode for undoing an applied management operation.
@@ -638,8 +641,10 @@ pub struct ItemDiff {
     pub artwork_changed: bool,
     /// Native tags outside the managed fields a scrub removes.
     pub scrubbed_raw_tags: Vec<ScrubbedTag>,
-    /// Outside sources that could not be read now: a genre source
-    /// (`listenbrainz`), `lrclib`, `cover` or `acoustid`.
+    /// Outside sources this plan has no answer from: a genre source
+    /// (`listenbrainz`), `lrclib`, `cover`, `replaygain`, `musicbrainz` or
+    /// `acoustid`. One that was asked and did not answer also gives the file a
+    /// warning; one a cache-only plan did not ask does not.
     pub deferred_sources: Vec<String>,
 }
 
@@ -689,6 +694,10 @@ pub struct ItemFacts {
     pub catalog_track_number: Option<i64>,
     pub catalog_disc_number: Option<i64>,
     pub reason: Option<ItemReason>,
+    /// Actual library-relative path that collided (for example a sidecar path
+    /// rather than the audio file's destination).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision_relative_path: Option<String>,
 }
 
 /// One desired field value.
@@ -807,6 +816,14 @@ pub struct Summary {
     #[schema(required = true)]
     #[serde(default)]
     pub organized_bundle_count: i64,
+    /// Unfiltered album bundles without blockers that had at least one deferred enrichment source.
+    #[schema(required = true)]
+    #[serde(default)]
+    pub deferred_bundle_count: i64,
+    /// Unfiltered album bundles with no changes that had at least one deferred enrichment source.
+    #[schema(required = true)]
+    #[serde(default)]
+    pub deferred_no_change_bundle_count: i64,
     #[schema(required = true)]
     #[serde(default)]
     pub eligible_count: i64,
@@ -974,6 +991,8 @@ pub struct JobDetail {
     pub baseline_available_count: i64,
     /// For an activation dry run: the settings revision it proves.
     pub proposed_settings_revision: Option<String>,
+    /// True for a manual cache-only preview whose uncached sources Apply looks up.
+    pub fills_in_on_apply: bool,
     /// The rescans the apply queued, by media server: their jobs-table
     /// rows.
     pub refresh_jobs: Vec<(super::after_apply::RefreshTarget, i64)>,

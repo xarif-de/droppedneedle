@@ -769,7 +769,7 @@ impl<R: ReleaseSource, F: FingerprintSource> Recall<'_, R, F> {
 
     /// Recall for an exact release: that release alone, plus the merged
     /// recording ids its files need. No search and no fingerprints. An
-    /// answer asking again will not change (one that does not decode,
+    /// answer asking again will not change (a 400 or a broken contract,
     /// say) recalls nothing, with [`RELEASE_UNREADABLE`] as its failure
     /// code.
     async fn recall_exact(
@@ -1530,6 +1530,15 @@ mod tests {
         assert!(fuzzy.contains("release:"));
         assert!(fuzzy.contains("Sunflwer~"));
         assert!(fuzzy.contains("artist:"));
+        let joined = super::super::sources::build_forgiving_release_query(AlbumQuery {
+            title: "Single",
+            artist: "Artist A x Artist B",
+            track_count: 1,
+            various: false,
+            words: false,
+        })
+        .expect("forgiving query");
+        assert_eq!(joined.matches("artist:").count(), 2, "{joined}");
 
         let filtered = super::super::sources::build_filtered_group_query(
             "11111111-1111-1111-1111-111111111111",

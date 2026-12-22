@@ -1,10 +1,11 @@
 <script lang="ts" module>
 	import type { CandidateRefusal } from '$lib/features/downloads/queries/SearchQueries.svelte';
 
-	/** Why a candidate is outside the download settings, as a short label. */
+	/** Why an automatic pick never takes a candidate, as a short label. */
 	export const REFUSAL_LABELS: Record<CandidateRefusal, string> = {
 		quality_outside_range: 'Not in your quality settings',
 		over_size_cap: 'Over your size limit',
+		too_large_for_album: 'Too large for this album',
 		ignored_term: 'Has a term you ignore',
 		required_term_missing: 'Missing a term you require',
 		below_minimum_score: 'Scored below your minimum'
@@ -12,6 +13,7 @@
 </script>
 
 <script lang="ts">
+	import { formatBytes } from '$lib/utils/formatting';
 	import {
 		AudioLines,
 		BadgeCheck,
@@ -29,6 +31,7 @@
 	import type { SearchCandidate } from '$lib/features/downloads/queries/SearchQueries.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import Card from '$lib/ui/Card.svelte';
+	import { formatSourceName } from './sourceName';
 
 	interface Props {
 		candidate: SearchCandidate;
@@ -44,7 +47,15 @@
 	const isDeezer = $derived(candidate.source === 'deezer');
 	const recommended = $derived(candidate.tier === 'recommended');
 	const refusal = $derived(candidate.refusal?.[0] ?? null);
-	const noteTone = $derived(recommended ? 'text-success' : refusal ? 'text-muted' : 'text-warning');
+	const noteTone = $derived(
+		candidate.note.code === 'minor_length_drift'
+			? 'text-muted'
+			: recommended
+				? 'text-success'
+				: refusal
+					? 'text-muted'
+					: 'text-warning'
+	);
 	const scoreLabel = $derived(
 		candidate.score != null ? `score ${Math.round(candidate.score * 100)}%` : null
 	);
@@ -53,12 +64,6 @@
 			? `${candidate.length_misses} ${candidate.length_misses === 1 ? 'length' : 'lengths'} off`
 			: null
 	);
-
-	function sizeLabel(bytes: number): string {
-		if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-		if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
-		return `${Math.max(0, Math.round(bytes / 1024))} KB`;
-	}
 
 	const ageLabel = $derived.by(() => {
 		if (!candidate.posted_at) return '';
@@ -76,10 +81,10 @@
 	);
 	const subtitle = $derived(
 		isUsenet
-			? (candidate.indexer ?? 'Usenet')
+			? (candidate.indexer ?? formatSourceName(candidate.source))
 			: isDeezer
-				? 'Deezer'
-				: (candidate.username ?? candidate.source)
+				? formatSourceName(candidate.source)
+				: (candidate.username ?? formatSourceName(candidate.source))
 	);
 	const fileList = $derived(
 		candidate.files
@@ -151,7 +156,7 @@
 					</span>
 				{/if}
 				{#if candidate.size_bytes > 0}
-					<span class="badge badge-ghost badge-sm">{sizeLabel(candidate.size_bytes)}</span>
+					<span class="badge badge-ghost badge-sm">{formatBytes(candidate.size_bytes)}</span>
 				{/if}
 				{#if isUsenet}
 					{#if candidate.indexer}

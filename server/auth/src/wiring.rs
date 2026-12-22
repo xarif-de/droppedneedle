@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use super::app_connect::AppConnectService;
+use super::app_connect::{AppConnectService, routes::DeviceVerificationAddress};
 use super::federated::MediaLinks;
 use super::federated::jellyfin_http::JellyfinHttp;
 use super::federated::oidc::OidcLogin;
@@ -55,6 +55,8 @@ pub struct AuthSetup {
     pub plex: PlexRouteState,
     /// Native app sign-in routes.
     pub app_connect: AppConnectService,
+    /// Allowed HTTPS approval links for native app device sign-in.
+    pub device_verification: DeviceVerificationAddress,
     /// The sign-in sections, read by the provider list.
     pub sign_in: SignInSettings,
     /// The security section, read by the response security headers.
@@ -83,7 +85,7 @@ fn warn_on_incomplete_plex_login(sign_in: &SignInSettings) {
     if sign_in.plex_login_incomplete() {
         tracing::warn!(concat!(
             "Plex login is enabled without a valid Plex server URL and token; ",
-            "Plex sign-in stays off until both are set under Settings > Plex.",
+            "Plex sign-in stays off until both are set under Settings > Services, Plex.",
         ));
     }
 }
@@ -155,6 +157,7 @@ impl AuthSetup {
                 security.clone(),
             ),
             security: security.clone(),
+            new_accounts: config_store.live(),
             clock: clock.clone(),
             ids: ids.clone(),
             crypto: crypto.clone(),
@@ -164,6 +167,7 @@ impl AuthSetup {
             jellyfin_directory: Arc::new(jellyfin_http.clone()),
             plex_directory: Arc::new(plex_tv.clone()),
             password_login,
+            events: platform.events.clone(),
         };
         // Every forwarded header is read through the trusted proxies (the
         // session gate's origin check, the login `Secure` cookie flag, and
@@ -215,6 +219,7 @@ impl AuthSetup {
             plex_tv,
             links,
             auth.sessions.clone(),
+            auth.users.clone(),
             base_path,
             &checks,
         );
@@ -227,6 +232,7 @@ impl AuthSetup {
                 clock.clone(),
                 &checks,
             ),
+            device_verification: DeviceVerificationAddress::new(base_path, &checks),
             limits: checks.limits,
             native,
             oidc,
@@ -267,6 +273,9 @@ pub fn routes() -> Routes<AuthSetup> {
         .user(routes!(app_connect_request_handler))
         .user(routes!(app_connect_authorize_handler))
         .public(routes!(app_connect_token_handler))
+        .public(routes!(app_connect_device_handler))
+        .user(routes!(app_connect_device_request_handler))
+        .user(routes!(app_connect_device_decision_handler))
 }
 
 impl FromRef<AuthSetup> for UsersDeps {
@@ -308,5 +317,11 @@ impl FromRef<AuthSetup> for PlexRouteState {
 impl FromRef<AuthSetup> for AppConnectService {
     fn from_ref(setup: &AuthSetup) -> Self {
         setup.app_connect.clone()
+    }
+}
+
+impl FromRef<AuthSetup> for DeviceVerificationAddress {
+    fn from_ref(setup: &AuthSetup) -> Self {
+        setup.device_verification.clone()
     }
 }

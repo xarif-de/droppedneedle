@@ -1,21 +1,26 @@
 <script lang="ts">
+	import { settingsHref } from '$lib/features/settings/state/settingsPages';
 	import { onMount, onDestroy } from 'svelte';
-	import { SvelteMap } from 'svelte/reactivity';
 	import { browser } from '$app/environment';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
+	import { queueMenuItems } from '$lib/features/player/state/queueMenu';
 	import { toastStore } from '$lib/stores/toast';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { setQueueMutationToastsSuppressed } from '$lib/features/player/state/playerUtils';
 	import { deckFocus } from '$lib/features/player/state/deckFocus.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
 	import { libraryAlbumHref } from '$lib/utils/entityRoutes';
-	import { formatBytes } from '$lib/utils/formatting';
+	import { count, formatBytes } from '$lib/utils/formatting';
 	import type { CrateTrack } from '$lib/features/library/queries/types';
 	import type { QueueItem } from '$lib/features/player/playback/types';
 	import { slide } from '$lib/ui/motion';
 	import Turntable from '$lib/features/library/components/local/Turntable.svelte';
 	import Crate from '$lib/features/library/components/local/Crate.svelte';
-	import QueueDrawer from '$lib/features/player/components/QueueDrawer.svelte';
+	import PlayerDrawer from '$lib/features/player/components/PlayerDrawer.svelte';
+	import {
+		playerDrawer,
+		type PlayerDrawerTab
+	} from '$lib/features/player/state/playerDrawer.svelte';
 	import SearchCard from '$lib/features/library/components/local/SearchCard.svelte';
 	import HorizontalCarousel from '$lib/ui/HorizontalCarousel.svelte';
 	import SectionHead from '$lib/ui/SectionHead.svelte';
@@ -40,28 +45,54 @@
 		suggestionToCrateTrack,
 		type SpinAlbum
 	} from '$lib/features/library/queries/LocalV3Adapters';
-	import { ChevronDown, Headphones, ListPlus, ListStart, Play } from 'lucide-svelte';
+	import { ChevronDown, Play } from 'lucide-svelte';
+	import LocalFilesIcon from '$lib/media/icons/LocalFilesIcon.svelte';
 
 	const MBID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const isMbid = (id?: string | null): id is string => !!id && MBID_RE.test(id);
 
 	let reducedMotion = $state(false);
-	let queueDrawerOpen = $state(false);
+	playerDrawer.roomMounted = true;
+
+	function openDrawer(tab: PlayerDrawerTab) {
+		playerDrawer.tab = tab;
+		playerDrawer.open = true;
+	}
 	// biases the crate toward the era of whatever was last dropped on the deck
 	let eraDecade = $state<number | undefined>(undefined);
 
 	const CRATE_REFRESH_MS = 35_000;
-	let crateDeadline = $state(0);
-	let crateNow = $state(0);
-	const countdownFraction = $derived(
-		crateDeadline ? Math.max(0, Math.min(1, (crateDeadline - crateNow) / CRATE_REFRESH_MS)) : 1
-	);
+	let cratePaused = $state(browser ? document.hidden : false);
+	let crateDeadline = 0;
+	let crateRemainingMs = CRATE_REFRESH_MS;
+	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-	// local `now` (not crateNow) avoids a reactive read that self-triggers callers in $effect
-	function resetCrateCountdown() {
-		const now = Date.now();
-		crateNow = now;
-		crateDeadline = now + CRATE_REFRESH_MS;
+	function clearCrateTimer() {
+		if (refreshTimer) {
+			clearTimeout(refreshTimer);
+			refreshTimer = null;
+		}
+	}
+
+	function scheduleCrateRefresh(delayMs: number) {
+		clearCrateTimer();
+		if (!browser || document.hidden) {
+			crateRemainingMs = Math.max(0, delayMs);
+			return;
+		}
+		const waitMs = Math.max(0, delayMs);
+		crateDeadline = Date.now() + waitMs;
+		crateRemainingMs = waitMs;
+		refreshTimer = setTimeout(() => {
+			refreshTimer = null;
+			if (document.hidden) {
+				crateRemainingMs = 0;
+				return;
+			}
+			// Set again first: an answer moves it on, and one that never comes still leaves a next.
+			scheduleCrateRefresh(CRATE_REFRESH_MS);
+			if (!suggestionsQuery.isFetching) void suggestionsQuery.refetch();
+		}, waitMs);
 	}
 
 	const recentQuery = getLocalRecentV3Query(() => 20);
@@ -71,6 +102,10 @@
 		order: 'asc'
 	}));
 	const suggestionsQuery = getLocalSuggestionsV3Query(() => eraDecade);
+	// When the crate was last answered, with a mix or an error: the countdown runs from there.
+	const crateAnsweredAt = $derived(
+		Math.max(suggestionsQuery.dataUpdatedAt, suggestionsQuery.errorUpdatedAt)
+	);
 	const decadesQuery = getLocalDecadesV3Query();
 	const statsQuery = getLocalStatsV3Query();
 
@@ -98,19 +133,6 @@
 		const shelf = decades.find((d) => d.decade === openDecade) ?? null;
 		if (!shelf) return null;
 		return { ...shelf, albums: shelfAlbums };
-	});
-
-	// Face covers for closed decade cards, from the shelves already on
-	// screen. Decades with no card in either shelf render without art until
-	// opened, when the browse query supplies the face.
-	const faceByDecade = $derived.by(() => {
-		const faces = new SvelteMap<number, AlbumCardV3>();
-		for (const card of [...(recentQuery.data ?? []), ...(rediscoverQuery.data?.items ?? [])]) {
-			if (card.year == null) continue;
-			const decade = Math.floor(card.year / 10) * 10;
-			if (!faces.has(decade)) faces.set(decade, card);
-		}
-		return faces;
 	});
 
 	const crateTracks = $derived((suggestionsQuery.data?.items ?? []).map(suggestionToCrateTrack));
@@ -150,13 +172,16 @@
 	}
 
 	function queueCrateTrack(t: CrateTrack) {
-		playerStore.addToQueue(crateToQueueItem(t));
+		playerStore.addMultipleToQueue([crateToQueueItem(t)]);
 		void suggestionsQuery.refetch();
 	}
 
-	function playCrateNext(t: CrateTrack) {
-		playerStore.playNext(crateToQueueItem(t));
-		void suggestionsQuery.refetch();
+	function crateQueueMenu(t: CrateTrack) {
+		const take = () => {
+			void suggestionsQuery.refetch();
+			return [crateToQueueItem(t)];
+		};
+		return queueMenuItems(take, { nextFirst: true, library: true });
 	}
 
 	async function playAlbum(album: SpinAlbum, shuffle = false) {
@@ -176,7 +201,7 @@
 		playerStore.playQueue([crateToQueueItem(t)], 0, false);
 	}
 	function searchQueueTrack(t: CrateTrack) {
-		playerStore.addToQueue(crateToQueueItem(t));
+		playerStore.addMultipleToQueue([crateToQueueItem(t)]);
 	}
 
 	async function albumQueueItems(album: SpinAlbum): Promise<QueueItem[]> {
@@ -191,22 +216,18 @@
 		}));
 	}
 
-	async function queueAlbum(album: SpinAlbum) {
+	/** An album's songs for the queue, or none once it has said that they couldn't be read. */
+	async function albumToQueue(album: SpinAlbum): Promise<QueueItem[]> {
 		try {
-			const items = await albumQueueItems(album);
-			if (items.length) playerStore.addMultipleToQueue(items);
+			return await albumQueueItems(album);
 		} catch {
 			toastStore.notify("Couldn't queue that album", 'error');
+			return [];
 		}
 	}
 
-	async function playAlbumNext(album: SpinAlbum) {
-		try {
-			const items = await albumQueueItems(album);
-			if (items.length) playerStore.playMultipleNext(items);
-		} catch {
-			toastStore.notify("Couldn't queue that album", 'error');
-		}
+	async function queueAlbum(album: SpinAlbum) {
+		playerStore.addMultipleToQueue(await albumToQueue(album));
 	}
 
 	// one menu for every album tile, opened from a tile
@@ -215,8 +236,7 @@
 	function albumMenuItems(album: AlbumCardV3) {
 		return [
 			{ label: 'Play', icon: Play, onclick: () => void playAlbum(album) },
-			{ label: 'Play Next', icon: ListStart, onclick: () => void playAlbumNext(album) },
-			{ label: 'Add to Queue', icon: ListPlus, onclick: () => void queueAlbum(album) }
+			...queueMenuItems(() => albumToQueue(album), { nextFirst: true, library: true })
 		];
 	}
 
@@ -265,7 +285,6 @@
 
 	let heroEl: HTMLElement;
 	let observer: IntersectionObserver | null = null;
-	let refreshTimer: ReturnType<typeof setInterval> | null = null;
 
 	onMount(() => {
 		if (!browser) return;
@@ -283,29 +302,37 @@
 		if (heroEl) observer.observe(heroEl);
 
 		// countdown freezes while the tab is hidden so a refresh never fires unseen
-		resetCrateCountdown();
-		refreshTimer = setInterval(() => {
-			if (document.hidden) return;
-			crateNow = Date.now();
-			if (crateNow >= crateDeadline && !suggestionsQuery.isFetching) {
-				resetCrateCountdown();
-				void suggestionsQuery.refetch();
+		const onVisibility = () => {
+			cratePaused = document.hidden;
+			if (document.hidden) {
+				if (crateDeadline > 0) crateRemainingMs = Math.max(0, crateDeadline - Date.now());
+				clearCrateTimer();
+			} else {
+				scheduleCrateRefresh(crateRemainingMs);
 			}
-		}, 250);
+		};
+		cratePaused = document.hidden;
+		document.addEventListener('visibilitychange', onVisibility);
 
-		return () => mq.removeEventListener('change', onMq);
+		return () => {
+			mq.removeEventListener('change', onMq);
+			document.removeEventListener('visibilitychange', onVisibility);
+		};
 	});
 
-	// no self-mutating counter: that would loop the effect (keyed on dataUpdatedAt)
+	// Starts with the page, then over on each answer. It writes no state, so it can't run itself.
 	$effect(() => {
-		if (suggestionsQuery.dataUpdatedAt) resetCrateCountdown();
+		void crateAnsweredAt;
+		scheduleCrateRefresh(CRATE_REFRESH_MS);
 	});
 
 	onDestroy(() => {
 		setQueueMutationToastsSuppressed(false);
 		observer?.disconnect();
-		if (refreshTimer) clearInterval(refreshTimer);
+		clearCrateTimer();
 		deckFocus.set(false);
+		playerDrawer.roomMounted = false;
+		if (!playerDrawer.hosted) playerDrawer.open = false;
 	});
 
 	const dimmed = $derived(isPlaying && deckFocus.inView && !reducedMotion);
@@ -326,7 +353,8 @@
 				onPlayAll={playAll}
 				onShuffleAll={shuffleAll}
 				onSurprise={surprise}
-				onOpenQueue={() => (queueDrawerOpen = true)}
+				onOpenQueue={() => openDrawer('queue')}
+				onOpenSound={() => openDrawer('eq')}
 			/>
 		</div>
 		<div
@@ -338,14 +366,14 @@
 					tracks={crateTracks}
 					isLoading={suggestionsQuery.isLoading || suggestionsQuery.isFetching}
 					{reducedMotion}
-					{countdownFraction}
-					refreshNonce={suggestionsQuery.dataUpdatedAt ?? 0}
+					countdownPaused={cratePaused}
+					refreshNonce={crateAnsweredAt}
 					refreshIntervalMs={CRATE_REFRESH_MS}
 					{upcomingCount}
 					onRefresh={() => suggestionsQuery.refetch()}
 					onPlay={playCrateTrack}
 					onQueue={queueCrateTrack}
-					onPlayNext={playCrateNext}
+					queueMenu={crateQueueMenu}
 					onQueueAlbum={queueAlbum}
 				/>
 			</div>
@@ -434,9 +462,6 @@
 				<div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-6">
 					{#each decades as shelfData (shelfData.decade)}
 						{@const active = openDecade === shelfData.decade}
-						{@const face =
-							active && shelfAlbums.length ? shelfAlbums[0] : faceByDecade.get(shelfData.decade)}
-						{@const faceCover = face ? albumCoverUrl(face) : null}
 						<button
 							type="button"
 							class="decade-card"
@@ -446,12 +471,14 @@
 							title="Browse {shelfData.label}"
 						>
 							<span class="decade-card__label">{shelfData.label}</span>
-							<span class="decade-card__count">{shelfData.album_count} albums</span>
+							<span class="decade-card__count">
+								{count(shelfData.album_count, 'album', 'albums')}
+							</span>
 							<ChevronDown class="decade-card__chevron" aria-hidden="true" />
-							{#if faceCover}
+							{#if shelfData.cover_album_id}
 								<span class="decade-card__sleeve" aria-hidden="true">
 									<AlbumImage
-										customUrl={faceCover}
+										albumId={shelfData.cover_album_id}
 										alt=""
 										size="full"
 										requestSize={250}
@@ -469,7 +496,9 @@
 					<div class="decade-shelf" transition:slide={{ duration: reducedMotion ? 0 : 280 }}>
 						<SectionHead title={openShelf.label} as="h3">
 							{#snippet chips()}
-								<span class="decade-card__count">{openShelf.album_count} albums</span>
+								<span class="decade-card__count">
+									{count(openShelf.album_count, 'album', 'albums')}
+								</span>
 							{/snippet}
 						</SectionHead>
 						{#if shelfQuery.isLoading}
@@ -496,13 +525,13 @@
 
 		{#if !recentAlbums.length && !rediscoverAlbums.length && !decades.length && !recentQuery.isLoading}
 			<div class="flex flex-col items-center gap-3 py-16 text-center">
-				<Headphones class="size-12 text-muted" aria-hidden="true" />
+				<LocalFilesIcon class="size-12 text-muted" />
 				<div>
 					<p class="font-semibold">No local music yet</p>
 					<p class="text-sm text-muted">
 						{#if authStore.isAdmin}
 							Add a music folder in <a
-								href={withBasePath('/settings?tab=library')}
+								href={settingsHref('library-folders')}
 								class="link link-accent"
 							>
 								Settings &rarr; Library
@@ -527,7 +556,13 @@
 	/>
 {/if}
 
-<QueueDrawer bind:open={queueDrawerOpen} onclose={() => (queueDrawerOpen = false)} />
+{#if !playerDrawer.hosted}
+	<PlayerDrawer
+		bind:open={playerDrawer.open}
+		bind:tab={playerDrawer.tab}
+		onclose={() => (playerDrawer.open = false)}
+	/>
+{/if}
 
 <style>
 	.tile-artist {
