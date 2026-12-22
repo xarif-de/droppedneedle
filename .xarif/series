@@ -13,3 +13,4 @@ reread-moved-times base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=reread-moved
 video-discs-never-lacking base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=video-discs-never-lacking pr-after=2026-12-17
 unsynchronised-id3-tags base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=unsynchronised-id3-tags pr-after=2026-12-21
 tag-refusals-are-not-corrupt base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=tag-refusals-are-not-corrupt pr-after=2026-12-21
+toggle-section-spec-deflake base=be26f44d79a59f68ccfabf9f576fc145a57c62b0 pr=local
