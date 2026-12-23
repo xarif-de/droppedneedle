@@ -42,7 +42,7 @@ fn table_names(connection: &Connection) -> Vec<String> {
     texts(
         connection,
         "SELECT name FROM sqlite_master WHERE type = 'table' \
-         AND name NOT LIKE 'sqlite_%' ORDER BY name",
+         AND name NOT LIKE 'sqlite_%' AND name <> 'xarif_schema' ORDER BY name",
         [],
     )
 }
