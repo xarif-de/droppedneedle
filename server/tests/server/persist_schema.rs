@@ -72,7 +72,7 @@ fn schema_rows(connection: &Connection) -> Vec<(String, String, String, Option<S
 fn fresh_migrate_marks_version_and_seeds() {
     let connection = migrated();
     assert_eq!(scalar(&connection, "PRAGMA user_version"), latest_version());
-    assert_eq!(table_names(&connection).len(), 242);
+    assert_eq!(table_names(&connection).len(), 243);
     assert_eq!(
         scalar(
             &connection,
@@ -743,9 +743,14 @@ const SHIPPED: &[(&str, &str)] = &[
     (
         "0239_acquire_held_audio_specs.sql",
         "06de7740cd3bf737323f4dcb829ae31cb79aecc8dadee2a588af65e7326e264d",
-    ),    (
+    ),
+    (
         "0240_per_track_libraries.sql",
         "9375ddee9ab131ae9a19289468f002e8257e2c0fa6e198a302b6853ed2ff93f8",
+    ),
+    (
+        "0241_unheld_songs.sql",
+        "95875b0207a6eecf6fff415242c70d338b660e206264da640ad76aa00d8ab794",
     ),
 ];
 
@@ -9341,6 +9346,7 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("media_history_imports", "user_id", "auth_users", "CASCADE"),
     ("media_imported_listens", "user_id", "auth_users", "CASCADE"),
     ("media_navidrome_folder_preferences", "user_id", "auth_users", "CASCADE"),
+    ("acquire_unheld_songs", "local_track_id", "local_tracks", "CASCADE"),
     ("acquire_wait_origins", "request_key, user_id", "acquire_album_waits", "CASCADE"),
     ("library_track_moves", "local_track_id", "local_tracks", "CASCADE"),
     ("library_user_partial_albums", "local_album_id", "local_albums", "CASCADE"),
@@ -15138,6 +15144,14 @@ const NO_VIEW: &[(&[&str], &str)] = &[
         "acquisition decides what the server holds",
     ),
     (
+        &[
+            "droppedneedle_library::holdings::sql::TAKEN_OUT_BY_ALL",
+            "droppedneedle_acquire::flows::sql::KEPT_SONGS",
+            "droppedneedle_acquire::flows::sql::UNHELD_SINCE",
+        ],
+        "the clean-up looks for songs no library has",
+    ),
+    (
         &["droppedneedle_acquire::requests::sql::LIBRARY_BYTES"],
         "the storage quota counts the server",
     ),
@@ -16199,5 +16213,35 @@ fn per_track_libraries_upgrade_keeps_everyones_songs() {
             []
         ),
         ["t1 a1"]
+    );
+}
+
+/// 0241 adds the empty list of songs nobody has, whose rows go with their
+/// song.
+#[test]
+fn unheld_songs_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("unheld-songs-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 241)
+        .expect("migration 241");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let before = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 241);
+    let mut after = schema_rows(&connection);
+    after.retain(|row| row.1 != "acquire_unheld_songs");
+    assert_eq!(after, before);
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM acquire_unheld_songs"),
+        0
     );
 }

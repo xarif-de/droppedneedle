@@ -1569,6 +1569,7 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("acquire/src/drop_import/http.rs", 1, ROOM_CHECK),
     ("acquire/src/drop_import/mod.rs", 12, DROP_IMPORT_STEP),
     ("acquire/src/drop_import/mod.rs", 1, DROP_IMPORT),
+    ("acquire/src/flows/unheld.rs", 1, LOOP_STEP),
     ("acquire/src/held/http.rs", 1, HELD_ACTION),
     ("acquire/src/held/service.rs", 9, AWAITED),
     ("acquire/src/import_folder/mod.rs", 5, LOOP_STEP),
