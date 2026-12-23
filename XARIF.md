@@ -42,6 +42,11 @@ develops v3 on `main` and releases from it since v3.0.0):
 4. `fork-tag` tags `xarif` with the next `v3.x.y-xarif.<m>`; `ci` builds and publishes
    the image.
 
+Since 2026-12-23 the fork sits on a chosen commit of upstream `main` (`track: branch`,
+releases `v3.5.1-dev.<n>-xarif.<m>`), because our per-track library changes are developed
+there. It moves only by a dispatched `TARGET`; it returns to `track: release` with the first
+release that contains the locked commit.
+
 Until 2026-11-24 the fork followed the branch `v3` (`track: branch`, releases
 `v3.0.0-dev.<n>-xarif.<m>`). Upstream stopped that branch on 2026-11-13 and moved to
 `main`; the first release target was v3.1.0, which contains the last locked v3 commit.

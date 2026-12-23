@@ -10,7 +10,12 @@ image:
 fork:
   upstream: https://github.com/DroppedNeedle/DroppedNeedle
   upstream-branch: main           # v3 moved to main with v3.0.0 (the v3 branch stopped at 2026-11-13, contained in main)
-  track: release                  # upstream releases since v3.0.0 (2026-11-14); target = newest Release past the quarantine
+  # track: branch for the time our per-track library PRs are under review: they are developed on
+  # upstream main, which has moved on from v3.5.0 (its schema too). Back to `track: release` (drop
+  # version/interval) once a release contains the locked commit. Moves only by a dispatched TARGET.
+  track: branch
+  version: 3.5.1                  # v3.5.0-xarif.N < v3.5.1-dev.<n>-xarif.<m> < v3.5.1 / v3.6.0
+  interval: 8760h
   quarantine: 24h
   branch: xarif
   infra-paths: [.forgejo/, .xarif/, dagger-ci.yaml, renovate.json, .gitlab-mirror.yaml, .github-mirror.yaml, XARIF.md]
