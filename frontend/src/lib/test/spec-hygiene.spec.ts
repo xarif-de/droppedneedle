@@ -49,6 +49,7 @@ const LEGACY_MOCK_SPECS = [
 	'lib/features/profile/queries/SessionsQuery.spec.ts',
 	'lib/features/remote-library/queries/SourcePlaylistMutations.spec.ts',
 	'lib/features/requests/components/ActiveTab.svelte.spec.ts',
+	'lib/features/requests/components/ApprovalBatchCard.svelte.spec.ts',
 	'lib/features/requests/queries/RequestMutations.spec.ts',
 	'lib/features/settings/components/PluginPanel.svelte.spec.ts',
 	'lib/features/settings/components/SettingsCache.svelte.spec.ts',
