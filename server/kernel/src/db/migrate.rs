@@ -88,6 +88,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use thiserror::Error;
 
 use super::{error::DbError, sql, writer::open_connection};
+use crate::schema::fork;
 
 /// The first line of a file that runs as written, outside the runner's
 /// transaction.
@@ -354,6 +355,9 @@ pub fn migrate(mut connection: Connection, chain: &Chain<'_>) -> Result<Connecti
         };
         tracing::info!(version, name = migration.name, "applied a schema migration");
     }
+    if std::ptr::eq(chain, &crate::schema::CHAIN) {
+        run_ours(&mut connection)?;
+    }
     Ok(connection)
 }
 
@@ -437,6 +441,34 @@ fn run_unwrapped(
     Ok(connection)
 }
 
+/// Run the fork's own files the database lacks, in order, each in one
+/// transaction that puts the chain's stamp back.
+fn run_ours(connection: &mut Connection) -> Result<(), SchemaError> {
+    for migration in fork::missing(connection)? {
+        let failed = |source| SchemaError::Failed {
+            version: migration.version,
+            source,
+        };
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        let stamp = user_version(&transaction)?;
+        transaction
+            .execute_batch(sql::FORK_RECORD.text())
+            .map_err(failed)?;
+        transaction.execute_batch(migration.sql).map_err(failed)?;
+        transaction
+            .pragma_update(None, "user_version", stamp)
+            .map_err(failed)?;
+        transaction
+            .execute(sql::FORK_RAN.text(), [fork::key(migration)])
+            .map_err(failed)?;
+        transaction.commit().map_err(failed)?;
+        tracing::info!(name = migration.name, "applied a fork migration");
+    }
+    Ok(())
+}
+
 fn user_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
@@ -448,6 +480,21 @@ fn foreign_keys(connection: &Connection) -> rusqlite::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A database at upstream's last file gains the fork's own once and
+    /// keeps its stamp; a second boot finds nothing to do.
+    #[test]
+    fn ours_run_once_and_leave_the_stamp() {
+        let bare = Chain::new(fork::upstream(), None);
+        let connection = migrate(Connection::open_in_memory().unwrap(), &bare).unwrap();
+        assert!(fork::pending(&connection).unwrap());
+        let mut connection = connection;
+        for _ in 0..2 {
+            connection = migrate(connection, &crate::schema::CHAIN).unwrap();
+            assert!(!fork::pending(&connection).unwrap());
+            assert_eq!(user_version(&connection).unwrap(), bare.latest());
+        }
+    }
 
     /// A baseline at 10, two later files and a bridge from 8.
     const FAKE: &[Migration<'static>] = &[
