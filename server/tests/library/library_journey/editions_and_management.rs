@@ -1693,13 +1693,7 @@ async fn library_journey_catalog_corrections() {
     assert_eq!(
         libraries_holding(&db, &album_a),
         [
-            "h added",
-            "m added",
-            "p added",
-            "q asked",
-            "q2 asked",
-            "r2 added",
-            "r3 added"
+            "h added", "m added", "p added", "q asked", "q2 asked", "r2 added", "r3 added"
         ],
         "the merged album joins its holders' libraries: a song they had stays theirs, \
          though they took the other album out"

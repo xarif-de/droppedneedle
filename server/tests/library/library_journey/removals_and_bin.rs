@@ -116,9 +116,11 @@ async fn what_others_have_is_not_removed_from_the_server() {
         })
         .expect("album id");
     let mutations = Mutations::new(&library);
-    let refused = |what: Doomed<'_>, actor: &str, for_everyone: bool| match mutations
-        .check_others(what, actor, for_everyone)
-    {
+    let refused = |what: Doomed<'_>, actor: &str, for_everyone: bool| match mutations.check_others(
+        what,
+        actor,
+        for_everyone,
+    ) {
         Ok(()) => false,
         Err(MutationError::Conflict(reason)) if reason == OTHERS_HAVE_IT => true,
         Err(other) => panic!("another refusal: {other:?}"),
@@ -129,6 +131,54 @@ async fn what_others_have_is_not_removed_from_the_server() {
     assert!(!refused(Doomed::Tracks(song(&second)), "admin", false));
     assert!(!refused(Doomed::Album(&album), "bob", false));
     assert!(!refused(Doomed::Album(&album), "admin", true));
+}
+
+/// The clean-up recycles the songs it is given and no other, and the album
+/// as one when they are all it has left.
+#[tokio::test]
+async fn upkeep_recycles_single_songs_then_the_album() {
+    use droppedneedle_library::removal::Mutations;
+
+    let (_scratch, library, music) = bare_library("lib-recycle-songs").await;
+    let files = ["01", "02", "03"]
+        .map(|name| plant(&music, &format!("Band/LP/{name}.flac"), "flac_full_01.flac"));
+    add_music_root(&library, &music).await;
+    let songs = ["01", "02", "03"].map(|name| {
+        library
+            .scan_store
+            .track_at("music", &format!("Band/LP/{name}.flac"))
+            .unwrap()
+            .expect("track indexed")
+    });
+    let album: String = library
+        .scan_store
+        .db()
+        .read_blocking("test.album", |conn| {
+            conn.query_row(
+                "SELECT local_album_id FROM local_tracks WHERE id = ?1",
+                [&songs[0]],
+                |row| row.get(0),
+            )
+            .map_err(droppedneedle_kernel::db::DbError::from)
+        })
+        .expect("album id");
+    let mutations = Mutations::new(&library);
+    let on_disk = || files.each_ref().map(|file| file.exists());
+
+    let gone = mutations
+        .recycle_songs(&album, &songs[..1], "system")
+        .expect("one song goes");
+    assert_eq!((gone, on_disk()), (1, [false, true, true]));
+
+    let gone = mutations
+        .recycle_songs(&album, &songs, "system")
+        .expect("the rest goes");
+    assert_eq!((gone, on_disk()), (2, [false; 3]));
+    assert_eq!(
+        mutations.album_removals(&album).expect("reads").len(),
+        2,
+        "both removals can be put back"
+    );
 }
 
 /// The bin Library Management names is the one removals use. While it
