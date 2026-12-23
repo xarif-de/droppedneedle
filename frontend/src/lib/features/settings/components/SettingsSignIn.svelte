@@ -20,6 +20,7 @@
 	import Card from '$lib/ui/Card.svelte';
 	import Field from '$lib/ui/Field.svelte';
 	import Input from '$lib/ui/Input.svelte';
+	import ListField from '$lib/ui/ListField.svelte';
 	import NumberField from '$lib/ui/NumberField.svelte';
 	import QueryBoundary from '$lib/ui/QueryBoundary.svelte';
 	import RadioCards from '$lib/ui/RadioCards.svelte';
@@ -27,6 +28,7 @@
 	import SecretField from '$lib/ui/SecretField.svelte';
 	import TextField from '$lib/ui/TextField.svelte';
 	import ToggleRow from '$lib/ui/ToggleRow.svelte';
+	import ToggleSection from '$lib/ui/ToggleSection.svelte';
 	import { outsideLink } from '$lib/ui/outsideLink';
 	import { SECRET_MASK } from '$lib/ui/secretMask';
 	import { createSettingsSection } from '$lib/ui/settingsSection.svelte';
@@ -48,7 +50,32 @@
 	const security = createSecurityForm(SIGN_IN_FIELDS);
 	const shares = createConnectAppsForm(SHARE_FIELDS);
 	const verifyOidc = createVerifyOidcMutation();
+	const MAX_ROLE_GROUPS = 50;
+	const ROLE_MAPPING_FIELDS = [
+		['role_claim', 'Claim path'],
+		['trusted_groups', 'Trusted groups'],
+		['admin_groups', 'Admin groups'],
+		['role_mapping_enabled', 'Map roles from SSO'],
+		['role_sync_on_login', 'Update role on every sign-in']
+	] as const;
+
+	function cleanGroups(groups: string[]): string[] {
+		const out: string[] = [];
+		for (const group of groups) {
+			const trimmed = group.trim();
+			if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+		}
+		return out;
+	}
+
 	const oidc = createSettingsSection(getOidcSettingsQuery(), createSaveOidcSettingsMutation(), {
+		rowOf: () => 'single-sign-on',
+		normalize: (draft) => ({
+			...draft,
+			role_claim: draft.role_claim.trim(),
+			trusted_groups: cleanGroups(draft.trusted_groups),
+			admin_groups: cleanGroups(draft.admin_groups)
+		}),
 		test: async (draft) => {
 			if (!draft.issuer) return { passed: false, message: 'Add the issuer URL first.' };
 			const result = await verifyOidc.mutateAsync(draft);
@@ -74,6 +101,30 @@
 	);
 	const oidcLocked = $derived(!oidc.testPassed && !oidc.saved?.enabled);
 	const oidcCallbackPath = v3('/api/v3/auth/oidc/callback');
+	const collapsedRoleMappingError = $derived.by(() => {
+		let refused: string | null = null;
+		for (const [field, label] of ROLE_MAPPING_FIELDS) {
+			const reason = oidc.fieldError(field, label);
+			if (reason && !refused) refused = `${label}: ${reason}`;
+		}
+		return oidc.draft?.role_mapping_enabled ? null : refused;
+	});
+
+	let oidcCopyOpen = $state(false);
+	let oidcCopySeeded = false;
+	$effect(() => {
+		if (!oidcCopySeeded && oidc.saved) {
+			oidcCopySeeded = true;
+			if (oidc.saved.login_button_label.trim() || oidc.saved.login_description.trim()) {
+				oidcCopyOpen = true;
+			}
+		}
+	});
+	$effect(() => {
+		if (oidc.fieldError('login_button_label') || oidc.fieldError('login_description')) {
+			oidcCopyOpen = true;
+		}
+	});
 
 	const verifyHibp = createVerifyHibpMutation();
 	let verifying = $state(false);
@@ -359,6 +410,82 @@
 							bind:checked={draft.auto_redirect}
 							disabled={!draft.enabled}
 						/>
+						<details class="dn-set-details" bind:open={oidcCopyOpen}>
+							<summary>
+								Sign-in page text{draft.login_button_label.trim() || draft.login_description.trim()
+									? ': custom'
+									: ''}
+							</summary>
+							<div class="flex flex-col gap-3">
+								<TextField
+									label="Button label"
+									placeholder="Continue with SSO"
+									maxlength={60}
+									help="Shown on the sign-in button. Leave blank for the default."
+									bind:value={draft.login_button_label}
+									error={oidc.fieldError('login_button_label', 'Button label')}
+								/>
+								<TextField
+									label="Intro text"
+									placeholder="Sign in using your organisation's single sign-on provider."
+									maxlength={200}
+									help="Shown above the sign-in button. Leave blank for the default."
+									bind:value={draft.login_description}
+									error={oidc.fieldError('login_description', 'Intro text')}
+								/>
+							</div>
+						</details>
+						<ToggleSection
+							title="Map roles from SSO"
+							headingLevel={4}
+							summary="Off"
+							description={draft.role_sync_on_login ? 'On - every sign-in' : 'On - first sign-in'}
+							disabled={!draft.enabled}
+							disabledReason="Turn on Allow login with SSO first."
+							error={collapsedRoleMappingError}
+							bind:checked={draft.role_mapping_enabled}
+						>
+							<TextField
+								label="Claim path"
+								mono
+								placeholder="groups"
+								maxlength={128}
+								help="Claim name or dot-separated path (for example groups, or realm_access.roles for Keycloak). For Authelia or Pocket ID, add groups to Scopes above."
+								disabled={!draft.enabled}
+								bind:value={draft.role_claim}
+								error={oidc.fieldError('role_claim', 'Claim path')}
+							/>
+							<ListField
+								label="Trusted groups"
+								itemLabel="Trusted group"
+								addLabel="Add a group"
+								max={MAX_ROLE_GROUPS}
+								mono
+								placeholder="dn-trusted"
+								help="Exact group names (spaces and commas supported). Leave blank to skip automatic trusted role."
+								disabled={!draft.enabled}
+								bind:values={draft.trusted_groups}
+								error={oidc.fieldError('trusted_groups', 'Trusted groups')}
+							/>
+							<ListField
+								label="Admin groups"
+								itemLabel="Admin group"
+								addLabel="Add a group"
+								max={MAX_ROLE_GROUPS}
+								mono
+								placeholder="dn-admins"
+								help="Takes precedence over trusted. Leave blank to keep admin promotion manual."
+								disabled={!draft.enabled}
+								bind:values={draft.admin_groups}
+								error={oidc.fieldError('admin_groups', 'Admin groups')}
+							/>
+							<ToggleRow
+								label="Update role on every sign-in"
+								description="Off sets the role on first sign-in only. On keeps roles synced from SSO; the last admin is never demoted."
+								disabled={!draft.enabled}
+								bind:checked={draft.role_sync_on_login}
+							/>
+						</ToggleSection>
 						{#if !oidc.bar.joined}<SaveBar {...oidc.bar} testLabel="Test connection" />{/if}
 					</div>
 				{/snippet}

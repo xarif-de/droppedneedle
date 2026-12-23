@@ -313,6 +313,12 @@ impl Management {
                 bundle_id,
             )
             .map_err(apply_recycle_refused)?;
+        if let Some((root_id, relative_path)) = &item.desired.kept_in_place {
+            self.parts
+                .mutations
+                .holders_follow_copy(track_id, (root_id, relative_path))
+                .map_err(apply_recycle_refused)?;
+        }
         Ok(crate::publish::session::AppliedBundle {
             bundle_id: bundle_id.to_owned(),
             outcome: crate::publish::PublishOutcome::Committed,
@@ -363,8 +369,13 @@ impl Management {
     }
 
     /// Plan `DuplicateAction::RecycleIncomingKeepExisting` after preflighting
-    /// the recycle bin for the incoming file's root.
-    pub(super) fn apply_recycle_incoming_plan(&self, item: &mut PlannedItem) {
+    /// the recycle bin for the incoming file's root. `kept` is the root and
+    /// path of the file in its way.
+    pub(super) fn apply_recycle_incoming_plan(
+        &self,
+        item: &mut PlannedItem,
+        kept: Option<(String, String)>,
+    ) {
         let bytes_needed = item
             .desired
             .plan
@@ -374,6 +385,7 @@ impl Management {
             Ok(bin) => {
                 item.desired.plan = None;
                 item.desired.recycle_incoming = true;
+                item.desired.kept_in_place = kept;
                 item.dest_root = None;
                 item.dest_rel = None;
                 item.diff = ItemDiff::default();
@@ -622,7 +634,11 @@ impl Management {
                     }
                 }
                 DuplicateAction::RecycleIncomingKeepExisting => {
-                    self.apply_recycle_incoming_plan(&mut item);
+                    let kept = (
+                        intent.existing_root_id.clone(),
+                        intent.existing_relative_path.clone(),
+                    );
+                    self.apply_recycle_incoming_plan(&mut item, Some(kept));
                 }
                 DuplicateAction::RecycleExistingKeepIncoming => {
                     // The file in the way goes to the recycle bin first;

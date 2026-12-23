@@ -8,6 +8,8 @@
 
 use crate::db::migrate::{Chain, Migration};
 
+pub mod fork;
+
 macro_rules! migration {
     ($version:literal, $file:literal) => {
         Migration {
@@ -123,6 +125,10 @@ pub static MIGRATIONS: &[Migration<'static>] = &[
     migration!(235, "0235_compat_smart_playlists_switch.sql"),
     migration!(236, "0236_css_themes.sql"),
     migration!(237, "0237_css_theme_sharing.sql"),
+    migration!(238, "0238_playlist_track_batches.sql"),
+    migration!(239, "0239_acquire_held_audio_specs.sql"),
+    migration!(240, "0240_per_track_libraries.sql"),
+    migration!(241, "0241_unheld_songs.sql"),
 ];
 
 /// The stamp of a database made by the migration chain the baseline
@@ -132,7 +138,7 @@ pub const BRIDGE_FROM: i64 = 134;
 
 /// The chain the runner applies at boot, to the test template and in the
 /// offline tool.
-pub static CHAIN: Chain<'static> = Chain::new(MIGRATIONS, Some(BRIDGE_FROM));
+pub static CHAIN: Chain<'static> = Chain::new(fork::upstream(), Some(BRIDGE_FROM));
 
 /// The newest migration's number: the stamp of a migrated database.
 #[must_use]

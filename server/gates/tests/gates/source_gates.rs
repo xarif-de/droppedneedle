@@ -514,7 +514,7 @@ const HOLDINGS_CALLERS: &[Place] = &[
     ),
     place(
         "library/src/corrections/continuation.rs",
-        "a missing track continues into a new one, and its album's holders follow (follow_moved_albums)",
+        "a missing track continues into a new one, and whoever had it has that one (follow_track)",
     ),
     place(
         "library/src/corrections/membership.rs",
@@ -541,8 +541,12 @@ const HOLDINGS_CALLERS: &[Place] = &[
         "adopting a file onto an existing track row that changes album carries its old album's holders (follow_moved_albums)",
     ),
     place(
+        "library/src/removal/mod.rs",
+        "a duplicate resolution recycles one of two copies, and whoever had it has the one that stays (follow_track)",
+    ),
+    place(
         "library/src/publish/publisher.rs",
-        "the adopt step lands an upload's or a held import's holders on the albums the bundle's files joined (land)",
+        "the adopt step gives whoever had a replaced file the one that took its place, and lands an upload's or a held import's holders on what the bundle's files joined (follow_track, land)",
     ),
     place(
         "acquire/src/requests/settle.rs",
@@ -554,25 +558,34 @@ const HOLDINGS_CALLERS: &[Place] = &[
     ),
     place(
         "acquire/src/requests/service/held_add.rs",
-        "a person adds or removes albums the server holds, an ask the server holds whole joins their library, and an admin decides their asks (add, remove, decide)",
+        "a person adds or removes albums and songs the server holds, an ask the server holds joins their library, and an admin decides their asks (add, add_songs, remove, remove_songs, decide)",
+    ),
+    place(
+        "acquire/src/requests/service/edition.rs",
+        "a person with a part of an album presses for all of it, and nothing is left to fetch (add)",
     ),
     place(
         "catalog/src/local/admin_library/mod.rs",
-        "an admin adds albums to people's libraries, or switches one to an own library, which starts it (admin_add, seed_on_switch)",
+        "an admin adds albums to people's libraries or switches one to an own library, and a person bulk-adds matching albums from the server view (add, admin_add, seed_on_switch)",
     ),
 ];
 
-/// Only the holdings module writes `library_user_albums`, and only the
-/// files in [`HOLDINGS_CALLERS`] call its writers, by path or by import.
+/// Only the holdings module writes `library_user_albums` and the tables that
+/// say which of an album's songs a person has, and only the files in [`HOLDINGS_CALLERS`] call its writers, by path or by import.
 /// Unit test files seed rows as they need, as `raw_sql.rs` lets them. A
 /// new caller fails until it is listed, and an entry nothing matches any
 /// more fails until it is removed. A glob import, a module alias or a
 /// re-export of the writers would slip past it.
 #[test]
 fn only_listed_code_writes_libraries() {
-    let table = writes_to("library_user_albums");
+    let tables = [
+        "library_user_albums",
+        "library_user_partial_albums",
+        "library_user_track_marks",
+        "library_track_moves",
+    ];
     let call = Regex::new(
-        r"holdings::(?:\{[^}]*\b)?(?:land|from_playlist|follow_album|follow_moved_albums|add|remove|decide|admin_add|seed_on_switch)\b",
+        r"holdings::(?:songs::)?(?:\{[^}]*\b)?(?:land|from_playlist|follow_album|follow_moved_albums|follow_track|add|add_songs|remove|remove_songs|decide|admin_add|seed_on_switch)\b",
     )
     .unwrap();
     let mut used = vec![false; HOLDINGS_CALLERS.len()];
@@ -584,12 +597,14 @@ fn only_listed_code_writes_libraries() {
         let code = source.shipping_code();
         let line_of = |at: usize| code[..at].matches('\n').count() + 1;
         if source.path != "library/src/holdings/sql.rs" {
-            for found in table.find_iter(&code) {
-                wrong.push(format!(
-                    "{}:{}: writes library_user_albums outside holdings/sql.rs",
-                    source.path,
-                    line_of(found.start())
-                ));
+            for table in tables {
+                for found in writes_to(table).find_iter(&code) {
+                    wrong.push(format!(
+                        "{}:{}: writes {table} outside holdings/sql.rs",
+                        source.path,
+                        line_of(found.start())
+                    ));
+                }
             }
         }
         if source.path.starts_with("library/src/holdings/") {
@@ -1548,11 +1563,13 @@ const PROBLEM_CHECKS: &str = "the problems list's folder checks, one at a time a
 const FOLDER_LISTING: &str = "a folder listing its asker waits on up to a deadline; one that hangs is left to end, and at most four run at once";
 
 const SPAWN_SITES: &[(&str, usize, &str)] = &[
+    ("acquire/src/deemix/cleanup.rs", 2, AWAITED),
     ("acquire/src/deemix/source.rs", 2, AWAITED),
     ("acquire/src/drop_import/http.rs", 1, UPLOAD_CLEANUP),
     ("acquire/src/drop_import/http.rs", 1, ROOM_CHECK),
     ("acquire/src/drop_import/mod.rs", 12, DROP_IMPORT_STEP),
     ("acquire/src/drop_import/mod.rs", 1, DROP_IMPORT),
+    ("acquire/src/flows/unheld.rs", 1, LOOP_STEP),
     ("acquire/src/held/http.rs", 1, HELD_ACTION),
     ("acquire/src/held/service.rs", 9, AWAITED),
     ("acquire/src/import_folder/mod.rs", 5, LOOP_STEP),
@@ -1566,8 +1583,10 @@ const SPAWN_SITES: &[(&str, usize, &str)] = &[
     ("acquire/src/requests/service/edition.rs", 1, AWAITED),
     ("acquire/src/search_jobs/mod.rs", 1, SEARCH),
     ("acquire/src/setup_folders/mod.rs", 1, AWAITED),
-    ("acquire/src/slskd/repository.rs", 3, AWAITED),
+    ("acquire/src/slskd/diagnosis.rs", 2, AWAITED),
+    ("acquire/src/slskd/repository.rs", 2, AWAITED),
     ("acquire/src/sources.rs", 2, AWAITED),
+    ("acquire/src/sources/leftovers.rs", 1, AWAITED),
     ("acquire/src/usenet/sabnzbd.rs", 4, AWAITED),
     ("acquire/src/downloads/worker/mod.rs", 1, LIBRARY_CHECK),
     ("acquire/src/downloads/worker/landings.rs", 3, WORKER_CHILD),

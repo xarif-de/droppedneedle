@@ -31,6 +31,7 @@ use super::stores::{
 use super::view::LibraryView;
 use super::view::marks::{marked_albums, nearest, owned_places, place_of};
 use crate::artwork::KnownMissing;
+use crate::local::sqlite::PlacedPage;
 use droppedneedle_kernel::db::fold_text;
 use droppedneedle_providers::musicbrainz::is_valid_mbid;
 use rusqlite::types::Value;
@@ -545,7 +546,12 @@ pub(super) async fn album_views_for(
     mine_list: bool,
 ) -> Result<Vec<AlbumView>, LibraryFailure> {
     let ids: Vec<String> = records.iter().map(|record| record.id.clone()).collect();
-    let (favorites, places) = deps
+    let PlacedPage {
+        favorites,
+        places,
+        hidden_songs,
+        ..
+    } = deps
         .catalog
         .filter_favorites_and_places(view, "album", &ids, &ids, mine_list)
         .await?;
@@ -558,8 +564,12 @@ pub(super) async fn album_views_for(
             let art_missing = missing.contains(&record.id);
             let expected = tracks.get(&record.id).and_then(|tracks| tracks.expected);
             let place = place_of(&places, &record.id, record.track_count > 0);
+            let mine = hidden_songs
+                .get(&record.id)
+                .map(|hidden| record.track_count.saturating_sub(*hidden));
             AlbumView {
                 expected_track_count: expected,
+                mine_track_count: mine,
                 ..AlbumView::from((record, favorite, art_missing, place))
             }
         })
@@ -581,12 +591,14 @@ struct StoredMediumFormat {
     format: Option<String>,
 }
 
-/// Populate `sample_track_title` and `edition_label` on a small set of album
-/// views (album detail and copy listings only; never bulk album lists). Reads
-/// strictly from local SQLite and the metadata cache with zero network calls.
+/// Populate `sample_track_title`, `edition_label`, and (for administrators)
+/// `folder_path` on a small set of album views (album detail and copy listings
+/// only; never bulk album lists). Reads strictly from local SQLite and the
+/// metadata cache with zero network calls.
 async fn attach_copy_hints(
     deps: &LibraryDeps,
     views: &mut [AlbumView],
+    is_admin: bool,
 ) -> Result<(), LibraryFailure> {
     if views.is_empty() {
         return Ok(());
@@ -645,7 +657,21 @@ async fn attach_copy_hints(
     }
 
     for view in views {
-        view.sample_track_title = sample_tracks.get(&view.id).cloned();
+        if let Some((title, path)) = sample_tracks.get(&view.id) {
+            view.sample_track_title = title.clone();
+            if is_admin {
+                view.folder_path = path.as_deref().and_then(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    match trimmed.rsplit_once('/') {
+                        Some((dir, _)) if !dir.is_empty() => Some(dir.to_owned()),
+                        _ => Some(trimmed.to_owned()),
+                    }
+                });
+            }
+        }
         if !view.guess_contradicted
             && let Some(release_mbid) = view.release_mbid.as_deref()
         {
@@ -696,7 +722,8 @@ pub(super) async fn favorites_for(
 
 /// Track records as the caller sees them, in order: each with whether the
 /// caller favorited it, whether its album's cover is known missing and
-/// where that album stands in their library.
+/// where it stands in their library: as its album does, but for a song of an
+/// album of theirs they do not have.
 pub(crate) async fn track_views(
     deps: &LibraryDeps,
     view: &LibraryView,
@@ -717,18 +744,27 @@ async fn track_views_for(
         .iter()
         .map(|record| record.album_id.clone())
         .collect();
-    let (favorites, places) = deps
+    let PlacedPage {
+        favorites,
+        places,
+        hidden_tracks,
+        ..
+    } = deps
         .catalog
         .filter_favorites_and_places(view, "track", &ids, &album_ids, mine_list)
         .await?;
     let missing = track_albums_missing_art(deps, &records).await?;
+    let is_admin = view.is_admin();
     Ok(records
         .into_iter()
         .map(|record| {
             let favorite = favorites.contains(&record.id);
             let art_missing = missing.contains(&record.album_id);
-            let place = place_of(&places, &record.album_id, true);
-            TrackView::from((record, favorite, art_missing, place))
+            let place = hidden_tracks
+                .get(&record.id)
+                .copied()
+                .unwrap_or_else(|| place_of(&places, &record.album_id, true));
+            TrackView::from((record, favorite, art_missing, place, is_admin))
         })
         .collect())
 }
@@ -776,7 +812,10 @@ async fn artist_record(
 }
 
 /// The album list's filter, checked.
-fn album_filter(query: &AlbumQuery, user_id: &str) -> Result<AlbumFilter, LibraryFailure> {
+pub(crate) fn album_filter(
+    query: &AlbumQuery,
+    user_id: &str,
+) -> Result<AlbumFilter, LibraryFailure> {
     let (year_from, year_to) = check_year_range(query.year_from, query.year_to)?;
     let rules = match query.rule_group.as_deref() {
         None => None,
@@ -904,7 +943,7 @@ pub async fn get_album(
         .await?
         .pop()
         .ok_or(LibraryFailure::NotFound)?;
-    attach_copy_hints(deps, std::slice::from_mut(&mut album)).await?;
+    attach_copy_hints(deps, std::slice::from_mut(&mut album), view.is_admin()).await?;
     Ok(AlbumDetailView {
         album,
         management_hold: hold.map(|hold| ManagementHoldView {
@@ -974,7 +1013,7 @@ pub async fn album_copies(
     let records = deps.catalog.album_copies(&album.id).await?;
     let total = records.len() as u64;
     let mut items = marked_albums(deps, view, records).await?;
-    attach_copy_hints(deps, &mut items).await?;
+    attach_copy_hints(deps, &mut items, view.is_admin()).await?;
     Ok(AlbumPage {
         server_plays: None,
         items,

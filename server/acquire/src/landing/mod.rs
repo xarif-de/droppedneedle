@@ -396,7 +396,59 @@ impl LandingService {
                 }
             };
             if let Some(pin) = pin {
-                apply_chosen_edition(&mut target, pin, &task.id);
+                if target.is_track
+                    && target.origin != "upgrade"
+                    && target.release_mbid.as_deref() != Some(pin.release_mbid.as_str())
+                    && let Some(recording) = target.recording_mbid.as_deref()
+                {
+                    match library
+                        .release(
+                            &pin.release_mbid,
+                            droppedneedle_providers::RequestPriority::BackgroundSync,
+                        )
+                        .await
+                    {
+                        Err(error) => {
+                            tracing::warn!(
+                                task_id = %task.id,
+                                pin = %pin.release_mbid,
+                                ?error,
+                                "library chosen edition unreadable for track landing"
+                            );
+                            let rejection = Rejection {
+                                code: Reason::MusicbrainzUnavailable,
+                                disposition: Disposition::Temporary,
+                                quarantine: None,
+                                detail:
+                                    "the album's chosen edition could not be checked on MusicBrainz"
+                                        .to_owned(),
+                            };
+                            return self.reject_unprobed(task, attempt_id, rejection).await;
+                        }
+                        Ok(Some(release))
+                            if release.tracks.iter().any(|track| {
+                                track.recording_id.eq_ignore_ascii_case(recording)
+                            }) =>
+                        {
+                            apply_chosen_edition(&mut target, pin, &task.id);
+                        }
+                        Ok(_) => {
+                            tracing::info!(
+                                task_id = %task.id,
+                                pin = %pin.release_mbid,
+                                recording = %recording,
+                                "keeping track edition: library copy's edition lacks requested recording"
+                            );
+                            target.edition_mode = if target.release_mbid.is_some() {
+                                EditionMode::Pinned
+                            } else {
+                                EditionMode::AnyOfGroup
+                            };
+                        }
+                    }
+                } else {
+                    apply_chosen_edition(&mut target, pin, &task.id);
+                }
             }
         }
         // Sizes key on the exact reported file, never on a bare name: two
@@ -1889,6 +1941,9 @@ fn hold_item(
             },
             file_format: Some(file.format.as_str().to_owned()),
             duration_seconds: file.header.duration_seconds,
+            sample_rate: file.header.sample_rate.map(i64::from),
+            bit_depth: file.header.bit_depth.map(i64::from),
+            bit_rate: file.header.bitrate_kbps.map(i64::from),
             evidence_title: non_empty(&tag.title),
             evidence_artist: non_empty(&tag.artist),
             evidence_score: None,

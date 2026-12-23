@@ -115,7 +115,7 @@ pub struct DeemixParts {
 
 /// Deezer through Deemix.
 pub struct DeemixSource {
-    parts: DeemixParts,
+    pub(super) parts: DeemixParts,
     connect: Memo<Connect>,
     queue: Memo<Queue>,
     tracklists: Mutex<HashMap<u64, (i64, Option<Tracklist>)>>,
@@ -128,9 +128,11 @@ pub struct DeemixSource {
 
 /// What the Deezer source remembers between calls, kept once beside the
 /// clients so a rebuild after a settings save keeps it. It is lost on a
-/// restart, which costs at most one more try of each.
+/// restart, which costs at most one more try of each. The second lock is
+/// held while a landing stores its files and while a discard removes
+/// them, so neither reads the other half done.
 #[derive(Default)]
-pub struct SourceMemory(Mutex<Memory>);
+pub struct SourceMemory(Mutex<Memory>, pub(super) tokio::sync::Mutex<()>);
 
 #[derive(Default)]
 struct Memory {
@@ -261,11 +263,11 @@ fn said(error: &DeemixError) -> &'static str {
     }
 }
 
-fn unavailable(text: &str) -> SourceError {
+pub(super) fn unavailable(text: &str) -> SourceError {
     SourceError::Unavailable(text.to_owned())
 }
 
-fn local(error: StoreError) -> SourceError {
+pub(super) fn local(error: StoreError) -> SourceError {
     SourceError::LocalFault(error.to_string())
 }
 
@@ -437,7 +439,7 @@ impl DeemixSource {
 
     /// A Deemix failure as `Unavailable`. A shape this version does not
     /// read is logged once: polls would repeat it every pass.
-    fn failed(&self, error: &DeemixError) -> SourceError {
+    pub(super) fn failed(&self, error: &DeemixError) -> SourceError {
         if matches!(error, DeemixError::Shape { .. })
             && !self.shape_warned.swap(true, Ordering::Relaxed)
         {
@@ -463,7 +465,7 @@ impl DeemixSource {
 
     /// `/connect`, shared for [`MEMO_MS`]. The offered sign-in is never
     /// kept.
-    async fn connect_now(&self) -> Result<Arc<Connect>, DeemixError> {
+    pub(super) async fn connect_now(&self) -> Result<Arc<Connect>, DeemixError> {
         if let Some(connect) = self.connect.get(self.now()) {
             return Ok(connect);
         }
@@ -473,7 +475,7 @@ impl DeemixSource {
     }
 
     /// `getQueue`, shared for [`MEMO_MS`].
-    async fn queue_now(&self) -> Result<Arc<Queue>, DeemixError> {
+    pub(super) async fn queue_now(&self) -> Result<Arc<Queue>, DeemixError> {
         if let Some(queue) = self.queue.get(self.now()) {
             return Ok(queue);
         }
@@ -528,7 +530,7 @@ impl DeemixSource {
             .ok_or_else(|| unavailable("The download settings don't read."))
     }
 
-    async fn mount(&self) -> Result<PathBuf, String> {
+    pub(super) async fn mount(&self) -> Result<PathBuf, String> {
         let mount = self.parts.downloads_mount.clone();
         let neighbours = Arc::clone(&self.parts.neighbours);
         tokio::task::spawn_blocking(move || check_mount(&mount, &neighbours))
@@ -1460,16 +1462,22 @@ impl DeemixSource {
         let paths = match stored {
             Some(paths) => paths,
             None => {
-                let paths = self.map_files(&uuid).await?;
-                let (job, kept) = (handle.job_name.clone(), paths.clone());
-                let now = journal.db().now_unix_f64();
-                journal
-                    .run("deemix.store_paths", move |store| {
-                        store.store_paths(&SourceTag::Deezer, &job, &kept, now)
-                    })
+                // Fetch Deemix's file list outside the files lock so slow HTTP
+                // never stalls concurrent landings or discards.
+                let mapped = self.map_files(&uuid).await?;
+                let _files = self.parts.memory.1.lock().await;
+                match journal
+                    .read_stored_paths(&SourceTag::Deezer, &handle.job_name)
                     .await
-                    .map_err(local)?;
-                paths
+                    .map_err(local)?
+                {
+                    Some(paths) => paths,
+                    None => {
+                        self.store_new_files(&handle.job_name, mapped.clone())
+                            .await?;
+                        mapped
+                    }
+                }
             }
         };
         Ok(Landed {
@@ -1478,36 +1486,11 @@ impl DeemixSource {
         })
     }
 
-    /// The files Deemix lists for the item, mapped under the downloads
-    /// folder.
-    async fn map_files(&self, uuid: &QueueUuid) -> Result<Vec<PathBuf>, SourceError> {
-        let queue = self.queue_now().await.map_err(|e| self.failed(&e))?;
-        let item = queue
-            .item(uuid)
-            .ok_or_else(|| unavailable("Deemix no longer lists this download's files."))?;
-        let connect = self.connect_now().await.map_err(|e| self.failed(&e))?;
-        let location = &connect.settings().download_location;
-        let mut paths = Vec::new();
-        for file in item.files.iter().flatten() {
-            match local_path(&file.path, location, &self.parts.downloads_mount) {
-                Some(path) => paths.push(path),
-                None => tracing::warn!(
-                    uuid = uuid.as_str(),
-                    "a file Deemix listed is outside its downloads folder; left out"
-                ),
-            }
-        }
-        if paths.is_empty() {
-            return Err(unavailable(
-                "Deemix listed no file inside its downloads folder.",
-            ));
-        }
-        Ok(paths)
-    }
-
     /// Take the item out of Deemix's queue, unless another task holds it
-    /// or it was adopted.
-    async fn give_up(&self, handle: &SourceHandle) -> Result<bool, SourceError> {
+    /// or it was adopted. A discard or cancel first records any finished
+    /// files on discard-eligible attempts before removing the item from
+    /// Deemix, and a discard removes stamped files (see [`super::cleanup`]).
+    async fn give_up(&self, handle: &SourceHandle, discard: bool) -> Result<bool, SourceError> {
         if handle.adopted {
             return Ok(false);
         }
@@ -1515,6 +1498,17 @@ impl DeemixSource {
         let (item, _) = item_of(&uuid).ok_or_else(bad_job)?;
         if self.held(task_id, item).await? {
             return Ok(false);
+        }
+        if self.note_unlanded(&uuid, &handle.job_name).await? && discard {
+            // Stop it first: its files go on a later pass, once Deemix
+            // no longer names it.
+            self.remove(&uuid).await?;
+            return Err(SourceError::LocalFault(
+                "Deemix is still stopping this download.".to_owned(),
+            ));
+        }
+        if discard {
+            self.remove_landed(&uuid, &handle.job_name).await?;
         }
         self.remove(&uuid).await?;
         self.forget_job(&handle.job_name);
@@ -1633,11 +1627,11 @@ impl DownloadSource for DeemixSource {
     }
 
     fn discard<'a>(&'a self, handle: &'a SourceHandle) -> BoxFuture<'a, Result<bool, SourceError>> {
-        Box::pin(self.give_up(handle))
+        Box::pin(self.give_up(handle, true))
     }
 
     fn abort<'a>(&'a self, handle: &'a SourceHandle) -> BoxFuture<'a, Result<bool, SourceError>> {
-        Box::pin(self.give_up(handle))
+        Box::pin(self.give_up(handle, false))
     }
 
     fn queue_is_local(&self) -> bool {

@@ -70,14 +70,16 @@ vi.mock('$lib/features/playlists/queries/PlaylistV3Mutations.svelte', () => ({
 	createReorderPlaylistTrackV3Mutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
 	createRequestPlaylistMissingMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
 	createRequestPlaylistSongMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
+	createRequestPlaylistTracksMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
 	createSetPlaylistSyncMutation: () => ({ mutate: vi.fn(), isPending: false }),
 	createKeepSpotifyAlbumMutation: () => ({ mutateAsync: vi.fn(), isPending: false }),
 	refreshPlaylist: vi.fn().mockResolvedValue(undefined),
 	forgetPlaylistSources: mockForgetSources
 }));
 
-// A row's Add album, stubbed as the playlist mutations are.
+// A row's Add song and Add album, stubbed as the playlist mutations are.
 vi.mock('$lib/features/library/queries/LibraryPlaces.svelte', () => ({
+	createAddSongsToLibraryMutation: () => ({ mutate: vi.fn(), isPending: false }),
 	createAddToLibraryMutation: () => ({ mutate: vi.fn(), isPending: false })
 }));
 

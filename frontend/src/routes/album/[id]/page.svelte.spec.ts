@@ -24,6 +24,7 @@ vi.mock('$lib/features/player/state/player.svelte', () => ({
 		isPlaying: false,
 		nowPlaying: null,
 		currentQueueItem: null,
+		playQueue: vi.fn(),
 		playMultipleNext: vi.fn(),
 		addMultipleToQueue: vi.fn(),
 		dropTracks: vi.fn()
@@ -34,6 +35,7 @@ import { editionSheet } from '$lib/features/library/components/edition/editionSh
 import AlbumPage from '$lib/features/album/components/ProviderAlbumPage.svelte';
 import AlbumRoute from './+page.svelte';
 import { authStore } from '$lib/stores/authStore.svelte';
+import { playerStore } from '$lib/features/player/state/player.svelte';
 import { AppearanceQueryKeyFactory, HomeQueryKeyFactory } from '$lib/queries/featureKeys';
 import { setQueryDataWithPersister } from '$lib/queries/QueryClient';
 import { STALE_DEFAULT } from '$lib/queries/staleTime';
@@ -588,6 +590,33 @@ describe('album detail page track removal', () => {
 		await vi.waitFor(() => expect(api.calls(matchRoute).length).toBe(before + 1));
 	});
 
+	it('asks an admin whether to remove a file someone else has, and tells a curator', async () => {
+		const refusal = 'Someone else has this music in their library, so nothing was removed.';
+		api.use({
+			[removeRoute]: ({ params, query }) =>
+				query.get('for_everyone') === 'true'
+					? removed(params.id)
+					: apiError(409, 'OTHERS_HAVE_IT', refusal)
+		});
+		signIn('trusted');
+		const curators = await renderPage();
+		await openRemoveFileDialog();
+		await page.getByRole('dialog').getByRole('button', { name: 'Remove', exact: true }).click();
+		await expect.element(page.getByRole('alert')).toHaveTextContent(refusal);
+		expect(page.getByRole('button', { name: 'Remove for everyone' }).elements()).toHaveLength(0);
+		curators.unmount();
+
+		signIn('admin');
+		await renderPage();
+		await openRemoveFileDialog();
+		await page.getByRole('dialog').getByRole('button', { name: 'Remove', exact: true }).click();
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent('Someone else has this in their library. Remove it for everyone?');
+		await page.getByRole('button', { name: 'Remove for everyone' }).click();
+		await expect.element(page.getByRole('dialog')).not.toBeInTheDocument();
+	});
+
 	it('drops the dialog on navigation and never refetches the old album', async () => {
 		const view = await renderPage();
 		await openRemoveFileDialog();
@@ -609,6 +638,58 @@ describe('album detail page track removal', () => {
 		finishRemoval();
 		await vi.waitFor(() => expect(view.client.isMutating()).toBe(0));
 		expect(oldAlbumReads()).toBe(before);
+	});
+});
+
+describe('a matched album they have a part of', () => {
+	it('marks a song they lack, adds it alone, and plays only theirs', async () => {
+		const tracks = songs.map((_, i) => ({
+			...localTrack(i, localAlbumId),
+			place: i === 1 ? ('on_server' as const) : ('yours' as const),
+			below_cutoff: false,
+			current_tier: 'lossless'
+		}));
+		status = (id) =>
+			id === albumId
+				? { album_id: localAlbumId, in_library: true, place: 'yours', track_count: 4, tracks }
+				: notHeld(id);
+		api.use({
+			'GET /api/v3/library/albums/{id}': { ...localAlbum(), mine_track_count: 3 },
+			'GET /api/v3/library/albums/match/{mbid}': {
+				items: tracks,
+				total: 4,
+				offset: 0,
+				limit: 500,
+				verified_track_ids: []
+			},
+			'POST /api/v3/me/library/tracks': { tracks: [{ id: 'file-1', place: 'yours' }] },
+			'DELETE /api/v3/me/library/tracks': { tracks: [{ id: 'file-2', place: 'on_server' }] }
+		});
+		const played = vi.mocked(playerStore.playQueue);
+		played.mockClear();
+		const playedIds = () => played.mock.calls.at(-1)?.[0].map((item) => item.trackSourceId);
+		await renderPage();
+
+		await expect.element(page.getByText(/In your library · 3 of 4 songs/)).toBeVisible();
+		await page.getByRole('button', { name: 'Play', exact: true }).first().click();
+		expect(playedIds()).toEqual(['file-0', 'file-2', 'file-3']);
+
+		const lacked = trackRow('Circumambient');
+		await expect.element(lacked.getByText('On the server')).toBeVisible();
+		await lacked.getByRole('button', { name: 'Play local file' }).click();
+		expect(playedIds()).toEqual(['file-0', 'file-1', 'file-2', 'file-3']);
+		expect(played.mock.calls.at(-1)?.[1]).toBe(1);
+
+		await lacked.getByRole('button', { name: 'Add Circumambient to your library' }).click();
+		await expect
+			.poll(() => api.calls('POST /api/v3/me/library/tracks').map((call) => call.body))
+			.toEqual([{ track_ids: ['file-1'] }]);
+
+		await trackRow('Ambrosia').getByLabelText('More actions').click();
+		await page.getByRole('menuitem', { name: 'Remove from my library' }).click();
+		await expect
+			.poll(() => api.calls('DELETE /api/v3/me/library/tracks').map((call) => call.body))
+			.toEqual([{ track_ids: ['file-2'] }]);
 	});
 });
 
@@ -1545,12 +1626,14 @@ describe('per-copy album switcher and admin merge', () => {
 		};
 	}
 
-	function setupTwoCopies(): void {
+	function setupTwoCopies(options: { withPaths?: boolean } = {}): void {
+		const withPaths = options.withPaths ?? false;
 		const copy1 = makeCopy(copy1Id, {
 			expected_track_count: 4,
 			release_mbid: 'release-remaster',
 			edition_label: '1998 · US · CD',
 			sample_track_title: 'Infinite ❤️ Without Fulfillment',
+			folder_path: withPaths ? 'Lumen/Daylight Hours' : undefined,
 			date_added: 100
 		});
 		const copy2 = makeCopy(copy2Id, {
@@ -1558,15 +1641,23 @@ describe('per-copy album switcher and admin merge', () => {
 			release_mbid: 'release-deluxe-6',
 			edition_label: '2018 · US · CD · Deluxe',
 			sample_track_title: 'Bonus Finale',
+			folder_path: withPaths ? 'Lumen/Daylight Hours (Deluxe)' : undefined,
 			date_added: 200
 		});
-		const copy1Track = { ...localTrack(0, copy1Id), id: 'track-c1' };
+		const copy1Track = {
+			...localTrack(0, copy1Id),
+			id: 'track-c1',
+			relative_path: withPaths
+				? 'Lumen/Daylight Hours/01 Infinite Without Fulfillment.flac'
+				: undefined
+		};
 		const copy2Track = {
 			...localTrack(0, copy2Id),
 			id: 'track-c2',
 			title: 'Bonus Finale',
 			disc_number: 1,
-			track_number: 6
+			track_number: 6,
+			relative_path: withPaths ? 'Lumen/Daylight Hours (Deluxe)/06 Bonus Finale.flac' : undefined
 		};
 		const plan1: Plan = {
 			album_id: copy1Id,
@@ -1796,6 +1887,40 @@ describe('per-copy album switcher and admin merge', () => {
 			.toBeChecked();
 	});
 
+	it('renders folder_path on copy cards when present, omits it when absent, and toggles File details from the 3-dot menu', async () => {
+		setupTwoCopies({ withPaths: true });
+		pageUrl = new URL(`http://localhost/album/${albumId}`);
+		const withPathsView = await renderPage(albumId);
+
+		const copiesSection = page.getByRole('region', { name: 'Copies in your library' });
+		await expect
+			.element(copiesSection.getByText('Lumen/Daylight Hours', { exact: true }))
+			.toBeVisible();
+		await expect
+			.element(copiesSection.getByText('Lumen/Daylight Hours (Deluxe)', { exact: true }))
+			.toBeVisible();
+
+		const trackPath = 'Lumen/Daylight Hours/01 Infinite Without Fulfillment.flac';
+		await expect.element(page.getByText(trackPath)).not.toBeInTheDocument();
+		await trackRow('Infinite ❤️ Without Fulfillment').getByLabelText('More actions').click();
+		await page.getByRole('menuitem', { name: 'File details' }).click();
+		await expect.element(page.getByText(trackPath)).toBeVisible();
+
+		await trackRow('Infinite ❤️ Without Fulfillment').getByLabelText('More actions').click();
+		await page.getByRole('menuitem', { name: 'Hide file details' }).click();
+		await expect.element(page.getByText(trackPath)).not.toBeInTheDocument();
+		withPathsView.unmount();
+
+		signIn('user');
+		setupTwoCopies({ withPaths: false });
+		await renderPage(albumId);
+		const userCopies = page.getByRole('region', { name: 'Copies in your library' });
+		await expect.element(userCopies).toBeVisible();
+		await expect
+			.element(userCopies.getByText('Lumen/Daylight Hours', { exact: true }))
+			.not.toBeInTheDocument();
+	});
+
 	it('redirects a live matched local album id to its release group preserving ?copy=', async () => {
 		setupTwoCopies();
 		pageUrl = new URL(`http://localhost/album/${copy2Id}`);
@@ -1819,6 +1944,7 @@ describe('per-copy album switcher and admin merge', () => {
 		await expect
 			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
 			.toBeVisible();
+		await expect.element(page.getByRole('menuitem', { name: 'Edit genres...' })).toBeVisible();
 		adminView.unmount();
 
 		api.use({
@@ -1849,6 +1975,9 @@ describe('per-copy album switcher and admin merge', () => {
 		await page.getByLabelText('More album actions').click();
 		await expect
 			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Edit genres...' }))
 			.not.toBeInTheDocument();
 		keptView.unmount();
 
@@ -1888,6 +2017,9 @@ describe('per-copy album switcher and admin merge', () => {
 		await page.getByLabelText('More album actions').click();
 		await expect
 			.element(page.getByRole('menuitem', { name: 'Organize this album...' }))
+			.not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Edit genres...' }))
 			.not.toBeInTheDocument();
 	});
 });

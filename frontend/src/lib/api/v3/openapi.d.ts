@@ -983,6 +983,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/admin/users/library/albums/from-view": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add every album matching the "In nobody's library" view (filtered by the
+         *     active search, filters and Smart Rules, minus optional unticked exceptions)
+         *     to 1-50 accounts. Writes in chunks of 100 so large libraries stay responsive;
+         *     each changed account hears `library_changed` once.
+         */
+        post: operations["add_to_libraries_from_view"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/admin/users/library/albums/{album_id}": {
         parameters: {
             query?: never;
@@ -5754,6 +5776,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/library/management/albums/{local_album_id}/genre-editor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the assisted album genre editor context for one local album without
+         *     making any outbound network requests.
+         */
+        get: operations["get_album_genre_editor"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/albums/{local_album_id}/genre-editor/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply ordered genres (or reset saved overrides) to one album or across all
+         *     writable albums by its album artist.
+         */
+        post: operations["apply_album_genres"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/albums/{local_album_id}/genre-editor/fetch-suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Explicitly fetch uncached MusicBrainz and ListenBrainz genre suggestions for
+         *     one local album at user-initiated priority.
+         */
+        post: operations["fetch_album_genre_suggestions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/library/management/automatic/skipped": {
         parameters: {
             query?: never;
@@ -5816,6 +5898,120 @@ export interface paths {
         put?: never;
         /** Preview putting the selected albums back to their originals. */
         post: operations["create_management_restore_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/genres/albums": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Keyset-paged album genre cleanup queue for Library Management -> Genres. */
+        get: operations["list_management_genre_albums"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/genres/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Audit every distinct genre tag currently in the library and show what the
+         *     evaluating profile's rules produce for each tag.
+         */
+        get: operations["get_management_genres_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/genres/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export either the profile's genre rules or the library's current genre list
+         *     as a JSON or YAML file.
+         */
+        post: operations["export_management_genre_rules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/genres/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Parse JSON or YAML genre rules (DroppedNeedle v1, beets `genres-tree.yaml`,
+         *     or flat source/group maps) into normalized rules ready for the draft editor.
+         */
+        post: operations["import_management_genre_rules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/genres/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Evaluate draft genre rules on a pasted genre list and optionally against
+         *     the live library genre catalog without writing anything.
+         */
+        post: operations["preview_management_genres"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/management/genres/starters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List curated editable starter packs for genre collapsing and mapping. */
+        get: operations["list_management_genre_starters"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -7733,9 +7929,86 @@ export interface paths {
          *     `DELETE /api/v3/me/library/albums`. 1-100 album ids. Files never move:
          *     the albums stay on the server, and Add brings them back. An ask still
          *     waiting for an admin is cancelled. Ids the server holds nothing of are
-         *     left out.
+         *     left out. Answers what the caller had of each album, which
+         *     `POST /api/v3/me/library/restore` puts back.
          */
         delete: operations["remove_from_library_handler"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/me/library/albums/from-view": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add every album on the server not yet in the caller's library matching the
+         *     active search, filters and Smart Rules (minus optional unticked exceptions).
+         *     Writes in chunks of 100 without filing background downloads for partial
+         *     copies; for a restricted account, matching albums land as asks waiting for
+         *     an administrator.
+         */
+        post: operations["add_my_library_from_view"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/me/library/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Undo taking albums out of the caller's library.
+         *     `POST /api/v3/me/library/restore`. The entries
+         *     `DELETE /api/v3/me/library/albums` answered, 1-100: a whole album comes
+         *     back without the songs the caller had taken out of it, a part with the
+         *     songs it had. Nothing downloads. It waits for an admin when the
+         *     caller's adds need approval.
+         */
+        post: operations["restore_to_library_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/me/library/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add songs the server holds to the caller's library.
+         *     `POST /api/v3/me/library/tracks`. 1-500 track ids. Only those songs
+         *     join: an album the caller had nothing of shows with them alone, and
+         *     songs that reach it later stay out. Nothing downloads. They wait for an
+         *     admin when the caller's adds need approval.
+         */
+        post: operations["add_tracks_to_library_handler"];
+        /**
+         * Take songs out of the caller's library.
+         *     `DELETE /api/v3/me/library/tracks`. 1-500 track ids. Files never move
+         *     and nobody else's library changes; the rest of the album stays. Adding
+         *     the songs, or the whole album, brings them back.
+         */
+        delete: operations["remove_tracks_from_library_handler"];
         options?: never;
         head?: never;
         patch?: never;
@@ -8436,6 +8709,28 @@ export interface paths {
         get: operations["request_state_handler"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/playlists/{playlist_id}/request-tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask for the playlist's missing songs individually (including missing songs
+         *     on partially owned albums), or with `entry_ids` for those ticked entries
+         *     only. When every eligible song already has a recording MBID, files inline
+         *     with zero MusicBrainz calls; otherwise queues a background resolution job.
+         */
+        post: operations["request_tracks_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -12915,6 +13210,18 @@ export interface components {
             user_ids: string[];
         };
         /**
+         * @description Bulk admin add of every album matching the "In nobody's library" view
+         *     (minus optional unticked exceptions) to 1-50 accounts.
+         */
+        AdminLibraryAddFromView: {
+            /** @description Local album ids to leave out (0-1000). */
+            exclude_ids?: string[];
+            /** @description Active album list filters. */
+            filter?: null | components["schemas"]["AlbumSelectionFilter"];
+            /** @description Account ids, 1-50. */
+            user_ids: string[];
+        };
+        /**
          * @description What an admin add did: each named account and album, accounts in the
          *     order given, each with the albums in the order given. Unknown accounts
          *     are left out.
@@ -12922,6 +13229,24 @@ export interface components {
         AdminLibraryAddResponse: {
             /** @description Each account and album and where it stands now. */
             added: components["schemas"]["PersonAlbumPlace"][];
+        };
+        /** @description What a bulk admin add from "In nobody's library" did. */
+        AdminLibraryBulkAddResponse: {
+            /**
+             * Format: int32
+             * @description Total account-album entries added or updated.
+             */
+            added: number;
+            /**
+             * Format: int32
+             * @description Matching albums considered after exclusions.
+             */
+            albums: number;
+            /**
+             * Format: int32
+             * @description Existing accounts whose library changed.
+             */
+            users: number;
         };
         /** @description Admin user creation. */
         AdminUserCreate: {
@@ -12993,6 +13318,13 @@ export interface components {
              * @default 6
              */
             store_prune_interval_hours: number;
+            /**
+             * Format: int64
+             * @description Days until a song people took out of their libraries, and nobody has
+             *     any more, goes to the recycle bin. 0 keeps every song.
+             * @default 0
+             */
+            unheld_songs_retention_days: number;
         };
         /**
          * @description Which roots a scan run covers.
@@ -13171,6 +13503,61 @@ export interface components {
         AlbumFormatCounts: {
             /** @description Formats by descending album count, name tiebreak. */
             items: components["schemas"]["AlbumFormatCount"][];
+        };
+        /** @description Read model for the assisted album genre editor modal (zero outbound HTTP). */
+        AlbumGenreEditorResponse: {
+            album_artist_id?: string | null;
+            album_artist_name?: string | null;
+            album_override_id?: string | null;
+            album_override_mode?: null | components["schemas"]["ManagementOverrideMode"];
+            /** Format: int64 */
+            album_override_row_revision?: number | null;
+            album_override_values: string[];
+            /** Format: int64 */
+            artist_album_count: number;
+            /** Format: int64 */
+            artist_skipped_album_count: number;
+            /** Format: int64 */
+            artist_writable_album_count: number;
+            /** Format: int64 */
+            artist_writable_track_count: number;
+            can_reset_to_rules: boolean;
+            canonical_genres: string[];
+            current_genres: string[];
+            excluded_by_limit: string[];
+            formats: string[];
+            has_cover: boolean;
+            has_id3v23_mp3: boolean;
+            listenbrainz_cache_state: components["schemas"]["GenreSuggestionState"];
+            listenbrainz_suggestions: components["schemas"]["GenreSuggestionItem"][];
+            local_album_id: string;
+            matched: boolean;
+            mixed_across_tracks: boolean;
+            musicbrainz_cache_state: components["schemas"]["GenreSuggestionState"];
+            musicbrainz_suggestions: components["schemas"]["GenreSuggestionItem"][];
+            policy_revision: string;
+            profile_id: string;
+            profile_name: string;
+            proposed_genres: string[];
+            release_group_mbid?: string | null;
+            release_mbid?: string | null;
+            root_id: string;
+            settings_revision: string;
+            title: string;
+            /** Format: int64 */
+            track_count: number;
+            track_genres: components["schemas"]["AlbumTrackGenreSummary"][];
+            /** Format: int64 */
+            track_override_count: number;
+            /** Format: int64 */
+            year?: number | null;
+        };
+        /** @description On-demand refreshed suggestions from MusicBrainz and ListenBrainz. */
+        AlbumGenreSuggestionsResponse: {
+            listenbrainz_cache_state: components["schemas"]["GenreSuggestionState"];
+            listenbrainz_suggestions: components["schemas"]["GenreSuggestionItem"][];
+            musicbrainz_cache_state: components["schemas"]["GenreSuggestionState"];
+            musicbrainz_suggestions: components["schemas"]["GenreSuggestionItem"][];
         };
         /**
          * @description Who asked for a join or an undo.
@@ -13442,6 +13829,61 @@ export interface components {
             /** @description Between 1 and 8 rules. */
             rules: components["schemas"]["AlbumRule"][];
         };
+        /**
+         * @description Album list filters carried by a bulk add-from-view request. Mirrors the
+         *     filter fields of [`AlbumQuery`]; the view itself is fixed by the route.
+         */
+        AlbumSelectionFilter: {
+            /** @description Restrict to one album artist. */
+            artist_id?: string | null;
+            /**
+             * Format: int64
+             * @description Restrict to one decade start year, e.g. 1990.
+             */
+            decade?: number | null;
+            /** @description Only the caller's favourites. */
+            favorites?: boolean | null;
+            /** @description Restrict to one primary track format, e.g. `flac`. */
+            format?: string | null;
+            /** @description Default `with`. */
+            format_mode?: null | components["schemas"]["FormatMode"];
+            /** @description Primary track formats, comma-separated, e.g. `flac,mp3`. */
+            formats?: string | null;
+            /** @description Restrict to albums holding an indexed track tagged with this genre. */
+            genre?: string | null;
+            /** @description Restrict to albums whose primary track format is lossless (`true`) or lossy (`false`). */
+            lossless?: boolean | null;
+            /**
+             * Format: int32
+             * @description Only albums with at least this many indexed tracks, 1-10000.
+             */
+            min_tracks?: number | null;
+            /** @description Only copies whose accepted edition has tracks no file holds. */
+            missing_tracks?: boolean | null;
+            /** @description Title/artist substring filter, case folded. */
+            q?: string | null;
+            /**
+             * Format: int32
+             * @description Only albums the caller rated, 1-5 stars.
+             */
+            rating?: number | null;
+            /** @description Default `at_least`. */
+            rating_mode?: null | components["schemas"]["RatingMode"];
+            /** @description JSON-encoded compound rule group (`AlbumRuleGroup`, max 4096 bytes, 1-8 rules). */
+            rule_group?: string | null;
+            /** @description Default `at_least`. */
+            tracks_mode?: null | components["schemas"]["TracksMode"];
+            /**
+             * Format: int64
+             * @description Restrict to albums released in or after this year (1800-2100).
+             */
+            year_from?: number | null;
+            /**
+             * Format: int64
+             * @description Restrict to albums released in or before this year (1800-2100).
+             */
+            year_to?: number | null;
+        };
         /** @description One track on an album page. */
         AlbumTrack: {
             /**
@@ -13467,6 +13909,17 @@ export interface components {
             release_track_id?: string | null;
             /** @description Track title. */
             title: string;
+        };
+        /** @description Per-track current genre summary for an album. */
+        AlbumTrackGenreSummary: {
+            /** Format: int64 */
+            disc_number: number;
+            genres: string[];
+            has_track_override: boolean;
+            local_track_id: string;
+            title: string;
+            /** Format: int64 */
+            track_number: number;
         };
         /** @description The recordings on one displayed album tracklist. */
         AlbumTrackPopularityRequest: {
@@ -13582,6 +14035,12 @@ export interface components {
             expected_track_count?: number | null;
             /** @description True when the caller favorited this album. */
             favorite: boolean;
+            /**
+             * @description Library-relative folder path of the album's files (parent directory
+             *     of its first indexed track, or file name at library root). Set on
+             *     album detail and copy listings for administrators only.
+             */
+            folder_path?: string | null;
             /** @description Most common track format, when any track exists. */
             format?: string | null;
             /**
@@ -13596,6 +14055,13 @@ export interface components {
             identity_state: string;
             /** @description True for compilations and various-artists sets. */
             is_compilation: boolean;
+            /**
+             * Format: int64
+             * @description How many of them the caller's library holds, when that is fewer though
+             *     the album is `yours`: they have only some of its songs, or took some
+             *     out.
+             */
+            mine_track_count?: number | null;
             /**
              * @description Where the album stands in the caller's library; `not_held` for one
              *     with no streamable track.
@@ -13966,6 +14432,29 @@ export interface components {
             /** @description Which flames album pages show on popular tracks. */
             track_popularity_flames?: components["schemas"]["TrackPopularityFlames"];
         };
+        /** @description Request body to apply genres to one album or across an album artist. */
+        ApplyAlbumGenresRequest: {
+            expected_policy_revision: string;
+            expected_settings_revision: string;
+            genres?: string[];
+            idempotency_key?: string | null;
+            mode: components["schemas"]["ManagementTagEditMode"];
+            scope?: components["schemas"]["GenreEditScope"];
+        };
+        /** @description Outcome of applying genres to an album or artist. */
+        ApplyAlbumGenresResponse: {
+            /** Format: int64 */
+            affected_album_count: number;
+            /** Format: int64 */
+            affected_track_count: number;
+            existing: boolean;
+            job_id: string;
+            /** Format: int64 */
+            operation_row_revision: number;
+            scope: components["schemas"]["GenreEditScope"];
+            skipped_albums: components["schemas"]["SkippedGenreAlbum"][];
+            state: components["schemas"]["OperationState"];
+        };
         /**
          * @description What Apply did with a finding.
          * @enum {string}
@@ -14008,40 +14497,52 @@ export interface components {
             /** @description Batch count. */
             count: number;
         };
-        /** @description One press's albums waiting for approval, decided together. */
+        /** @description One press's albums or songs waiting for approval, decided together. */
         ApprovalCard: {
             /** @description When (RFC 3339). */
             created_at: string;
             /** @description The batch id. */
             id: string;
-            /** @description Every waiting album, in the press's order. */
+            /** @description Every waiting item, in the press's order. */
             items: components["schemas"]["ApprovalCardItem"][];
             /** @description The playlist's name when it was pressed. */
             name: string;
+            /** @description Whether this card holds albums or individual songs. */
+            request_kind: components["schemas"]["RequestKind"];
             /** @description Who pressed it. */
             requester_name: string;
             /** @description Where the press came from. */
             source: components["schemas"]["BatchSource"];
             /**
              * Format: int32
-             * @description Albums still waiting.
+             * @description Items still waiting.
              */
             waiting: number;
         };
-        /** @description One album waiting for approval on a card. */
+        /** @description One album or song waiting for approval on a card. */
         ApprovalCardItem: {
+            /** @description Album title for track cards; `None` for album cards. */
+            album_title?: string | null;
             /** @description Artist name. */
             artist_name: string;
             /** @description The album's cover route. */
             cover_url: string;
-            /** @description MusicBrainz release-group id. */
+            /**
+             * @description MusicBrainz release-group id for album cards, or recording id for track
+             *     cards. This is the id sent in [`CardDecision::approve`].
+             */
             musicbrainz_id: string;
             /**
+             * @description MusicBrainz release-group id of the item's album (used for album covers
+             *     and cache invalidation on both album and track cards).
+             */
+            release_group_mbid: string;
+            /**
              * Format: int32
-             * @description How many of the playlist's songs it carries.
+             * @description How many of the playlist's songs it carries (album cards only).
              */
             song_count?: number | null;
-            /** @description Album title. */
+            /** @description Album title for album cards, or song title for track cards. */
             title: string;
         };
         /** @description The approval cards, oldest first. */
@@ -14827,6 +15328,10 @@ export interface components {
              *     shows the other methods); never true while `oidc` is false.
              */
             oidc_auto_redirect: boolean;
+            /** @description Custom SSO sign-in button label; omitted while `oidc` is false or blank. */
+            oidc_button_label?: string | null;
+            /** @description Custom intro line above the SSO button; omitted while `oidc` is false or blank. */
+            oidc_login_description?: string | null;
             /** @description Plex sign-in is switched on. */
             plex: boolean;
         };
@@ -15809,6 +16314,15 @@ export interface components {
             total_tracks?: number | null;
             /** @description How each of the album's files fits this release. */
             track_evidence: components["schemas"]["TrackEvidenceView"][];
+        };
+        /** @description One resulting canonical genre bucket after applying rules across the library. */
+        CanonicalGenreBucket: {
+            /** Format: int64 */
+            album_count: number;
+            name: string;
+            source_count: number;
+            /** Format: int64 */
+            track_count: number;
         };
         /**
          * @description Click-gated action a code card may request from the host bridge.
@@ -19909,7 +20423,7 @@ export interface components {
             /** @description The line: "You have 6 of their albums, not this one." */
             reason: string;
         };
-        /** @description One genre alias. */
+        /** @description One genre alias (1-to-1 via `target`, or ordered 1-to-many via `targets`). */
         GenreAlias: {
             /**
              * @description Source label.
@@ -19917,10 +20431,16 @@ export interface components {
              */
             source: string;
             /**
-             * @description Target label.
+             * @description Primary target label (equals `targets[0]` when `targets` is non-empty).
              * @default
              */
             target: string;
+            /**
+             * @description Ordered target labels when mapping one source to multiple genres.
+             *     Omitted when empty (single-target rules) so existing profile revisions stay byte-identical.
+             * @default []
+             */
+            targets: string[];
         };
         /** @description Genre mosaic art: a collage of owned covers or a flat gradient. */
         GenreArtwork: {
@@ -19945,6 +20465,33 @@ export interface components {
              */
             cover_version: number;
         };
+        /**
+         * @description Display casing applied to projected genres.
+         * @enum {string}
+         */
+        GenreCasing: "vocabulary" | "title_case" | "preserve_input";
+        /** @description One row in the Library Management -> Genres -> Album queue list. */
+        GenreCleanupAlbumRow: {
+            album_artist_id?: string | null;
+            album_artist_name?: string | null;
+            current_genres: string[];
+            excluded_by_limit: string[];
+            has_album_override: boolean;
+            has_cover: boolean;
+            local_album_id: string;
+            mixed_across_tracks: boolean;
+            proposed_genres: string[];
+            root_id: string;
+            title: string;
+            /** Format: int64 */
+            track_count: number;
+            /** Format: int64 */
+            track_override_count: number;
+            unmapped_genres: string[];
+            untagged: boolean;
+            /** Format: int64 */
+            year?: number | null;
+        };
         /** @description Owned plus popular rows behind one genre page. */
         GenreDetailResponse: {
             /** @description Genre name as requested. */
@@ -19960,6 +20507,51 @@ export interface components {
              * @description Total popular rows, when counted.
              */
             total_count?: number | null;
+        };
+        /**
+         * @description Scope for applying an album genre edit.
+         * @enum {string}
+         */
+        GenreEditScope: "album" | "artist";
+        /**
+         * @description Serialization format for genre rule exports.
+         * @enum {string}
+         */
+        GenreExportFormat: "yaml" | "json";
+        /**
+         * @description Which document kind to export.
+         * @enum {string}
+         */
+        GenreExportKind: "profile_rules" | "library_genres";
+        /** @description Request body to export genre rules or a library genre template. */
+        GenreExportRequest: {
+            format?: components["schemas"]["GenreExportFormat"];
+            kind?: components["schemas"]["GenreExportKind"];
+            profile_id?: string | null;
+            root_id?: string | null;
+            /** @description Optional unsaved draft settings to export instead of the saved profile. */
+            settings?: null | components["schemas"]["GenreManagementSettings"];
+        };
+        /** @description Exported genre rules or library genre template text. */
+        GenreExportResponse: {
+            content: string;
+            content_type: string;
+            filename: string;
+        };
+        /**
+         * @description Detected input shape for an imported genre rules document.
+         * @enum {string}
+         */
+        GenreImportFormat: "droppedneedle_v1" | "beets_tree" | "flat_source_to_targets" | "flat_group_to_sources";
+        /**
+         * @description How to interpret flat object maps during import.
+         * @enum {string}
+         */
+        GenreImportMode: "auto" | "source_to_targets" | "group_to_sources";
+        /** @description Request body to parse JSON or YAML genre rules (DroppedNeedle v1, beets tree, or flat map). */
+        GenreImportRequest: {
+            content: string;
+            mode?: components["schemas"]["GenreImportMode"];
         };
         /** @description Owned artists and albums for a genre. */
         GenreLibrarySection: {
@@ -19978,6 +20570,14 @@ export interface components {
             /** @description Owned artists. */
             artists: components["schemas"]["ArtistRef"][];
         };
+        /** @description Evaluation result for a list of genres under draft or saved rules. */
+        GenreListPreview: {
+            excluded_by_limit: string[];
+            items: components["schemas"]["GenrePreviewItem"][];
+            /** Format: int64 */
+            maximum_count: number;
+            output_genres: string[];
+        };
         /** @description Genre management block. */
         GenreManagementSettings: {
             /**
@@ -19995,6 +20595,18 @@ export interface components {
              * @default true
              */
             canonicalize: boolean;
+            /**
+             * @description Display casing applied to projected genres.
+             *     Omitted while `Vocabulary` so existing profile revisions stay byte-identical.
+             * @default vocabulary
+             */
+            casing: components["schemas"]["GenreCasing"];
+            /**
+             * @description Roll MusicBrainz subgenres up to allowed or broad parent genres.
+             *     Omitted while off so existing profile revisions stay byte-identical.
+             * @default false
+             */
+            collapse_subgenres: boolean;
             /**
              * @description Blocked labels.
              * @default []
@@ -20053,6 +20665,11 @@ export interface components {
             write_primary_only_for_constrained_formats: boolean;
         };
         /**
+         * @description Which mechanism produced a genre's preview outcome.
+         * @enum {string}
+         */
+        GenreMatchSource: "rule" | "loose_match" | "built_in_hierarchy" | "canonical" | "denylist" | "allowlist" | "unchanged";
+        /**
          * @description Genre write mode.
          * @enum {string}
          */
@@ -20068,6 +20685,31 @@ export interface components {
             /** @description More artists behind the offsets. */
             has_more_artists: boolean;
         };
+        /** @description Evaluation result for a single input genre label. */
+        GenrePreviewItem: {
+            input: string;
+            outputs: string[];
+            source: components["schemas"]["GenreMatchSource"];
+            status: components["schemas"]["GenrePreviewStatus"];
+        };
+        /** @description Request body to preview draft genre rules against a pasted list and/or library catalog. */
+        GenrePreviewRequest: {
+            genres?: string[];
+            include_catalog?: boolean;
+            profile_id?: string | null;
+            root_id?: string | null;
+            settings: components["schemas"]["GenreManagementSettings"];
+        };
+        /** @description Preview response for draft genre rules. */
+        GenrePreviewResponse: {
+            catalog?: null | components["schemas"]["LibraryGenreCatalogResponse"];
+            preview: components["schemas"]["GenreListPreview"];
+        };
+        /**
+         * @description Classification of one genre after evaluating a profile's genre rules.
+         * @enum {string}
+         */
+        GenrePreviewStatus: "mapped" | "unmapped" | "blocked";
         /** @description One genre inside a section. */
         GenreRef: {
             /**
@@ -20085,11 +20727,62 @@ export interface components {
             /** @description Genre name. */
             name: string;
         };
+        /** @description Parsed genre rules ready to apply onto a profile draft. */
+        GenreRulesImportResult: {
+            aliases: components["schemas"]["GenreAlias"][];
+            allowlist?: string[] | null;
+            casing?: null | components["schemas"]["GenreCasing"];
+            collapse_subgenres?: boolean | null;
+            denylist?: string[] | null;
+            detected_format: components["schemas"]["GenreImportFormat"];
+            /** Format: int64 */
+            maximum_count?: number | null;
+            preferred_casing?: string[] | null;
+            warnings: string[];
+        };
         /**
          * @description Genre source.
          * @enum {string}
          */
         GenreSource: "musicbrainz" | "listenbrainz" | "existing_local";
+        /** @description One editable starter pack of genre rules an admin can apply or merge into a profile. */
+        GenreStarterPack: {
+            aliases: components["schemas"]["GenreAlias"][];
+            allowlist: string[];
+            casing: components["schemas"]["GenreCasing"];
+            collapse_subgenres: boolean;
+            denylist: string[];
+            description: string;
+            id: string;
+            /** Format: int64 */
+            maximum_count: number;
+            name: string;
+            preferred_casing: string[];
+        };
+        /** @description Curated editable starter packs. */
+        GenreStarterPacksResponse: {
+            packs: components["schemas"]["GenreStarterPack"][];
+        };
+        /** @description One clickable suggestion pill from MusicBrainz or ListenBrainz. */
+        GenreSuggestionItem: {
+            /** Format: int64 */
+            count?: number | null;
+            curated: boolean;
+            mapped_outputs: string[];
+            raw_name: string;
+            source: components["schemas"]["GenreSuggestionSource"];
+            status: components["schemas"]["GenrePreviewStatus"];
+        };
+        /**
+         * @description Upstream source for one genre suggestion pill.
+         * @enum {string}
+         */
+        GenreSuggestionSource: "musicbrainz" | "listenbrainz";
+        /**
+         * @description Cache availability for one suggestion source on the album editor.
+         * @enum {string}
+         */
+        GenreSuggestionState: "cached" | "uncached" | "unmatched" | "off" | "unavailable";
         /** @description One genre with streamable-only counts. */
         GenreView: {
             /**
@@ -20291,6 +20984,16 @@ export interface components {
             actions: components["schemas"]["HeldFileAction"][];
             /**
              * Format: int64
+             * @description Bit depth for lossless containers, when read from the file's header.
+             */
+            bit_depth?: number | null;
+            /**
+             * Format: int64
+             * @description Audio bitrate in kbps, when read from the file's header.
+             */
+            bit_rate?: number | null;
+            /**
+             * Format: int64
              * @description When it was held, in milliseconds.
              */
             created_at: number;
@@ -20328,6 +21031,11 @@ export interface components {
             recording_mbid?: string | null;
             release_mbid?: string | null;
             release_track_mbid?: string | null;
+            /**
+             * Format: int64
+             * @description Sample rate in Hz, when read from the file's header.
+             */
+            sample_rate?: number | null;
             /** @description `soulseek`, `usenet`, `plugin:<key>`, `upload` or `import_folder`. */
             source: string;
             source_task_id?: string | null;
@@ -21470,6 +22178,12 @@ export interface components {
             asked_at: string;
             /** @description The album's cover route. */
             cover_url: string;
+            /**
+             * Format: int32
+             * @description How many single songs of it they asked for; absent for the whole
+             *     album.
+             */
+            songs?: number | null;
             /** @description Album title. */
             title: string;
         };
@@ -21543,6 +22257,38 @@ export interface components {
         LibraryDownloadAccess: {
             /** @description True when the access setting admits the caller's role. */
             allowed: boolean;
+        };
+        /**
+         * @description One distinct folded genre currently present in the library, with its raw
+         *     spelling variants, exact album/track counts, and rule preview.
+         */
+        LibraryGenreCatalogItem: {
+            /** Format: int64 */
+            album_count: number;
+            folded_name: string;
+            mapped_to: string[];
+            name: string;
+            raw_spellings: string[];
+            source: components["schemas"]["GenreMatchSource"];
+            status: components["schemas"]["GenrePreviewStatus"];
+            /** Format: int64 */
+            track_count: number;
+            variant_count: number;
+        };
+        /** @description Complete admin audit of library genres evaluated under one profile or draft. */
+        LibraryGenreCatalogResponse: {
+            blocked_count: number;
+            canonical_buckets: components["schemas"]["CanonicalGenreBucket"][];
+            genres_enabled: boolean;
+            genres_mode: components["schemas"]["GenreMode"];
+            items: components["schemas"]["LibraryGenreCatalogItem"][];
+            mapped_count: number;
+            profile_id: string;
+            profile_name: string;
+            resulting_canonical_count: number;
+            root_id?: string | null;
+            total_library_genres: number;
+            unmapped_count: number;
         };
         /**
          * @description Dry-run activation health: stale roots (saved activation no longer
@@ -22315,6 +23061,11 @@ export interface components {
             /** @description Non-blocking warnings. */
             warnings: string[];
         };
+        /** @description What a Remove took out: the albums that were in the caller's library. */
+        LibraryRemoveResponse: {
+            /** @description Each as it was, to undo the Remove with. */
+            removed: components["schemas"]["RemovedAlbum"][];
+        };
         /** @description A removed library root that still has indexed tracks in the catalog. */
         LibraryRemovedRoot: {
             /**
@@ -22359,6 +23110,11 @@ export interface components {
             policy_revision: string;
             /** @description Restorable roots, sorted by id. */
             restorable_roots: components["schemas"]["LibraryRestorableRoot"][];
+        };
+        /** @description Albums to put back as a Remove answered them, 1-100. */
+        LibraryRestore: {
+            /** @description The `removed` entries of the Remove to undo. */
+            albums: components["schemas"]["RemovedAlbum"][];
         };
         /** @description Restore request: put every removed root back. */
         LibraryRestoreRootsRequest: {
@@ -22539,6 +23295,19 @@ export interface components {
              *     `mp3_192`, or `low`.
              */
             current_tier: string;
+        };
+        /** @description Songs to add to or take out of the caller's library, 1-500. */
+        LibraryTrackIds: {
+            /** @description Local track ids, 1-500. */
+            track_ids: string[];
+        };
+        /**
+         * @description What adding or taking out songs did, one entry per song named, in the
+         *     order given.
+         */
+        LibraryTracksResponse: {
+            /** @description Each song and where it stands now. */
+            tracks: components["schemas"]["TrackPlace"][];
         };
         /**
          * @description Which part of the server's albums a list shows.
@@ -24227,6 +24996,29 @@ export interface components {
              */
             jam?: null | components["schemas"]["JamChanged"];
         };
+        /**
+         * @description Bulk add of every album on the server not yet in the caller's library
+         *     matching the active filters (minus optional unticked exceptions).
+         */
+        MyLibraryAddFromView: {
+            /** @description Local album ids to leave out (0-1000). */
+            exclude_ids?: string[];
+            /** @description Active album list filters. */
+            filter?: null | components["schemas"]["AlbumSelectionFilter"];
+        };
+        /** @description What a bulk add from the server view did for the caller. */
+        MyLibraryBulkAddResponse: {
+            /**
+             * Format: int32
+             * @description Albums that joined the caller's library at once.
+             */
+            added: number;
+            /**
+             * Format: int32
+             * @description Albums filed as asks waiting for an administrator.
+             */
+            waiting: number;
+        };
         /** @description One admin-listed server as a person's Scrobbling roster shows it. */
         MyScrobbleServer: {
             /** @description Whether a listen has been delivered (or the token verified). */
@@ -24779,6 +25571,11 @@ export interface components {
         /** @description OIDC connection. */
         OidcConnection: {
             /**
+             * @description Exact group/role names mapped to DroppedNeedle's `admin` role (takes precedence over trusted).
+             * @default []
+             */
+            admin_groups: string[];
+            /**
              * @description The login page starts single sign-on at once instead of showing its
              *     sign-in methods; `/login?local` still shows them. Only while single
              *     sign-on is on and set up.
@@ -24806,15 +25603,47 @@ export interface components {
              */
             issuer: string;
             /**
+             * @description Optional custom label for the SSO sign-in button (blank keeps the
+             *     default `"Continue with SSO"`).
+             * @default
+             */
+            login_button_label: string;
+            /**
+             * @description Optional custom intro line shown above the SSO sign-in button (blank
+             *     keeps the default text).
+             * @default
+             */
+            login_description: string;
+            /**
              * @description Redirect URI.
              * @default
              */
             redirect_uri: string;
             /**
+             * @description Claim name or dot-separated path holding group/role names (default `"groups"`).
+             * @default groups
+             */
+            role_claim: string;
+            /**
+             * @description Map OIDC claims/groups to DroppedNeedle roles (`trusted` / `admin`).
+             * @default false
+             */
+            role_mapping_enabled: boolean;
+            /**
+             * @description Re-sync roles from OIDC claims on every sign-in for existing bindings (off = first sign-in only).
+             * @default false
+             */
+            role_sync_on_login: boolean;
+            /**
              * @description Scopes.
              * @default openid email profile
              */
             scopes: string;
+            /**
+             * @description Exact group/role names mapped to DroppedNeedle's `trusted` role.
+             * @default []
+             */
+            trusted_groups: string[];
         };
         /** @description OIDC exchange body: swap the one-time callback code for a session. */
         OidcExchangeBody: {
@@ -25445,6 +26274,37 @@ export interface components {
                  *     holding album), to name the group by.
                  */
                 title: string;
+            }[];
+            /** @description Pass back as `cursor` for the next page; null on the last. */
+            next_cursor: string | null;
+            /**
+             * Format: int64
+             * @description Rows in the whole list, for lists that count them.
+             */
+            total: number | null;
+        };
+        /** @description One page of a list. */
+        Page_GenreCleanupAlbumRow: {
+            items: {
+                album_artist_id?: string | null;
+                album_artist_name?: string | null;
+                current_genres: string[];
+                excluded_by_limit: string[];
+                has_album_override: boolean;
+                has_cover: boolean;
+                local_album_id: string;
+                mixed_across_tracks: boolean;
+                proposed_genres: string[];
+                root_id: string;
+                title: string;
+                /** Format: int64 */
+                track_count: number;
+                /** Format: int64 */
+                track_override_count: number;
+                unmapped_genres: string[];
+                untagged: boolean;
+                /** Format: int64 */
+                year?: number | null;
             }[];
             /** @description Pass back as `cursor` for the next page; null on the last. */
             next_cursor: string | null;
@@ -26088,10 +26948,15 @@ export interface components {
                 genre?: string | null;
                 /** @description Local track id. */
                 id: string;
-                /** @description Where the owning album stands in the caller's library. */
+                /**
+                 * @description Where the song stands in the caller's library: as its album does, but
+                 *     for a song they took out, lack or wait for.
+                 */
                 place: components["schemas"]["LibraryPlace"];
                 /** @description Linked MusicBrainz recording, when identified. */
                 recording_mbid?: string | null;
+                /** @description Library-relative file path. Administrators only. */
+                relative_path?: string | null;
                 /** @description Linked release group of the owning album, when identified. */
                 release_group_mbid?: string | null;
                 /**
@@ -27010,6 +27875,14 @@ export interface components {
              * @description Albums a press would ask for.
              */
             requestable_albums: number;
+            /**
+             * Format: int32
+             * @description Missing songs (including songs on partially owned albums) that a
+             *     bulk song press would consider.
+             */
+            requestable_songs: number;
+            /** @description The playlist's bulk song-request job, while running or after it failed. */
+            track_request_job?: null | components["schemas"]["PlaylistTrackJobState"];
         };
         /** @description Body requesting playlist suggestions. */
         PlaylistSuggestionsRequest: {
@@ -27302,6 +28175,98 @@ export interface components {
             track_number?: number | null;
             /** @description Library track source id, when resolved. */
             track_source_id?: string | null;
+        };
+        /**
+         * @description Where a playlist's background song-request job stands, while running or
+         *     after it failed.
+         */
+        PlaylistTrackJobState: {
+            /**
+             * Format: int32
+             * @description Songs checked so far.
+             */
+            resolved: number;
+            /** @enum {string} */
+            state: "running";
+            /**
+             * Format: int32
+             * @description Total eligible songs to check.
+             */
+            total: number;
+        } | {
+            /** @description Why. */
+            reason: components["schemas"]["TrackRequestFailureReason"];
+            /** @enum {string} */
+            state: "failed";
+        };
+        /** @description Body asking for a playlist's missing songs individually. */
+        PlaylistTrackRequestBody: {
+            /**
+             * @description Ask only for these playlist entries (1..=300); omitted asks for all
+             *     eligible missing songs on the playlist.
+             */
+            entry_ids?: string[] | null;
+            /**
+             * @description A UUID naming this press. Sending the same key again answers what
+             *     the first press filed (or queued) instead of filing again.
+             */
+            idempotency_key: string;
+        };
+        /**
+         * @description What a bulk song press did: filed inline when every eligible song already
+         *     knew its recording, or queued a background lookup job when recordings still
+         *     need to be resolved on MusicBrainz.
+         */
+        PlaylistTrackRequestResult: {
+            /**
+             * Format: int32
+             * @description Songs someone has already asked for.
+             */
+            already_requested: number;
+            /** @description The batch the press filed. */
+            batch_id?: string | null;
+            /**
+             * Format: int32
+             * @description Songs the server already holds (joined the caller's library).
+             */
+            in_library: number;
+            /** @description True when the asks wait for an admin's approval. */
+            needs_approval: boolean;
+            /**
+             * Format: int32
+             * @description Songs past the per-press cap; pressing again asks for them.
+             */
+            over_cap: number;
+            /**
+             * Format: int32
+             * @description Songs left out because the caller's request quota is spent.
+             */
+            over_quota: number;
+            /**
+             * Format: int32
+             * @description Songs whose last request was rejected; not asked for again.
+             */
+            rejected_before: number;
+            /**
+             * Format: int32
+             * @description Songs asked for.
+             */
+            requested: number;
+            /** @enum {string} */
+            state: "completed";
+            /**
+             * Format: int32
+             * @description Songs that could not be matched to a recording on their album.
+             */
+            unresolved: number;
+        } | {
+            /** @enum {string} */
+            state: "queued";
+            /**
+             * Format: int32
+             * @description Total eligible songs the job will check.
+             */
+            total: number;
         };
         /** @description Settings-completion poll answer: the raw auth token, untouched. */
         PlexConnectPollResult: {
@@ -29172,6 +30137,11 @@ export interface components {
              * @description The `identity_revision` the edition plan showed.
              */
             expected_identity_revision: number;
+            /**
+             * @description Remove it even when someone else has it in their library. An admin's
+             *     word only: ignored for anyone else, who is refused (OTHERS_HAVE_IT).
+             */
+            for_everyone?: boolean;
             /** @description Local track ids the album's edition plan marks anything but `keep`. */
             track_ids: string[];
         };
@@ -29192,6 +30162,21 @@ export interface components {
             removed: number;
             /** @description Always "ok". */
             status: string;
+        };
+        /** @description What a person had of an album they took out: what an Undo sends back. */
+        RemovedAlbum: {
+            /** @description The album. */
+            album_id: string;
+            /**
+             * @description Of a whole album the songs they had taken out of it, of a part the
+             *     songs they had.
+             */
+            track_ids: string[];
+            /**
+             * @description They had the whole album, so songs that reach it later were theirs
+             *     too; else only a part of it.
+             */
+            whole: boolean;
         };
         /** @description Reorder body. */
         ReorderBody: {
@@ -29340,6 +30325,11 @@ export interface components {
          * @enum {string}
          */
         ReplayGainMode: "preserve" | "fill_missing" | "replace";
+        /**
+         * @description What kind of items a decided approval card held.
+         * @enum {string}
+         */
+        RequestBatchKind: "album" | "track";
         /**
          * @description `request_imported`: another user (a curator) imported an album this
          *     user had requested.
@@ -29525,12 +30515,12 @@ export interface components {
         RequestedControl: "none" | "pause" | "stop";
         /**
          * @description `requests_decided`: an admin decided one of the user's approval cards,
-         *     the albums one playlist press asked for.
+         *     the albums or songs one playlist press asked for.
          */
         RequestsDecided: {
             /**
              * Format: int32
-             * @description Albums approved.
+             * @description Items approved.
              */
             approved: number;
             /** @description The card's batch. */
@@ -29541,9 +30531,11 @@ export interface components {
             name: string;
             /**
              * Format: int32
-             * @description Albums rejected.
+             * @description Items rejected.
              */
             rejected: number;
+            /** @description Whether the card held albums or individual songs. */
+            request_kind: components["schemas"]["RequestBatchKind"];
         };
         /**
          * @description Personal-mix refresh outcome. The schema renames to avoid discover's
@@ -31856,6 +32848,20 @@ export interface components {
              */
             direct_remote_images: boolean;
         };
+        /**
+         * @description An album skipped during an artist-wide genre apply because its folder or
+         *     path policy disallows management writes.
+         */
+        SkippedGenreAlbum: {
+            local_album_id: string;
+            message: string;
+            reason_code: components["schemas"]["SkippedGenreAlbumReason"];
+        };
+        /**
+         * @description Why an album was skipped during an artist-wide genre apply.
+         * @enum {string}
+         */
+        SkippedGenreAlbumReason: "no_tracks" | "excluded_path" | "keeps_own_tags";
         /** @description Reviews one reason held back. */
         SkippedReviews: {
             /** Format: int32 */
@@ -33258,6 +34264,16 @@ export interface components {
              */
             verified_track_ids: string[];
         };
+        /** @description Where one song stands in the caller's library. */
+        TrackPlace: {
+            /** @description The track id as given. */
+            id: string;
+            /**
+             * @description `yours`, `waiting`, `on_server`, or `not_held` for an id the server
+             *     cannot play (nothing was written for it).
+             */
+            place: components["schemas"]["LibraryPlace"];
+        };
         /**
          * @description Which flames a person's album pages show on popular tracks.
          * @enum {string}
@@ -33303,6 +34319,11 @@ export interface components {
             /** @description Track title. */
             title: string;
         };
+        /**
+         * @description Why a background playlist song-request job failed.
+         * @enum {string}
+         */
+        TrackRequestFailureReason: "unavailable" | "storage_full" | "quota_exceeded" | "other";
         /** @description One smart filter rule evaluated against a library track. */
         TrackRule: {
             /** @enum {string} */
@@ -33483,10 +34504,15 @@ export interface components {
             genre?: string | null;
             /** @description Local track id. */
             id: string;
-            /** @description Where the owning album stands in the caller's library. */
+            /**
+             * @description Where the song stands in the caller's library: as its album does, but
+             *     for a song they took out, lack or wait for.
+             */
             place: components["schemas"]["LibraryPlace"];
             /** @description Linked MusicBrainz recording, when identified. */
             recording_mbid?: string | null;
+            /** @description Library-relative file path. Administrators only. */
+            relative_path?: string | null;
             /** @description Linked release group of the owning album, when identified. */
             release_group_mbid?: string | null;
             /**
@@ -37586,6 +38612,39 @@ export interface operations {
                 };
             };
             /** @description No ids, more than 100 albums or more than 50 accounts (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    add_to_libraries_from_view: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminLibraryAddFromView"];
+            };
+        };
+        responses: {
+            /** @description Counts of albums and accounts updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminLibraryBulkAddResponse"];
+                };
+            };
+            /** @description Invalid filter, account count, or exclusion count (INVALID_INPUT) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -46605,7 +47664,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description The edition changed since the plan was read (STALE_REVISION), the library is busy or off, or a file is outside the library folders */
+            /** @description Someone else has a picked file in their library (OTHERS_HAVE_IT), the edition changed since the plan was read (STALE_REVISION), the library is busy or off, or a file is outside the library folders */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -48300,6 +49359,11 @@ export interface operations {
                  *     replacement: a fulfilled watch starts watching again.
                  */
                 stop_wanted?: boolean;
+                /**
+                 * @description Remove it even when someone else has it in their library. An admin's
+                 *     word only: ignored for anyone else, who is refused (OTHERS_HAVE_IT).
+                 */
+                for_everyone?: boolean;
             };
             header?: never;
             path: {
@@ -48355,7 +49419,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description The album or its tracks changed since the values sent, the library is busy or off, or a file is outside the library folders */
+            /** @description Someone else has the album or a song of it in their library (OTHERS_HAVE_IT), it changed since the values sent, the library is busy or off, or a file is outside the library folders */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51270,6 +52334,178 @@ export interface operations {
             };
         };
     };
+    get_album_genre_editor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local album id */
+                local_album_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Album genre editor context */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlbumGenreEditorResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Album not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    apply_album_genres: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local album id */
+                local_album_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplyAlbumGenresRequest"];
+            };
+        };
+        responses: {
+            /** @description Album or artist genre apply started or completed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplyAlbumGenresResponse"];
+                };
+            };
+            /** @description Invalid genre edit request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Album not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Stale revision or album cannot be written */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    fetch_album_genre_suggestions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Local album id */
+                local_album_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Refreshed MB and LB genre suggestions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlbumGenreSuggestionsResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Album not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_management_automatic_skipped: {
         parameters: {
             query?: never;
@@ -51457,6 +52693,309 @@ export interface operations {
             };
             /** @description Settings or library folders changed, or the library is off */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_management_genre_albums: {
+        parameters: {
+            query?: {
+                /** @description Filter bucket (`needs_review`, `all`, `untagged`, `unmapped`, `mixed`, `overridden`). */
+                filter?: "needs_review" | "all" | "untagged" | "unmapped" | "mixed" | "overridden";
+                /** @description Optional case-insensitive substring search over album title or artist name. */
+                search?: string;
+                /** @description Limit to albums inside this library folder. */
+                root_id?: string;
+                /** @description Evaluate unmapped status under this profile id. */
+                profile_id?: string;
+                /** @description Maximum albums per page (1..=100, default 50). */
+                limit?: number;
+                /** @description Opaque keyset cursor returned as `next_cursor` by the previous page. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Album genre cleanup queue page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_GenreCleanupAlbumRow"];
+                };
+            };
+            /** @description Invalid cursor or unknown profile */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_management_genres_catalog: {
+        parameters: {
+            query?: {
+                /** @description Evaluate under this profile id (overrides `root_id`'s assigned profile). */
+                profile_id?: string;
+                /** @description Limit the library genre audit to tracks inside this library folder. */
+                root_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Library genre catalog audit */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryGenreCatalogResponse"];
+                };
+            };
+            /** @description Unknown profile */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    export_management_genre_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GenreExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Exported genre rules or library template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenreExportResponse"];
+                };
+            };
+            /** @description Unknown profile or invalid export request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    import_management_genre_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GenreImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Parsed genre rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenreRulesImportResult"];
+                };
+            };
+            /** @description Invalid JSON or YAML rules */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    preview_management_genres: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GenrePreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Draft genre rules preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenrePreviewResponse"];
+                };
+            };
+            /** @description Invalid preview request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_management_genre_starters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Curated genre starter packs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenreStarterPacksResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -55564,6 +57103,11 @@ export interface operations {
                 expected_revision: number;
                 /** @description Move the track's file into the recycle bin too. On by default. */
                 delete_file?: boolean;
+                /**
+                 * @description Remove it even when someone else has it in their library. An admin's
+                 *     word only: ignored for anyone else, who is refused (OTHERS_HAVE_IT).
+                 */
+                for_everyone?: boolean;
             };
             header?: never;
             path: {
@@ -55619,7 +57163,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description The track changed since the revision sent, the library is busy or off, or the file is outside the library folders */
+            /** @description Someone else has the track in their library (OTHERS_HAVE_IT), it changed since the revision sent, the library is busy or off, or the file is outside the library folders */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -57353,12 +58897,14 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Removed */
-            204: {
+            /** @description Removed; what the caller had of each */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["LibraryRemoveResponse"];
+                };
             };
             /** @description No album ids, or more than 100 (INVALID_INPUT) */
             400: {
@@ -57370,6 +58916,144 @@ export interface operations {
                 };
             };
             /** @description The server holds none of the albums named (NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    add_my_library_from_view: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MyLibraryAddFromView"];
+            };
+        };
+        responses: {
+            /** @description How many albums joined or await approval */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyLibraryBulkAddResponse"];
+                };
+            };
+            /** @description Invalid filter or exclusion count (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    restore_to_library_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LibraryRestore"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryAddResponse"];
+                };
+            };
+            /** @description No albums, or more than 100 (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    add_tracks_to_library_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LibraryTrackIds"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryTracksResponse"];
+                };
+            };
+            /** @description No track ids, or more than 500 (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    remove_tracks_from_library_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LibraryTrackIds"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryTracksResponse"];
+                };
+            };
+            /** @description No track ids, or more than 500 (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The server knows none of the songs named (NOT_FOUND) */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -59646,6 +61330,87 @@ export interface operations {
             };
             /** @description No such playlist the caller may edit */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    request_tracks_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Playlist id */
+                playlist_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlaylistTrackRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Filed inline or queued in the background */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaylistTrackRequestResult"];
+                };
+            };
+            /** @description The idempotency key is not a UUID, another press's, or entry_ids is invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Storage full (STORAGE_FULL) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No such playlist the caller may edit, or none of entry_ids belong to it */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description A bulk song request is already running for this playlist (TRACK_REQUEST_RUNNING) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request quota spent (QUOTA_EXCEEDED) */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -62370,7 +64135,7 @@ export interface operations {
                     "application/json": components["schemas"]["CardDecisionResult"];
                 };
             };
-            /** @description More than 100 ids (INVALID_INPUT) */
+            /** @description No ids, or more than 50,000 (INVALID_INPUT) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -66426,6 +68191,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OidcConnection"];
+                };
+            };
+            /** @description Invalid OIDC sign-in text */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

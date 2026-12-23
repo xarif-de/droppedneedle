@@ -67,6 +67,8 @@ export type LocalTrackInfo = {
 	cover_url?: string | null;
 	/** What removing this file sends back. Absent where the view offers no removal. */
 	row_revision?: Schemas['TrackView']['row_revision'];
+	/** Where the song stands in the caller's library, when the source says. */
+	place?: Schemas['LibraryPlace'];
 	title: string;
 	track_number: number;
 	disc_number?: number | null;

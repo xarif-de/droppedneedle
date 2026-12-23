@@ -274,6 +274,7 @@ pub(super) fn bench_seed(kept: Keep) -> String {
 fn keep(kept: Keep) -> &'static str {
     match kept {
         Keep::Everything => "",
-        Keep::Mine => concat!(" AND ", crate::view_sees_track!("t")),
+        Keep::Mine => concat!(" AND ", crate::view_sees_album!("t", "local_album_id")),
+        Keep::MineSongs => concat!(" AND ", crate::view_sees_track!("t")),
     }
 }

@@ -13,7 +13,7 @@ use crate::matching::model::{Release, ReleaseTrack};
 use crate::publish::{TagDocument, TagTarget, TagUpdate, TagUpdates};
 use crate::tags::{TagEdit, TagField, picard, save};
 use droppedneedle_kernel::runtime_config::sections::{
-    FieldMode, GenreMode, LibraryManagement, LibraryManagementProfile,
+    FieldMode, GenreMode, GenreSource, LibraryManagement, LibraryManagementProfile,
     LibraryManagementRootAssignment, LibraryManagementRootOverrides, LyricsManagementSettings,
     MultiDiscNamingMode, PathCompatibilitySettings, TaggingScript,
 };
@@ -147,6 +147,52 @@ pub fn tag_edit_profile(
     profile.metadata.scrub_unmanaged_tags = false;
     profile.metadata.normalize_tags = false;
     profile.genres.enabled = false;
+    profile.enrichment.lyrics.enabled = false;
+    profile.enrichment.replaygain.enabled = false;
+    profile.artwork.embedded_enabled = false;
+    profile.artwork.external_enabled = false;
+    profile.organization.rename_enabled = false;
+    profile.organization.move_enabled = false;
+    profile.organization.move_sidecars = false;
+    profile.revision = settings::profile_revision(profile);
+    pinned.tagging_scripts.clear();
+    Ok(pinned)
+}
+
+/// Return `stored` or the default initial management settings when the
+/// settings row has not been seeded yet on a fresh install.
+pub(crate) fn effective_settings(stored: &LibraryManagement) -> LibraryManagement {
+    if stored.profiles.is_empty() && stored.default_profile_id.is_empty() {
+        settings::initial_settings()
+    } else {
+        stored.clone()
+    }
+}
+
+/// A genre-only reset profile for `ResetCanonical` on `genre`: keeps the
+/// folder's `profile.genres` rules enabled with `mode = GenreMode::Replace`
+/// (so `FillMissing`/`Merge` profiles restore canonical genres onto disk) while
+/// disabling all other metadata, scripts, enrichment, artwork, and organization.
+/// When the folder's profile preserves `genre`, genres are disabled so
+/// artist-wide resets never overwrite preserved genre tags.
+pub fn genre_reset_profile(
+    stored: &LibraryManagement,
+    root_id: &str,
+) -> Result<PinnedProfile, ManagementError> {
+    let mut pinned = pin_assignment(stored, &root_assignment(stored, root_id))?;
+    let profile = &mut pinned.profile;
+    let keep_genre = genre_kept(profile);
+    profile.metadata.enabled = false;
+    profile.metadata.fields.clear();
+    profile.metadata.tagging_script_ids.clear();
+    profile.metadata.preserve_fields.clear();
+    profile.metadata.scrub_unmanaged_tags = false;
+    profile.metadata.normalize_tags = false;
+    if keep_genre {
+        profile.genres.enabled = false;
+    } else {
+        profile.genres.mode = GenreMode::Replace;
+    }
     profile.enrichment.lyrics.enabled = false;
     profile.enrichment.replaygain.enabled = false;
     profile.artwork.embedded_enabled = false;
@@ -387,6 +433,7 @@ pub struct CompiledScripts {
     pub naming: Result<Vec<script::Segment>, script::ScriptFault>,
     pub multi_disc_naming: Option<Result<Vec<script::Segment>, script::ScriptFault>>,
     pub path_rules: Vec<CompiledPathRule>,
+    pub(crate) genres: super::genre::CompiledGenreRules,
 }
 
 /// One compiled rule passed into [`select_naming_template`].
@@ -521,11 +568,13 @@ impl CompiledScripts {
                 }
             })
             .collect();
+        let genres = super::genre::CompiledGenreRules::compile(&pinned.profile.genres);
         Self {
             tagging,
             naming,
             multi_disc_naming,
             path_rules,
+            genres,
         }
     }
 
@@ -995,10 +1044,19 @@ pub fn plan_tags(
         TagField::MusicBrainzWorkId,
     ];
     let mut section_fields: BTreeSet<TagField> = BTreeSet::new();
-    if !local && profile.genres.enabled && !genre_kept {
+    let local_genre_allowed = local
+        && profile.genres.enabled
+        && !genre_kept
+        && profile.genres.sources.contains(&GenreSource::ExistingLocal);
+    if (!local && profile.genres.enabled && !genre_kept) || local_genre_allowed {
         section_fields.insert(TagField::Genre);
         let existing = desired.get("genre").cloned().unwrap_or_default();
         let mut genre_settings = Cow::Borrowed(&profile.genres);
+        if local {
+            // Unmatched local albums normalize existing tags only so remote
+            // sources like ListenBrainz never falsely defer.
+            genre_settings.to_mut().sources = vec![GenreSource::ExistingLocal];
+        }
         if matches!(format, "m4a" | "aac" | "wav")
             && profile.genres.write_primary_only_for_constrained_formats
         {
@@ -1008,7 +1066,13 @@ pub fn plan_tags(
             // A custom edition keeps its files' genres.
             genre_settings.to_mut().mode = GenreMode::FillMissing;
         }
-        let projection = super::genre::project(&genre_settings, release, &extras.genres, &existing);
+        let projection = super::genre::project_with_rules(
+            &genre_settings,
+            &scripts.genres,
+            release,
+            &extras.genres,
+            &existing,
+        );
         for source in &projection.deferred {
             // A plan that did not ask the source only lists it as deferred.
             if *source == "listenbrainz"
@@ -3827,6 +3891,7 @@ mod tests {
             aliases: vec![GenreAlias {
                 source: "Rock".into(),
                 target: "classic rock".into(),
+                targets: Vec::new(),
             }],
             preferred_casing: vec!["POP".into()],
             denylist: vec!["Jazz".into()],

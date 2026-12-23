@@ -495,6 +495,21 @@ fn artist_totals_on_conn(
     }
 }
 
+/// Where the rows of one page stand for the caller.
+#[derive(Debug, Default)]
+pub(crate) struct PlacedPage {
+    /// The ids they favorited.
+    pub(crate) favorites: HashSet<String>,
+    /// Each album's place in their library.
+    pub(crate) places: HashMap<String, crate::local::models::LibraryPlace>,
+    /// The tracks on albums of theirs they do not have, each with its own
+    /// place.
+    pub(crate) hidden_tracks: HashMap<String, crate::local::models::LibraryPlace>,
+    /// How many streamable songs of an album of theirs they do not have;
+    /// absent for none.
+    pub(crate) hidden_songs: HashMap<String, u64>,
+}
+
 impl LocalCatalog {
     /// How many of the album list each letter files in `sort` order, the
     /// name sorts' index; per catalog revision unless one person's
@@ -1350,8 +1365,9 @@ impl LocalCatalog {
         Ok(found.into_iter().collect())
     }
 
-    /// Favorites for `favorite_ids` and library places for `album_ids` in one
-    /// pooled WAL snapshot. When `mine_list` is true and `view` is the caller's
+    /// Favorites for `favorite_ids`, library places for `album_ids` and what
+    /// of them the caller does not see song by song, in one pooled WAL
+    /// snapshot. When `mine_list` is true and `view` is the caller's
     /// own library, every album is already `LibraryPlace::Yours` so no place
     /// query runs.
     pub(crate) async fn filter_favorites_and_places(
@@ -1361,13 +1377,7 @@ impl LocalCatalog {
         favorite_ids: &[String],
         album_ids: &[String],
         mine_list: bool,
-    ) -> Result<
-        (
-            HashSet<String>,
-            HashMap<String, crate::local::models::LibraryPlace>,
-        ),
-        StoreError,
-    > {
+    ) -> Result<PlacedPage, StoreError> {
         use crate::local::models::{LibraryPlace, LibraryViewKind};
 
         let mut unique_albums = album_ids.to_vec();
@@ -1379,17 +1389,10 @@ impl LocalCatalog {
                 .into_iter()
                 .map(|id| (id, LibraryPlace::Yours))
                 .collect();
-            return Ok((HashSet::new(), places));
-        }
-        if all_yours {
-            let favorites = self
-                .filter_favorites(view.user_id(), kind, favorite_ids)
-                .await?;
-            let places = unique_albums
-                .into_iter()
-                .map(|id| (id, LibraryPlace::Yours))
-                .collect();
-            return Ok((favorites, places));
+            return Ok(PlacedPage {
+                places,
+                ..PlacedPage::default()
+            });
         }
         let mut values = if favorite_ids.is_empty() {
             Vec::new()
@@ -1402,6 +1405,8 @@ impl LocalCatalog {
             v
         };
         let view = view.clone();
+        let of_tracks = kind == "track";
+        let ids = favorite_ids.to_vec();
         self.read("library.favorites.filter", move |conn| {
             let favorites: HashSet<String> = if values.is_empty() {
                 HashSet::new()
@@ -1415,8 +1420,34 @@ impl LocalCatalog {
                 values.clear();
                 found.into_iter().collect()
             };
-            let places = super::view::album_places_on_conn(conn, &view, &unique_albums)?;
-            Ok((favorites, places))
+            // Every song a list of theirs shows is one they see.
+            let hidden_tracks = if of_tracks && !all_yours {
+                super::view::apps::hidden_tracks_on_conn(conn, &view, &ids)?
+            } else {
+                HashMap::new()
+            };
+            let hidden_songs = if of_tracks {
+                HashMap::new()
+            } else {
+                super::view::apps::hidden_songs_on_conn(conn, &view, &unique_albums)?
+                    .into_iter()
+                    .map(|(album, songs)| (album, unsigned(songs.tracks)))
+                    .collect()
+            };
+            let places = if all_yours {
+                unique_albums
+                    .into_iter()
+                    .map(|id| (id, LibraryPlace::Yours))
+                    .collect()
+            } else {
+                super::view::album_places_on_conn(conn, &view, &unique_albums)?
+            };
+            Ok(PlacedPage {
+                favorites,
+                places,
+                hidden_tracks,
+                hidden_songs,
+            })
         })
         .await
     }
@@ -1479,12 +1510,13 @@ impl LocalCatalog {
         })
     }
 
-    /// The first indexed track title for each of `ids` albums (by disc, track
-    /// number, then title). Albums with no indexed tracks are omitted.
+    /// The first indexed track title and library-relative path for each of
+    /// `ids` albums (by disc, track number, then title). Albums with no
+    /// indexed tracks are omitted.
     pub async fn album_sample_tracks(
         &self,
         ids: &[String],
-    ) -> Result<HashMap<String, String>, StoreError> {
+    ) -> Result<HashMap<String, (Option<String>, Option<String>)>, StoreError> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1502,8 +1534,15 @@ impl LocalCatalog {
         Ok(found
             .into_iter()
             .filter_map(|row| {
-                let title = row.sample_track_title?.trim().to_owned();
-                (!title.is_empty()).then_some((row.album_id, title))
+                let title = row
+                    .sample_track_title
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty());
+                let path = row
+                    .sample_relative_path
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty());
+                (title.is_some() || path.is_some()).then_some((row.album_id, (title, path)))
             })
             .collect())
     }

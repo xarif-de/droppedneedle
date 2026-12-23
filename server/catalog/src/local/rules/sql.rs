@@ -672,7 +672,7 @@ fn seeded_from(sort: SmartSort, with_lookups: bool) -> String {
 /// What a catalog statement reads, and the view's part of its `WHERE`.
 fn catalog_from(sort: SmartSort, with_lookups: bool, lead: ViewLead) -> (String, String) {
     let (base, view) = if sort == SmartSort::Favorited {
-        (FAVORITE_TRACKS, lead.rule().on("t.local_album_id"))
+        (FAVORITE_TRACKS, lead.rule().on_track("t"))
     } else {
         lead.tracks()
     };
@@ -716,7 +716,7 @@ fn seeded_page(sort: SmartSort, shape: SmartTrackShape, rule: ViewRule, text: &s
             "SELECT {} {} WHERE {text}{TRACK_SCOPE}{residual}{}{} ORDER BY {} LIMIT ?",
             key_columns(&keys),
             seeded_from(sort, false),
-            rule.on("t.local_album_id"),
+            rule.on_track("t"),
             after(&keys, shape.after_cursor),
             order_by(&keys),
         );
@@ -726,7 +726,7 @@ fn seeded_page(sort: SmartSort, shape: SmartTrackShape, rule: ViewRule, text: &s
         "{TRACK_SEED_WITH}SELECT {TRACK_COLUMNS}, {} {} WHERE {text}{TRACK_SCOPE}{residual}{}{} ORDER BY {} LIMIT ?",
         key_columns(&keys),
         seeded_from(sort, true),
-        rule.on("t.local_album_id"),
+        rule.on_track("t"),
         after(&keys, shape.after_cursor),
         order_by(&keys),
     )
@@ -762,7 +762,7 @@ fn seeded_walk_inner(
         "SELECT {} {} WHERE {text}{TRACK_SCOPE}{residual}{} ORDER BY {} LIMIT ?",
         key_columns(&keys),
         seeded_from(sort, false),
-        rule.on("t.local_album_id"),
+        rule.on_track("t"),
         order_by(&keys),
     )
 }
@@ -876,7 +876,7 @@ pub(crate) fn smart_track_seeded_count_like(mode: TrackMatch, rule: ViewRule) ->
     let residual = residual_clause(mode);
     format!(
         "{TRACK_SEED_WITH}SELECT COUNT(*) FROM seed CROSS JOIN local_tracks t ON t.id = seed.track_id WHERE {TRACK_LIKE}{TRACK_SCOPE}{residual}{}",
-        rule.on("t.local_album_id")
+        rule.on_track("t")
     )
 }
 
@@ -889,7 +889,7 @@ pub(crate) fn smart_track_seeded_count_words(
     format!(
         "{TRACK_SEED_WITH}SELECT COUNT(*) FROM seed CROSS JOIN local_tracks t ON t.id = seed.track_id WHERE {}{TRACK_SCOPE}{residual}{}",
         track_words(short),
-        rule.on("t.local_album_id")
+        rule.on_track("t")
     )
 }
 
@@ -1001,7 +1001,7 @@ pub(crate) fn smart_playlist_summary_seeded(
     let sort_join = smart_sort_join(sort.smart(), true);
     let residual = residual_clause(mode);
     let cover_expr = preferred_album_cover_expr!("a", "w", "ae");
-    let kept = rule.on("t", "local_album_id");
+    let kept = rule.on_track("t");
     let limit_clause = if has_limit { " LIMIT ?" } else { "" };
     format!(
         "{TRACK_SEED_WITH}, \
@@ -1052,7 +1052,7 @@ pub(crate) fn smart_playlist_summary_seeded(
 
 pub(crate) fn smart_playlist_catalog_count(mode: TrackMatch, rule: MineRule) -> String {
     let residual = residual_clause(mode);
-    let kept = rule.on("t", "local_album_id");
+    let kept = rule.on_track("t");
     format!(
         "{TRACK_CATALOG_WITH}SELECT COUNT(*) AS track_count, \
             COALESCE(SUM(CAST(ROUND(t.duration_seconds) AS INTEGER)), 0) AS seconds \
@@ -1089,6 +1089,6 @@ pub(crate) fn smart_playlist_catalog_covers(
             ON ae.local_album_id = a.id AND ae.provider = 'musicbrainz' \
         WHERE t.availability = 'indexed'{residual}{kept} \
         ORDER BY {order}",
-        kept = rule.on("t", "local_album_id")
+        kept = rule.on_track("t")
     )
 }

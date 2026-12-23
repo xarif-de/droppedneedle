@@ -39,7 +39,7 @@ fn table_names(connection: &Connection) -> Vec<String> {
     texts(
         connection,
         "SELECT name FROM sqlite_master WHERE type = 'table' \
-         AND name NOT LIKE 'sqlite_%' ORDER BY name",
+         AND name NOT LIKE 'sqlite_%' AND name <> 'xarif_schema' ORDER BY name",
         [],
     )
 }
@@ -72,13 +72,13 @@ fn schema_rows(connection: &Connection) -> Vec<(String, String, String, Option<S
 fn fresh_migrate_marks_version_and_seeds() {
     let connection = migrated();
     assert_eq!(scalar(&connection, "PRAGMA user_version"), latest_version());
-    assert_eq!(table_names(&connection).len(), 238);
+    assert_eq!(table_names(&connection).len(), 243);
     assert_eq!(
         scalar(
             &connection,
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        112
+        117
     );
 
     let catalog: (i64, i64) = connection
@@ -736,6 +736,22 @@ const SHIPPED: &[(&str, &str)] = &[
         "0237_css_theme_sharing.sql",
         "e5e115b7201c52a41b4bad29f47320776642058c2e2c780b0468d65720f3bce4",
     ),
+    (
+        "0238_playlist_track_batches.sql",
+        "2e9a55cca1d41a91d963530a0c693c54a038e6d86945fe45cb14bea8008f1794",
+    ),
+    (
+        "0239_acquire_held_audio_specs.sql",
+        "06de7740cd3bf737323f4dcb829ae31cb79aecc8dadee2a588af65e7326e264d",
+    ),
+    (
+        "0240_per_track_libraries.sql",
+        "9375ddee9ab131ae9a19289468f002e8257e2c0fa6e198a302b6853ed2ff93f8",
+    ),
+    (
+        "0241_unheld_songs.sql",
+        "95875b0207a6eecf6fff415242c70d338b660e206264da640ad76aa00d8ab794",
+    ),
 ];
 
 /// 0232 adds `local_albums.indexed_track_count`, backfills it from indexed
@@ -970,7 +986,7 @@ fn scrobble_servers_upgrade_adds_three_empty_tables() {
 #[test]
 fn library_user_stats_upgrade_and_triggers_match_holdings() {
     use droppedneedle_auth::{LibraryMode, LibrarySetting, Principal, Role};
-    use droppedneedle_library::holdings::{self, Holder};
+    use droppedneedle_library::holdings::{self, Holder, Placed, Wants};
 
     let dir = ScratchDir::new("library-user-stats-upgrade");
     let path = dir.join("app.db");
@@ -1103,6 +1119,9 @@ fn library_user_stats_upgrade_and_triggers_match_holdings() {
     assert_eq!(revision_of(&connection, "u1"), Some(1));
     assert_eq!(revision_of(&connection, "u3"), None);
 
+    // The writers need the whole schema (0240 keeps single songs).
+    let connection = migrate(connection, &Chain::new(MIGRATIONS, None)).unwrap();
+
     // Real holdings writers: single-row LAND, set-based LAND_MANY (verified
     // identical to looping single-row LAND across added/asked/old-removed/new-removed),
     // from_playlist, follow_moved_albums, follow_album, and account cascade delete.
@@ -1120,21 +1139,28 @@ fn library_user_stats_upgrade_and_triggers_match_holdings() {
                  ('u4', 'a4', 'removed', 500);",
         )
         .unwrap();
-    let batch = ["a1", "a2", "a3", "a4", "a5"].map(str::to_owned);
+    let batch = ["a1", "a2", "a3", "a4", "a5"].map(|album| Placed {
+        album: album.to_owned(),
+        tracks: Vec::new(),
+    });
     let u3_holder = [Holder {
         user_id: "u3".to_owned(),
         approval: true,
         asked_at: 300,
+        wants: Wants::Album,
+        pressed_at: None,
     }];
     let u4_holder = [Holder {
         user_id: "u4".to_owned(),
         approval: true,
         asked_at: 300,
+        wants: Wants::Album,
+        pressed_at: None,
     }];
     // Single-row loop on u3 vs set-based LAND_MANY on u4.
     let u3_rev = revision_of(&connection, "u3").unwrap();
-    for album_id in &batch {
-        holdings::land(&connection, std::slice::from_ref(album_id), &u3_holder, 600).unwrap();
+    for placed in &batch {
+        holdings::land(&connection, std::slice::from_ref(placed), &u3_holder, 600).unwrap();
     }
     holdings::land(&connection, &batch, &u4_holder, 600).unwrap();
     assert!(revision_of(&connection, "u3").unwrap() > u3_rev);
@@ -1169,7 +1195,13 @@ fn library_user_stats_upgrade_and_triggers_match_holdings() {
     .unwrap();
     check_parity(&connection, "from_playlist");
 
-    holdings::follow_moved_albums(&connection, [("a1", "a5")]).unwrap();
+    connection
+        .execute(
+            "UPDATE local_tracks SET local_album_id = 'a5' WHERE local_album_id = 'a1'",
+            [],
+        )
+        .unwrap();
+    holdings::follow_moved_albums(&connection).unwrap();
     check_parity(&connection, "follow_moved_albums");
 
     holdings::follow_album(&connection, "a4", "a5").unwrap();
@@ -1466,14 +1498,15 @@ fn holdings_write_perf_upgrade_drops_trigger_and_widens_album_index() {
         .flat_map(|file| file.declared)
         .find_map(|declared| match declared {
             Declared::Statement(one)
-                if one.name() == "droppedneedle_library::holdings::sql::FOLLOW_MOVED_ALBUM" =>
+                if one.name() == "droppedneedle_library::holdings::sql::PEOPLE_ON" =>
             {
                 Some(one.text().to_owned())
             }
             _ => None,
         })
-        .expect("FOLLOW_MOVED_ALBUM must be registered");
-    let plan: Vec<String> = connection
+        .expect("PEOPLE_ON must be registered");
+    let latest = migrated();
+    let plan: Vec<String> = latest
         .prepare(&format!("EXPLAIN QUERY PLAN {follow_sql}"))
         .unwrap()
         .query_map(rusqlite::params!["a", "b"], |row| row.get::<_, String>(3))
@@ -1483,7 +1516,7 @@ fn holdings_write_perf_upgrade_drops_trigger_and_widens_album_index() {
     assert!(
         plan.iter()
             .any(|line| line.contains("COVERING INDEX idx_library_user_albums_album")),
-        "FOLLOW_MOVED_ALBUM must use covering index: {plan:?}"
+        "PEOPLE_ON must use covering index: {plan:?}"
     );
     let kept = texts(
         &connection,
@@ -2896,6 +2929,120 @@ fn css_theme_sharing_upgrade_keeps_phase_one_themes_private() {
     );
 }
 
+/// 0238 adds `request_kind` to `acquire_discovery_batches` and rebuilds
+/// `acquire_discovery_batch_items` keyed on `(batch_id, item_key)` so track
+/// batches can store multiple songs from the same album while existing album
+/// rows carry over with `item_key = lower(release_group_mbid)` and preserved
+/// rowids.
+#[test]
+fn playlist_track_batches_upgrade_rebuilds_items_and_keeps_rows() {
+    let at = MIGRATIONS
+        .iter()
+        .position(|m| m.version == 238)
+        .expect("migration 238");
+    let conn = migrate(
+        Connection::open_in_memory().unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 237);
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO auth_users (id, display_name, role, created_at) VALUES ('u1', 'Ada', 'user', 1);
+         INSERT INTO acquire_discovery_batches (id, user_id, name, source_section, created_at, source)
+             VALUES ('b1', 'u1', 'Road Trip', '', 1000, 'playlist');
+         INSERT INTO acquire_discovery_batch_items
+             (rowid, batch_id, release_group_mbid, artist_mbid, album_name, artist_name, outcome,
+              added_at, song_count, request_generation)
+         VALUES
+             (17, 'b1', 'A0000000-0000-4000-8000-000000000001', 'ar1', 'Harbour Lights',
+              'Willow Fen', 'requested', 1000, 2, 3);",
+    )
+    .unwrap();
+
+    let conn = migrate(conn, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    assert_eq!(scalar(&conn, "PRAGMA user_version"), 238);
+
+    let fresh = migrate(
+        Connection::open_in_memory().unwrap(),
+        &Chain::new(&MIGRATIONS[..=at], None),
+    )
+    .unwrap();
+    assert_eq!(
+        schema_rows(&conn),
+        schema_rows(&fresh),
+        "upgrade schema equals fresh schema"
+    );
+
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT request_kind FROM acquire_discovery_batches WHERE id = 'b1'",
+            []
+        ),
+        ["album"],
+        "existing batches default to album"
+    );
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT rowid || ':' || item_key || ':' || release_group_mbid || ':' || \
+             COALESCE(recording_mbid, 'null') || ':' || COALESCE(track_title, 'null') || ':' || \
+             song_count || ':' || request_generation \
+             FROM acquire_discovery_batch_items WHERE batch_id = 'b1'",
+            []
+        ),
+        [
+            "17:a0000000-0000-4000-8000-000000000001:A0000000-0000-4000-8000-000000000001:null:null:2:3"
+        ],
+        "existing album batch item preserves rowid and backfills lowercased item_key"
+    );
+
+    // Track batch allows two songs from the same release group.
+    conn.execute_batch(
+        "INSERT INTO acquire_discovery_batches (id, user_id, name, created_at, source, request_kind)
+             VALUES ('b2', 'u1', 'Songs', 2000, 'playlist', 'track');
+         INSERT INTO acquire_discovery_batch_items
+             (batch_id, item_key, release_group_mbid, recording_mbid, album_name, artist_name,
+              track_title, outcome, added_at, request_generation)
+         VALUES
+             ('b2', 'track:11111111-1111-4111-8111-111111111111',
+              'a0000000-0000-4000-8000-000000000001',
+              '11111111-1111-4111-8111-111111111111',
+              'Harbour Lights', 'Willow Fen', 'Paper Lanterns', 'requested', 2000, 1),
+             ('b2', 'track:22222222-2222-4222-8222-222222222222',
+              'a0000000-0000-4000-8000-000000000001',
+              '22222222-2222-4222-8222-222222222222',
+              'Harbour Lights', 'Willow Fen', 'Salt Road', 'requested', 2000, 1);",
+    )
+    .unwrap();
+
+    // CHECK constraints enforce closed values and lowercased non-empty item_key.
+    for bad in [
+        "UPDATE acquire_discovery_batches SET request_kind = 'artist' WHERE id = 'b2'",
+        "INSERT INTO acquire_discovery_batch_items (batch_id, item_key, release_group_mbid, outcome, added_at) \
+         VALUES ('b2', '', 'rg', 'requested', 1)",
+        "INSERT INTO acquire_discovery_batch_items (batch_id, item_key, release_group_mbid, outcome, added_at) \
+         VALUES ('b2', 'UPPER', 'rg', 'requested', 1)",
+    ] {
+        let err = conn.execute(bad, []).unwrap_err().to_string();
+        assert!(err.contains("CHECK"), "{bad}: {err}");
+    }
+
+    // Cascade delete from auth_users cleans up both tables.
+    conn.execute("DELETE FROM auth_users WHERE id = 'u1'", [])
+        .unwrap();
+    assert_eq!(
+        scalar(&conn, "SELECT COUNT(*) FROM acquire_discovery_batches"),
+        0
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT COUNT(*) FROM acquire_discovery_batch_items"),
+        0
+    );
+}
+
 /// 0234 widens `catalog_smart_playlists.sort` for random and personal
 /// orders while preserving rows, rowids, revisions, rules JSON and 0219's
 /// create receipts. The rebuilt schema matches a fresh migration and the
@@ -3890,7 +4037,8 @@ fn migrations_stamp_their_own_version_in_order() {
             migration.name
         );
     }
-    assert_eq!(last, latest_version());
+    // The fork's own files come last and leave the stamp as it was.
+    assert!(last >= latest_version());
 }
 
 /// Every stamp the runner can meet, on a copy of a fresh database restamped:
@@ -9199,6 +9347,13 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("media_history_imports", "user_id", "auth_users", "CASCADE"),
     ("media_imported_listens", "user_id", "auth_users", "CASCADE"),
     ("media_navidrome_folder_preferences", "user_id", "auth_users", "CASCADE"),
+    ("acquire_unheld_songs", "local_track_id", "local_tracks", "CASCADE"),
+    ("acquire_wait_origins", "request_key, user_id", "acquire_album_waits", "CASCADE"),
+    ("library_track_moves", "local_track_id", "local_tracks", "CASCADE"),
+    ("library_user_partial_albums", "local_album_id", "local_albums", "CASCADE"),
+    ("library_user_partial_albums", "user_id", "auth_users", "CASCADE"),
+    ("library_user_track_marks", "local_track_id", "local_tracks", "CASCADE"),
+    ("library_user_track_marks", "user_id", "auth_users", "CASCADE"),
     ("media_playback_events", "user_id", "auth_users", "CASCADE"),
     ("media_scrobble_status", "user_id", "auth_users", "CASCADE"),
     ("media_scrobbler_links", "scrobbler_id", "media_scrobblers", "CASCADE"),
@@ -9222,8 +9377,8 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Every foreign key in the schema is listed in [`FOREIGN_KEYS`] with its
-/// ON DELETE action, the list names no other key, and no key sets an
-/// ON UPDATE action.
+/// ON DELETE action, the list names no other key, and only the listed one
+/// sets an ON UPDATE action.
 #[test]
 fn every_foreign_key_keeps_its_delete_action() {
     let connection = migrated();
@@ -9255,9 +9410,11 @@ fn every_foreign_key_keeps_its_delete_action() {
                 .push(column);
         }
         for (parent, columns, on_update, on_delete) in keys.into_values() {
+            // A wait's facts follow its key, which a Retry changes.
+            let follows = table == "acquire_wait_origins" && parent == "acquire_album_waits";
             assert_eq!(
                 on_update,
-                "NO ACTION",
+                if follows { "CASCADE" } else { "NO ACTION" },
                 "{table}({}) sets ON UPDATE; list it here first",
                 columns.join(", ")
             );
@@ -9605,6 +9762,7 @@ fn state_columns() -> Vec<StateColumn> {
     use droppedneedle_auth::session::store::SessionKind;
     use droppedneedle_auth::users::models::{ApiKeyScope, LibraryMode};
     use droppedneedle_library::holdings::HoldingState;
+    use droppedneedle_library::holdings::songs::MarkState;
     use droppedneedle_auth::users::roles::Role;
     use droppedneedle_catalog::collections::models::{AlbumPick, FiledKind, SourceAlbumKind};
     use droppedneedle_catalog::collections::rotation::RotationIdea;
@@ -9679,6 +9837,7 @@ fn state_columns() -> Vec<StateColumn> {
         // acquire
         state("acquire_discovery_batch_items", "outcome", &BatchOutcome::ALL, BatchOutcome::as_str),
         state("acquire_discovery_batches", "made_from", &MadeFrom::ALL, MadeFrom::as_str),
+        state("acquire_discovery_batches", "request_kind", &RequestKind::ALL, RequestKind::as_str),
         state("acquire_discovery_batches", "source", &BatchSource::ALL, BatchSource::as_str),
         state("acquire_held_entries", "origin", &EntryOrigin::ALL, EntryOrigin::as_str),
         state("acquire_held_entries", "state", &EntryState::ALL, EntryState::as_str),
@@ -9842,6 +10001,7 @@ fn state_columns() -> Vec<StateColumn> {
         state("library_scan_runs", "state", &ScanState::ALL, ScanState::as_str),
         state("library_scan_runs", "trigger", &ScanTrigger::ALL, ScanTrigger::as_str),
         state("library_user_albums", "state", &HoldingState::ALL, HoldingState::as_str),
+        state("library_user_track_marks", "state", &MarkState::ALL, MarkState::as_str),
         state("local_album_aliases", "kind", &AlbumAliasKind::ALL, AlbumAliasKind::as_str),
         state("local_album_artwork", "source", &ArtworkSource::ALL, ArtworkSource::as_str),
         state("local_album_external_identities", "decision_source", &DecisionSource::ALL, DecisionSource::as_str),
@@ -10375,6 +10535,8 @@ const TRACK_WALKS: &[&str] = &[
     "droppedneedle_library::duplicates::sql::DUPLICATE_ALBUMS",
     "droppedneedle_library::management::sql::OVERVIEW_ROOT_COUNTS",
     "droppedneedle_library::management::sql::OVERVIEW_STALE_RULES_ALBUMS",
+    "droppedneedle_library::management::sql::LIVE_GENRE_CATALOG_ALBUMS",
+    "droppedneedle_library::management::sql::LIVE_GENRE_CATALOG_ALBUMS_ROOT",
     "droppedneedle_library::loudness::sql::DUE",
     "droppedneedle_library::sound::sql::DUE",
     "droppedneedle_library::sound::sql::ANY_DUE",
@@ -10441,11 +10603,11 @@ const VIEW_ALBUM_WALKS: &[&str] = &[
     "droppedneedle_catalog::local::rules::sql::SMART_TRACK_CATALOG_LETTERS_WORDS [RestAlbums|Nobody]",
     "droppedneedle_catalog::local::rules::sql::SMART_TRACK_CATALOG_COUNT_LIKE [RestAlbums|Nobody]",
     "droppedneedle_catalog::local::rules::sql::SMART_TRACK_CATALOG_COUNT_WORDS [RestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_PAGE [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_KEY_AT [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_LETTERS [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_SCOPE_COUNT [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_TOTALS [RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_PAGE [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_KEY_AT [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_LETTERS [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_SCOPE_COUNT [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_TOTALS [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_COUNT [RestAlbums]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_LETTERS [RestAlbums]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_FEW_REMOVED_OFFSET_PAGE [WalkWholeNotIn]",
@@ -10453,8 +10615,8 @@ const VIEW_ALBUM_WALKS: &[&str] = &[
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_FILTERED_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_FORMAT_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_Q_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
-    "droppedneedle_catalog::local::view::tallies::sql::VIEW_ALBUM_FORMATS [Everything|RestAlbums|Nobody]",
-    "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_OVERFETCH_PAGE [Everything|WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|NotMineOwn|NotMineWhole|NotMine|Nobody]",
+    "droppedneedle_catalog::local::view::tallies::sql::VIEW_ALBUM_FORMATS [Everything|WalkSongs|RestAlbums|RestSongs|Nobody]",
+    "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_OVERFETCH_PAGE [Everything|WalkOwn|WalkOwnIn|WalkOwnSongs|WalkWhole|WalkWholeNotIn|WalkWholeSongs|NotMineOwn|NotMineOwnSongs|NotMineWhole|NotMineWholeSongs|NotMine|Nobody]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::artists::sql::VIEW_ARTIST_COUNT_PAGE [LessRestAlbums]",
     "droppedneedle_catalog::local::view::tallies::sql::VIEW_DECADE_COVER [RestAlbums]",
@@ -10467,10 +10629,13 @@ const VIEW_ALBUM_WALKS: &[&str] = &[
     "droppedneedle_catalog::local::view::sql::VIEW_RECENT_ALBUM_IDS",
 ];
 
-/// The genres' `Everything` combination, which is `GENRES`, plus the lean
-/// narrowed track walks (`Walk*|Rest`) that stop at a full page on their sort index.
+/// The genres' `Everything` combination, which is `GENRES`, the tallies of
+/// someone who took out or lacks single songs, which test song by song
+/// (`*Songs`), plus the lean narrowed track walks (`Walk*|Rest`) that stop at
+/// a full page on their sort index.
 const VIEW_TRACK_WALKS: &[&str] = &[
-    "droppedneedle_catalog::local::view::tallies::sql::VIEW_GENRES [Everything]",
+    "droppedneedle_catalog::local::view::tallies::sql::VIEW_GENRES [Everything|WalkSongs|RestSongs]",
+    "droppedneedle_catalog::local::view::tallies::sql::VIEW_TRACK_FORMATS [WalkSongs|RestSongs]",
     "droppedneedle_catalog::local::view::tracks::sql::VIEW_TRACK_FEW_REMOVED_OFFSET_PAGE [WalkWholeNotIn]",
     "droppedneedle_catalog::local::view::tracks::sql::VIEW_TRACK_FORMAT_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::tracks::sql::VIEW_TRACK_KEY_AT [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
@@ -14980,6 +15145,14 @@ const NO_VIEW: &[(&[&str], &str)] = &[
         "acquisition decides what the server holds",
     ),
     (
+        &[
+            "droppedneedle_library::holdings::sql::TAKEN_OUT_BY_ALL",
+            "droppedneedle_acquire::flows::sql::KEPT_SONGS",
+            "droppedneedle_acquire::flows::sql::UNHELD_SINCE",
+        ],
+        "the clean-up looks for songs no library has",
+    ),
+    (
         &["droppedneedle_acquire::requests::sql::LIBRARY_BYTES"],
         "the storage quota counts the server",
     ),
@@ -14988,8 +15161,8 @@ const NO_VIEW: &[(&[&str], &str)] = &[
         "the storage quota counts a person's downloads",
     ),
     (
-        &["droppedneedle_acquire::requests::sql::TASK_PLACED_ALBUMS"],
-        "a landing reads the albums its task placed",
+        &["droppedneedle_acquire::requests::sql::TASK_PLACED"],
+        "a landing reads the songs its task placed",
     ),
     (
         &[
@@ -14997,10 +15170,12 @@ const NO_VIEW: &[(&[&str], &str)] = &[
             "droppedneedle_acquire::requests::sql::ALBUMS_TO_ADD",
             "droppedneedle_acquire::requests::sql::LIVE_ALBUMS",
             "droppedneedle_acquire::requests::sql::ALBUM_TITLE",
+            "droppedneedle_acquire::requests::sql::HELD_SONGS",
+            "droppedneedle_acquire::requests::sql::END_SONG_WAITS",
             "droppedneedle_acquire::requests::sql::LIBRARY_ADDS",
             "droppedneedle_acquire::requests::sql::LIBRARY_ADDS_PEOPLE",
         ],
-        "the held door and a person's Add read albums by id, and the Approvals card reads \
+        "the held door and a person's Add or Remove read albums and songs by id, and the Approvals card reads \
          asks by person, whatever anyone's library shows",
     ),
     (
@@ -15015,6 +15190,7 @@ const NO_VIEW: &[(&[&str], &str)] = &[
     (
         &[
             "droppedneedle_catalog::local::admin_library::sql::SEED_ALBUMS",
+            "droppedneedle_catalog::local::admin_library::sql::SEED_SONGS",
             "droppedneedle_catalog::local::admin_library::sql::ALBUM_PEOPLE",
             "droppedneedle_catalog::local::admin_library::sql::HELD_ALBUM_IDS",
         ],
@@ -15379,8 +15555,8 @@ fn every_library_read_keeps_the_readers_view() {
 }
 
 /// Reads whose rows come from a person's plays, ratings, follows, taste,
-/// picks, Discover and event feeds, recording ids or search keys, which the sentinel
-/// does not seed: each still keeps only its album whenever it answers.
+/// picks, Discover and event feeds, recording ids, search keys or songs taken out one by
+/// one, which the sentinel does not seed: each still keeps only its album whenever it answers.
 const QUIET: &[&str] = &[
     "::A_YEAR_AGO",
     "::DECADE",
@@ -15413,6 +15589,8 @@ const QUIET: &[&str] = &[
     "::PLAYER_KEYED_TRACKS_PLAYED",
     "::PLAYER_TRACKS_OF_RECORDINGS",
     "::VIEW_TRACKS_FROM",
+    "::HIDDEN_AMONG",
+    "::HIDDEN_ON_ALBUMS",
 ];
 
 /// Where each bind `?` or `?N` of `text` sits, outside quoted literals,
@@ -15450,11 +15628,12 @@ fn label_items(label: &str) -> Vec<&str> {
 
 /// Which albums a statement keeps, from the view choice in its label: the
 /// rule, and whether a whole library and an own one each pick it. A plain
-/// statement (no label) keeps the person's albums.
+/// statement (no label) keeps the person's albums. A `*Songs` choice keeps
+/// the albums its plain one does.
 fn label_keeps(label: &str) -> Option<(&'static str, bool, bool)> {
     let kept = label_items(label)
         .into_iter()
-        .filter_map(|item| match item {
+        .filter_map(|item| match item.replace("Songs", "").as_str() {
             "Mine" | "Walk" => Some(("Mine", true, true)),
             "Members" | "MembersOfYears" | "PlayerMembers" | "LessRestAlbums" | "WalkOwn"
             | "WalkOwnIn" => Some(("Mine", true, false)),
@@ -15870,4 +16049,200 @@ fn sentinel_sees_only_its_album(kept: &[(String, String, String)]) {
     drop(grid_stmt);
     db.execute_batch("ROLLBACK TO rule_grid; RELEASE rule_grid")
         .expect("grid rollback");
+}
+
+/// 0239 adds nullable `sample_rate`, `bit_depth`, and `bit_rate` columns to
+/// `acquire_held_files`: pre-migration rows survive with NULL specs and new
+/// inserts store integer audio properties.
+#[test]
+fn held_audio_specs_upgrade_preserves_existing_rows() {
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 239)
+        .expect("migration 0239 must be registered");
+    let connection = migrate(
+        Connection::open_in_memory().unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO auth_users (id, display_name, created_at) VALUES ('u1', 'One', 1);
+             INSERT INTO acquire_held_entries (id, user_id, origin, group_key, state, created_at, expires_at)
+             VALUES (1, 'u1', 'download', 'album:rg-1', 'held', 100, 200);
+             INSERT INTO acquire_held_files (id, entry_id, root, path, original_name, file_format, source, reason, state, created_at)
+             VALUES (10, 1, 'held', '10.flac', '01.flac', 'flac', 'soulseek', 'weak_match', 'held', 100);",
+        )
+        .unwrap();
+
+    let connection = migrate(connection, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 239);
+
+    let pre: (Option<String>, Option<i64>, Option<i64>, Option<i64>) = connection
+        .query_row(
+            "SELECT file_format, sample_rate, bit_depth, bit_rate FROM acquire_held_files WHERE id = 10",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        pre,
+        (Some("flac".to_owned()), None, None, None),
+        "pre-0239 held row survives with NULL audio specs"
+    );
+
+    connection
+        .execute(
+            "INSERT INTO acquire_held_files (id, entry_id, root, path, original_name, file_format, source, reason, state, created_at, sample_rate, bit_depth, bit_rate)
+             VALUES (11, 1, 'held', '11.flac', '02.flac', 'flac', 'soulseek', 'weak_match', 'held', 101, 48000, 24, 1520)",
+            [],
+        )
+        .unwrap();
+    let post: (Option<i64>, Option<i64>, Option<i64>) = connection
+        .query_row(
+            "SELECT sample_rate, bit_depth, bit_rate FROM acquire_held_files WHERE id = 11",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(post, (Some(48_000), Some(24), Some(1520)));
+}
+
+/// 0240 leaves everyone the songs they had: no row but for the songs of an
+/// album someone had taken out, and its triggers keep up from there.
+#[test]
+fn per_track_libraries_upgrade_keeps_everyones_songs() {
+    let dir = ScratchDir::new("per-track-libraries-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 240)
+        .expect("migration 240");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let track = |id: &str, album: &str, imported_at: i64| {
+        format!(
+            "INSERT INTO local_tracks (id, local_album_id, root_id, file_path,
+                 relative_path, path_hash, file_size_bytes, file_mtime_ns,
+                 stat_revision, title, title_folded, album_title, album_title_folded,
+                 file_format, availability, ingest_source, imported_at, membership_source)
+             VALUES ('{id}', '{album}', 'r', '{id}', '{id}', '{id}', 1000, 1, '1:1', '{id}',
+                 '{id}', 'A', 'a', 'flac', 'indexed', 'scan', {imported_at}, 'automatic');"
+        )
+    };
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO auth_users (id, display_name, created_at, library_mode)
+               VALUES ('whole', 'W', 1, 'whole'), ('own', 'O', 1, 'own');
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_id, grouping_source, created_at, updated_at)
+               SELECT value, 'r', value, 'A', 'a', '00000000-0000-4000-8000-000000000002',
+                 'automatic', 1, 1 FROM json_each('[\"a1\",\"a2\"]');
+             {} {} {} {}
+             INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at)
+               VALUES ('whole', 'a1', 'removed', 10), ('own', 'a1', 'added', 5);",
+            track("t1", "a1", 1),
+            track("t2", "a1", 10),
+            track("later", "a1", 11),
+            track("t4", "a2", 1),
+        ))
+        .unwrap();
+    let rows = |connection: &Connection| {
+        let mut rows = ["auth_users", "local_tracks"]
+            .map(|table| table_rows(connection, table, "*"))
+            .concat();
+        rows.extend(texts(
+            connection,
+            "SELECT user_id || ' ' || local_album_id || ' ' || state || ' ' || changed_at \
+             FROM library_user_albums ORDER BY 1",
+            [],
+        ));
+        rows
+    };
+    let before = rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 240);
+    assert_eq!(rows(&connection), before);
+    let marks = || {
+        texts(
+            &connection,
+            "SELECT user_id || ' ' || local_track_id || ' ' || state || ' ' || changed_at \
+             || ' ' || by_album FROM library_user_track_marks ORDER BY 1",
+            [],
+        )
+    };
+    assert_eq!(marks(), ["whole t1 removed 10 1", "whole t2 removed 10 1"]);
+    for empty in [
+        "library_user_partial_albums",
+        "library_track_moves",
+        "acquire_wait_origins",
+    ] {
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {empty}")),
+            0,
+            "{empty}"
+        );
+    }
+
+    let revision =
+        "SELECT COALESCE((SELECT revision FROM library_user_stats WHERE user_id = 'own'), 0)";
+    let was = scalar(&connection, revision);
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO library_user_partial_albums (user_id, local_album_id) VALUES ('own', 'a1');
+             {}
+             UPDATE local_tracks SET local_album_id = 'a2' WHERE id = 't1';",
+            track("new", "a1", 20)
+        ))
+        .unwrap();
+    assert_eq!(
+        marks()[0],
+        "own new absent 0 0",
+        "a song new on a part is not in it"
+    );
+    assert!(scalar(&connection, revision) > was, "the library moved on");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT local_track_id || ' ' || from_album_id FROM library_track_moves",
+            []
+        ),
+        ["t1 a1"]
+    );
+}
+
+/// 0241 adds the empty list of songs nobody has, whose rows go with their
+/// song.
+#[test]
+fn unheld_songs_upgrade_adds_one_empty_table() {
+    let dir = ScratchDir::new("unheld-songs-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 241)
+        .expect("migration 241");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let before = schema_rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 241);
+    let mut after = schema_rows(&connection);
+    after.retain(|row| row.1 != "acquire_unheld_songs");
+    assert_eq!(after, before);
+    assert_eq!(
+        scalar(&connection, "SELECT COUNT(*) FROM acquire_unheld_songs"),
+        0
+    );
 }

@@ -141,6 +141,6 @@ pub(crate) fn artists_by_folded_name(rule: MineRule) -> String {
              SELECT 1 FROM local_track_artists lta \
              CROSS JOIN local_tracks lt ON lt.id = lta.local_track_id \
              WHERE lta.local_artist_id = a.id AND lt.availability = 'indexed'{} ))",
-        rule.on("lt", "local_album_id")
+        rule.on_track("lt")
     )
 }

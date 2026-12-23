@@ -3119,6 +3119,54 @@
         ]
       }
     },
+    "/api/v3/admin/users/library/albums/from-view": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Add every album matching the \"In nobody's library\" view (filtered by the\nactive search, filters and Smart Rules, minus optional unticked exceptions)\nto 1-50 accounts. Writes in chunks of 100 so large libraries stay responsive;\neach changed account hears `library_changed` once.",
+        "operationId": "add_to_libraries_from_view",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminLibraryAddFromView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Counts of albums and accounts updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminLibraryBulkAddResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid filter, account count, or exclusion count (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v3/admin/users/library/albums/{album_id}": {
       "get": {
         "tags": [
@@ -16033,7 +16081,7 @@
             }
           },
           "409": {
-            "description": "The edition changed since the plan was read (STALE_REVISION), the library is busy or off, or a file is outside the library folders",
+            "description": "Someone else has a picked file in their library (OTHERS_HAVE_IT), the edition changed since the plan was read (STALE_REVISION), the library is busy or off, or a file is outside the library folders",
             "content": {
               "application/json": {
                 "schema": {
@@ -18440,6 +18488,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "for_everyone",
+            "in": "query",
+            "description": "Remove it even when someone else has it in their library. An admin's\nword only: ignored for anyone else, who is refused (OTHERS_HAVE_IT).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -18494,7 +18551,7 @@
             }
           },
           "409": {
-            "description": "The album or its tracks changed since the values sent, the library is busy or off, or a file is outside the library folders",
+            "description": "Someone else has the album or a song of it in their library (OTHERS_HAVE_IT), it changed since the values sent, the library is busy or off, or a file is outside the library folders",
             "content": {
               "application/json": {
                 "schema": {
@@ -22697,6 +22754,243 @@
         ]
       }
     },
+    "/api/v3/library/management/albums/{local_album_id}/genre-editor": {
+      "get": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Read the assisted album genre editor context for one local album without\nmaking any outbound network requests.",
+        "operationId": "get_album_genre_editor",
+        "parameters": [
+          {
+            "name": "local_album_id",
+            "in": "path",
+            "description": "Local album id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Album genre editor context",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlbumGenreEditorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Album not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/albums/{local_album_id}/genre-editor/apply": {
+      "post": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Apply ordered genres (or reset saved overrides) to one album or across all\nwritable albums by its album artist.",
+        "operationId": "apply_album_genres",
+        "parameters": [
+          {
+            "name": "local_album_id",
+            "in": "path",
+            "description": "Local album id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyAlbumGenresRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Album or artist genre apply started or completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyAlbumGenresResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid genre edit request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Album not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale revision or album cannot be written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/albums/{local_album_id}/genre-editor/fetch-suggestions": {
+      "post": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Explicitly fetch uncached MusicBrainz and ListenBrainz genre suggestions for\none local album at user-initiated priority.",
+        "operationId": "fetch_album_genre_suggestions",
+        "parameters": [
+          {
+            "name": "local_album_id",
+            "in": "path",
+            "description": "Local album id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Refreshed MB and LB genre suggestions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlbumGenreSuggestionsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Album not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v3/library/management/automatic/skipped": {
       "get": {
         "tags": [
@@ -22931,6 +23225,461 @@
           },
           "409": {
             "description": "Settings or library folders changed, or the library is off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/genres/albums": {
+      "get": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Keyset-paged album genre cleanup queue for Library Management -> Genres.",
+        "operationId": "list_management_genre_albums",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "Filter bucket (`needs_review`, `all`, `untagged`, `unmapped`, `mixed`, `overridden`).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Filter buckets for the album genre cleanup queue.",
+              "enum": [
+                "needs_review",
+                "all",
+                "untagged",
+                "unmapped",
+                "mixed",
+                "overridden"
+              ]
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Optional case-insensitive substring search over album title or artist name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "root_id",
+            "in": "query",
+            "description": "Limit to albums inside this library folder.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "profile_id",
+            "in": "query",
+            "description": "Evaluate unmapped status under this profile id.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum albums per page (1..=100, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque keyset cursor returned as `next_cursor` by the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Album genre cleanup queue page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_GenreCleanupAlbumRow"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cursor or unknown profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/genres/catalog": {
+      "get": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Audit every distinct genre tag currently in the library and show what the\nevaluating profile's rules produce for each tag.",
+        "operationId": "get_management_genres_catalog",
+        "parameters": [
+          {
+            "name": "profile_id",
+            "in": "query",
+            "description": "Evaluate under this profile id (overrides `root_id`'s assigned profile).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "root_id",
+            "in": "query",
+            "description": "Limit the library genre audit to tracks inside this library folder.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Library genre catalog audit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryGenreCatalogResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/genres/export": {
+      "post": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Export either the profile's genre rules or the library's current genre list\nas a JSON or YAML file.",
+        "operationId": "export_management_genre_rules",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenreExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Exported genre rules or library template",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenreExportResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown profile or invalid export request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/genres/import": {
+      "post": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Parse JSON or YAML genre rules (DroppedNeedle v1, beets `genres-tree.yaml`,\nor flat source/group maps) into normalized rules ready for the draft editor.",
+        "operationId": "import_management_genre_rules",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenreImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Parsed genre rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenreRulesImportResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or YAML rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/genres/preview": {
+      "post": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "Evaluate draft genre rules on a pasted genre list and optionally against\nthe live library genre catalog without writing anything.",
+        "operationId": "preview_management_genres",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenrePreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Draft genre rules preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenrePreviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid preview request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/management/genres/starters": {
+      "get": {
+        "tags": [
+          "library management"
+        ],
+        "summary": "List curated editable starter packs for genre collapsing and mapping.",
+        "operationId": "list_management_genre_starters",
+        "responses": {
+          "200": {
+            "description": "Curated genre starter packs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenreStarterPacksResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -29069,6 +29818,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "for_everyone",
+            "in": "query",
+            "description": "Remove it even when someone else has it in their library. An admin's\nword only: ignored for anyone else, who is refused (OTHERS_HAVE_IT).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -29123,7 +29881,7 @@
             }
           },
           "409": {
-            "description": "The track changed since the revision sent, the library is busy or off, or the file is outside the library folders",
+            "description": "Someone else has the track in their library (OTHERS_HAVE_IT), it changed since the revision sent, the library is busy or off, or the file is outside the library folders",
             "content": {
               "application/json": {
                 "schema": {
@@ -31550,7 +32308,7 @@
         "tags": [
           "library"
         ],
-        "summary": "Take albums out of the caller's library.\n`DELETE /api/v3/me/library/albums`. 1-100 album ids. Files never move:\nthe albums stay on the server, and Add brings them back. An ask still\nwaiting for an admin is cancelled. Ids the server holds nothing of are\nleft out.",
+        "summary": "Take albums out of the caller's library.\n`DELETE /api/v3/me/library/albums`. 1-100 album ids. Files never move:\nthe albums stay on the server, and Add brings them back. An ask still\nwaiting for an admin is cancelled. Ids the server holds nothing of are\nleft out. Answers what the caller had of each album, which\n`POST /api/v3/me/library/restore` puts back.",
         "operationId": "remove_from_library_handler",
         "requestBody": {
           "content": {
@@ -31563,8 +32321,15 @@
           "required": true
         },
         "responses": {
-          "204": {
-            "description": "Removed"
+          "200": {
+            "description": "Removed; what the caller had of each",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryRemoveResponse"
+                }
+              }
+            }
           },
           "400": {
             "description": "No album ids, or more than 100 (INVALID_INPUT)",
@@ -31578,6 +32343,206 @@
           },
           "404": {
             "description": "The server holds none of the albums named (NOT_FOUND)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/library/albums/from-view": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Add every album on the server not yet in the caller's library matching the\nactive search, filters and Smart Rules (minus optional unticked exceptions).\nWrites in chunks of 100 without filing background downloads for partial\ncopies; for a restricted account, matching albums land as asks waiting for\nan administrator.",
+        "operationId": "add_my_library_from_view",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MyLibraryAddFromView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "How many albums joined or await approval",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyLibraryBulkAddResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid filter or exclusion count (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/library/restore": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Undo taking albums out of the caller's library.\n`POST /api/v3/me/library/restore`. The entries\n`DELETE /api/v3/me/library/albums` answered, 1-100: a whole album comes\nback without the songs the caller had taken out of it, a part with the\nsongs it had. Nothing downloads. It waits for an admin when the\ncaller's adds need approval.",
+        "operationId": "restore_to_library_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryRestore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryAddResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No albums, or more than 100 (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/library/tracks": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Add songs the server holds to the caller's library.\n`POST /api/v3/me/library/tracks`. 1-500 track ids. Only those songs\njoin: an album the caller had nothing of shows with them alone, and\nsongs that reach it later stay out. Nothing downloads. They wait for an\nadmin when the caller's adds need approval.",
+        "operationId": "add_tracks_to_library_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryTrackIds"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryTracksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No track ids, or more than 500 (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Take songs out of the caller's library.\n`DELETE /api/v3/me/library/tracks`. 1-500 track ids. Files never move\nand nobody else's library changes; the rest of the album stays. Adding\nthe songs, or the whole album, brings them back.",
+        "operationId": "remove_tracks_from_library_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryTrackIds"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryTracksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No track ids, or more than 500 (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The server knows none of the songs named (NOT_FOUND)",
             "content": {
               "application/json": {
                 "schema": {
@@ -34674,6 +35639,115 @@
           },
           "404": {
             "description": "No such playlist the caller may edit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/playlists/{playlist_id}/request-tracks": {
+      "post": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Ask for the playlist's missing songs individually (including missing songs\non partially owned albums), or with `entry_ids` for those ticked entries\nonly. When every eligible song already has a recording MBID, files inline\nwith zero MusicBrainz calls; otherwise queues a background resolution job.",
+        "operationId": "request_tracks_handler",
+        "parameters": [
+          {
+            "name": "playlist_id",
+            "in": "path",
+            "description": "Playlist id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaylistTrackRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Filed inline or queued in the background",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaylistTrackRequestResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The idempotency key is not a UUID, another press's, or entry_ids is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Storage full (STORAGE_FULL)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such playlist the caller may edit, or none of entry_ids belong to it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A bulk song request is already running for this playlist (TRACK_REQUEST_RUNNING)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request quota spent (QUOTA_EXCEEDED)",
             "content": {
               "application/json": {
                 "schema": {
@@ -39085,7 +40159,7 @@
             }
           },
           "400": {
-            "description": "More than 100 ids (INVALID_INPUT)",
+            "description": "No ids, or more than 50,000 (INVALID_INPUT)",
             "content": {
               "application/json": {
                 "schema": {
@@ -45188,6 +46262,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid OIDC sign-in text",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -48892,6 +49976,40 @@
           }
         }
       },
+      "AdminLibraryAddFromView": {
+        "type": "object",
+        "description": "Bulk admin add of every album matching the \"In nobody's library\" view\n(minus optional unticked exceptions) to 1-50 accounts.",
+        "required": [
+          "user_ids"
+        ],
+        "properties": {
+          "exclude_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Local album ids to leave out (0-1000)."
+          },
+          "filter": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AlbumSelectionFilter"
+              }
+            ],
+            "description": "Active album list filters."
+          },
+          "user_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Account ids, 1-50."
+          }
+        }
+      },
       "AdminLibraryAddResponse": {
         "type": "object",
         "description": "What an admin add did: each named account and album, accounts in the\norder given, each with the albums in the order given. Unknown accounts\nare left out.",
@@ -48905,6 +50023,35 @@
               "$ref": "#/components/schemas/PersonAlbumPlace"
             },
             "description": "Each account and album and where it stands now."
+          }
+        }
+      },
+      "AdminLibraryBulkAddResponse": {
+        "type": "object",
+        "description": "What a bulk admin add from \"In nobody's library\" did.",
+        "required": [
+          "albums",
+          "users",
+          "added"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total account-album entries added or updated.",
+            "minimum": 0
+          },
+          "albums": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Matching albums considered after exclusions.",
+            "minimum": 0
+          },
+          "users": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Existing accounts whose library changed.",
+            "minimum": 0
           }
         }
       },
@@ -49020,6 +50167,12 @@
             "format": "int64",
             "description": "Store-prune cadence hours.",
             "default": 6
+          },
+          "unheld_songs_retention_days": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Days until a song people took out of their libraries, and nobody has\nany more, goes to the recycle bin. 0 keeps every song.",
+            "default": 0
           }
         }
       },
@@ -49461,6 +50614,247 @@
               "$ref": "#/components/schemas/AlbumFormatCount"
             },
             "description": "Formats by descending album count, name tiebreak."
+          }
+        }
+      },
+      "AlbumGenreEditorResponse": {
+        "type": "object",
+        "description": "Read model for the assisted album genre editor modal (zero outbound HTTP).",
+        "required": [
+          "local_album_id",
+          "title",
+          "has_cover",
+          "root_id",
+          "profile_id",
+          "profile_name",
+          "settings_revision",
+          "policy_revision",
+          "track_count",
+          "formats",
+          "has_id3v23_mp3",
+          "matched",
+          "can_reset_to_rules",
+          "current_genres",
+          "proposed_genres",
+          "excluded_by_limit",
+          "mixed_across_tracks",
+          "track_genres",
+          "album_override_values",
+          "track_override_count",
+          "musicbrainz_cache_state",
+          "listenbrainz_cache_state",
+          "musicbrainz_suggestions",
+          "listenbrainz_suggestions",
+          "canonical_genres",
+          "artist_album_count",
+          "artist_writable_album_count",
+          "artist_skipped_album_count",
+          "artist_writable_track_count"
+        ],
+        "properties": {
+          "album_artist_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "album_artist_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "album_override_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "album_override_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagementOverrideMode"
+              }
+            ]
+          },
+          "album_override_row_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "album_override_values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "artist_album_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "artist_skipped_album_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "artist_writable_album_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "artist_writable_track_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "can_reset_to_rules": {
+            "type": "boolean"
+          },
+          "canonical_genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "current_genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "excluded_by_limit": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "has_cover": {
+            "type": "boolean"
+          },
+          "has_id3v23_mp3": {
+            "type": "boolean"
+          },
+          "listenbrainz_cache_state": {
+            "$ref": "#/components/schemas/GenreSuggestionState"
+          },
+          "listenbrainz_suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreSuggestionItem"
+            }
+          },
+          "local_album_id": {
+            "type": "string"
+          },
+          "matched": {
+            "type": "boolean"
+          },
+          "mixed_across_tracks": {
+            "type": "boolean"
+          },
+          "musicbrainz_cache_state": {
+            "$ref": "#/components/schemas/GenreSuggestionState"
+          },
+          "musicbrainz_suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreSuggestionItem"
+            }
+          },
+          "policy_revision": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "profile_name": {
+            "type": "string"
+          },
+          "proposed_genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "release_group_mbid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release_mbid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "root_id": {
+            "type": "string"
+          },
+          "settings_revision": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "track_genres": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlbumTrackGenreSummary"
+            }
+          },
+          "track_override_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "AlbumGenreSuggestionsResponse": {
+        "type": "object",
+        "description": "On-demand refreshed suggestions from MusicBrainz and ListenBrainz.",
+        "required": [
+          "musicbrainz_cache_state",
+          "listenbrainz_cache_state",
+          "musicbrainz_suggestions",
+          "listenbrainz_suggestions"
+        ],
+        "properties": {
+          "listenbrainz_cache_state": {
+            "$ref": "#/components/schemas/GenreSuggestionState"
+          },
+          "listenbrainz_suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreSuggestionItem"
+            }
+          },
+          "musicbrainz_cache_state": {
+            "$ref": "#/components/schemas/GenreSuggestionState"
+          },
+          "musicbrainz_suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreSuggestionItem"
+            }
           }
         }
       },
@@ -50145,6 +51539,150 @@
         },
         "additionalProperties": false
       },
+      "AlbumSelectionFilter": {
+        "type": "object",
+        "description": "Album list filters carried by a bulk add-from-view request. Mirrors the\nfilter fields of [`AlbumQuery`]; the view itself is fixed by the route.",
+        "properties": {
+          "artist_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Restrict to one album artist."
+          },
+          "decade": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Restrict to one decade start year, e.g. 1990."
+          },
+          "favorites": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Only the caller's favourites."
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Restrict to one primary track format, e.g. `flac`."
+          },
+          "format_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FormatMode"
+              }
+            ],
+            "description": "Default `with`."
+          },
+          "formats": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary track formats, comma-separated, e.g. `flac,mp3`."
+          },
+          "genre": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Restrict to albums holding an indexed track tagged with this genre."
+          },
+          "lossless": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Restrict to albums whose primary track format is lossless (`true`) or lossy (`false`)."
+          },
+          "min_tracks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Only albums with at least this many indexed tracks, 1-10000.",
+            "minimum": 0
+          },
+          "missing_tracks": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Only copies whose accepted edition has tracks no file holds."
+          },
+          "q": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Title/artist substring filter, case folded."
+          },
+          "rating": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Only albums the caller rated, 1-5 stars.",
+            "minimum": 0
+          },
+          "rating_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RatingMode"
+              }
+            ],
+            "description": "Default `at_least`."
+          },
+          "rule_group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "JSON-encoded compound rule group (`AlbumRuleGroup`, max 4096 bytes, 1-8 rules)."
+          },
+          "tracks_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TracksMode"
+              }
+            ],
+            "description": "Default `at_least`."
+          },
+          "year_from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Restrict to albums released in or after this year (1800-2100)."
+          },
+          "year_to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Restrict to albums released in or before this year (1800-2100)."
+          }
+        }
+      },
       "AlbumTrack": {
         "type": "object",
         "description": "One track on an album page.",
@@ -50199,6 +51737,43 @@
           "title": {
             "type": "string",
             "description": "Track title."
+          }
+        }
+      },
+      "AlbumTrackGenreSummary": {
+        "type": "object",
+        "description": "Per-track current genre summary for an album.",
+        "required": [
+          "local_track_id",
+          "disc_number",
+          "track_number",
+          "title",
+          "genres",
+          "has_track_override"
+        ],
+        "properties": {
+          "disc_number": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "has_track_override": {
+            "type": "boolean"
+          },
+          "local_track_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "track_number": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -50424,6 +51999,13 @@
             "type": "boolean",
             "description": "True when the caller favorited this album."
           },
+          "folder_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Library-relative folder path of the album's files (parent directory\nof its first indexed track, or file name at library root). Set on\nalbum detail and copy listings for administrators only."
+          },
           "format": {
             "type": [
               "string",
@@ -50446,6 +52028,15 @@
           "is_compilation": {
             "type": "boolean",
             "description": "True for compilations and various-artists sets."
+          },
+          "mine_track_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How many of them the caller's library holds, when that is fewer though\nthe album is `yours`: they have only some of its songs, or took some\nout.",
+            "minimum": 0
           },
           "place": {
             "$ref": "#/components/schemas/LibraryPlace",
@@ -51155,6 +52746,87 @@
           }
         }
       },
+      "ApplyAlbumGenresRequest": {
+        "type": "object",
+        "description": "Request body to apply genres to one album or across an album artist.",
+        "required": [
+          "mode",
+          "expected_settings_revision",
+          "expected_policy_revision"
+        ],
+        "properties": {
+          "expected_policy_revision": {
+            "type": "string"
+          },
+          "expected_settings_revision": {
+            "type": "string"
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ManagementTagEditMode"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/GenreEditScope"
+          }
+        }
+      },
+      "ApplyAlbumGenresResponse": {
+        "type": "object",
+        "description": "Outcome of applying genres to an album or artist.",
+        "required": [
+          "job_id",
+          "operation_row_revision",
+          "state",
+          "scope",
+          "affected_album_count",
+          "affected_track_count",
+          "skipped_albums",
+          "existing"
+        ],
+        "properties": {
+          "affected_album_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "affected_track_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "existing": {
+            "type": "boolean"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "operation_row_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/GenreEditScope"
+          },
+          "skipped_albums": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedGenreAlbum"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/OperationState"
+          }
+        }
+      },
       "ApplyResult": {
         "type": "string",
         "description": "What Apply did with a finding.",
@@ -51291,10 +52963,11 @@
       },
       "ApprovalCard": {
         "type": "object",
-        "description": "One press's albums waiting for approval, decided together.",
+        "description": "One press's albums or songs waiting for approval, decided together.",
         "required": [
           "id",
           "source",
+          "request_kind",
           "name",
           "requester_name",
           "created_at",
@@ -51315,11 +52988,15 @@
             "items": {
               "$ref": "#/components/schemas/ApprovalCardItem"
             },
-            "description": "Every waiting album, in the press's order."
+            "description": "Every waiting item, in the press's order."
           },
           "name": {
             "type": "string",
             "description": "The playlist's name when it was pressed."
+          },
+          "request_kind": {
+            "$ref": "#/components/schemas/RequestKind",
+            "description": "Whether this card holds albums or individual songs."
           },
           "requester_name": {
             "type": "string",
@@ -51332,21 +53009,29 @@
           "waiting": {
             "type": "integer",
             "format": "int32",
-            "description": "Albums still waiting.",
+            "description": "Items still waiting.",
             "minimum": 0
           }
         }
       },
       "ApprovalCardItem": {
         "type": "object",
-        "description": "One album waiting for approval on a card.",
+        "description": "One album or song waiting for approval on a card.",
         "required": [
           "musicbrainz_id",
+          "release_group_mbid",
           "title",
           "artist_name",
           "cover_url"
         ],
         "properties": {
+          "album_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Album title for track cards; `None` for album cards."
+          },
           "artist_name": {
             "type": "string",
             "description": "Artist name."
@@ -51357,7 +53042,11 @@
           },
           "musicbrainz_id": {
             "type": "string",
-            "description": "MusicBrainz release-group id."
+            "description": "MusicBrainz release-group id for album cards, or recording id for track\ncards. This is the id sent in [`CardDecision::approve`]."
+          },
+          "release_group_mbid": {
+            "type": "string",
+            "description": "MusicBrainz release-group id of the item's album (used for album covers\nand cache invalidation on both album and track cards)."
           },
           "song_count": {
             "type": [
@@ -51365,12 +53054,12 @@
               "null"
             ],
             "format": "int32",
-            "description": "How many of the playlist's songs it carries.",
+            "description": "How many of the playlist's songs it carries (album cards only).",
             "minimum": 0
           },
           "title": {
             "type": "string",
-            "description": "Album title."
+            "description": "Album title for album cards, or song title for track cards."
           }
         }
       },
@@ -53186,6 +54875,20 @@
           "oidc_auto_redirect": {
             "type": "boolean",
             "description": "The login page starts OIDC sign-in at once (`/login?local` still\nshows the other methods); never true while `oidc` is false."
+          },
+          "oidc_button_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Custom SSO sign-in button label; omitted while `oidc` is false or blank."
+          },
+          "oidc_login_description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Custom intro line above the SSO button; omitted while `oidc` is false or blank."
           },
           "plex": {
             "type": "boolean",
@@ -55190,6 +56893,33 @@
               "$ref": "#/components/schemas/TrackEvidenceView"
             },
             "description": "How each of the album's files fits this release."
+          }
+        }
+      },
+      "CanonicalGenreBucket": {
+        "type": "object",
+        "description": "One resulting canonical genre bucket after applying rules across the library.",
+        "required": [
+          "name",
+          "album_count",
+          "track_count",
+          "source_count"
+        ],
+        "properties": {
+          "album_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -64300,7 +66030,7 @@
       },
       "GenreAlias": {
         "type": "object",
-        "description": "One genre alias.",
+        "description": "One genre alias (1-to-1 via `target`, or ordered 1-to-many via `targets`).",
         "properties": {
           "source": {
             "type": "string",
@@ -64309,8 +66039,16 @@
           },
           "target": {
             "type": "string",
-            "description": "Target label.",
+            "description": "Primary target label (equals `targets[0]` when `targets` is non-empty).",
             "default": ""
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered target labels when mapping one source to multiple genres.\nOmitted when empty (single-target rules) so existing profile revisions stay byte-identical.",
+            "default": []
           }
         }
       },
@@ -64371,6 +66109,108 @@
           }
         }
       },
+      "GenreCasing": {
+        "type": "string",
+        "description": "Display casing applied to projected genres.",
+        "enum": [
+          "vocabulary",
+          "title_case",
+          "preserve_input"
+        ]
+      },
+      "GenreCleanupAlbumRow": {
+        "type": "object",
+        "description": "One row in the Library Management -> Genres -> Album queue list.",
+        "required": [
+          "local_album_id",
+          "title",
+          "has_cover",
+          "root_id",
+          "track_count",
+          "current_genres",
+          "proposed_genres",
+          "excluded_by_limit",
+          "unmapped_genres",
+          "mixed_across_tracks",
+          "untagged",
+          "has_album_override",
+          "track_override_count"
+        ],
+        "properties": {
+          "album_artist_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "album_artist_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "excluded_by_limit": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "has_album_override": {
+            "type": "boolean"
+          },
+          "has_cover": {
+            "type": "boolean"
+          },
+          "local_album_id": {
+            "type": "string"
+          },
+          "mixed_across_tracks": {
+            "type": "boolean"
+          },
+          "proposed_genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "root_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "track_override_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unmapped_genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "untagged": {
+            "type": "boolean"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "GenreDetailResponse": {
         "type": "object",
         "description": "Owned plus popular rows behind one genre page.",
@@ -64419,6 +66259,119 @@
           }
         }
       },
+      "GenreEditScope": {
+        "type": "string",
+        "description": "Scope for applying an album genre edit.",
+        "enum": [
+          "album",
+          "artist"
+        ]
+      },
+      "GenreExportFormat": {
+        "type": "string",
+        "description": "Serialization format for genre rule exports.",
+        "enum": [
+          "yaml",
+          "json"
+        ]
+      },
+      "GenreExportKind": {
+        "type": "string",
+        "description": "Which document kind to export.",
+        "enum": [
+          "profile_rules",
+          "library_genres"
+        ]
+      },
+      "GenreExportRequest": {
+        "type": "object",
+        "description": "Request body to export genre rules or a library genre template.",
+        "properties": {
+          "format": {
+            "$ref": "#/components/schemas/GenreExportFormat"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GenreExportKind"
+          },
+          "profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "root_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GenreManagementSettings"
+              }
+            ],
+            "description": "Optional unsaved draft settings to export instead of the saved profile."
+          }
+        }
+      },
+      "GenreExportResponse": {
+        "type": "object",
+        "description": "Exported genre rules or library genre template text.",
+        "required": [
+          "filename",
+          "content_type",
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          }
+        }
+      },
+      "GenreImportFormat": {
+        "type": "string",
+        "description": "Detected input shape for an imported genre rules document.",
+        "enum": [
+          "droppedneedle_v1",
+          "beets_tree",
+          "flat_source_to_targets",
+          "flat_group_to_sources"
+        ]
+      },
+      "GenreImportMode": {
+        "type": "string",
+        "description": "How to interpret flat object maps during import.",
+        "enum": [
+          "auto",
+          "source_to_targets",
+          "group_to_sources"
+        ]
+      },
+      "GenreImportRequest": {
+        "type": "object",
+        "description": "Request body to parse JSON or YAML genre rules (DroppedNeedle v1, beets tree, or flat map).",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/GenreImportMode"
+          }
+        }
+      },
       "GenreLibrarySection": {
         "type": "object",
         "description": "Owned artists and albums for a genre.",
@@ -64455,6 +66408,40 @@
           }
         }
       },
+      "GenreListPreview": {
+        "type": "object",
+        "description": "Evaluation result for a list of genres under draft or saved rules.",
+        "required": [
+          "items",
+          "output_genres",
+          "excluded_by_limit",
+          "maximum_count"
+        ],
+        "properties": {
+          "excluded_by_limit": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenrePreviewItem"
+            }
+          },
+          "maximum_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "output_genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "GenreManagementSettings": {
         "type": "object",
         "description": "Genre management block.",
@@ -64479,6 +66466,20 @@
             "type": "boolean",
             "description": "Canonicalize labels.",
             "default": true
+          },
+          "casing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GenreCasing"
+              }
+            ],
+            "description": "Display casing applied to projected genres.\nOmitted while `Vocabulary` so existing profile revisions stay byte-identical.",
+            "default": "vocabulary"
+          },
+          "collapse_subgenres": {
+            "type": "boolean",
+            "description": "Roll MusicBrainz subgenres up to allowed or broad parent genres.\nOmitted while off so existing profile revisions stay byte-identical.",
+            "default": false
           },
           "denylist": {
             "type": "array",
@@ -64551,6 +66552,19 @@
           }
         }
       },
+      "GenreMatchSource": {
+        "type": "string",
+        "description": "Which mechanism produced a genre's preview outcome.",
+        "enum": [
+          "rule",
+          "loose_match",
+          "built_in_hierarchy",
+          "canonical",
+          "denylist",
+          "allowlist",
+          "unchanged"
+        ]
+      },
       "GenreMode": {
         "type": "string",
         "description": "Genre write mode.",
@@ -64594,6 +66608,97 @@
           }
         }
       },
+      "GenrePreviewItem": {
+        "type": "object",
+        "description": "Evaluation result for a single input genre label.",
+        "required": [
+          "input",
+          "outputs",
+          "status",
+          "source"
+        ],
+        "properties": {
+          "input": {
+            "type": "string"
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "$ref": "#/components/schemas/GenreMatchSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/GenrePreviewStatus"
+          }
+        }
+      },
+      "GenrePreviewRequest": {
+        "type": "object",
+        "description": "Request body to preview draft genre rules against a pasted list and/or library catalog.",
+        "required": [
+          "settings"
+        ],
+        "properties": {
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "include_catalog": {
+            "type": "boolean"
+          },
+          "profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "root_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings": {
+            "$ref": "#/components/schemas/GenreManagementSettings"
+          }
+        }
+      },
+      "GenrePreviewResponse": {
+        "type": "object",
+        "description": "Preview response for draft genre rules.",
+        "required": [
+          "preview"
+        ],
+        "properties": {
+          "catalog": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LibraryGenreCatalogResponse"
+              }
+            ]
+          },
+          "preview": {
+            "$ref": "#/components/schemas/GenreListPreview"
+          }
+        }
+      },
+      "GenrePreviewStatus": {
+        "type": "string",
+        "description": "Classification of one genre after evaluating a profile's genre rules.",
+        "enum": [
+          "mapped",
+          "unmapped",
+          "blocked"
+        ]
+      },
       "GenreRef": {
         "type": "object",
         "description": "One genre inside a section.",
@@ -64630,6 +66735,82 @@
           }
         }
       },
+      "GenreRulesImportResult": {
+        "type": "object",
+        "description": "Parsed genre rules ready to apply onto a profile draft.",
+        "required": [
+          "detected_format",
+          "aliases",
+          "warnings"
+        ],
+        "properties": {
+          "aliases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreAlias"
+            }
+          },
+          "allowlist": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "casing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GenreCasing"
+              }
+            ]
+          },
+          "collapse_subgenres": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "denylist": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "detected_format": {
+            "$ref": "#/components/schemas/GenreImportFormat"
+          },
+          "maximum_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "preferred_casing": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "GenreSource": {
         "type": "string",
         "description": "Genre source.",
@@ -64637,6 +66818,139 @@
           "musicbrainz",
           "listenbrainz",
           "existing_local"
+        ]
+      },
+      "GenreStarterPack": {
+        "type": "object",
+        "description": "One editable starter pack of genre rules an admin can apply or merge into a profile.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "collapse_subgenres",
+          "casing",
+          "maximum_count",
+          "aliases",
+          "allowlist",
+          "denylist",
+          "preferred_casing"
+        ],
+        "properties": {
+          "aliases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreAlias"
+            }
+          },
+          "allowlist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "casing": {
+            "$ref": "#/components/schemas/GenreCasing"
+          },
+          "collapse_subgenres": {
+            "type": "boolean"
+          },
+          "denylist": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "maximum_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preferred_casing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "GenreStarterPacksResponse": {
+        "type": "object",
+        "description": "Curated editable starter packs.",
+        "required": [
+          "packs"
+        ],
+        "properties": {
+          "packs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreStarterPack"
+            }
+          }
+        }
+      },
+      "GenreSuggestionItem": {
+        "type": "object",
+        "description": "One clickable suggestion pill from MusicBrainz or ListenBrainz.",
+        "required": [
+          "raw_name",
+          "mapped_outputs",
+          "status",
+          "source",
+          "curated"
+        ],
+        "properties": {
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "curated": {
+            "type": "boolean"
+          },
+          "mapped_outputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "raw_name": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/GenreSuggestionSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/GenrePreviewStatus"
+          }
+        }
+      },
+      "GenreSuggestionSource": {
+        "type": "string",
+        "description": "Upstream source for one genre suggestion pill.",
+        "enum": [
+          "musicbrainz",
+          "listenbrainz"
+        ]
+      },
+      "GenreSuggestionState": {
+        "type": "string",
+        "description": "Cache availability for one suggestion source on the album editor.",
+        "enum": [
+          "cached",
+          "uncached",
+          "unmatched",
+          "off",
+          "unavailable"
         ]
       },
       "GenreView": {
@@ -65124,6 +67438,22 @@
               "$ref": "#/components/schemas/HeldFileAction"
             }
           },
+          "bit_depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bit depth for lossless containers, when read from the file's header."
+          },
+          "bit_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Audio bitrate in kbps, when read from the file's header."
+          },
           "created_at": {
             "type": "integer",
             "format": "int64",
@@ -65223,6 +67553,14 @@
               "string",
               "null"
             ]
+          },
+          "sample_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Sample rate in Hz, when read from the file's header."
           },
           "source": {
             "type": "string",
@@ -67612,6 +69950,15 @@
             "type": "string",
             "description": "The album's cover route."
           },
+          "songs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many single songs of it they asked for; absent for the whole\nalbum.",
+            "minimum": 0
+          },
           "title": {
             "type": "string",
             "description": "Album title."
@@ -67739,6 +70086,128 @@
           "allowed": {
             "type": "boolean",
             "description": "True when the access setting admits the caller's role."
+          }
+        }
+      },
+      "LibraryGenreCatalogItem": {
+        "type": "object",
+        "description": "One distinct folded genre currently present in the library, with its raw\nspelling variants, exact album/track counts, and rule preview.",
+        "required": [
+          "folded_name",
+          "name",
+          "raw_spellings",
+          "variant_count",
+          "album_count",
+          "track_count",
+          "mapped_to",
+          "status",
+          "source"
+        ],
+        "properties": {
+          "album_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "folded_name": {
+            "type": "string"
+          },
+          "mapped_to": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "raw_spellings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "$ref": "#/components/schemas/GenreMatchSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/GenrePreviewStatus"
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "variant_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "LibraryGenreCatalogResponse": {
+        "type": "object",
+        "description": "Complete admin audit of library genres evaluated under one profile or draft.",
+        "required": [
+          "profile_id",
+          "profile_name",
+          "genres_enabled",
+          "genres_mode",
+          "total_library_genres",
+          "resulting_canonical_count",
+          "mapped_count",
+          "unmapped_count",
+          "blocked_count",
+          "items",
+          "canonical_buckets"
+        ],
+        "properties": {
+          "blocked_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "canonical_buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CanonicalGenreBucket"
+            }
+          },
+          "genres_enabled": {
+            "type": "boolean"
+          },
+          "genres_mode": {
+            "$ref": "#/components/schemas/GenreMode"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryGenreCatalogItem"
+            }
+          },
+          "mapped_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "profile_name": {
+            "type": "string"
+          },
+          "resulting_canonical_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "root_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_library_genres": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unmapped_count": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -69106,6 +71575,22 @@
           }
         }
       },
+      "LibraryRemoveResponse": {
+        "type": "object",
+        "description": "What a Remove took out: the albums that were in the caller's library.",
+        "required": [
+          "removed"
+        ],
+        "properties": {
+          "removed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemovedAlbum"
+            },
+            "description": "Each as it was, to undo the Remove with."
+          }
+        }
+      },
       "LibraryRemovedRoot": {
         "type": "object",
         "description": "A removed library root that still has indexed tracks in the catalog.",
@@ -69209,6 +71694,22 @@
               "$ref": "#/components/schemas/LibraryRestorableRoot"
             },
             "description": "Restorable roots, sorted by id."
+          }
+        }
+      },
+      "LibraryRestore": {
+        "type": "object",
+        "description": "Albums to put back as a Remove answered them, 1-100.",
+        "required": [
+          "albums"
+        ],
+        "properties": {
+          "albums": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemovedAlbum"
+            },
+            "description": "The `removed` entries of the Remove to undo."
           }
         }
       },
@@ -69517,6 +72018,38 @@
           }
         ],
         "description": "One held track on the album status view, judged against the upgrade\nsettings."
+      },
+      "LibraryTrackIds": {
+        "type": "object",
+        "description": "Songs to add to or take out of the caller's library, 1-500.",
+        "required": [
+          "track_ids"
+        ],
+        "properties": {
+          "track_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Local track ids, 1-500."
+          }
+        }
+      },
+      "LibraryTracksResponse": {
+        "type": "object",
+        "description": "What adding or taking out songs did, one entry per song named, in the\norder given.",
+        "required": [
+          "tracks"
+        ],
+        "properties": {
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TrackPlace"
+            },
+            "description": "Each song and where it stands now."
+          }
+        }
       },
       "LibraryViewKind": {
         "type": "string",
@@ -73673,6 +76206,52 @@
           }
         }
       },
+      "MyLibraryAddFromView": {
+        "type": "object",
+        "description": "Bulk add of every album on the server not yet in the caller's library\nmatching the active filters (minus optional unticked exceptions).",
+        "properties": {
+          "exclude_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Local album ids to leave out (0-1000)."
+          },
+          "filter": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AlbumSelectionFilter"
+              }
+            ],
+            "description": "Active album list filters."
+          }
+        }
+      },
+      "MyLibraryBulkAddResponse": {
+        "type": "object",
+        "description": "What a bulk add from the server view did for the caller.",
+        "required": [
+          "added",
+          "waiting"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums that joined the caller's library at once.",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums filed as asks waiting for an administrator.",
+            "minimum": 0
+          }
+        }
+      },
       "MyScrobbleServer": {
         "type": "object",
         "description": "One admin-listed server as a person's Scrobbling roster shows it.",
@@ -74761,6 +77340,14 @@
         "type": "object",
         "description": "OIDC connection.",
         "properties": {
+          "admin_groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exact group/role names mapped to DroppedNeedle's `admin` role (takes precedence over trusted).",
+            "default": []
+          },
           "auto_redirect": {
             "type": "boolean",
             "description": "The login page starts single sign-on at once instead of showing its\nsign-in methods; `/login?local` still shows them. Only while single\nsign-on is on and set up.",
@@ -74786,15 +77373,48 @@
             "description": "Issuer URL.",
             "default": ""
           },
+          "login_button_label": {
+            "type": "string",
+            "description": "Optional custom label for the SSO sign-in button (blank keeps the\ndefault `\"Continue with SSO\"`).",
+            "default": ""
+          },
+          "login_description": {
+            "type": "string",
+            "description": "Optional custom intro line shown above the SSO sign-in button (blank\nkeeps the default text).",
+            "default": ""
+          },
           "redirect_uri": {
             "type": "string",
             "description": "Redirect URI.",
             "default": ""
           },
+          "role_claim": {
+            "type": "string",
+            "description": "Claim name or dot-separated path holding group/role names (default `\"groups\"`).",
+            "default": "groups"
+          },
+          "role_mapping_enabled": {
+            "type": "boolean",
+            "description": "Map OIDC claims/groups to DroppedNeedle roles (`trusted` / `admin`).",
+            "default": false
+          },
+          "role_sync_on_login": {
+            "type": "boolean",
+            "description": "Re-sync roles from OIDC claims on every sign-in for existing bindings (off = first sign-in only).",
+            "default": false
+          },
           "scopes": {
             "type": "string",
             "description": "Scopes.",
             "default": "openid email profile"
+          },
+          "trusted_groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exact group/role names mapped to DroppedNeedle's `trusted` role.",
+            "default": []
           }
         }
       },
@@ -76272,6 +78892,129 @@
                 "title": {
                   "type": "string",
                   "description": "The first copy's title (or the recording's title from the earliest\nholding album), to name the group by."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass back as `cursor` for the next page; null on the last."
+          },
+          "total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Rows in the whole list, for lists that count them.",
+            "minimum": 0
+          }
+        }
+      },
+      "Page_GenreCleanupAlbumRow": {
+        "type": "object",
+        "description": "One page of a list.",
+        "required": [
+          "items",
+          "next_cursor",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "One row in the Library Management -> Genres -> Album queue list.",
+              "required": [
+                "local_album_id",
+                "title",
+                "has_cover",
+                "root_id",
+                "track_count",
+                "current_genres",
+                "proposed_genres",
+                "excluded_by_limit",
+                "unmapped_genres",
+                "mixed_across_tracks",
+                "untagged",
+                "has_album_override",
+                "track_override_count"
+              ],
+              "properties": {
+                "album_artist_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "album_artist_name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current_genres": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "excluded_by_limit": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "has_album_override": {
+                  "type": "boolean"
+                },
+                "has_cover": {
+                  "type": "boolean"
+                },
+                "local_album_id": {
+                  "type": "string"
+                },
+                "mixed_across_tracks": {
+                  "type": "boolean"
+                },
+                "proposed_genres": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "root_id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "track_count": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "track_override_count": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "unmapped_genres": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "untagged": {
+                  "type": "boolean"
+                },
+                "year": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64"
                 }
               }
             }
@@ -78048,7 +80791,7 @@
                 },
                 "place": {
                   "$ref": "#/components/schemas/LibraryPlace",
-                  "description": "Where the owning album stands in the caller's library."
+                  "description": "Where the song stands in the caller's library: as its album does, but\nfor a song they took out, lack or wait for."
                 },
                 "recording_mbid": {
                   "type": [
@@ -78056,6 +80799,13 @@
                     "null"
                   ],
                   "description": "Linked MusicBrainz recording, when identified."
+                },
+                "relative_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Library-relative file path. Administrators only."
                 },
                 "release_group_mbid": {
                   "type": [
@@ -79935,6 +82685,7 @@
         "required": [
           "finding_albums",
           "requestable_albums",
+          "requestable_songs",
           "no_album_songs",
           "entries"
         ],
@@ -79972,6 +82723,23 @@
             "format": "int32",
             "description": "Albums a press would ask for.",
             "minimum": 0
+          },
+          "requestable_songs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Missing songs (including songs on partially owned albums) that a\nbulk song press would consider.",
+            "minimum": 0
+          },
+          "track_request_job": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PlaylistTrackJobState"
+              }
+            ],
+            "description": "The playlist's bulk song-request job, while running or after it failed."
           }
         }
       },
@@ -80577,6 +83345,186 @@
             "description": "Library track source id, when resolved."
           }
         }
+      },
+      "PlaylistTrackJobState": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Queued or running.",
+            "required": [
+              "resolved",
+              "total",
+              "state"
+            ],
+            "properties": {
+              "resolved": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs checked so far.",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "running"
+                ]
+              },
+              "total": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Total eligible songs to check.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The last background song-request job failed.",
+            "required": [
+              "reason",
+              "state"
+            ],
+            "properties": {
+              "reason": {
+                "$ref": "#/components/schemas/TrackRequestFailureReason",
+                "description": "Why."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "failed"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Where a playlist's background song-request job stands, while running or\nafter it failed."
+      },
+      "PlaylistTrackRequestBody": {
+        "type": "object",
+        "description": "Body asking for a playlist's missing songs individually.",
+        "required": [
+          "idempotency_key"
+        ],
+        "properties": {
+          "entry_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Ask only for these playlist entries (1..=300); omitted asks for all\neligible missing songs on the playlist."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "A UUID naming this press. Sending the same key again answers what\nthe first press filed (or queued) instead of filing again."
+          }
+        }
+      },
+      "PlaylistTrackRequestResult": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "All eligible songs were already resolved and filed inline.",
+            "required": [
+              "requested",
+              "in_library",
+              "already_requested",
+              "rejected_before",
+              "over_cap",
+              "over_quota",
+              "unresolved",
+              "needs_approval",
+              "state"
+            ],
+            "properties": {
+              "already_requested": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs someone has already asked for.",
+                "minimum": 0
+              },
+              "batch_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The batch the press filed."
+              },
+              "in_library": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs the server already holds (joined the caller's library).",
+                "minimum": 0
+              },
+              "needs_approval": {
+                "type": "boolean",
+                "description": "True when the asks wait for an admin's approval."
+              },
+              "over_cap": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs past the per-press cap; pressing again asks for them.",
+                "minimum": 0
+              },
+              "over_quota": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs left out because the caller's request quota is spent.",
+                "minimum": 0
+              },
+              "rejected_before": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs whose last request was rejected; not asked for again.",
+                "minimum": 0
+              },
+              "requested": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs asked for.",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "completed"
+                ]
+              },
+              "unresolved": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Songs that could not be matched to a recording on their album.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Unresolved songs need MusicBrainz lookups; a background job is running.",
+            "required": [
+              "total",
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "queued"
+                ]
+              },
+              "total": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Total eligible songs the job will check.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "What a bulk song press did: filed inline when every eligible song already\nknew its recording, or queued a background lookup job when recordings still\nneed to be resolved on MusicBrainz."
       },
       "PlexConnectPollResult": {
         "type": "object",
@@ -84576,6 +87524,10 @@
             "format": "int64",
             "description": "The `identity_revision` the edition plan showed."
           },
+          "for_everyone": {
+            "type": "boolean",
+            "description": "Remove it even when someone else has it in their library. An admin's\nword only: ignored for anyone else, who is refused (OTHERS_HAVE_IT)."
+          },
           "track_ids": {
             "type": "array",
             "items": {
@@ -84637,6 +87589,32 @@
           "status": {
             "type": "string",
             "description": "Always \"ok\"."
+          }
+        }
+      },
+      "RemovedAlbum": {
+        "type": "object",
+        "description": "What a person had of an album they took out: what an Undo sends back.",
+        "required": [
+          "album_id",
+          "whole",
+          "track_ids"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "The album."
+          },
+          "track_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Of a whole album the songs they had taken out of it, of a part the\nsongs they had."
+          },
+          "whole": {
+            "type": "boolean",
+            "description": "They had the whole album, so songs that reach it later were theirs\ntoo; else only a part of it."
           }
         }
       },
@@ -85042,6 +88020,14 @@
           "replace"
         ]
       },
+      "RequestBatchKind": {
+        "type": "string",
+        "description": "What kind of items a decided approval card held.",
+        "enum": [
+          "album",
+          "track"
+        ]
+      },
       "RequestImported": {
         "type": "object",
         "description": "`request_imported`: another user (a curator) imported an album this\nuser had requested.",
@@ -85414,11 +88400,12 @@
       },
       "RequestsDecided": {
         "type": "object",
-        "description": "`requests_decided`: an admin decided one of the user's approval cards,\nthe albums one playlist press asked for.",
+        "description": "`requests_decided`: an admin decided one of the user's approval cards,\nthe albums or songs one playlist press asked for.",
         "required": [
           "event_id",
           "batch_id",
           "name",
+          "request_kind",
           "approved",
           "rejected"
         ],
@@ -85426,7 +88413,7 @@
           "approved": {
             "type": "integer",
             "format": "int32",
-            "description": "Albums approved.",
+            "description": "Items approved.",
             "minimum": 0
           },
           "batch_id": {
@@ -85444,8 +88431,12 @@
           "rejected": {
             "type": "integer",
             "format": "int32",
-            "description": "Albums rejected.",
+            "description": "Items rejected.",
             "minimum": 0
+          },
+          "request_kind": {
+            "$ref": "#/components/schemas/RequestBatchKind",
+            "description": "Whether the card held albums or individual songs."
           }
         }
       },
@@ -90893,6 +93884,35 @@
           }
         }
       },
+      "SkippedGenreAlbum": {
+        "type": "object",
+        "description": "An album skipped during an artist-wide genre apply because its folder or\npath policy disallows management writes.",
+        "required": [
+          "local_album_id",
+          "reason_code",
+          "message"
+        ],
+        "properties": {
+          "local_album_id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "reason_code": {
+            "$ref": "#/components/schemas/SkippedGenreAlbumReason"
+          }
+        }
+      },
+      "SkippedGenreAlbumReason": {
+        "type": "string",
+        "description": "Why an album was skipped during an artist-wide genre apply.",
+        "enum": [
+          "no_tracks",
+          "excluded_path",
+          "keeps_own_tags"
+        ]
+      },
       "SkippedReviews": {
         "type": "object",
         "description": "Reviews one reason held back.",
@@ -94131,6 +97151,24 @@
           }
         }
       },
+      "TrackPlace": {
+        "type": "object",
+        "description": "Where one song stands in the caller's library.",
+        "required": [
+          "id",
+          "place"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The track id as given."
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "`yours`, `waiting`, `on_server`, or `not_held` for an id the server\ncannot play (nothing was written for it)."
+          }
+        }
+      },
       "TrackPopularityFlames": {
         "type": "string",
         "description": "Which flames a person's album pages show on popular tracks.",
@@ -94251,6 +97289,16 @@
             "description": "Track title."
           }
         }
+      },
+      "TrackRequestFailureReason": {
+        "type": "string",
+        "description": "Why a background playlist song-request job failed.",
+        "enum": [
+          "unavailable",
+          "storage_full",
+          "quota_exceeded",
+          "other"
+        ]
       },
       "TrackRule": {
         "oneOf": [
@@ -94798,7 +97846,7 @@
           },
           "place": {
             "$ref": "#/components/schemas/LibraryPlace",
-            "description": "Where the owning album stands in the caller's library."
+            "description": "Where the song stands in the caller's library: as its album does, but\nfor a song they took out, lack or wait for."
           },
           "recording_mbid": {
             "type": [
@@ -94806,6 +97854,13 @@
               "null"
             ],
             "description": "Linked MusicBrainz recording, when identified."
+          },
+          "relative_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Library-relative file path. Administrators only."
           },
           "release_group_mbid": {
             "type": [

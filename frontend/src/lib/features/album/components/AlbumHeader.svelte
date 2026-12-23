@@ -20,6 +20,7 @@
 		Radio,
 		RefreshCw,
 		Square,
+		Tags,
 		Trash2,
 		TrendingUp,
 		TriangleAlert
@@ -54,6 +55,7 @@
 	import PlaceMark from './PlaceMark.svelte';
 	import { notMine } from '$lib/features/library/state/place';
 	import type { components } from '$lib/api/v3/openapi';
+	import { trackCountLabel } from '$lib/utils/trackCount';
 
 	interface Props {
 		album: AlbumBasicInfo;
@@ -80,6 +82,8 @@
 		localAlbumId?: string;
 		/** Where the active copy stands in the caller's library, once its status is read. */
 		place?: components['schemas']['LibraryPlace'];
+		/** The open copy's songs, by local track id, when it is short of its edition. */
+		songsHere?: string[];
 		localCopies?: AlbumView[];
 		/** True when the open local copy has zero files, even when `localCopies` is filtered empty. */
 		noLocalFiles?: boolean;
@@ -91,6 +95,8 @@
 		onorganize?: (action: 'split' | 'merge' | 'move' | 'reset') => void;
 		/** Offered to admins in the `...` menu and Edition sheet to organize files & tags. */
 		onmanagefiles?: (albumId?: string) => void;
+		/** Offered to admins in the `...` menu to open the assisted album genre editor. */
+		oneditgenres?: (albumId?: string) => void;
 		/** Fired when an immediate join in the edition sheet switches to a surviving copy. */
 		oncopychange?: (survivorAlbumId: string) => void;
 		/** The edition a request gets, for a curator on an album the library does not hold. */
@@ -141,12 +147,14 @@
 		releaseGroupMbid = '',
 		localAlbumId = '',
 		place,
+		songsHere = [],
 		localCopies = [],
 		noLocalFiles = false,
 		onshare,
 		onforget,
 		onorganize,
 		onmanagefiles,
+		oneditgenres,
 		oncopychange,
 		editionPick = null,
 		downloadAllowed = true,
@@ -279,6 +287,8 @@
 	const otherPlace = $derived(owned && notMine(shownPlace));
 	// The copy the place actions act on: the open one, else the one the header names.
 	const placeAlbumId = $derived(localAlbumId || album.local_album_id || '');
+	// How many songs of the open copy are theirs, when that is not all.
+	const mineTrackCount = $derived(localCopies[0]?.mine_track_count);
 	let placeMenu = $state<{ items: () => MenuItem[] } | null>(null);
 
 	const facts = $derived.by(() => {
@@ -330,6 +340,13 @@
 					label: 'Organize this album...',
 					icon: FolderCog,
 					onclick: () => onmanagefiles()
+				});
+			}
+			if (oneditgenres) {
+				items.push({
+					label: 'Edit genres...',
+					icon: Tags,
+					onclick: () => oneditgenres()
 				});
 			}
 			if (onorganize) {
@@ -474,6 +491,7 @@
 				title={album.title}
 				artist={album.artist_name}
 				place={shownPlace}
+				{songsHere}
 			/>
 		{:else if otherPlace}
 			<PlaceMark place={shownPlace} long size="md" />
@@ -485,10 +503,15 @@
 					title={album.title}
 					artist={album.artist_name}
 					place="yours"
+					part={mineTrackCount != null}
 				/>
 			{/if}
 			{#if libraryUnmatchedOnly}
 				<StatusChip tone="error" size="md" icon={TriangleAlert}>Unmatched files only</StatusChip>
+			{:else if mineTrackCount != null}
+				<StatusChip tone="action" size="md" icon={Check}>
+					In your library · {trackCountLabel(localCopies[0].track_count, null, mineTrackCount)}
+				</StatusChip>
 			{:else if libraryComplete || !editionCounts}
 				<StatusChip tone="action" size="md" icon={Check}>In your library</StatusChip>
 			{:else}

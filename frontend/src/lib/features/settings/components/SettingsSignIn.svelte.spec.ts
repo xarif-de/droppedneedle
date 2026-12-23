@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { toAuthUser } from '$lib/features/auth/queries/types';
 import { authStore } from '$lib/stores/authStore.svelte';
-import { fakeApi, type RouteData } from '$lib/test/api';
+import { apiError, fakeApi, type RouteData } from '$lib/test/api';
 import { queryClient } from '$lib/queries/QueryClient';
 import { renderWithQuery } from '$lib/test/render';
 
@@ -50,7 +50,14 @@ const emptyOidc: Oidc = {
 	client_secret: '',
 	redirect_uri: '',
 	scopes: 'openid email profile',
-	auto_redirect: false
+	auto_redirect: false,
+	login_button_label: '',
+	login_description: '',
+	role_mapping_enabled: false,
+	role_claim: 'groups',
+	trusted_groups: [],
+	admin_groups: [],
+	role_sync_on_login: false
 };
 
 describe('Sign-in and access, minimum password length', () => {
@@ -144,5 +151,187 @@ describe('Sign-in and access, minimum password length', () => {
 		await expect.element(errorText).not.toBeInTheDocument();
 		await expect.element(saveButton).toBeEnabled();
 		await expect.element(shortWarning).toBeVisible();
+	});
+});
+
+describe('Sign-in and access, single sign-on page text', () => {
+	it('edits and saves custom SSO copy inside details and surfaces inline field errors', async () => {
+		signIn();
+		let saved: Oidc = { ...emptyOidc };
+		let failNextSave = false;
+		const api = fakeApi({
+			'GET /api/v3/settings/security': () => defaultSecurity(),
+			'GET /api/v3/settings/oidc': () => saved,
+			'PUT /api/v3/settings/oidc': (request) => {
+				if (failNextSave) {
+					return apiError(
+						400,
+						'INVALID_INPUT',
+						'Login button label: must be at most 60 characters',
+						{ field: 'login_button_label', reason: 'must be at most 60 characters' }
+					);
+				}
+				saved = request.body as Oidc;
+				return saved;
+			},
+			'GET /api/v3/settings/connect-apps': LOADING
+		});
+		await renderWithQuery(SettingsSignIn, {}, { client: queryClient });
+		await page.getByRole('button', { name: 'Single sign-on', exact: true }).click();
+
+		const summary = page.getByText('Sign-in page text', { exact: true });
+		await expect.element(summary).toBeVisible();
+		await summary.click();
+
+		const buttonLabel = page.getByLabelText('Button label');
+		const introText = page.getByLabelText('Intro text');
+		await expect.element(buttonLabel).toBeVisible();
+		await expect.element(introText).toBeVisible();
+
+		await buttonLabel.fill('Sign in with Authentik');
+		await introText.fill('Use your family account.');
+		await expect
+			.element(page.getByText('Sign-in page text: custom', { exact: true }))
+			.toBeVisible();
+
+		await page.getByRole('button', { name: 'Save', exact: true }).first().click();
+
+		await expect.poll(() => api.calls('PUT /api/v3/settings/oidc').length).toBe(1);
+		expect(api.calls('PUT /api/v3/settings/oidc')[0]?.body).toMatchObject({
+			login_button_label: 'Sign in with Authentik',
+			login_description: 'Use your family account.'
+		});
+
+		// Close the fold and collapse the Single sign-on row, then submit a rejected
+		// change: Save must re-open the row and <details>, show the inline error,
+		// and focus the refused field.
+		failNextSave = true;
+		await buttonLabel.fill('Too long label');
+		await page.getByText('Sign-in page text: custom', { exact: true }).click();
+		await expect.element(buttonLabel).not.toBeVisible();
+		const ssoRowToggle = page.getByRole('button', { name: 'Single sign-on', exact: true });
+		await ssoRowToggle.click();
+		await expect.element(ssoRowToggle).toHaveAttribute('aria-expanded', 'false');
+		await expect.element(page.getByText('Unsaved: Single sign-on')).toBeVisible();
+
+		await page.getByRole('button', { name: 'Save', exact: true }).first().click();
+
+		await expect.element(ssoRowToggle).toHaveAttribute('aria-expanded', 'true');
+		await expect.element(buttonLabel).toBeVisible();
+		await expect.element(buttonLabel).toHaveFocus();
+		await expect
+			.element(page.getByText('must be at most 60 characters', { exact: true }))
+			.toBeVisible();
+	});
+});
+
+describe('Sign-in and access, single sign-on role mapping', () => {
+	it('manages OIDC role mapping in ToggleSection with ListField, draft preservation, disabled inner controls, and collapsed header errors', async () => {
+		signIn();
+		let saved: Oidc = {
+			...emptyOidc,
+			enabled: true,
+			issuer: 'https://sso.example.com',
+			client_id: 'droppedneedle',
+			redirect_uri: 'https://music.example.com/api/v3/auth/oidc/callback'
+		};
+		let failNextSave = false;
+		const api = fakeApi({
+			'GET /api/v3/settings/security': () => defaultSecurity(),
+			'GET /api/v3/settings/oidc': () => saved,
+			'PUT /api/v3/settings/oidc': (request) => {
+				if (failNextSave) {
+					return apiError(400, 'INVALID_INPUT', 'Claim path: must be at most 128 characters', {
+						field: 'role_claim',
+						reason: 'must be at most 128 characters'
+					});
+				}
+				saved = request.body as Oidc;
+				return saved;
+			},
+			'GET /api/v3/settings/connect-apps': LOADING
+		});
+		await renderWithQuery(SettingsSignIn, {}, { client: queryClient });
+		await page.getByRole('button', { name: 'Single sign-on', exact: true }).click();
+
+		const roleSwitch = page.getByRole('switch', { name: 'Map roles from SSO' });
+		await expect.element(roleSwitch).toBeVisible();
+		await expect.element(roleSwitch).not.toBeChecked();
+		await expect.element(page.getByLabelText('Claim path')).not.toBeInTheDocument();
+
+		// Turn on: reveals controls and updates status line.
+		await roleSwitch.click();
+		await expect.element(roleSwitch).toBeChecked();
+		await expect.element(page.getByText('On - first sign-in', { exact: true })).toBeVisible();
+
+		const claimInput = page.getByLabelText('Claim path');
+		await expect.element(claimInput).toHaveValue('groups');
+		await claimInput.fill('  realm_access.roles  ');
+
+		// Add trusted group (with spaces and comma) + an extra blank row, and an admin group.
+		const addButtons = page.getByRole('button', { name: 'Add a group', exact: true });
+		await addButtons.nth(0).click();
+		const trusted1 = page.getByRole('textbox', { name: 'Trusted group 1', exact: true });
+		await trusted1.fill('  Music Curators, EU  ');
+		await addButtons.nth(0).click();
+		await page.getByRole('textbox', { name: 'Trusted group 2', exact: true }).fill('   ');
+
+		await addButtons.nth(1).click();
+		const admin1 = page.getByRole('textbox', { name: 'Admin group 1', exact: true });
+		await admin1.fill('dn-admins');
+
+		const syncToggle = page.getByRole('checkbox', { name: 'Update role on every sign-in' });
+		await syncToggle.click();
+		await expect.element(page.getByText('On - every sign-in', { exact: true })).toBeVisible();
+
+		// Collapsing and re-opening keeps the unsaved draft intact.
+		await roleSwitch.click();
+		await expect.element(page.getByLabelText('Claim path')).not.toBeInTheDocument();
+		await roleSwitch.click();
+		await expect.element(page.getByLabelText('Claim path')).toHaveValue('  realm_access.roles  ');
+		await expect
+			.element(page.getByRole('textbox', { name: 'Trusted group 1', exact: true }))
+			.toHaveValue('  Music Curators, EU  ');
+		await expect
+			.element(page.getByRole('textbox', { name: 'Admin group 1', exact: true }))
+			.toHaveValue('dn-admins');
+		await expect.element(syncToggle).toBeChecked();
+
+		// Saving normalizes whitespace and drops blank rows.
+		await page.getByRole('button', { name: 'Save', exact: true }).first().click();
+		await expect.poll(() => api.calls('PUT /api/v3/settings/oidc').length).toBe(1);
+		expect(api.calls('PUT /api/v3/settings/oidc')[0]?.body).toMatchObject({
+			role_mapping_enabled: true,
+			role_claim: 'realm_access.roles',
+			trusted_groups: ['Music Curators, EU'],
+			admin_groups: ['dn-admins'],
+			role_sync_on_login: true
+		});
+
+		// Turning Allow login with SSO off disables the section switch and all mounted inner controls.
+		const ssoSwitch = page.getByRole('checkbox', { name: 'Allow login with SSO' });
+		await ssoSwitch.click();
+		await expect.element(roleSwitch).toBeDisabled();
+		await expect.element(page.getByLabelText('Claim path')).toBeDisabled();
+		await expect
+			.element(page.getByRole('textbox', { name: 'Trusted group 1', exact: true }))
+			.toBeDisabled();
+		await expect
+			.element(page.getByRole('textbox', { name: 'Admin group 1', exact: true }))
+			.toBeDisabled();
+		await expect.element(syncToggle).toBeDisabled();
+
+		// Turn SSO back on, collapse Map roles from SSO, and trigger a server refusal on role_claim:
+		// section stays collapsed and displays the refusal in its header.
+		await ssoSwitch.click();
+		await roleSwitch.click();
+		await expect.element(page.getByLabelText('Claim path')).not.toBeInTheDocument();
+		failNextSave = true;
+		await page.getByRole('button', { name: 'Save', exact: true }).first().click();
+		await expect.element(roleSwitch).not.toBeChecked();
+		await expect.element(page.getByLabelText('Claim path')).not.toBeInTheDocument();
+		await expect
+			.element(page.getByText('Claim path: must be at most 128 characters').first())
+			.toBeVisible();
 	});
 });

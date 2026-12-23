@@ -10,6 +10,8 @@ droppedneedle_kernel::sql! {
     pub(super) fragment TASK_ROW = "SELECT * FROM download_tasks";
     /// One task by id (`?1`).
     pub(super) TASK_BY_ID = TASK_ROW + " WHERE id = ?1";
+    /// Tasks by a list of ids.
+    family TASKS_BY_IDS = tasks_by_ids;
     /// The three columns needed to settle a finished task's album waits (`?1`).
     pub(super) TASK_SETTLE_KEY = "SELECT download_type, release_group_mbid, recording_mbid \
              FROM download_tasks WHERE id = ?1";
@@ -86,6 +88,51 @@ droppedneedle_kernel::sql! {
              JOIN download_attempts a ON a.id = d.attempt_id \
              WHERE d.task_id = ?1 AND d.outcome = 'held' AND d.reason_code = 'weak_match' \
                AND a.source = 'soulseek' AND a.handle_json != ''";
+    /// Stored handles of Soulseek attempts whose cleanup is paid, whose
+    /// files went (`disposition` discard), that reached that state at or
+    /// before `?3` (milliseconds) and whose landing read files and decided
+    /// on them (an import decision), that the leftover sweep has not checked
+    /// through yet (no `leftovers_checked` in the handle), in row order
+    /// after row `?1`, at most `?2`. An attempt cleaned up with no decision
+    /// (one that never started, `never_started`) left nothing of its own to
+    /// sweep. The age keeps the sweep from looking at a copy the download
+    /// itself only just made.
+    pub(super) SLSKD_SETTLED_HANDLES = "SELECT rowid, handle_json FROM download_attempts \
+             WHERE source = 'soulseek' AND state = 'complete' AND disposition = 'discard' \
+               AND handle_json != '' AND rowid > ?1 \
+               AND COALESCE(completed_at, updated_at) <= ?3 \
+               AND instr(handle_json, '\"leftovers_checked\"') = 0 \
+               AND EXISTS (SELECT 1 FROM download_import_decisions d \
+                           WHERE d.attempt_id = download_attempts.id) \
+             ORDER BY rowid LIMIT ?2";
+    /// Mark the finished Soulseek attempt at row `?1` as checked by the
+    /// leftover sweep: one key in its stored handle, every other key
+    /// untouched. The revision and the update time stay: the mark moves no
+    /// state.
+    pub(super) MARK_LEFTOVERS_CHECKED = "UPDATE download_attempts \
+             SET handle_json = json_set(handle_json, '$.leftovers_checked', json('true')) \
+             WHERE rowid = ?1 AND source = 'soulseek' \
+               AND state = 'complete' AND disposition = 'discard' \
+               AND CASE WHEN json_valid(handle_json) THEN json_type(handle_json) END = 'object'";
+    /// One attempt `SLSKD_SETTLED_HANDLES` reads.
+    pub(super) row SettledHandleRow for [SLSKD_SETTLED_HANDLES] {
+        rowid: i64,
+        handle_json: String,
+    }
+    /// Stored handles and materialized paths of every other Soulseek attempt:
+    /// one still fetching, cleaning up or holding files, whose files an
+    /// attempt of the same name or resolved path may be about to read or
+    /// remove. A paid attempt (`complete`) has none left.
+    pub(super) SLSKD_CLAIMING_HANDLES = "SELECT handle_json, materialized_paths_json \
+             FROM download_attempts \
+             WHERE source = 'soulseek' AND handle_json != '' \
+               AND state IN ('acquiring', 'in_use', 'cleanup_pending', \
+                             'workspace_removed', 'preserved', 'needs_attention')";
+    /// One attempt `SLSKD_CLAIMING_HANDLES` reads.
+    pub(super) row ClaimingHandleRow for [SLSKD_CLAIMING_HANDLES] {
+        handle_json: String,
+        materialized_paths_json: String,
+    }
     /// One copy `ALBUM_REJECTED_COPIES` reads.
     pub(super) row RejectedCopyRow for [ALBUM_REJECTED_COPIES] {
         handle_json: String,
@@ -306,6 +353,37 @@ droppedneedle_kernel::sql! {
     pub(super) SET_STORED_PATHS = "UPDATE download_attempts \
              SET materialized_paths_json = ?3, updated_at = ?4 \
              WHERE source = ?1 AND job_name = ?2";
+    /// Store the stamps (`?3`, a JSON object of path to identity) of the
+    /// files on the attempt with source `?1` and job name `?2`.
+    pub(super) SET_STORED_STAMPS = "UPDATE download_attempts \
+             SET materialized_fingerprints_json = ?3, updated_at = ?4 \
+             WHERE source = ?1 AND job_name = ?2";
+    /// One Deezer attempt's state, disposition, error code, landed paths and
+    /// their stamps, by job name `?1`.
+    pub(super) DEEZER_OWN_FILES = "SELECT state, disposition, error_code, \
+             materialized_paths_json AS paths_json, \
+             materialized_fingerprints_json AS stamps_json \
+             FROM download_attempts WHERE source = 'deezer' AND job_name = ?1 LIMIT 1";
+    /// One attempt `DEEZER_OWN_FILES` reads.
+    pub(super) row DeezerOwnFilesRow for [DEEZER_OWN_FILES] {
+        state: String,
+        disposition: String,
+        error_code: Option<String>,
+        paths_json: String,
+        stamps_json: String,
+    }
+    /// The landed paths of every other Deezer attempt (job name not `?1`)
+    /// that still needs its files: live, kept or waiting on an operator,
+    /// or owed cleanup while its task is landing. Read by state on
+    /// `idx_download_attempts_cleanup`: the unary `+` keeps SQLite off the
+    /// source index, a range over every Deezer attempt ever made.
+    pub(super) DEEZER_KEPT_FILES = "SELECT a.materialized_paths_json \
+             FROM download_attempts a LEFT JOIN download_tasks t ON t.id = a.task_id \
+             WHERE a.state IN ('acquiring', 'in_use', 'preserved', 'needs_attention', \
+                               'cleanup_pending') \
+               AND +a.source = 'deezer' AND a.job_name != ?1 \
+               AND a.materialized_paths_json != '[]' \
+               AND (a.state != 'cleanup_pending' OR t.status = 'processing')";
     /// Point a live attempt (`?4`) at a new client job (`?1`, its handle
     /// `?2`) behind its revision (`?5`), which bumps.
     pub(super) REWRITE_HANDLE = "UPDATE download_attempts \
@@ -744,6 +822,11 @@ fn marks(len: ListLen) -> String {
 /// Tasks in any of `statuses` statuses.
 pub(super) fn tasks_in(statuses: ListLen) -> String {
     format!("{TASK_ROW} WHERE status IN ({})", marks(statuses))
+}
+
+/// Tasks matching any id in `ids`.
+pub(super) fn tasks_by_ids(ids: ListLen) -> String {
+    format!("{TASK_ROW} WHERE id IN ({})", marks(ids))
 }
 
 /// Every attempt of the tasks in any of `statuses` statuses, oldest first

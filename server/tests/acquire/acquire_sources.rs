@@ -24,7 +24,7 @@ use droppedneedle_acquire::db::AcquireDb;
 use droppedneedle_acquire::downloads::journal::Journal;
 use droppedneedle_acquire::downloads::sources::SourceError;
 use droppedneedle_acquire::downloads::store::NewTask;
-use droppedneedle_acquire::downloads::{DownloadSource, SourceHandle, SourceTag};
+use droppedneedle_acquire::downloads::{DownloadSource, LeftoverCheck, SourceHandle, SourceTag};
 use droppedneedle_acquire::plugin_source::{PluginDownloadSource, ReleasePolicy};
 use droppedneedle_acquire::reason::Reason;
 use droppedneedle_acquire::slskd::{
@@ -4805,4 +4805,698 @@ async fn soulseek_and_usenet_enforce_ignored_terms_required_terms_and_max_size_m
     );
     let huge_u_listed = huge_usenet.search(&target).await.expect("u64::MAX usenet");
     assert!(huge_u_listed.iter().all(|c| !c.is_refused()));
+}
+
+/// The leftover sweep bounds reading by its byte budget (between downloads and
+/// mid-download on multi-copy files), guards against empty/unmounted folders,
+/// propagates failure across duplicate handles sharing a file, and respects
+/// both claimed handle names and claimed materialized paths (#897).
+#[tokio::test]
+async fn the_leftover_sweep_stops_at_its_read_budget_and_goes_on_from_there() {
+    use std::time::SystemTime;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-leftover-budget");
+    let mount = dir.join("downloads");
+    let journal = journal_with_task("t-slskd-budget", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+    let album = mount.join("Dummy (1994)");
+    std::fs::create_dir_all(&album).expect("album folder");
+    let old = SystemTime::now() - Duration::from_secs(7 * 3600);
+    let write_old = |name: &str| {
+        let path = album.join(name);
+        std::fs::write(&path, b"flac-data").expect("copy");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(old))
+            .expect("old");
+        path
+    };
+
+    // Three finished downloads of one nine-byte file each, every file
+    // left as two numbered copies with the same bytes.
+    let mut handles = Vec::new();
+    let mut extra_copies = Vec::new();
+    for name in ["01 Mysterons", "02 Strangers", "03 Glory Box"] {
+        for n in 1..=2 {
+            let path = write_old(&format!("{name}_63900000000000000{n}.flac"));
+            if n == 2 {
+                extra_copies.push(path);
+            }
+        }
+        handles.push(SourceHandle {
+            username: "peer".to_owned(),
+            filenames: vec![format!(r"@@music\Dummy (1994)\{name}.flac")],
+            sizes: vec![9],
+            ..SourceHandle::new(SourceTag::Soulseek)
+        });
+    }
+
+    // One comparison of these files reads 18 bytes: the budget.
+    let source = droppedneedle_acquire::test_support::with_leftover_read_budget(
+        slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone()),
+        18,
+    );
+    assert_eq!(
+        source.sweep_leftovers(&handles, &[], &[]).await,
+        [LeftoverCheck::Done],
+        "only the first download is looked at, and it is done"
+    );
+    assert!(!extra_copies[0].exists());
+    assert!(extra_copies[1].is_file());
+    assert!(extra_copies[2].is_file());
+
+    // Even a budget of 0 makes progress on the first pair/download.
+    let nothing = droppedneedle_acquire::test_support::with_leftover_read_budget(
+        slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone()),
+        0,
+    );
+    assert_eq!(
+        nothing.sweep_leftovers(&handles[1..], &[], &[]).await,
+        [LeftoverCheck::Done]
+    );
+    assert!(!extra_copies[1].exists());
+    assert!(extra_copies[2].is_file());
+
+    // A claiming attempt holding the name OR the materialized path leaves the
+    // copy intact and marks the handle Skipped until the claim is gone.
+    let other = SourceHandle {
+        username: "peer-2".to_owned(),
+        ..handles[2].clone()
+    };
+    assert_eq!(
+        source
+            .sweep_leftovers(&handles[2..], std::slice::from_ref(&other), &[])
+            .await,
+        [LeftoverCheck::Skipped]
+    );
+    assert!(extra_copies[2].is_file());
+    assert_eq!(
+        source
+            .sweep_leftovers(&handles[2..], &[], std::slice::from_ref(&extra_copies[2]))
+            .await,
+        [LeftoverCheck::Skipped],
+        "materialized path claimed by another attempt stays protected"
+    );
+    assert!(extra_copies[2].is_file());
+    assert_eq!(
+        source.sweep_leftovers(&handles[2..], &[], &[]).await,
+        [LeftoverCheck::Done]
+    );
+    assert!(!extra_copies[2].exists());
+
+    // Mid-handle budget stop: a single handle with 4 identical copies under an
+    // 18-byte budget stops after each pair, unlinking that copy without marking
+    // the handle Done until the final pass finishes it.
+    let multi_copies: Vec<_> = (1..=4)
+        .map(|n| write_old(&format!("04 Sour Times_63900000000000000{n}.flac")))
+        .collect();
+    let multi_handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![r"@@music\Dummy (1994)\04 Sour Times.flac".to_owned()],
+        sizes: vec![9],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert_eq!(
+        source
+            .sweep_leftovers(std::slice::from_ref(&multi_handle), &[], &[])
+            .await,
+        [],
+        "stops mid-handle after reaching read budget"
+    );
+    assert!(multi_copies[0].is_file() && !multi_copies[1].exists());
+    assert!(multi_copies[2].is_file() && multi_copies[3].is_file());
+    assert_eq!(
+        source
+            .sweep_leftovers(std::slice::from_ref(&multi_handle), &[], &[])
+            .await,
+        []
+    );
+    assert!(!multi_copies[2].exists() && multi_copies[3].is_file());
+    assert_eq!(
+        source
+            .sweep_leftovers(std::slice::from_ref(&multi_handle), &[], &[])
+            .await,
+        [LeftoverCheck::Done]
+    );
+    assert!(multi_copies[0].is_file() && !multi_copies[3].exists());
+
+    // Empty downloads mount (e.g. unmounted share): nothing is checked.
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).expect("empty mount");
+    let unmounted = slskd_source_for(&mock, empty, journal.clone(), targets.clone());
+    assert_eq!(
+        unmounted
+            .sweep_leftovers(std::slice::from_ref(&handles[0]), &[], &[])
+            .await,
+        [LeftoverCheck::Skipped]
+    );
+
+    // Duplicate handles sharing a file in a read-only folder must BOTH receive
+    // Failed (lazy outcome cache), never [Failed, Done].
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dup_source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone());
+        let dup_extra = write_old("01 Mysterons_639000000000000009.flac");
+        std::fs::set_permissions(&album, std::fs::Permissions::from_mode(0o555)).expect("ro");
+        let writable = std::fs::File::create(album.join("probe")).is_ok();
+        let dup_checks = dup_source
+            .sweep_leftovers(&[handles[0].clone(), handles[0].clone()], &[], &[])
+            .await;
+        std::fs::set_permissions(&album, std::fs::Permissions::from_mode(0o755)).expect("rw");
+        if !writable {
+            assert_eq!(
+                dup_checks,
+                [LeftoverCheck::Failed, LeftoverCheck::Failed],
+                "duplicate handle sharing a failed file must not be marked Done"
+            );
+            assert!(dup_extra.is_file());
+        }
+    }
+}
+
+/// A file a peer shares under a numbered name (`01 Track_639….flac`) and an
+/// attempt kept for Retry import saved as such is held by that attempt: a
+/// finished download that names the plain `01 Track.flac` does not read the
+/// folder, so the copy that equals it does not go (#897).
+#[tokio::test]
+async fn the_leftover_sweep_leaves_a_file_a_held_attempt_saved_under_a_numbered_name() {
+    use std::time::SystemTime;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-leftover-numbered-holder");
+    let mount = dir.join("downloads");
+    let journal = journal_with_task("t-slskd-numbered", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+    let album = mount.join("Dummy (1994)");
+    std::fs::create_dir_all(&album).expect("album folder");
+    let old = SystemTime::now() - Duration::from_secs(7 * 3600);
+    let put = |name: &str| {
+        let path = album.join(name);
+        std::fs::write(&path, b"flac-data").expect("file");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(old))
+            .expect("old");
+        path
+    };
+    let plain = put("01 Mysterons.flac");
+    let held_file = put("01 Mysterons_639000000000000001.flac");
+    let finished = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![r"@@music\Dummy (1994)\01 Mysterons.flac".to_owned()],
+        sizes: vec![9],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let kept = SourceHandle {
+        username: "peer-2".to_owned(),
+        filenames: vec![r"@@music\Dummy (1994)\01 Mysterons_639000000000000001.flac".to_owned()],
+        sizes: vec![9],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone());
+    assert_eq!(
+        source
+            .sweep_leftovers(
+                std::slice::from_ref(&finished),
+                std::slice::from_ref(&kept),
+                &[],
+            )
+            .await,
+        [LeftoverCheck::Skipped]
+    );
+    assert!(plain.is_file());
+    assert!(held_file.is_file(), "the file the held attempt saved stays");
+
+    // Once nothing holds it, it is a copy like the others.
+    assert_eq!(
+        source
+            .sweep_leftovers(std::slice::from_ref(&finished), &[], &[])
+            .await,
+        [LeftoverCheck::Done]
+    );
+    assert!(plain.is_file());
+    assert!(!held_file.exists());
+}
+
+/// A download whose files were compared in one folder and that has another
+/// folder that cannot be listed was read: it answers `Failed`, not
+/// `Skipped`, or it would be read again every hour (#897).
+#[cfg(unix)]
+#[tokio::test]
+async fn the_leftover_sweep_says_failed_when_a_second_folder_cannot_be_listed_after_a_compare() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::SystemTime;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-leftover-second-folder");
+    let mount = dir.join("downloads");
+    let journal = journal_with_task("t-slskd-second", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+    let album = mount.join("Dummy (1994)");
+    let peer_album = mount.join("peer").join("Dummy (1994)");
+    std::fs::create_dir_all(&album).expect("album folder");
+    std::fs::create_dir_all(&peer_album).expect("peer folder");
+    let old = SystemTime::now() - Duration::from_secs(7 * 3600);
+    for n in 1..=2 {
+        let path = album.join(format!("01 Mysterons_63900000000000000{n}.flac"));
+        std::fs::write(&path, b"flac-data").expect("copy");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(old))
+            .expect("old");
+    }
+    let handle = SourceHandle {
+        username: "peer".to_owned(),
+        filenames: vec![r"@@music\Dummy (1994)\01 Mysterons.flac".to_owned()],
+        sizes: vec![9],
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets.clone());
+    std::fs::set_permissions(&peer_album, std::fs::Permissions::from_mode(0o000)).expect("mode");
+    let locked = std::fs::read_dir(&peer_album).is_err();
+    let checks = source
+        .sweep_leftovers(std::slice::from_ref(&handle), &[], &[])
+        .await;
+    std::fs::set_permissions(&peer_album, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    if !locked {
+        // Running as root: the folder can be read whatever its mode says.
+        return;
+    }
+    assert_eq!(checks, [LeftoverCheck::Failed]);
+}
+
+#[tokio::test]
+async fn slskd_discard_removes_unread_numbered_copy_by_ended_at_and_preserves_plain_and_other_attempts()
+ {
+    use droppedneedle_acquire::downloads::AttemptState;
+
+    const DOTNET_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+    // 2026-06-15T12:00:00.000Z
+    const T1_MS: i64 = 1_781_524_800_000;
+    const T1_ISO: &str = "2026-06-15T12:00:00.000Z";
+    // 2026-06-15T11:59:40.000Z (20s before T1)
+    const T_STALE_MS: i64 = T1_MS - 20_000;
+    const T_STALE_ISO: &str = "2026-06-15T11:59:40.000Z";
+    // 2026-06-15T12:00:10.000Z (10s after T1)
+    const T2_MS: i64 = T1_MS + 10_000;
+    const T2_ISO: &str = "2026-06-15T12:00:10.000Z";
+    let ticks = |ms: i64| DOTNET_EPOCH_TICKS + ms * 10_000;
+
+    let mock = MockSlskd::start().await.expect("mock starts");
+    let dir = ScratchDir::new("slskd-discard-numbered");
+    let mount = dir.join("downloads");
+    let journal = journal_with_task("t-slskd-numbered", "Portishead", "Dummy").await;
+    let targets = no_targets(&journal).await;
+    let source = slskd_source_for(&mock, mount.clone(), journal.clone(), targets);
+
+    let album = mount.join("Dummy (1994)");
+    std::fs::create_dir_all(&album).expect("album dir");
+
+    // 1. Unread attempt: removes own numbered copy matching endedAt, preserves plain + other attempt's copy.
+    let r1 = r"@@music\Dummy (1994)\01 Mysterons.flac".to_owned();
+    let p1_plain = album.join("01 Mysterons.flac");
+    let p1_own = album.join(format!("01 Mysterons_{}.flac", ticks(T1_MS + 1_500)));
+    let p1_other = album.join(format!("01 Mysterons_{}.flac", ticks(T1_MS + 30_000)));
+    std::fs::write(&p1_plain, b"flac-data").expect("plain 1");
+    std::fs::write(&p1_own, b"flac-data").expect("own 1");
+    std::fs::write(&p1_other, b"flac-data").expect("other 1");
+    mock.inject_transfer_ended(
+        "peer1",
+        &r1,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    let h1 = SourceHandle {
+        username: "peer1".to_owned(),
+        filenames: vec![r1.clone()],
+        sizes: vec![9],
+        enqueued_at_ms: Some(T1_MS - 10_000),
+        job_name: "slskd-unread".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&h1).await.expect("discard unread"));
+    assert!(
+        !p1_own.exists(),
+        "unread numbered copy within ±5s is removed"
+    );
+    assert!(p1_plain.is_file(), "plain copy stays");
+    assert!(p1_other.is_file(), "other attempt's numbered copy stays");
+
+    // 2. Landing stored `[""]` (unlocated): removes own numbered copy, preserves plain,
+    // and when no numbered copy exists, still never falls through to plain file.
+    let r2a = r"@@music\Dummy (1994)\02a Sour Times.flac".to_owned();
+    let r2b = r"@@music\Dummy (1994)\02b Unlocated.flac".to_owned();
+    let p2a_plain = album.join("02a Sour Times.flac");
+    let p2a_own = album.join(format!("02a Sour Times_{}.flac", ticks(T1_MS)));
+    let p2b_plain = album.join("02b Unlocated.flac");
+    std::fs::write(&p2a_plain, b"flac-data").expect("plain 2a");
+    std::fs::write(&p2a_own, b"flac-data").expect("own 2a");
+    std::fs::write(&p2b_plain, b"flac-data").expect("plain 2b");
+    mock.inject_transfer_ended(
+        "peer2",
+        &r2a,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    mock.inject_transfer_ended(
+        "peer2",
+        &r2b,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    let h2 = SourceHandle {
+        username: "peer2".to_owned(),
+        filenames: vec![r2a.clone(), r2b.clone()],
+        sizes: vec![9, 9],
+        enqueued_at_ms: Some(T1_MS - 10_000),
+        job_name: "slskd-empty-paths".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let h2_json = serde_json::to_string(&h2).expect("encode h2");
+    journal
+        .run("test.seed_h2", move |store| {
+            store.insert_attempt(
+                "a-h2",
+                "t-slskd-numbered",
+                "soulseek",
+                0,
+                "slskd-empty-paths",
+                &h2_json,
+                AttemptState::CleanupPending,
+                1.0,
+            )?;
+            store.store_paths(
+                &SourceTag::Soulseek,
+                "slskd-empty-paths",
+                &[PathBuf::new(), PathBuf::new()],
+                1.0,
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed h2");
+    assert!(
+        source
+            .discard(&h2)
+            .await
+            .expect("discard empty stored paths")
+    );
+    assert!(
+        !p2a_own.exists(),
+        "numbered copy for \"\" stored path is removed"
+    );
+    assert!(p2a_plain.is_file(), "plain 2a stays");
+    assert!(
+        p2b_plain.is_file(),
+        "read.is_some() with \"\" must never fall through to plain locate_for_removal"
+    );
+
+    // 3. Partial stored paths `["/path/03a.flac", ""]`: removes stored path AND unlocated numbered copy.
+    let r3a = r"@@music\Dummy (1994)\03a Strangers.flac".to_owned();
+    let r3b = r"@@music\Dummy (1994)\03b It Could Be Sweet.flac".to_owned();
+    let p3a_stored = album.join(format!("03a Strangers_{}.flac", ticks(T_STALE_MS)));
+    let p3b_plain = album.join("03b It Could Be Sweet.flac");
+    let p3b_own = album.join(format!("03b It Could Be Sweet_{}.flac", ticks(T1_MS)));
+    std::fs::write(&p3a_stored, b"flac-data").expect("3a stored");
+    std::fs::write(&p3b_plain, b"flac-data").expect("3b plain");
+    std::fs::write(&p3b_own, b"flac-data").expect("3b own");
+    mock.inject_transfer_ended(
+        "peer3",
+        &r3a,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    mock.inject_transfer_ended(
+        "peer3",
+        &r3b,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    let h3 = SourceHandle {
+        username: "peer3".to_owned(),
+        filenames: vec![r3a.clone(), r3b.clone()],
+        sizes: vec![9, 9],
+        enqueued_at_ms: Some(T1_MS - 10_000),
+        job_name: "slskd-partial-paths".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let h3_json = serde_json::to_string(&h3).expect("encode h3");
+    let p3a_for_store = p3a_stored.clone();
+    journal
+        .run("test.seed_h3", move |store| {
+            store.insert_attempt(
+                "a-h3",
+                "t-slskd-numbered",
+                "soulseek",
+                1,
+                "slskd-partial-paths",
+                &h3_json,
+                AttemptState::CleanupPending,
+                2.0,
+            )?;
+            store.store_paths(
+                &SourceTag::Soulseek,
+                "slskd-partial-paths",
+                &[p3a_for_store, PathBuf::new()],
+                2.0,
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed h3");
+    assert!(
+        source
+            .discard(&h3)
+            .await
+            .expect("discard partial stored paths")
+    );
+    assert!(!p3a_stored.exists(), "stored path 3a is removed");
+    assert!(!p3b_own.exists(), "unlocated numbered copy 3b is removed");
+    assert!(p3b_plain.is_file(), "plain 3b stays");
+
+    // 4. Ambiguity on disk (2 numbered copies within ±5s) fails closed without falling through to plain file.
+    let r4 = r"@@music\Dummy (1994)\04 Wandering Star.flac".to_owned();
+    let p4_plain = album.join("04 Wandering Star.flac");
+    let p4_c1 = album.join(format!("04 Wandering Star_{}.flac", ticks(T1_MS + 1_000)));
+    let p4_c2 = album.join(format!("04 Wandering Star_{}.flac", ticks(T1_MS + 2_000)));
+    std::fs::write(&p4_plain, b"flac-data").expect("plain 4");
+    std::fs::write(&p4_c1, b"flac-data").expect("c1 4");
+    std::fs::write(&p4_c2, b"flac-data").expect("c2 4");
+    mock.inject_transfer_ended(
+        "peer4",
+        &r4,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    let h4 = SourceHandle {
+        username: "peer4".to_owned(),
+        filenames: vec![r4.clone()],
+        sizes: vec![9],
+        enqueued_at_ms: Some(T1_MS - 10_000),
+        job_name: "slskd-ambig".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&h4).await.expect("discard ambig"));
+    assert!(
+        p4_plain.is_file(),
+        "ambiguous numbered copy must never fall through to plain"
+    );
+    assert!(p4_c1.is_file(), "ambiguous copy 1 stays");
+    assert!(p4_c2.is_file(), "ambiguous copy 2 stays");
+
+    // 5. Stale pre-enqueue Completed, Succeeded record fails closed (neither numbered nor plain removed).
+    let r5 = r"@@music\Dummy (1994)\05 It's a Fire.flac".to_owned();
+    let p5_plain = album.join("05 It's a Fire.flac");
+    let p5_stale = album.join(format!("05 It's a Fire_{}.flac", ticks(T_STALE_MS)));
+    std::fs::write(&p5_plain, b"flac-data").expect("plain 5");
+    std::fs::write(&p5_stale, b"flac-data").expect("stale 5");
+    mock.inject_transfer_ended(
+        "peer5",
+        &r5,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T_STALE_ISO),
+    );
+    let h5 = SourceHandle {
+        username: "peer5".to_owned(),
+        filenames: vec![r5.clone()],
+        sizes: vec![9],
+        enqueued_at_ms: Some(T1_MS),
+        job_name: "slskd-stale".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&h5).await.expect("discard stale"));
+    assert!(
+        p5_plain.is_file(),
+        "stale pre-enqueue record must not remove plain"
+    );
+    assert!(
+        p5_stale.is_file(),
+        "stale pre-enqueue record must not remove numbered copy"
+    );
+
+    // 6. Two distinct in-window Completed, Succeeded records for the same file fail closed.
+    let r6 = r"@@music\Dummy (1994)\06 Numb.flac".to_owned();
+    let p6_plain = album.join("06 Numb.flac");
+    let p6_c1 = album.join(format!("06 Numb_{}.flac", ticks(T1_MS)));
+    let p6_c2 = album.join(format!("06 Numb_{}.flac", ticks(T2_MS)));
+    std::fs::write(&p6_plain, b"flac-data").expect("plain 6");
+    std::fs::write(&p6_c1, b"flac-data").expect("c1 6");
+    std::fs::write(&p6_c2, b"flac-data").expect("c2 6");
+    mock.inject_transfer_ended(
+        "peer6",
+        &r6,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    mock.inject_transfer_ended(
+        "peer6",
+        &r6,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T2_ISO),
+    );
+    let h6 = SourceHandle {
+        username: "peer6".to_owned(),
+        filenames: vec![r6.clone()],
+        sizes: vec![9],
+        enqueued_at_ms: Some(T1_MS - 10_000),
+        job_name: "slskd-two-records".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&h6).await.expect("discard two records"));
+    assert!(p6_plain.is_file(), "2-record collision preserves plain");
+    assert!(p6_c1.is_file(), "2-record collision preserves copy 1");
+    assert!(p6_c2.is_file(), "2-record collision preserves copy 2");
+
+    // 7. Missing endedAt fails closed for numbered copy.
+    let r7 = r"@@music\Dummy (1994)\07 Roads.flac".to_owned();
+    let p7_num = album.join(format!("07 Roads_{}.flac", ticks(T1_MS)));
+    std::fs::write(&p7_num, b"flac-data").expect("num 7");
+    mock.inject_transfer_ended("peer7", &r7, 9, 9, "Completed, Succeeded", None, None, None);
+    let h7 = SourceHandle {
+        username: "peer7".to_owned(),
+        filenames: vec![r7.clone()],
+        sizes: vec![9],
+        enqueued_at_ms: Some(T1_MS - 10_000),
+        job_name: "slskd-no-ended".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    assert!(source.discard(&h7).await.expect("discard no endedAt"));
+    assert!(
+        p7_num.is_file(),
+        "missing endedAt must not remove numbered copy"
+    );
+
+    // 8. Active/preserved sibling protection still blocks numbered copy deletion even when read has `""`.
+    let r8 = r"@@music\Dummy (1994)\08 Pedestal.flac".to_owned();
+    let p8_num = album.join(format!("08 Pedestal_{}.flac", ticks(T1_MS)));
+    std::fs::write(&p8_num, b"flac-data").expect("num 8");
+    mock.inject_transfer_ended(
+        "peer8",
+        &r8,
+        9,
+        9,
+        "Completed, Succeeded",
+        None,
+        None,
+        Some(T1_ISO),
+    );
+    let h8 = SourceHandle {
+        username: "peer8".to_owned(),
+        filenames: vec![r8.clone()],
+        sizes: vec![9],
+        enqueued_at_ms: Some(T1_MS - 10_000),
+        job_name: "slskd-sib-owner".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let h8_sib = SourceHandle {
+        username: "peer8-other".to_owned(),
+        filenames: vec![r"FLAC\Dummy (1994)\08 Pedestal.flac".to_owned()],
+        sizes: vec![9],
+        enqueued_at_ms: Some(T1_MS),
+        job_name: "slskd-sib-active".to_owned(),
+        ..SourceHandle::new(SourceTag::Soulseek)
+    };
+    let (h8_json, h8_sib_json) = (
+        serde_json::to_string(&h8).expect("encode h8"),
+        serde_json::to_string(&h8_sib).expect("encode sib"),
+    );
+    journal
+        .run("test.seed_h8", move |store| {
+            store.insert_attempt(
+                "a-h8",
+                "t-slskd-numbered",
+                "soulseek",
+                2,
+                "slskd-sib-owner",
+                &h8_json,
+                AttemptState::CleanupPending,
+                3.0,
+            )?;
+            store.store_paths(
+                &SourceTag::Soulseek,
+                "slskd-sib-owner",
+                &[PathBuf::new()],
+                3.0,
+            )?;
+            store.insert_attempt(
+                "a-h8-sib",
+                "t-slskd-numbered",
+                "soulseek",
+                3,
+                "slskd-sib-active",
+                &h8_sib_json,
+                AttemptState::InUse,
+                4.0,
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed h8 + sibling");
+    assert!(source.discard(&h8).await.expect("discard with sibling"));
+    assert!(
+        p8_num.is_file(),
+        "active sibling must protect numbered copy even when stored paths had \"\""
+    );
 }

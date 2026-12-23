@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use unicode_normalization::UnicodeNormalization;
 
 use super::client::{SearchLimits, SlskdClient};
+pub use super::diagnosis::MountDiagnosis;
 use super::http::SlskdHttp;
 use super::models::{
     SlskdEnqueueResponse, SlskdServerState, SlskdTransfer, SlskdUserSearchResponse,
@@ -24,11 +25,6 @@ use super::policy::DownloadPolicy;
 use super::query::{LadderStage, album_query_rungs, track_query_ladder};
 use crate::client_error::{ClientError, Service};
 use crate::landing::DownloadsFolder;
-
-/// How many finished transfers the mount diagnosis tries to locate under
-/// the mount. Small: it is a settings-page check
-/// and a wrong mount makes each a full walk.
-const DIAGNOSIS_SAMPLE: usize = 3;
 
 /// What the artist-only rungs ask for: enough to find one folder. At
 /// slskd's own limits of 250 responses and 25,000 files (slskd 0.26.2,
@@ -179,6 +175,22 @@ pub struct SearchResult {
     pub queue_length: i64,
 }
 
+/// Maximum clock skew tolerated when matching a succeeded transfer's
+/// `endedAt` timestamp against the attempt's local enqueue time.
+const ENDED_AT_ENQUEUE_SKEW_MS: i64 = 5_000;
+
+/// Attribution of a succeeded transfer's `endedAt` timestamp for one exact
+/// transfer path key in a task status snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndingState {
+    /// Exactly one in-window succeeded transfer record exists for this file,
+    /// carrying a positive `endedAt` timestamp (epoch ms).
+    Unique(i64),
+    /// Multiple distinct in-window succeeded records exist, or only stale
+    /// pre-enqueue succeeded records exist: discard must fail closed.
+    AmbiguousOrStale,
+}
+
 /// Aggregate per-file status for one task.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskStatus {
@@ -192,6 +204,9 @@ pub struct TaskStatus {
     pub bytes_downloaded: i64,
     pub progress_percent: f64,
     pub succeeded_filenames: Vec<String>,
+    /// Per-file `endedAt` attribution computed from raw matched transfers
+    /// before `latest_transfer_per_file` collapses multi-record collisions.
+    pub succeeded_endings: HashMap<String, EndingState>,
     pub has_active_transfer: bool,
     pub matched_transfers: usize,
     pub audio_matched: usize,
@@ -207,17 +222,6 @@ pub struct ServiceStatus {
     pub ok: bool,
     pub version: Option<String>,
     pub message: String,
-}
-
-/// Mount cross-check outcome. Best-effort: diagnosing never raises.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MountDiagnosis {
-    pub supported: bool,
-    pub completed_downloads: usize,
-    pub mount_has_files: bool,
-    pub resolvable_downloads: usize,
-    pub sampled_downloads: usize,
-    pub client_downloads_dir: Option<String>,
 }
 
 /// Search and acquisition over one slskd instance.
@@ -288,6 +292,18 @@ impl<T: SlskdHttp> SlskdRepository<T> {
     #[must_use]
     pub fn policy(&self) -> &DownloadPolicy {
         &self.policy
+    }
+
+    pub(super) fn client(&self) -> &SlskdClient<T> {
+        &self.client
+    }
+
+    pub(super) fn downloads(&self) -> &DownloadsFolder {
+        &self.downloads
+    }
+
+    pub(super) fn incomplete_mount(&self) -> Option<&PathBuf> {
+        self.incomplete_mount.as_ref()
     }
 
     /// Demote `username` in folder ranking for `PEER_COOLDOWN_MS`.
@@ -728,80 +744,9 @@ impl<T: SlskdHttp> SlskdRepository<T> {
         Ok(ok)
     }
 
-    /// Cross-check slskd's completed (not-yet-imported) downloads against
-    /// the configured mount. Best-effort:
-    /// never raises. The real test is whether a sample of those finished
-    /// files actually resolves under the mount (`resolvable_downloads`);
-    /// `mount_has_files` is a weaker signal that a parent-of-downloads
-    /// mount (e.g. the whole library) defeats.
-    pub async fn diagnose_downloads_mount(&self) -> MountDiagnosis {
-        let client_dir = self.configured_downloads_dir().await;
-        let transfers = match self.client.get_all_downloads().await {
-            Ok(transfers) => transfers,
-            Err(_) => {
-                return MountDiagnosis {
-                    supported: true,
-                    completed_downloads: 0,
-                    mount_has_files: false,
-                    resolvable_downloads: 0,
-                    sampled_downloads: 0,
-                    client_downloads_dir: client_dir,
-                };
-            }
-        };
-        let completed: Vec<&SlskdTransfer> = transfers
-            .iter()
-            .filter(|transfer| state_flags(&transfer.state).contains("succeeded"))
-            .collect();
-        if completed.is_empty() {
-            return MountDiagnosis {
-                supported: true,
-                completed_downloads: 0,
-                mount_has_files: true,
-                resolvable_downloads: 0,
-                sampled_downloads: 0,
-                client_downloads_dir: client_dir,
-            };
-        }
-        // Resolve a small sample under the mount: the cheap get_file_path
-        // steps hit first for a correct mount, so only a misconfigured one
-        // pays the walk cost.
-        let mut resolvable = 0;
-        let sample: Vec<&&SlskdTransfer> = completed.iter().take(DIAGNOSIS_SAMPLE).collect();
-        for transfer in &sample {
-            let handle = TaskHandle::new(&transfer.username, Vec::new());
-            let size = (transfer.size > 0).then_some(transfer.size);
-            let located = self
-                .get_file_path(&handle, &transfer.filename, size)
-                .await
-                .unwrap_or(None);
-            if located.is_some() {
-                resolvable += 1;
-            }
-        }
-        let folder = self.downloads.clone();
-        // Probed only through the link-checked folder: a linked subfolder
-        // shows as empty rather than describing wherever the link leads.
-        let has_files = tokio::task::spawn_blocking(move || {
-            folder
-                .resolve()
-                .is_ok_and(|mount| mount_has_any_file(&mount))
-        })
-        .await
-        .unwrap_or(false);
-        MountDiagnosis {
-            supported: true,
-            completed_downloads: completed.len(),
-            mount_has_files: has_files,
-            resolvable_downloads: resolvable,
-            sampled_downloads: sample.len(),
-            client_downloads_dir: client_dir,
-        }
-    }
-
     /// slskd's own `directories.downloads` (its in-container path),
     /// best-effort, shown to the user so they can match it to the mount.
-    async fn configured_downloads_dir(&self) -> Option<String> {
+    pub(super) async fn configured_downloads_dir(&self) -> Option<String> {
         match self.client.get_options().await {
             Ok(options) if !options.directories.downloads.is_empty() => {
                 Some(options.directories.downloads)
@@ -1119,7 +1064,7 @@ pub fn state_flags(state: &str) -> HashSet<String> {
         .collect()
 }
 
-fn is_completed_succeeded(transfer: &SlskdTransfer) -> bool {
+pub(super) fn is_completed_succeeded(transfer: &SlskdTransfer) -> bool {
     let flags = state_flags(&transfer.state);
     if flags.contains("succeeded") {
         return transfer.size <= 0 || transfer.bytes_transferred >= transfer.size;
@@ -1283,7 +1228,7 @@ fn transfer_recency_ms(transfer: &SlskdTransfer) -> Option<i64> {
 /// unparseable timestamps rank as the oldest possible instant; naive
 /// timestamps read as UTC. slskd's `id` is a GUID, not monotonic, so it
 /// carries no recency signal.
-fn transfer_recency(transfer: &SlskdTransfer) -> (i64, i64) {
+pub(super) fn transfer_recency(transfer: &SlskdTransfer) -> (i64, i64) {
     (
         transfer_recency_ms(transfer).unwrap_or(i64::MIN),
         transfer.attempts.unwrap_or(0),
@@ -1375,6 +1320,72 @@ pub fn aggregate_status(handle: &TaskHandle, transfers: &[&SlskdTransfer]) -> Ta
     let mut succeeded_filenames = Vec::new();
     let mut has_active_transfer = false;
     let mut queue_positions: Vec<i64> = Vec::new();
+
+    // Compute per-file `endedAt` attribution across ALL raw matched transfers
+    // before `latest_transfer_per_file` collapses duplicates, so multi-record
+    // collisions and stale pre-enqueue records fail closed at discard time.
+    #[derive(PartialEq, Eq, Hash)]
+    enum SucceededRecordKey<'a> {
+        Id(&'a str),
+        Ended(i64),
+        Unnamed(usize),
+    }
+    #[derive(Default)]
+    struct EndingAcc<'a> {
+        in_window: HashMap<SucceededRecordKey<'a>, Option<i64>>,
+        conflicting_id_end: bool,
+        saw_stale: bool,
+    }
+    let enqueue_floor = handle
+        .enqueued_at_ms
+        .map(|enq| enq.saturating_sub(ENDED_AT_ENQUEUE_SKEW_MS));
+    let mut ending_acc: HashMap<String, EndingAcc<'_>> = HashMap::new();
+    for (index, transfer) in transfers.iter().enumerate() {
+        if !is_completed_succeeded(transfer) {
+            continue;
+        }
+        let key = exact_transfer_path(&transfer.filename);
+        let acc = ending_acc.entry(key).or_default();
+        let ended_at_ms = transfer
+            .ended_at
+            .as_deref()
+            .and_then(parse_datetime)
+            .filter(|ms| *ms > 0);
+        if let (Some(floor), Some(ms)) = (enqueue_floor, ended_at_ms)
+            && ms < floor
+        {
+            acc.saw_stale = true;
+            continue;
+        }
+        let record_key = if !transfer.id.is_empty() {
+            SucceededRecordKey::Id(&transfer.id)
+        } else if let Some(ms) = ended_at_ms {
+            SucceededRecordKey::Ended(ms)
+        } else {
+            SucceededRecordKey::Unnamed(index)
+        };
+        match acc.in_window.entry(record_key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(ended_at_ms);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                if *slot.get() != ended_at_ms {
+                    acc.conflicting_id_end = true;
+                }
+            }
+        }
+    }
+    let mut succeeded_endings: HashMap<String, EndingState> =
+        HashMap::with_capacity(ending_acc.len());
+    for (key, acc) in ending_acc {
+        if acc.conflicting_id_end || acc.in_window.len() >= 2 {
+            succeeded_endings.insert(key, EndingState::AmbiguousOrStale);
+        } else if let Some(&Some(ms)) = acc.in_window.values().next() {
+            succeeded_endings.insert(key, EndingState::Unique(ms));
+        } else if acc.saw_stale {
+            succeeded_endings.insert(key, EndingState::AmbiguousOrStale);
+        }
+    }
 
     let latest = latest_transfer_per_file(transfers);
     let (bytes_total, bytes_downloaded) = if latest.is_empty() {
@@ -1530,62 +1541,13 @@ pub fn aggregate_status(handle: &TaskHandle, transfers: &[&SlskdTransfer]) -> Ta
         bytes_downloaded,
         progress_percent: progress,
         succeeded_filenames,
+        succeeded_endings,
         has_active_transfer,
         matched_transfers: transfers.len(),
         audio_matched,
         queue_position_start: queue_positions.iter().min().copied(),
         queue_position_end: queue_positions.iter().max().copied(),
     }
-}
-
-/// Whether the downloads mount holds any file:
-/// bounded DFS, stops at the first hit. An unreadable or wrong-path mount
-/// returns false; that is the signal. Sync filesystem I/O; the caller
-/// offloads it off the async runtime.
-fn mount_has_any_file(mount: &std::path::Path) -> bool {
-    let mount = match mount.canonicalize() {
-        Ok(resolved) => resolved,
-        Err(_) => return false,
-    };
-    if !mount.is_dir() {
-        return false;
-    }
-    let mut stack = vec![mount.clone()];
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut seen = 0;
-    while let Some(current) = stack.pop() {
-        let current = match current.canonicalize() {
-            Ok(resolved) => resolved,
-            Err(_) => continue,
-        };
-        if !current.starts_with(&mount) || !current.is_dir() || !seen_dirs.insert(current.clone()) {
-            continue;
-        }
-        let entries = match std::fs::read_dir(&current) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > 5000 {
-                return true; // clearly not empty
-            }
-            let resolved = match entry.path().canonicalize() {
-                Ok(resolved) => resolved,
-                Err(_) => continue,
-            };
-            if !resolved.starts_with(&mount) {
-                continue;
-            }
-            if resolved.is_file() {
-                return true;
-            }
-            if resolved.is_dir() {
-                stack.push(resolved);
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

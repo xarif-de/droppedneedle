@@ -416,11 +416,15 @@ impl ItemHolder {
 
     /// Whether this attempt holds its item against `caller_task_id`: it
     /// belongs to another task, and it is still fetching or in use, or its
-    /// task is landing.
+    /// task is landing and its own cleanup is not done.
     fn holds_against(&self, caller_task_id: &str) -> bool {
         self.task_id != caller_task_id
             && (matches!(self.state, AttemptState::Acquiring | AttemptState::InUse)
-                || self.task_status == Some(TaskStatus::Processing))
+                || (self.task_status == Some(TaskStatus::Processing)
+                    && !matches!(
+                        self.state,
+                        AttemptState::Complete | AttemptState::WorkspaceRemoved
+                    )))
     }
 }
 
@@ -724,6 +728,22 @@ impl<'conn> DownloadStore<'conn> {
                 TaskRow::from_row,
             )
             .optional()?)
+    }
+
+    /// Tasks matching any id in `task_ids` (caller chunks to <= 200).
+    /// Uses `prepare` instead of `prepare_cached` because `IN (?, ...)`
+    /// length varies across calls.
+    pub fn get_tasks_by_ids(&self, task_ids: &[String]) -> Result<Vec<TaskRow>, StoreError> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self
+            .conn
+            .prepare(&sql::tasks_by_ids(ListLen::new(task_ids.len())))?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(task_ids), TaskRow::from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// The worker's admission order. Other queue views keep their own sort.
@@ -1530,6 +1550,55 @@ impl<'conn> DownloadStore<'conn> {
         self.rows(sql::TASK_WEAK_MATCH_COPIES.text(), [task_id], |row| {
             row.get(0)
         })
+    }
+
+    /// Stored handles of Soulseek attempts whose files are cleaned up (at or
+    /// before `completed_before`, seconds) and whose landing decided on them
+    /// (not one that never started) that the leftover sweep has not checked
+    /// through, with their row ids, in row order after `after`, at most
+    /// `limit`.
+    pub fn slskd_settled_handles(
+        &self,
+        after: i64,
+        limit: i64,
+        completed_before: f64,
+    ) -> Result<Vec<(i64, String)>, StoreError> {
+        let rows = self.rows(
+            sql::SLSKD_SETTLED_HANDLES.text(),
+            rusqlite::params![after, limit, ms(completed_before)],
+            sql::SettledHandleRow::read,
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.rowid, row.handle_json))
+            .collect())
+    }
+
+    /// Mark the finished Soulseek attempts at `rows` as checked by the
+    /// leftover sweep, so it never reads their files again. Sets one key in
+    /// each stored handle and leaves the others as they are.
+    pub fn mark_leftovers_checked(&self, rows: &[i64]) -> Result<(), StoreError> {
+        let mut mark = self
+            .conn
+            .prepare_cached(sql::MARK_LEFTOVERS_CHECKED.text())?;
+        for row in rows {
+            mark.execute(rusqlite::params![row])?;
+        }
+        Ok(())
+    }
+
+    /// Stored handles and materialized path lists of the Soulseek attempts
+    /// that are not cleaned up.
+    pub fn slskd_claiming_handles(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let rows = self.rows(
+            sql::SLSKD_CLAIMING_HANDLES.text(),
+            [],
+            sql::ClaimingHandleRow::read,
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.handle_json, row.materialized_paths_json))
+            .collect())
     }
 
     /// One page of live quarantine groups inside the 7-day blocklist window,

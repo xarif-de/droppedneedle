@@ -17,6 +17,8 @@ use droppedneedle_library::{copy_of_group, current_track, holds_recording, owns_
 /// The playlist over an alias is not one only the app writes: a list on
 /// rotation (`super::rotation`) or a list Discover keeps for its owner's
 /// apps (`super::discover_lists`, marked by its source).
+#[doc(hidden)]
+#[macro_export]
 macro_rules! not_app_kept {
     ($playlist:literal) => {
         concat!(
@@ -52,13 +54,14 @@ macro_rules! preferred_album_cover_expr {
 /// The playlist over an alias is one the app made for its owner: the Weekly
 /// Mix, a list on rotation or a list Discover keeps for their apps. Their
 /// songs are not the person's own choice.
+#[macro_export]
 macro_rules! made_by_app {
     ($playlist:literal) => {
         concat!(
             "(substr(COALESCE(",
             $playlist,
             ".source_ref, ''), 1, 13) = 'personal-mix:' OR NOT ",
-            $crate::collections::sql::not_app_kept!($playlist),
+            $crate::not_app_kept!($playlist),
             ")"
         )
     };
@@ -82,7 +85,8 @@ macro_rules! synced_song {
     };
 }
 
-pub(crate) use {made_by_app, not_app_kept, preferred_album_cover_expr, synced_song};
+pub(crate) use crate::made_by_app;
+pub(crate) use {preferred_album_cover_expr, synced_song};
 
 droppedneedle_kernel::sql! {
     /// The caller may read the playlist: it is theirs, it is public, or it
@@ -518,6 +522,16 @@ droppedneedle_kernel::sql! {
          cover_url = ?4, recording_mbid = COALESCE(?5, recording_mbid) \
          WHERE id = ?2 AND playlist_id = ?1 AND album_id IS NULL AND source_type = '' \
          AND library_file_id IS NULL";
+    /// Stored ISRCs of playlist `?1`'s entries that carry one: `(entry id, isrc)`.
+    pub(super) ENTRY_ISRCS = "SELECT id, isrc FROM catalog_playlist_tracks \
+         WHERE playlist_id = ?1 AND isrc IS NOT NULL";
+    /// Write back resolved recording `?3` onto entry `?2` of playlist `?1`
+    /// while it still has no recording, no library file, no source type, and
+    /// still belongs to lowercased release group `?4`.
+    pub(super) SET_ENTRY_RECORDING = "UPDATE catalog_playlist_tracks \
+         SET recording_mbid = ?3 \
+         WHERE id = ?2 AND playlist_id = ?1 AND recording_mbid IS NULL \
+           AND library_file_id IS NULL AND lower(album_id) = ?4 AND source_type = ''";
     /// Every source song playlist `?1` took.
     pub(super) CLEAR_SOURCE_SONGS = "DELETE FROM catalog_playlist_source_songs \
          WHERE playlist_id = ?1";

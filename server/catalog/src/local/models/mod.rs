@@ -76,6 +76,11 @@ pub struct AlbumView {
     pub guess_contradicted: bool,
     /// Streamable tracks on this album.
     pub track_count: u64,
+    /// How many of them the caller's library holds, when that is fewer though
+    /// the album is `yours`: they have only some of its songs, or took some
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mine_track_count: Option<u64>,
     /// Tracks the album's edition has: the matched MusicBrainz release's
     /// tracklist while the catalog holds it, else the totals its files'
     /// tags give; a guess the files' tags contradict counts by its tags.
@@ -125,6 +130,11 @@ pub struct AlbumView {
     /// locally cached release metadata when present; set on album detail and
     /// copy listings only.
     pub edition_label: Option<String>,
+    /// Library-relative folder path of the album's files (parent directory
+    /// of its first indexed track, or file name at library root). Set on
+    /// album detail and copy listings for administrators only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
 }
 
 /// A library album with whether the caller favorited it, whether its cover
@@ -144,6 +154,7 @@ impl From<(AlbumRecord, bool, bool, LibraryPlace)> for AlbumView {
             identity_state: identity_state(album.linked),
             guess_contradicted: album.guess_contradicted,
             track_count: album.track_count,
+            mine_track_count: None,
             expected_track_count: None,
             unowned_count: None,
             total_duration_seconds: album.total_duration_seconds,
@@ -161,6 +172,7 @@ impl From<(AlbumRecord, bool, bool, LibraryPlace)> for AlbumView {
             contribution_state: album.contribution_state,
             sample_track_title: None,
             edition_label: None,
+            folder_path: None,
         }
     }
 }
@@ -362,18 +374,32 @@ pub struct TrackView {
     pub art_missing: bool,
     /// True when the caller favorited this track.
     pub favorite: bool,
-    /// Where the owning album stands in the caller's library.
+    /// Where the song stands in the caller's library: as its album does, but
+    /// for a song they took out, lack or wait for.
     pub place: LibraryPlace,
     /// The track row's revision, which its removal echoes.
     pub row_revision: i64,
+    /// Library-relative file path. Administrators only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
 }
 
 /// A library track with whether the caller favorited it, whether its album's
-/// cover is known missing, and where that album stands in their library.
-impl From<(TrackRecord, bool, bool, LibraryPlace)> for TrackView {
+/// cover is known missing, where that album stands in their library, and
+/// whether the caller is an administrator.
+impl From<(TrackRecord, bool, bool, LibraryPlace, bool)> for TrackView {
     fn from(
-        (track, favorite, art_missing, place): (TrackRecord, bool, bool, LibraryPlace),
+        (track, favorite, art_missing, place, is_admin): (
+            TrackRecord,
+            bool,
+            bool,
+            LibraryPlace,
+            bool,
+        ),
     ) -> Self {
+        let relative_path = is_admin
+            .then_some(track.relative_path)
+            .filter(|path| !path.trim().is_empty());
         Self {
             id: track.id,
             title: track.title,
@@ -404,6 +430,7 @@ impl From<(TrackRecord, bool, bool, LibraryPlace)> for TrackView {
             favorite,
             place,
             row_revision: track.row_revision,
+            relative_path,
         }
     }
 }

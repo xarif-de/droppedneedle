@@ -36,6 +36,16 @@ crate::sql! {
     /// SQLite's own tables and sqlx's old `_sqlx_migrations` do not count.
     pub(super) USER_TABLE_COUNT = "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
              AND name NOT LIKE 'sqlite_%' AND name <> '_sqlx_migrations'";
+    /// Whether the database records the fork's own migrations.
+    pub(crate) FORK_RECORDED =
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'xarif_schema')";
+    /// Whether it has had the fork migration `?1`.
+    pub(crate) FORK_HAD = "SELECT EXISTS (SELECT 1 FROM xarif_schema WHERE name = ?1)";
+    /// Where they are recorded.
+    pub(crate) FORK_RECORD = "CREATE TABLE IF NOT EXISTS xarif_schema \
+         (name TEXT PRIMARY KEY) STRICT, WITHOUT ROWID";
+    /// The fork migration `?1` ran.
+    pub(crate) FORK_RAN = "INSERT INTO xarif_schema (name) VALUES (?1)";
     /// The old bookkeeping table `_sqlx_migrations`, which the schema
     /// runner's stamp replaces.
     pub(super) DROP_SQLX_MIGRATIONS = "DROP TABLE IF EXISTS _sqlx_migrations";

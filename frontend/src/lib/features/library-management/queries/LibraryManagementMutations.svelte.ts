@@ -15,6 +15,11 @@ import { operationControlUrl } from '$lib/features/library-management/queries/Li
 import { toastStore } from '$lib/stores/toast';
 
 import type {
+	AlbumGenreSuggestionsResponse,
+	ApplyAlbumGenresRequest,
+	ApplyAlbumGenresResponse,
+	GenreExportRequest,
+	GenreImportRequest,
 	LibraryManagementActivationConfirmRequest,
 	LibraryManagementActivationPreflightRequest,
 	LibraryManagementActivationPreflightResponse,
@@ -491,4 +496,46 @@ export const createCheckLibraryManagementPlacementMutation = (
 			}
 		},
 		onError: showActionError('Could not check this library')
+	}));
+
+export const createImportLibraryManagementGenreRulesMutation = () =>
+	createAppMutation(() => ({
+		effects: () => [],
+		mutationFn: (request: GenreImportRequest) =>
+			api.v3.POST(v3('/api/v3/library/management/genres/import'), request)
+	}));
+
+export const createExportLibraryManagementGenreRulesMutation = () =>
+	createAppMutation(() => ({
+		effects: () => [],
+		mutationFn: (request: GenreExportRequest) =>
+			api.v3.POST(v3('/api/v3/library/management/genres/export'), request)
+	}));
+
+export const createFetchAlbumGenreSuggestionsMutation = () =>
+	createAppMutation(() => ({
+		effects: () => [],
+		mutationFn: (albumId: string): Promise<AlbumGenreSuggestionsResponse> =>
+			api.v3.POST(
+				v3('/api/v3/library/management/albums/{local_album_id}/genre-editor/fetch-suggestions', {
+					path: { local_album_id: albumId }
+				})
+			),
+		onError: showActionError('Could not fetch latest genre suggestions')
+	}));
+
+export const createApplyAlbumGenresMutation = () =>
+	createAppMutation(() => ({
+		mutationFn: (input: {
+			albumId: string;
+			request: ApplyAlbumGenresRequest;
+		}): Promise<ApplyAlbumGenresResponse> =>
+			api.v3.POST(
+				v3('/api/v3/library/management/albums/{local_album_id}/genre-editor/apply', {
+					path: { local_album_id: input.albumId }
+				}),
+				input.request
+			),
+		effects: catalog,
+		onError: showActionError('Could not save album genres')
 	}));

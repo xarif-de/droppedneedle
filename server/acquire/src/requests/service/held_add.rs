@@ -14,7 +14,8 @@
 //! | an ask (Request, batch, press, search) | added | asked for | asked for |
 //! | Add | added | added, the rest asked for | added |
 //!
-//! A song the server holds is complete. Only a proven-complete copy counts
+//! A song the server holds is complete, and joins alone: the asker gets that
+//! song, not its album. Only a proven-complete copy counts
 //! as held for an ask; an Add never files an ask on a copy it cannot judge,
 //! so custom editions and albums under review never download again. A read
 //! that fails fails the ask, never "not held". Asks under a standing grant
@@ -22,17 +23,19 @@
 //! door: they skip what the server holds and add nothing.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use droppedneedle_auth::{Admin, Principal};
 use droppedneedle_catalog::local::models::{
-    AlbumPlace, LibraryAddResponse, LibraryPlace, MAX_LIBRARY_ALBUMS,
+    AlbumPlace, LibraryAddResponse, LibraryPlace, LibraryRemoveResponse, LibraryTracksResponse,
+    MAX_LIBRARY_ALBUMS, MAX_LIBRARY_TRACKS, RemovedAlbum, TrackPlace,
 };
-use droppedneedle_catalog::local::view::{LibraryView, album_places_on_conn};
-use droppedneedle_kernel::db::DbError;
+use droppedneedle_catalog::local::view::{LibraryView, album_places_on_conn, song_places_on_conn};
+use droppedneedle_kernel::db::{CancelFlag, ChunkedError, DbError};
 use droppedneedle_kernel::events::{LibraryChangeReason, LibraryChanged, UserNotice, new_event_id};
 use droppedneedle_library::edition::coverage::{CopyCoverage, judge_copy};
 use droppedneedle_library::holdings;
-use droppedneedle_library::identity::reads::{copy_for_group, recording_album};
+use droppedneedle_library::identity::reads::{copy_for_group, recording_album, recording_tracks};
 use rusqlite::{Connection, params};
 
 use super::RequestsService;
@@ -113,6 +116,29 @@ fn check_albums(ids: &[String]) -> Result<(), RequestsError> {
         });
     }
     Ok(())
+}
+
+/// Refuse an empty list or one longer than [`MAX_LIBRARY_TRACKS`].
+fn check_tracks(ids: &[String]) -> Result<(), RequestsError> {
+    if ids.is_empty() || ids.len() > MAX_LIBRARY_TRACKS {
+        return Err(RequestsError::InvalidInput {
+            message: format!("Name 1 to {MAX_LIBRARY_TRACKS} songs."),
+        });
+    }
+    Ok(())
+}
+
+/// Where each of `asked` stands, in the order given.
+fn track_places(asked: &[String], places: &HashMap<String, LibraryPlace>) -> LibraryTracksResponse {
+    LibraryTracksResponse {
+        tracks: asked
+            .iter()
+            .map(|id| TrackPlace {
+                id: id.clone(),
+                place: places.get(id).copied().unwrap_or(LibraryPlace::NotHeld),
+            })
+            .collect(),
+    }
 }
 
 /// Person `user_id` no longer waits for the release groups of `albums`:
@@ -221,18 +247,84 @@ pub(crate) async fn add_held_albums(
         .collect())
 }
 
+/// The ask of `principal` for songs `recordings` (lowercased recording MBIDs),
+/// through the door: each recording the server already holds joins their
+/// library under the approval rule and downloads nothing. Answers those
+/// recordings, each with where the song now stands.
+pub(crate) async fn add_held_tracks(
+    db: &AcquireDb,
+    principal: &Principal,
+    recordings: &[String],
+) -> Result<HashMap<String, LibraryPlace>, RequestsError> {
+    let held: Vec<(String, String)> = held_for(db, RequestKind::Track, recordings)
+        .await?
+        .into_iter()
+        .filter(|(_, held)| held.complete())
+        .map(|(key, held)| (key, held.album_id))
+        .collect();
+    if held.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let person = principal.clone();
+    let at = db.clock().now_ms();
+    db.write("requests.held_add_songs", move |tx| {
+        let mut songs: Vec<(String, Vec<String>)> = Vec::with_capacity(held.len());
+        for (key, album) in held {
+            let tracks = recording_tracks(tx, &key, &album)?;
+            songs.push((key, tracks));
+        }
+        let ids: Vec<String> = songs.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        holdings::add_songs(tx, &person, &ids, false, at)?;
+        let places = song_places_on_conn(tx, &LibraryView::mine(&person), &ids)?;
+        Ok::<_, DbError>(
+            songs
+                .into_iter()
+                .map(|(key, tracks)| {
+                    let place = tracks.first().and_then(|track| places.get(track));
+                    (key, place.copied().unwrap_or(LibraryPlace::OnServer))
+                })
+                .collect(),
+        )
+    })
+    .await
+    .map_err(|error| lane_error("requests.held_add_songs", error))
+}
+
 /// A Discover batch's albums `keys` (lowercased release groups) the server
 /// holds any copy of join `principal`'s library under the approval rule,
-/// whatever the copy proves. Answers those keys.
+/// whatever the copy proves. A copy proven short joins with the songs it
+/// has, and only where they have nothing of the album: no ask brings its
+/// rest. Answers those keys.
 pub(crate) async fn add_any_held(
     db: &AcquireDb,
     principal: &Principal,
     keys: &[String],
 ) -> Result<HashSet<String>, RequestsError> {
     let held = held_for(db, RequestKind::Album, keys).await?;
-    if !held.is_empty() {
-        let albums = held.values().map(|copy| copy.album_id.clone()).collect();
-        add_held(db, principal, albums, false).await?;
+    let (short, albums): (Vec<&Held>, Vec<&Held>) = held
+        .values()
+        .partition(|copy| matches!(copy.coverage, CopyCoverage::Missing(_)));
+    let ids = |held: Vec<&Held>| -> Vec<String> {
+        held.into_iter().map(|copy| copy.album_id.clone()).collect()
+    };
+    if !albums.is_empty() {
+        add_held(db, principal, ids(albums), false).await?;
+    }
+    if !short.is_empty() {
+        let (person, albums) = (principal.clone(), ids(short));
+        let at = db.clock().now_ms();
+        db.write("requests.held_add_parts", move |tx| {
+            let places = album_places_on_conn(tx, &LibraryView::mine(&person), &albums)?;
+            for album in &albums {
+                if places.get(album) == Some(&LibraryPlace::OnServer) {
+                    let songs = holdings::album_songs(tx, album)?;
+                    holdings::add_songs(tx, &person, &songs, false, at)?;
+                }
+            }
+            Ok::<_, DbError>(())
+        })
+        .await
+        .map_err(|error| lane_error("requests.held_add_parts", error))?;
     }
     Ok(held.into_keys().collect())
 }
@@ -271,9 +363,9 @@ impl RequestsService {
     }
 
     /// The answer to `principal`'s ask for song `mbid` when the server
-    /// holds it on proof: its album joins their library. A synced
-    /// playlist's ask (`granted`) adds nothing, as before: its link to the
-    /// file brings the album. `None` when the ask goes on to download.
+    /// holds it on proof: the song joins their library. A synced
+    /// playlist's ask (`granted`) adds nothing: its link to the file brings
+    /// the song. `None` when the ask goes on to download.
     pub(crate) async fn answer_held_song(
         &self,
         principal: &Principal,
@@ -281,20 +373,23 @@ impl RequestsService {
         granted: bool,
     ) -> Result<Option<TrackIntakeResponse>, RequestsError> {
         let key = mbid.to_lowercase();
-        let Some(held) = held_for(&self.library, RequestKind::Track, &[key])
+        if granted {
+            return match held_for(&self.library, RequestKind::Track, &[key])
+                .await?
+                .is_empty()
+            {
+                true => Ok(None),
+                false => Err(RequestsError::AlreadyInLibrary),
+            };
+        }
+        let Some(place) = add_held_tracks(&self.library, principal, &[key])
             .await?
             .into_values()
             .next()
         else {
             return Ok(None);
         };
-        if granted {
-            return Err(RequestsError::AlreadyInLibrary);
-        }
-        let place = add_held(&self.library, principal, vec![held.album_id], false)
-            .await?
-            .into_values()
-            .next();
+        let place = Some(place);
         Ok(Some(TrackIntakeResponse {
             status: added_status(place),
             task_id: None,
@@ -411,80 +506,265 @@ impl RequestsService {
 
     /// `principal` takes `album_ids` out of their library; files never
     /// move. They stop waiting for those albums' downloads too, so a later
-    /// landing does not put them back. Ids the server holds nothing of are
+    /// landing does not put them back. Answers what they had of each, for
+    /// [`Self::restore_to_library`]. Ids the server holds nothing of are
     /// left out; when none is held the answer is not found.
     pub async fn remove_from_library(
         &self,
         principal: &Principal,
         album_ids: &[String],
-    ) -> Result<(), RequestsError> {
+    ) -> Result<LibraryRemoveResponse, RequestsError> {
         check_albums(album_ids)?;
         let person = principal.clone();
         let asked =
             holdings::json_ids(album_ids).map_err(|error| RequestsError::internal(&error))?;
         let at = self.library.clock().now_ms();
-        let removed = self
-            .library
+        self.library
             .write("requests.library_remove", move |tx| {
                 let ids: Vec<String> = tx
                     .prepare_cached(sql::LIVE_ALBUMS.text())?
                     .query_map([asked], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
+                let had = holdings::held_parts(tx, &person, &ids)?;
                 holdings::remove(tx, &person, &ids, at)?;
                 end_album_waits(tx, person.user_id(), &ids)?;
-                Ok::<_, DbError>(!ids.is_empty())
+                Ok::<_, DbError>((!ids.is_empty()).then_some(had))
             })
             .await
-            .map_err(|error| lane_error("requests.library_remove", error))?;
-        if removed {
-            Ok(())
-        } else {
-            Err(RequestsError::NotFound)
+            .map_err(|error| lane_error("requests.library_remove", error))?
+            .map(|had| LibraryRemoveResponse {
+                removed: had
+                    .into_iter()
+                    .map(|part| RemovedAlbum {
+                        album_id: part.album,
+                        whole: part.whole,
+                        track_ids: part.songs,
+                    })
+                    .collect(),
+            })
+            .ok_or(RequestsError::NotFound)
+    }
+
+    /// `principal` takes back a Remove: each of `albums` is theirs again as
+    /// [`Self::remove_from_library`] answered it, whole but for the songs
+    /// they had taken out, or the songs they had of it. Nothing downloads,
+    /// and an add that waits for an admin waits again.
+    pub async fn restore_to_library(
+        &self,
+        principal: &Principal,
+        albums: &[RemovedAlbum],
+    ) -> Result<LibraryAddResponse, RequestsError> {
+        let ids: Vec<String> = albums.iter().map(|album| album.album_id.clone()).collect();
+        check_albums(&ids)?;
+        let (person, albums) = (principal.clone(), albums.to_vec());
+        let at = self.library.clock().now_ms();
+        let asked = ids.clone();
+        let places = self
+            .library
+            .write("requests.library_restore", move |tx| {
+                for album in &albums {
+                    let songs: Vec<String> = holdings::placed_songs(tx, &album.track_ids)?
+                        .into_iter()
+                        .filter(|placed| placed.album == album.album_id)
+                        .flat_map(|placed| placed.tracks)
+                        .collect();
+                    if album.whole {
+                        let whole = std::slice::from_ref(&album.album_id);
+                        holdings::add(tx, &person, whole, false, at)?;
+                        holdings::remove_songs(tx, &person, &songs, at)?;
+                    } else {
+                        holdings::add_songs(tx, &person, &songs, false, at)?;
+                    }
+                }
+                let held: Vec<String> = tx
+                    .prepare_cached(sql::HELD_ALBUMS.text())?
+                    .query_map([holdings::json_ids(&asked)?], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok::<_, DbError>(album_places_on_conn(
+                    tx,
+                    &LibraryView::mine(&person),
+                    &held,
+                )?)
+            })
+            .await
+            .map_err(|error| lane_error("requests.library_restore", error))?;
+        Ok(LibraryAddResponse {
+            albums: ids
+                .into_iter()
+                .map(|id| {
+                    let place = places.get(&id).copied();
+                    AlbumPlace {
+                        place: place.unwrap_or(LibraryPlace::NotHeld),
+                        local_album_id: place.is_some().then(|| id.clone()),
+                        id,
+                    }
+                })
+                .collect(),
+        })
+    }
+
+    /// `principal` adds songs `track_ids` the server holds to their library,
+    /// under the approval rule. Nothing downloads, and the rest of their
+    /// albums stays out.
+    pub async fn add_tracks_to_library(
+        &self,
+        principal: &Principal,
+        track_ids: &[String],
+    ) -> Result<LibraryTracksResponse, RequestsError> {
+        check_tracks(track_ids)?;
+        let (person, ids) = (principal.clone(), track_ids.to_vec());
+        let at = self.library.clock().now_ms();
+        let places = self
+            .library
+            .write("requests.library_add_tracks", move |tx| {
+                let held: Vec<String> = tx
+                    .prepare_cached(sql::HELD_SONGS.text())?
+                    .query_map([holdings::json_ids(&ids)?], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                holdings::add_songs(tx, &person, &held, false, at)?;
+                Ok::<_, DbError>(song_places_on_conn(tx, &LibraryView::mine(&person), &held)?)
+            })
+            .await
+            .map_err(|error| lane_error("requests.library_add_tracks", error))?;
+        Ok(track_places(track_ids, &places))
+    }
+
+    /// `principal` takes songs `track_ids` out of their library; files never
+    /// move and the rest of their albums stays. They stop waiting for the
+    /// downloads of those songs, not for their albums'. Answers not found
+    /// when the server knows none of them.
+    pub async fn remove_tracks_from_library(
+        &self,
+        principal: &Principal,
+        track_ids: &[String],
+    ) -> Result<LibraryTracksResponse, RequestsError> {
+        check_tracks(track_ids)?;
+        let (person, ids) = (principal.clone(), track_ids.to_vec());
+        let at = self.library.clock().now_ms();
+        let places = self
+            .library
+            .write("requests.library_remove_tracks", move |tx| {
+                holdings::remove_songs(tx, &person, &ids, at)?;
+                tx.prepare_cached(sql::END_SONG_WAITS.text())?
+                    .execute(params![person.user_id(), holdings::json_ids(&ids)?])?;
+                Ok::<_, DbError>(song_places_on_conn(tx, &LibraryView::mine(&person), &ids)?)
+            })
+            .await
+            .map_err(|error| lane_error("requests.library_remove_tracks", error))?;
+        if places.is_empty() {
+            return Err(RequestsError::NotFound);
         }
+        Ok(track_places(track_ids, &places))
     }
 
     /// An admin decides account `user_id`'s "Add from the server" card:
-    /// only the albums named are decided. The person hears once.
+    /// only the albums named are decided, written in chunks of 100. The
+    /// person hears once.
     pub async fn decide_library_adds(
         &self,
         _admin: &Admin,
         user_id: &str,
         decision: &LibraryAddsDecision,
     ) -> Result<CardDecisionResult, RequestsError> {
-        let named = decision.approve_ids.len() + decision.reject_ids.len();
-        if named > MAX_LIBRARY_ALBUMS {
+        const MAX_DECIDE_ALBUMS: usize = 50_000;
+        enum DecideItem {
+            Approve(String),
+            Reject(String),
+        }
+        let mut seen = HashSet::new();
+        let mut items = Vec::with_capacity(decision.approve_ids.len() + decision.reject_ids.len());
+        let mut approve_total = 0usize;
+        for id in &decision.approve_ids {
+            if seen.insert(id.as_str()) {
+                items.push(DecideItem::Approve(id.clone()));
+                approve_total += 1;
+            }
+        }
+        let mut reject_total = 0usize;
+        for id in &decision.reject_ids {
+            if seen.insert(id.as_str()) {
+                items.push(DecideItem::Reject(id.clone()));
+                reject_total += 1;
+            }
+        }
+        let named = items.len();
+        if named == 0 || named > MAX_DECIDE_ALBUMS {
             return Err(RequestsError::InvalidInput {
-                message: format!("Name at most {MAX_LIBRARY_ALBUMS} albums."),
+                message: format!("Name 1 to {MAX_DECIDE_ALBUMS} albums."),
             });
         }
-        let (user, approve, reject) = (
-            user_id.to_owned(),
-            decision.approve_ids.clone(),
-            decision.reject_ids.clone(),
-        );
+        #[derive(Default)]
+        struct Progress {
+            approved: usize,
+            rejected: usize,
+            title: Option<(String, String)>,
+        }
+        let user = user_id.to_owned();
         let at = self.library.clock().now_ms();
-        let (approved, rejected, title) = self
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let write_progress = Arc::clone(&progress);
+        let write_result = self
             .library
-            .write("requests.library_adds_decide", move |tx| {
-                let (approved, declined) = holdings::decide(tx, &user, &approve, &reject, at)?;
-                end_album_waits(tx, &user, &declined)?;
-                let rejected = declined.len();
-                let only = match (approved, rejected, approve.as_slice(), reject.as_slice()) {
-                    (1, 0, [one], _) | (0, 1, _, [one]) => tx
-                        .prepare_cached(sql::ALBUM_TITLE.text())?
-                        .query_map(params![one], |row| {
-                            Ok((one.clone(), row.get::<_, String>(0)?))
-                        })?
-                        .next()
-                        .transpose()?,
-                    _ => None,
-                };
-                Ok::<_, DbError>((approved, rejected, only))
-            })
-            .await
-            .map_err(|error| lane_error("requests.library_adds_decide", error))?;
-        let approved = u32::try_from(approved).unwrap_or(u32::MAX);
-        let rejected = u32::try_from(rejected).unwrap_or(u32::MAX);
+            .db()
+            .write_chunked(
+                "requests.library_adds_decide",
+                items,
+                MAX_LIBRARY_ALBUMS,
+                &CancelFlag::never(),
+                move |chunk, tx| {
+                    let mut chunk_approve = Vec::new();
+                    let mut chunk_reject = Vec::new();
+                    for item in chunk {
+                        match item {
+                            DecideItem::Approve(id) => chunk_approve.push(id.clone()),
+                            DecideItem::Reject(id) => chunk_reject.push(id.clone()),
+                        }
+                    }
+                    let (chunk_approved, declined) =
+                        holdings::decide(tx, &user, &chunk_approve, &chunk_reject, at)?;
+                    end_album_waits(tx, &user, &declined)?;
+                    let chunk_rejected = declined.len();
+                    let only = match (
+                        approve_total,
+                        reject_total,
+                        chunk_approved,
+                        chunk_rejected,
+                        chunk_approve.as_slice(),
+                        chunk_reject.as_slice(),
+                    ) {
+                        (1, _, 1, 0, [one], _) | (_, 1, 0, 1, _, [one]) => tx
+                            .prepare_cached(sql::ALBUM_TITLE.text())?
+                            .query_map(params![one], |row| {
+                                Ok((one.clone(), row.get::<_, String>(0)?))
+                            })?
+                            .next()
+                            .transpose()?,
+                        _ => None,
+                    };
+                    let mut state = write_progress
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.approved += chunk_approved;
+                    state.rejected += chunk_rejected;
+                    if let Some(found) = only {
+                        state.title = Some(found);
+                    }
+                    Ok::<_, DbError>(())
+                },
+            )
+            .await;
+        let state = std::mem::take(
+            &mut *progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let approved = u32::try_from(state.approved).unwrap_or(u32::MAX);
+        let rejected = u32::try_from(state.rejected).unwrap_or(u32::MAX);
+        let title = if (approved, rejected) == (1, 0) || (approved, rejected) == (0, 1) {
+            state.title
+        } else {
+            None
+        };
         if approved > 0 || rejected > 0 {
             let (album_id, album_title) = title.unzip();
             self.events.notify(
@@ -499,14 +779,24 @@ impl RequestsService {
                 }),
             );
         }
-        let decided = approved.saturating_add(rejected);
-        Ok(CardDecisionResult {
-            approved,
-            rejected,
-            skipped: u32::try_from(named)
-                .unwrap_or(u32::MAX)
-                .saturating_sub(decided),
-        })
+        match write_result {
+            Ok(_) => {
+                let decided = approved.saturating_add(rejected);
+                Ok(CardDecisionResult {
+                    approved,
+                    rejected,
+                    skipped: u32::try_from(named)
+                        .unwrap_or(u32::MAX)
+                        .saturating_sub(decided),
+                })
+            }
+            Err(ChunkedError::Failed { error, .. }) => {
+                Err(lane_error("requests.library_adds_decide", error))
+            }
+            Err(ChunkedError::Cancelled { .. }) => Err(RequestsError::internal(
+                &"requests.library_adds_decide cancelled",
+            )),
+        }
     }
 
     /// One "Add from the server" card per person whose adds wait now and
@@ -526,6 +816,7 @@ impl RequestsService {
                 title: row.title,
                 artist_name: row.artist_name,
                 asked_at: rfc3339(row.asked_at),
+                songs: row.songs.and_then(|songs| u32::try_from(songs).ok()),
             };
             match cards.last_mut() {
                 Some(card) if card.user_id == row.user_id => card.items.push(item),

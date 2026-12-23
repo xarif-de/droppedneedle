@@ -275,6 +275,30 @@ pub struct DownloadWorker {
     library_check: Arc<Mutex<LibraryCheck>>,
     /// The library wait last logged, so each change is logged once.
     library_wait_logged: Mutex<Option<LibraryWait>>,
+    /// Cursor and session-scoped failure skip set for the hourly slskd
+    /// leftover sweep.
+    leftover: Mutex<LeftoverState>,
+}
+
+/// Session-scoped progress and failure memory for the hourly slskd leftover
+/// sweep.
+#[derive(Debug, Default)]
+pub(super) struct LeftoverState {
+    /// The last attempt row the leftover sweep looked at (checked or left
+    /// out, so left-out ones do not hold up the rest); 0 starts over.
+    pub(super) cursor: i64,
+    /// Finished attempts the leftover sweep does not hand to its source again
+    /// until the server restarts: undecodable handles (logged once) and
+    /// attempts whose files were read but could not be cleared.
+    pub(super) given_up: HashSet<i64>,
+}
+
+pub(super) fn lock_leftover(
+    state: &Mutex<LeftoverState>,
+) -> std::sync::MutexGuard<'_, LeftoverState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The kept answer of the library folder check.
@@ -374,6 +398,7 @@ impl DownloadWorker {
             health,
             library_check: Arc::new(Mutex::new(LibraryCheck::default())),
             library_wait_logged: Mutex::new(None),
+            leftover: Mutex::new(LeftoverState::default()),
         }
     }
 
