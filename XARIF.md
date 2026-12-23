@@ -44,7 +44,7 @@ develops v3 on `main` and releases from it since v3.0.0):
 
 Since 2026-12-23 the fork sits on a chosen commit of upstream `main` (`track: branch`,
 releases `v3.5.1-dev.<n>-xarif.<m>`), because our per-track library changes are developed
-there. It moves only by a dispatched `TARGET`; it returns to `track: release` with the first
+there (topics `per-track-libraries`, `fork-schema`). It moves only by a dispatched `TARGET`; it returns to `track: release` with the first
 release that contains the locked commit.
 
 Until 2026-11-24 the fork followed the branch `v3` (`track: branch`, releases
@@ -75,6 +75,19 @@ or deletes a migration the current one shipped; a human checks what the database
 and accepts the exact edit in `dagger-ci.yaml` `fork.accepted-migrations`. There is no
 rollback to an older release once a newer one migrated the database: fix forward, and
 take a database backup before a deployment moves to a new release.
+
+Our own tables (topic `per-track-libraries`) come with normal numbered files, so the pull
+request upstream needs no change. In the fork the topic `fork-schema` keeps them out of
+upstream's count: `user_version` stays at upstream's last file, ours run after the chain and
+are recorded by name in `xarif_schema` (`server/kernel/src/schema/fork.rs`, `COUNT` = how many
+of the last files are ours). At a move to a newer upstream:
+
+- renumber our files past upstream's (the record is the name without the number; the files are
+  pinned by hash in `persist_schema.rs`);
+- an upstream file that rebuilds a table one of our triggers sits on or names (`local_tracks`,
+  `library_user_track_marks`, `library_user_stats`) must drop and recreate those triggers;
+- once upstream ships our tables itself, its file fails on the existing ones: decide by hand
+  (same content: mark it applied; other content: convert), then drop both topics.
 
 ## Automation details
 

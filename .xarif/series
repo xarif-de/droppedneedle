@@ -14,3 +14,5 @@ video-discs-never-lacking base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=video
 unsynchronised-id3-tags base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=unsynchronised-id3-tags
 tag-refusals-are-not-corrupt base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=tag-refusals-are-not-corrupt
 main-passes-its-gates base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=local
+per-track-libraries base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=per-track-libraries guard=library_user_track_marks.by_album,acquire_unheld_songs.unheld_since
+fork-schema base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=local

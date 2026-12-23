@@ -193,6 +193,8 @@ fork:
         # --retry.count=1: a test that fails and then passes is reported as flaky, not red. A flaky
         # upstream test failed two fork-checks in a row on 2026-10-30 (SearchSuggestions
         # debounce, ~50 min per rerun); a real regression still fails twice
+        # --testTimeout: long browser journeys ran into upstream's 15 s on our
+        # busy runner (mass-selects, 2026-12-23)
         - pnpm exec vitest run --project server --retry.count=1
         - pnpm exec playwright install --with-deps chromium
-        - pnpm exec vitest run --project client --retry.count=1
+        - pnpm exec vitest run --project client --retry.count=1 --testTimeout=60000
