@@ -8,6 +8,8 @@
 
 use crate::db::migrate::{Chain, Migration};
 
+pub mod fork;
+
 macro_rules! migration {
     ($version:literal, $file:literal) => {
         Migration {
@@ -136,7 +138,7 @@ pub const BRIDGE_FROM: i64 = 134;
 
 /// The chain the runner applies at boot, to the test template and in the
 /// offline tool.
-pub static CHAIN: Chain<'static> = Chain::new(MIGRATIONS, Some(BRIDGE_FROM));
+pub static CHAIN: Chain<'static> = Chain::new(fork::upstream(), Some(BRIDGE_FROM));
 
 /// The newest migration's number: the stamp of a migrated database.
 #[must_use]
