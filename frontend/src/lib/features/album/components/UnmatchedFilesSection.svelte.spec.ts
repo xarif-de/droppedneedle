@@ -2,6 +2,9 @@ import { page } from 'vitest/browser';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 
+import { ApiError } from '$lib/api/errors';
+import { toAuthUser } from '$lib/features/auth/queries/types';
+import { authStore } from '$lib/stores/authStore.svelte';
 import type { UnmatchedFile } from './albumEdition';
 
 const h = vi.hoisted(() => ({ removeMut: vi.fn() }));
@@ -11,6 +14,20 @@ vi.mock('$lib/features/library/queries/LibraryMutations.svelte', () => ({
 }));
 
 import UnmatchedFilesSection from './UnmatchedFilesSection.svelte';
+
+function signIn(role: 'admin' | 'trusted') {
+	authStore.setUser(
+		toAuthUser({
+			id: 'user-1',
+			display_name: 'Someone',
+			role,
+			email: null,
+			avatar_url: null,
+			username: 'someone',
+			username_display: 'Someone'
+		})
+	);
+}
 
 type RenderOpts = Parameters<typeof render<typeof UnmatchedFilesSection>>[1];
 async function renderSection(files: UnmatchedFile[], canRemove = true) {
@@ -51,6 +68,19 @@ describe('UnmatchedFilesSection', () => {
 		await page.getByRole('button', { name: /Remove file/ }).click();
 		expect(h.removeMut).toHaveBeenCalledTimes(1);
 		expect(h.removeMut.mock.calls[0][0]).toMatchObject({ fileId: 'f-wrong', expectedRevision: 6 });
+	});
+
+	it('asks an admin before removing a file someone else has too', async () => {
+		signIn('admin');
+		await renderSection([orphan()]);
+		await page.getByRole('button', { name: /^Remove$/ }).click();
+		await page.getByRole('button', { name: /Remove file/ }).click();
+		const refused = new ApiError(409, 'Someone else has this music.', 'OTHERS_HAVE_IT');
+		h.removeMut.mock.calls[0][1].onError(refused);
+
+		await expect.element(page.getByText(/Remove it for everyone\?/)).toBeVisible();
+		await page.getByRole('button', { name: 'Remove for everyone' }).click();
+		expect(h.removeMut.mock.calls.map(([vars]) => vars.forEveryone)).toEqual([false, true]);
 	});
 
 	it('offers no removal for a file the status does not list', async () => {

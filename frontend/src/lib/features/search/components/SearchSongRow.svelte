@@ -1,16 +1,16 @@
 <!--
 	One library song in a search: cover, title, "artist · album" (the album a
 	link), duration, the play mark and the queue menu. The whole row plays on
-	click, Enter or Space; the acid square only shows that. A song from an
-	album outside the caller's library carries a quiet mark, and one waiting
-	for approval shows in muted ink and does not play.
+	click, Enter or Space; the acid square only shows that. A song outside the
+	caller's library carries a quiet mark, and one waiting for approval shows in
+	muted ink and does not play.
 -->
 <script lang="ts">
 	import { Play } from 'lucide-svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
 	import PlaceMark from '$lib/features/album/components/PlaceMark.svelte';
 	import { mayPlay } from '$lib/features/library/state/place';
-	import ContextMenu from '$lib/ui/ContextMenu.svelte';
+	import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
 	import NowPlayingIndicator from '$lib/features/player/components/NowPlayingIndicator.svelte';
 	import {
 		searchSongQueueItem,
@@ -24,9 +24,11 @@
 
 	interface Props {
 		song: SearchLibrarySong;
+		/** The menu's items for the song in the caller's library, from the list. */
+		placeItems?: () => MenuItem[];
 	}
 
-	let { song }: Props = $props();
+	let { song, placeItems = () => [] }: Props = $props();
 
 	let playing = $derived(
 		playerStore.isPlaying &&
@@ -41,12 +43,15 @@
 		playerStore.playQueue([searchSongQueueItem(song)], 0, false);
 	}
 
-	const menuItems = $derived(
-		queueMenuItems(() => [searchSongQueueItem(song)], {
-			library: true,
-			say: songNamed(song.title)
-		})
-	);
+	const menuItems = $derived([
+		...(playable
+			? queueMenuItems(() => [searchSongQueueItem(song)], {
+					library: true,
+					say: songNamed(song.title)
+				})
+			: []),
+		...placeItems()
+	]);
 </script>
 
 <div class="search-song group" class:is-playing={playing}>
@@ -99,7 +104,7 @@
 		</span>
 	{/if}
 	<div class="search-song__menu">
-		{#if playable}
+		{#if menuItems.length > 0}
 			<ContextMenu
 				items={menuItems}
 				position="end"

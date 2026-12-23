@@ -72,13 +72,13 @@ fn schema_rows(connection: &Connection) -> Vec<(String, String, String, Option<S
 fn fresh_migrate_marks_version_and_seeds() {
     let connection = migrated();
     assert_eq!(scalar(&connection, "PRAGMA user_version"), latest_version());
-    assert_eq!(table_names(&connection).len(), 238);
+    assert_eq!(table_names(&connection).len(), 242);
     assert_eq!(
         scalar(
             &connection,
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'"
         ),
-        112
+        117
     );
 
     let catalog: (i64, i64) = connection
@@ -743,6 +743,9 @@ const SHIPPED: &[(&str, &str)] = &[
     (
         "0239_acquire_held_audio_specs.sql",
         "06de7740cd3bf737323f4dcb829ae31cb79aecc8dadee2a588af65e7326e264d",
+    ),    (
+        "0240_per_track_libraries.sql",
+        "9375ddee9ab131ae9a19289468f002e8257e2c0fa6e198a302b6853ed2ff93f8",
     ),
 ];
 
@@ -978,7 +981,7 @@ fn scrobble_servers_upgrade_adds_three_empty_tables() {
 #[test]
 fn library_user_stats_upgrade_and_triggers_match_holdings() {
     use droppedneedle_auth::{LibraryMode, LibrarySetting, Principal, Role};
-    use droppedneedle_library::holdings::{self, Holder};
+    use droppedneedle_library::holdings::{self, Holder, Placed, Wants};
 
     let dir = ScratchDir::new("library-user-stats-upgrade");
     let path = dir.join("app.db");
@@ -1111,6 +1114,9 @@ fn library_user_stats_upgrade_and_triggers_match_holdings() {
     assert_eq!(revision_of(&connection, "u1"), Some(1));
     assert_eq!(revision_of(&connection, "u3"), None);
 
+    // The writers need the whole schema (0240 keeps single songs).
+    let connection = migrate(connection, &Chain::new(MIGRATIONS, None)).unwrap();
+
     // Real holdings writers: single-row LAND, set-based LAND_MANY (verified
     // identical to looping single-row LAND across added/asked/old-removed/new-removed),
     // from_playlist, follow_moved_albums, follow_album, and account cascade delete.
@@ -1128,21 +1134,28 @@ fn library_user_stats_upgrade_and_triggers_match_holdings() {
                  ('u4', 'a4', 'removed', 500);",
         )
         .unwrap();
-    let batch = ["a1", "a2", "a3", "a4", "a5"].map(str::to_owned);
+    let batch = ["a1", "a2", "a3", "a4", "a5"].map(|album| Placed {
+        album: album.to_owned(),
+        tracks: Vec::new(),
+    });
     let u3_holder = [Holder {
         user_id: "u3".to_owned(),
         approval: true,
         asked_at: 300,
+        wants: Wants::Album,
+        pressed_at: None,
     }];
     let u4_holder = [Holder {
         user_id: "u4".to_owned(),
         approval: true,
         asked_at: 300,
+        wants: Wants::Album,
+        pressed_at: None,
     }];
     // Single-row loop on u3 vs set-based LAND_MANY on u4.
     let u3_rev = revision_of(&connection, "u3").unwrap();
-    for album_id in &batch {
-        holdings::land(&connection, std::slice::from_ref(album_id), &u3_holder, 600).unwrap();
+    for placed in &batch {
+        holdings::land(&connection, std::slice::from_ref(placed), &u3_holder, 600).unwrap();
     }
     holdings::land(&connection, &batch, &u4_holder, 600).unwrap();
     assert!(revision_of(&connection, "u3").unwrap() > u3_rev);
@@ -1177,7 +1190,13 @@ fn library_user_stats_upgrade_and_triggers_match_holdings() {
     .unwrap();
     check_parity(&connection, "from_playlist");
 
-    holdings::follow_moved_albums(&connection, [("a1", "a5")]).unwrap();
+    connection
+        .execute(
+            "UPDATE local_tracks SET local_album_id = 'a5' WHERE local_album_id = 'a1'",
+            [],
+        )
+        .unwrap();
+    holdings::follow_moved_albums(&connection).unwrap();
     check_parity(&connection, "follow_moved_albums");
 
     holdings::follow_album(&connection, "a4", "a5").unwrap();
@@ -1474,14 +1493,15 @@ fn holdings_write_perf_upgrade_drops_trigger_and_widens_album_index() {
         .flat_map(|file| file.declared)
         .find_map(|declared| match declared {
             Declared::Statement(one)
-                if one.name() == "droppedneedle_library::holdings::sql::FOLLOW_MOVED_ALBUM" =>
+                if one.name() == "droppedneedle_library::holdings::sql::PEOPLE_ON" =>
             {
                 Some(one.text().to_owned())
             }
             _ => None,
         })
-        .expect("FOLLOW_MOVED_ALBUM must be registered");
-    let plan: Vec<String> = connection
+        .expect("PEOPLE_ON must be registered");
+    let latest = migrated();
+    let plan: Vec<String> = latest
         .prepare(&format!("EXPLAIN QUERY PLAN {follow_sql}"))
         .unwrap()
         .query_map(rusqlite::params!["a", "b"], |row| row.get::<_, String>(3))
@@ -1491,7 +1511,7 @@ fn holdings_write_perf_upgrade_drops_trigger_and_widens_album_index() {
     assert!(
         plan.iter()
             .any(|line| line.contains("COVERING INDEX idx_library_user_albums_album")),
-        "FOLLOW_MOVED_ALBUM must use covering index: {plan:?}"
+        "PEOPLE_ON must use covering index: {plan:?}"
     );
     let kept = texts(
         &connection,
@@ -9321,6 +9341,12 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
     ("media_history_imports", "user_id", "auth_users", "CASCADE"),
     ("media_imported_listens", "user_id", "auth_users", "CASCADE"),
     ("media_navidrome_folder_preferences", "user_id", "auth_users", "CASCADE"),
+    ("acquire_wait_origins", "request_key, user_id", "acquire_album_waits", "CASCADE"),
+    ("library_track_moves", "local_track_id", "local_tracks", "CASCADE"),
+    ("library_user_partial_albums", "local_album_id", "local_albums", "CASCADE"),
+    ("library_user_partial_albums", "user_id", "auth_users", "CASCADE"),
+    ("library_user_track_marks", "local_track_id", "local_tracks", "CASCADE"),
+    ("library_user_track_marks", "user_id", "auth_users", "CASCADE"),
     ("media_playback_events", "user_id", "auth_users", "CASCADE"),
     ("media_scrobble_status", "user_id", "auth_users", "CASCADE"),
     ("media_scrobbler_links", "scrobbler_id", "media_scrobblers", "CASCADE"),
@@ -9344,8 +9370,8 @@ const FOREIGN_KEYS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Every foreign key in the schema is listed in [`FOREIGN_KEYS`] with its
-/// ON DELETE action, the list names no other key, and no key sets an
-/// ON UPDATE action.
+/// ON DELETE action, the list names no other key, and only the listed one
+/// sets an ON UPDATE action.
 #[test]
 fn every_foreign_key_keeps_its_delete_action() {
     let connection = migrated();
@@ -9377,9 +9403,11 @@ fn every_foreign_key_keeps_its_delete_action() {
                 .push(column);
         }
         for (parent, columns, on_update, on_delete) in keys.into_values() {
+            // A wait's facts follow its key, which a Retry changes.
+            let follows = table == "acquire_wait_origins" && parent == "acquire_album_waits";
             assert_eq!(
                 on_update,
-                "NO ACTION",
+                if follows { "CASCADE" } else { "NO ACTION" },
                 "{table}({}) sets ON UPDATE; list it here first",
                 columns.join(", ")
             );
@@ -9727,6 +9755,7 @@ fn state_columns() -> Vec<StateColumn> {
     use droppedneedle_auth::session::store::SessionKind;
     use droppedneedle_auth::users::models::{ApiKeyScope, LibraryMode};
     use droppedneedle_library::holdings::HoldingState;
+    use droppedneedle_library::holdings::songs::MarkState;
     use droppedneedle_auth::users::roles::Role;
     use droppedneedle_catalog::collections::models::{AlbumPick, FiledKind, SourceAlbumKind};
     use droppedneedle_catalog::collections::rotation::RotationIdea;
@@ -9965,6 +9994,7 @@ fn state_columns() -> Vec<StateColumn> {
         state("library_scan_runs", "state", &ScanState::ALL, ScanState::as_str),
         state("library_scan_runs", "trigger", &ScanTrigger::ALL, ScanTrigger::as_str),
         state("library_user_albums", "state", &HoldingState::ALL, HoldingState::as_str),
+        state("library_user_track_marks", "state", &MarkState::ALL, MarkState::as_str),
         state("local_album_aliases", "kind", &AlbumAliasKind::ALL, AlbumAliasKind::as_str),
         state("local_album_artwork", "source", &ArtworkSource::ALL, ArtworkSource::as_str),
         state("local_album_external_identities", "decision_source", &DecisionSource::ALL, DecisionSource::as_str),
@@ -10566,11 +10596,11 @@ const VIEW_ALBUM_WALKS: &[&str] = &[
     "droppedneedle_catalog::local::rules::sql::SMART_TRACK_CATALOG_LETTERS_WORDS [RestAlbums|Nobody]",
     "droppedneedle_catalog::local::rules::sql::SMART_TRACK_CATALOG_COUNT_LIKE [RestAlbums|Nobody]",
     "droppedneedle_catalog::local::rules::sql::SMART_TRACK_CATALOG_COUNT_WORDS [RestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_PAGE [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_KEY_AT [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_LETTERS [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_SCOPE_COUNT [RestAlbums|LessRestAlbums|Nobody]",
-    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_TOTALS [RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_PAGE [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_KEY_AT [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_LETTERS [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_SCOPE_COUNT [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
+    "droppedneedle_catalog::local::rules::artists::sql::SMART_ARTIST_CATALOG_TOTALS [WalkSongs|RestAlbums|LessRestAlbums|Nobody]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_COUNT [RestAlbums]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_LETTERS [RestAlbums]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_FEW_REMOVED_OFFSET_PAGE [WalkWholeNotIn]",
@@ -10578,8 +10608,8 @@ const VIEW_ALBUM_WALKS: &[&str] = &[
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_FILTERED_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_FORMAT_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_Q_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
-    "droppedneedle_catalog::local::view::tallies::sql::VIEW_ALBUM_FORMATS [Everything|RestAlbums|Nobody]",
-    "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_OVERFETCH_PAGE [Everything|WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|NotMineOwn|NotMineWhole|NotMine|Nobody]",
+    "droppedneedle_catalog::local::view::tallies::sql::VIEW_ALBUM_FORMATS [Everything|WalkSongs|RestAlbums|RestSongs|Nobody]",
+    "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_OVERFETCH_PAGE [Everything|WalkOwn|WalkOwnIn|WalkOwnSongs|WalkWhole|WalkWholeNotIn|WalkWholeSongs|NotMineOwn|NotMineOwnSongs|NotMineWhole|NotMineWholeSongs|NotMine|Nobody]",
     "droppedneedle_catalog::local::view::albums::sql::VIEW_ALBUM_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::artists::sql::VIEW_ARTIST_COUNT_PAGE [LessRestAlbums]",
     "droppedneedle_catalog::local::view::tallies::sql::VIEW_DECADE_COVER [RestAlbums]",
@@ -10592,10 +10622,13 @@ const VIEW_ALBUM_WALKS: &[&str] = &[
     "droppedneedle_catalog::local::view::sql::VIEW_RECENT_ALBUM_IDS",
 ];
 
-/// The genres' `Everything` combination, which is `GENRES`, plus the lean
-/// narrowed track walks (`Walk*|Rest`) that stop at a full page on their sort index.
+/// The genres' `Everything` combination, which is `GENRES`, the tallies of
+/// someone who took out or lacks single songs, which test song by song
+/// (`*Songs`), plus the lean narrowed track walks (`Walk*|Rest`) that stop at
+/// a full page on their sort index.
 const VIEW_TRACK_WALKS: &[&str] = &[
-    "droppedneedle_catalog::local::view::tallies::sql::VIEW_GENRES [Everything]",
+    "droppedneedle_catalog::local::view::tallies::sql::VIEW_GENRES [Everything|WalkSongs|RestSongs]",
+    "droppedneedle_catalog::local::view::tallies::sql::VIEW_TRACK_FORMATS [WalkSongs|RestSongs]",
     "droppedneedle_catalog::local::view::tracks::sql::VIEW_TRACK_FEW_REMOVED_OFFSET_PAGE [WalkWholeNotIn]",
     "droppedneedle_catalog::local::view::tracks::sql::VIEW_TRACK_FORMAT_PAGE [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
     "droppedneedle_catalog::local::view::tracks::sql::VIEW_TRACK_KEY_AT [WalkOwn|WalkOwnIn|WalkWhole|WalkWholeNotIn|RestOwn]",
@@ -15113,8 +15146,8 @@ const NO_VIEW: &[(&[&str], &str)] = &[
         "the storage quota counts a person's downloads",
     ),
     (
-        &["droppedneedle_acquire::requests::sql::TASK_PLACED_ALBUMS"],
-        "a landing reads the albums its task placed",
+        &["droppedneedle_acquire::requests::sql::TASK_PLACED"],
+        "a landing reads the songs its task placed",
     ),
     (
         &[
@@ -15122,10 +15155,12 @@ const NO_VIEW: &[(&[&str], &str)] = &[
             "droppedneedle_acquire::requests::sql::ALBUMS_TO_ADD",
             "droppedneedle_acquire::requests::sql::LIVE_ALBUMS",
             "droppedneedle_acquire::requests::sql::ALBUM_TITLE",
+            "droppedneedle_acquire::requests::sql::HELD_SONGS",
+            "droppedneedle_acquire::requests::sql::END_SONG_WAITS",
             "droppedneedle_acquire::requests::sql::LIBRARY_ADDS",
             "droppedneedle_acquire::requests::sql::LIBRARY_ADDS_PEOPLE",
         ],
-        "the held door and a person's Add read albums by id, and the Approvals card reads \
+        "the held door and a person's Add or Remove read albums and songs by id, and the Approvals card reads \
          asks by person, whatever anyone's library shows",
     ),
     (
@@ -15140,6 +15175,7 @@ const NO_VIEW: &[(&[&str], &str)] = &[
     (
         &[
             "droppedneedle_catalog::local::admin_library::sql::SEED_ALBUMS",
+            "droppedneedle_catalog::local::admin_library::sql::SEED_SONGS",
             "droppedneedle_catalog::local::admin_library::sql::ALBUM_PEOPLE",
             "droppedneedle_catalog::local::admin_library::sql::HELD_ALBUM_IDS",
         ],
@@ -15504,8 +15540,8 @@ fn every_library_read_keeps_the_readers_view() {
 }
 
 /// Reads whose rows come from a person's plays, ratings, follows, taste,
-/// picks, Discover and event feeds, recording ids or search keys, which the sentinel
-/// does not seed: each still keeps only its album whenever it answers.
+/// picks, Discover and event feeds, recording ids, search keys or songs taken out one by
+/// one, which the sentinel does not seed: each still keeps only its album whenever it answers.
 const QUIET: &[&str] = &[
     "::A_YEAR_AGO",
     "::DECADE",
@@ -15538,6 +15574,8 @@ const QUIET: &[&str] = &[
     "::PLAYER_KEYED_TRACKS_PLAYED",
     "::PLAYER_TRACKS_OF_RECORDINGS",
     "::VIEW_TRACKS_FROM",
+    "::HIDDEN_AMONG",
+    "::HIDDEN_ON_ALBUMS",
 ];
 
 /// Where each bind `?` or `?N` of `text` sits, outside quoted literals,
@@ -15575,11 +15613,12 @@ fn label_items(label: &str) -> Vec<&str> {
 
 /// Which albums a statement keeps, from the view choice in its label: the
 /// rule, and whether a whole library and an own one each pick it. A plain
-/// statement (no label) keeps the person's albums.
+/// statement (no label) keeps the person's albums. A `*Songs` choice keeps
+/// the albums its plain one does.
 fn label_keeps(label: &str) -> Option<(&'static str, bool, bool)> {
     let kept = label_items(label)
         .into_iter()
-        .filter_map(|item| match item {
+        .filter_map(|item| match item.replace("Songs", "").as_str() {
             "Mine" | "Walk" => Some(("Mine", true, true)),
             "Members" | "MembersOfYears" | "PlayerMembers" | "LessRestAlbums" | "WalkOwn"
             | "WalkOwnIn" => Some(("Mine", true, false)),
@@ -16052,4 +16091,113 @@ fn held_audio_specs_upgrade_preserves_existing_rows() {
         )
         .unwrap();
     assert_eq!(post, (Some(48_000), Some(24), Some(1520)));
+}
+
+/// 0240 leaves everyone the songs they had: no row but for the songs of an
+/// album someone had taken out, and its triggers keep up from there.
+#[test]
+fn per_track_libraries_upgrade_keeps_everyones_songs() {
+    let dir = ScratchDir::new("per-track-libraries-upgrade");
+    let path = dir.join("app.db");
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 240)
+        .expect("migration 240");
+    let connection = migrate(
+        Connection::open(&path).unwrap(),
+        &Chain::new(&MIGRATIONS[..at], None),
+    )
+    .unwrap();
+    let track = |id: &str, album: &str, imported_at: i64| {
+        format!(
+            "INSERT INTO local_tracks (id, local_album_id, root_id, file_path,
+                 relative_path, path_hash, file_size_bytes, file_mtime_ns,
+                 stat_revision, title, title_folded, album_title, album_title_folded,
+                 file_format, availability, ingest_source, imported_at, membership_source)
+             VALUES ('{id}', '{album}', 'r', '{id}', '{id}', '{id}', 1000, 1, '1:1', '{id}',
+                 '{id}', 'A', 'a', 'flac', 'indexed', 'scan', {imported_at}, 'automatic');"
+        )
+    };
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO auth_users (id, display_name, created_at, library_mode)
+               VALUES ('whole', 'W', 1, 'whole'), ('own', 'O', 1, 'own');
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded,
+                 album_artist_id, grouping_source, created_at, updated_at)
+               SELECT value, 'r', value, 'A', 'a', '00000000-0000-4000-8000-000000000002',
+                 'automatic', 1, 1 FROM json_each('[\"a1\",\"a2\"]');
+             {} {} {} {}
+             INSERT INTO library_user_albums (user_id, local_album_id, state, changed_at)
+               VALUES ('whole', 'a1', 'removed', 10), ('own', 'a1', 'added', 5);",
+            track("t1", "a1", 1),
+            track("t2", "a1", 10),
+            track("later", "a1", 11),
+            track("t4", "a2", 1),
+        ))
+        .unwrap();
+    let rows = |connection: &Connection| {
+        let mut rows = ["auth_users", "local_tracks"]
+            .map(|table| table_rows(connection, table, "*"))
+            .concat();
+        rows.extend(texts(
+            connection,
+            "SELECT user_id || ' ' || local_album_id || ' ' || state || ' ' || changed_at \
+             FROM library_user_albums ORDER BY 1",
+            [],
+        ));
+        rows
+    };
+    let before = rows(&connection);
+    drop(connection);
+
+    migrate_file(&path, &Chain::new(&MIGRATIONS[..=at], None)).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    assert_eq!(scalar(&connection, "PRAGMA user_version"), 240);
+    assert_eq!(rows(&connection), before);
+    let marks = || {
+        texts(
+            &connection,
+            "SELECT user_id || ' ' || local_track_id || ' ' || state || ' ' || changed_at \
+             || ' ' || by_album FROM library_user_track_marks ORDER BY 1",
+            [],
+        )
+    };
+    assert_eq!(marks(), ["whole t1 removed 10 1", "whole t2 removed 10 1"]);
+    for empty in [
+        "library_user_partial_albums",
+        "library_track_moves",
+        "acquire_wait_origins",
+    ] {
+        assert_eq!(
+            scalar(&connection, &format!("SELECT COUNT(*) FROM {empty}")),
+            0,
+            "{empty}"
+        );
+    }
+
+    let revision =
+        "SELECT COALESCE((SELECT revision FROM library_user_stats WHERE user_id = 'own'), 0)";
+    let was = scalar(&connection, revision);
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO library_user_partial_albums (user_id, local_album_id) VALUES ('own', 'a1');
+             {}
+             UPDATE local_tracks SET local_album_id = 'a2' WHERE id = 't1';",
+            track("new", "a1", 20)
+        ))
+        .unwrap();
+    assert_eq!(
+        marks()[0],
+        "own new absent 0 0",
+        "a song new on a part is not in it"
+    );
+    assert!(scalar(&connection, revision) > was, "the library moved on");
+    assert_eq!(
+        texts(
+            &connection,
+            "SELECT local_track_id || ' ' || from_album_id FROM library_track_moves",
+            []
+        ),
+        ["t1 a1"]
+    );
 }

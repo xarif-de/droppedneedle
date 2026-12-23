@@ -70,7 +70,8 @@ describe('album removal mutation', () => {
 					expected_revision: 4,
 					expected_listing_revision: 6,
 					delete_files: true,
-					stop_wanted: true
+					stop_wanted: true,
+					for_everyone: false
 				}
 			})
 		);

@@ -677,7 +677,7 @@ impl SoundSearch {
                 ] {
                     statement.raw_bind_parameter(at, value)?;
                 }
-                if let Some(person) = person.filter(|_| kept == Keep::Mine) {
+                if let Some(person) = person.filter(|_| kept != Keep::Everything) {
                     holdings::bind_view(&mut statement, &person)?;
                 }
                 let mut rows = statement.raw_query();
@@ -768,7 +768,7 @@ impl SoundSearch {
                 let kept = holdings::keep(conn, person)?;
                 let mut stmt = conn.prepare_cached(&sql::track_displays(kept))?;
                 stmt.raw_bind_parameter(1, &ids_json)?;
-                if kept == Keep::Mine {
+                if kept != Keep::Everything {
                     holdings::bind_view(&mut stmt, person)?;
                 }
                 let mut rows = stmt.raw_query();

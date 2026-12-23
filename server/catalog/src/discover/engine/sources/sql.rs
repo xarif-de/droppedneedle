@@ -412,7 +412,7 @@ pub(in crate::discover) fn pool_library_artists(rule: MineRule) -> String {
         _ => rule.text(format!(
             "{POOL_LIBRARY_ARTISTS_HEAD} AND EXISTS (SELECT 1 FROM library_artist_album_credits c \
              WHERE c.local_artist_id = r.id{})",
-            rule.on("c", "local_album_id")
+            rule.walk().on_credit("c", false)
         )),
     }
 }
@@ -479,7 +479,7 @@ pub(in crate::discover) fn app_list_album_tracks(rule: MineRule) -> String {
     rule.text(format!(
         "{APP_LIST_ALBUM_TRACKS_HEAD}{} \
          ORDER BY a.key, t.disc_number, t.track_number, t.id",
-        rule.on("t", "local_album_id")
+        rule.on_track("t")
     ))
 }
 
