@@ -233,14 +233,19 @@ async fn backup_before_upgrade(path: &Path, backups: &BackupService) -> Result<b
         return Ok(false);
     }
     let probe = path.to_owned();
-    let stamp = tokio::task::spawn_blocking(move || Stamp::read_file(&probe))
-        .await
-        .map_err(|_| DbError::WriteFailed {
-            operation: "pre-upgrade check".to_owned(),
-            cause: "schema check task failed to join".to_owned(),
-        })??;
+    let (stamp, fork) = tokio::task::spawn_blocking(move || {
+        let stamp = Stamp::read_file(&probe)?;
+        let connection =
+            Connection::open_with_flags(&probe, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok::<_, DbError>((stamp, crate::schema::fork::pending(&connection)?))
+    })
+    .await
+    .map_err(|_| DbError::WriteFailed {
+        operation: "pre-upgrade check".to_owned(),
+        cause: "schema check task failed to join".to_owned(),
+    })??;
     let plan = crate::schema::CHAIN.plan(stamp)?;
-    if !plan.needs_backup() {
+    if !plan.needs_backup() && (plan.baseline || !fork) {
         return Ok(false);
     }
     tracing::info!(
