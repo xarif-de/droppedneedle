@@ -1538,8 +1538,8 @@ async fn library_journey_catalog_corrections() {
     );
     assert_eq!(
         libraries_holding(&db, &album_new),
-        ["h added"],
-        "the song takes its album to whoever added it; an ask stays behind"
+        ["h added", "q asked"],
+        "the song takes its album to whoever added it or waits for it"
     );
     let (status, replay) = app.call("POST", &split, &headers, Some(apply)).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
@@ -1699,10 +1699,10 @@ async fn library_journey_catalog_corrections() {
             "q asked",
             "q2 asked",
             "r2 added",
-            "r3 removed"
+            "r3 added"
         ],
-        "the merged album joins its holders' libraries over a removal older than it \
-         and over an ask, never over a newer removal"
+        "the merged album joins its holders' libraries: a song they had stays theirs, \
+         though they took the other album out"
     );
     let pinned: String = db
         .query_row(

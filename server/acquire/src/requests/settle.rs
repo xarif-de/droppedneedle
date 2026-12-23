@@ -13,11 +13,14 @@
 //! end. A partial landing and a held import land people too but keep the
 //! waits, so a retry that puts the rest on another album row still reaches
 //! them; landing again never undoes a newer Remove. An upgrade or an
-//! edition fill asks for nobody, so background work never undoes one
-//! either.
+//! edition fill asks for nobody but someone who has a part of the album and
+//! presses for the rest, so background work never undoes one either.
 
-use droppedneedle_library::holdings::{self, Holder};
-use droppedneedle_library::identity::reads::copy_for_group;
+use droppedneedle_library::edition::coverage::{CopyCoverage, judge_copy};
+use droppedneedle_library::holdings::{self, Holder, Placed, Wants};
+use droppedneedle_library::identity::reads::{
+    copy_for_group, group_owned, recording_album, recording_tracks,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::ledger::{RequestStatus, WatchOutcome};
@@ -81,15 +84,43 @@ fn fulfilled_rows(
         .collect()
 }
 
-/// Everyone waiting for `key`.
-fn waiting(conn: &Connection, key: &str) -> rusqlite::Result<Vec<Holder>> {
+/// The recording a song's stored key names; `None` for an album's key and a
+/// pick's.
+fn song_of(key: &str) -> Option<&str> {
+    key.strip_prefix("track:")
+}
+
+/// Someone waiting for a key, and the album they held a part of while it is
+/// being replaced: only that part comes back to them.
+struct Waiting {
+    holder: Holder,
+    carried_from: Option<String>,
+}
+
+/// Everyone waiting for `key`: a song's key asks for that song, any other
+/// for the whole album.
+fn waiting(conn: &Connection, key: &str) -> rusqlite::Result<Vec<Waiting>> {
+    let wants = if song_of(key).is_some() {
+        Wants::Songs
+    } else {
+        Wants::Album
+    };
     conn.prepare_cached(sql::WAITS.text())?
         .query_map(params![key], sql::WaitRow::read)?
         .map(|row| {
-            row.map(|row| Holder {
-                user_id: row.user_id,
-                approval: row.approved,
-                asked_at: row.asked_at,
+            row.map(|row| Waiting {
+                holder: Holder {
+                    user_id: row.user_id,
+                    approval: row.approved,
+                    asked_at: row.asked_at,
+                    wants: if row.carried_from.is_some() {
+                        Wants::Songs
+                    } else {
+                        wants
+                    },
+                    pressed_at: row.pressed_at,
+                },
+                carried_from: row.carried_from,
             })
         })
         .collect()
@@ -144,20 +175,34 @@ impl<'a> SettledTask<'a> {
     }
 }
 
-/// Land `albums` for `holders` waiting on `key`. With `whole` their waits
-/// end here; with no album to land on they keep waiting.
+/// Land `placed` for `holders` waiting on `key`. With `whole` their waits
+/// end here; with nothing to land they keep waiting.
 fn land(
     conn: &Connection,
     key: &str,
-    albums: &[String],
-    holders: &[Holder],
+    placed: &[Placed],
+    holders: &[Waiting],
     whole: bool,
     at_ms: i64,
 ) -> rusqlite::Result<()> {
-    if albums.is_empty() || holders.is_empty() {
+    if placed.is_empty() || holders.is_empty() {
         return Ok(());
     }
-    holdings::land(conn, albums, holders, at_ms)?;
+    let mut asked = Vec::with_capacity(holders.len());
+    for Waiting {
+        holder,
+        carried_from,
+    } in holders
+    {
+        match carried_from {
+            None => asked.push(holder.clone()),
+            Some(from) => {
+                let theirs = holdings::same_songs(conn, &holder.user_id, from, placed)?;
+                holdings::land(conn, &theirs, std::slice::from_ref(holder), at_ms)?;
+            }
+        }
+    }
+    holdings::land(conn, placed, &asked, at_ms)?;
     if whole {
         conn.prepare_cached(sql::END_WAITS.text())?
             .execute(params![key])?;
@@ -165,21 +210,83 @@ fn land(
     Ok(())
 }
 
+/// What the library holds of `key` on album `album`: the whole album, or the
+/// song the key names.
+fn held_on(conn: &Connection, key: &str, album: &str) -> rusqlite::Result<Vec<Placed>> {
+    let tracks = match song_of(key) {
+        Some(recording) => {
+            let tracks = recording_tracks(conn, recording, album)?;
+            if tracks.is_empty() {
+                return Ok(Vec::new());
+            }
+            tracks
+        }
+        None => holdings::album_songs(conn, album)?,
+    };
+    Ok(vec![Placed {
+        album: album.to_owned(),
+        tracks,
+    }])
+}
+
 /// Land the copy the library shows for `group` for `holders` waiting on `key`
-/// and end their waits.
+/// and end their waits. A song lands from that copy, else from the album that
+/// holds it; one the library cannot name keeps its waits.
 fn land_copy(
     conn: &Connection,
     key: &str,
     group: &str,
-    holders: &[Holder],
+    holders: &[Waiting],
     at_ms: i64,
 ) -> rusqlite::Result<()> {
     let group = group.trim();
-    if group.is_empty() || holders.is_empty() {
+    if holders.is_empty() {
         return Ok(());
     }
-    let copy = copy_for_group(conn, group)?.map(|copy| copy.album_id);
-    land(conn, key, copy.as_slice(), holders, true, at_ms)
+    let mut placed = Vec::new();
+    if !group.is_empty()
+        && let Some(copy) = copy_for_group(conn, group)?
+    {
+        placed = held_on(conn, key, &copy.album_id)?;
+    }
+    if placed.is_empty()
+        && let Some(recording) = song_of(key)
+        && let Some(album) = recording_album(conn, recording)?
+    {
+        placed = held_on(conn, key, &album)?;
+    }
+    land(conn, key, &placed, holders, true, at_ms)
+}
+
+/// Whether the library's copy of album `group` proves short of its edition,
+/// as one holding only songs someone asked for: it does not answer an ask
+/// for the album.
+pub(crate) fn copy_is_short(conn: &Connection, group: &str) -> rusqlite::Result<bool> {
+    let Some(copy) = copy_for_group(conn, &group.trim().to_lowercase())? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        judge_copy(conn, &copy.album_id)?,
+        CopyCoverage::Missing(_)
+    ))
+}
+
+/// Whether the library answers an ask for album `group`: it holds a copy, and
+/// not one proven short of its edition. A copy the ask's own download left
+/// short counts, as a person finishes that one from the album page.
+pub(crate) fn answers_album_ask(conn: &Connection, group: &str) -> rusqlite::Result<bool> {
+    let group = group.trim();
+    if !group_owned(conn, group)? {
+        return Ok(false);
+    }
+    if !copy_is_short(conn, group)? {
+        return Ok(true);
+    }
+    let status: Option<RequestStatus> = conn
+        .prepare_cached(sql::ROW_STATUS.text())?
+        .query_row(params![group.to_lowercase()], |row| row.get(0))
+        .optional()?;
+    Ok(status == Some(RequestStatus::Incomplete))
 }
 
 /// The library holds what `key` asks for: the copy of album
@@ -207,13 +314,16 @@ pub(crate) fn land_held(
     at_ms: i64,
 ) -> rusqlite::Result<()> {
     let holders = waiting(conn, key)?;
-    land(conn, key, &[album.to_owned()], &holders, true, at_ms)
+    let placed = held_on(conn, key, album)?;
+    land(conn, key, &placed, &holders, true, at_ms)
 }
 
 /// Who a held import at `at_ms` is for: the person who pressed it
 /// (`presser`, with whether they are an admin; none for the held loop's
 /// retry), an upload's `owner` as of when they uploaded it, and everyone
-/// waiting for what download `task` fetches. A download's own owner is
+/// waiting for what download `task` fetches, but someone whose part of an
+/// album is being replaced: that comes when the download settles. A
+/// download's own owner is
 /// not asked: an upgrade has one, and lands nobody. An admin's press
 /// approves everyone's add.
 pub(crate) async fn held_import_holders(
@@ -227,7 +337,11 @@ pub(crate) async fn held_import_holders(
         Some(key) => {
             journal
                 .read("held.holders", move |store| {
-                    Ok(waiting(store.conn(), &key)?)
+                    Ok(waiting(store.conn(), &key)?
+                        .into_iter()
+                        .filter(|waiting| waiting.carried_from.is_none())
+                        .map(|waiting| waiting.holder)
+                        .collect())
                 })
                 .await?
         }
@@ -241,6 +355,9 @@ pub(crate) async fn held_import_holders(
                 user_id: user_id.to_owned(),
                 approval: false,
                 asked_at,
+                // The files placed, not all of an album others fill.
+                wants: Wants::Songs,
+                pressed_at: None,
             }),
         }
     }
@@ -280,10 +397,11 @@ pub(crate) fn on_task_settled(
     if let Some(key) = task.request_key() {
         let holders = waiting(conn, &key)?;
         if !holders.is_empty() {
-            let placed: Vec<String> = conn
-                .prepare_cached(sql::TASK_PLACED_ALBUMS.text())?
-                .query_map(params![task.id], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+            let placed = Placed::group(
+                conn.prepare_cached(sql::TASK_PLACED.text())?
+                    .query_map(params![task.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, String)>>>()?,
+            );
             if completed && placed.is_empty() {
                 land_copy(conn, &key, task.release_group_mbid, &holders, at_ms)?;
             } else {

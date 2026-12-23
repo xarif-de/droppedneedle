@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiError, fakeApi, type FakeApi, type RouteData } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
 
+import { toAuthUser } from '$lib/features/auth/queries/types';
+import { authStore } from '$lib/stores/authStore.svelte';
 import DeleteAlbumModal from './DeleteAlbumModal.svelte';
 
 const removeRoute = 'DELETE /api/v3/library/albums/{id}' as const;
@@ -46,12 +48,30 @@ async function renderModal(ondeleted = vi.fn(), onclose = vi.fn()) {
 	};
 }
 
+function signInAdmin() {
+	authStore.setUser(
+		toAuthUser({
+			id: 'admin-1',
+			display_name: 'Admin',
+			role: 'admin',
+			email: null,
+			avatar_url: null,
+			username: 'admin',
+			username_display: 'Admin'
+		})
+	);
+	api.use({
+		'GET /api/v3/settings/library-management': apiError(503, 'SERVER_BUSY', 'Busy')
+	});
+}
+
 function remove() {
 	return page.getByRole('button', { name: 'Remove', exact: true }).click();
 }
 
 describe('DeleteAlbumModal', () => {
 	beforeEach(() => {
+		authStore.clear();
 		api = fakeApi({
 			'GET /api/v3/library/albums/{id}/status': {
 				in_library: true,
@@ -173,6 +193,28 @@ describe('DeleteAlbumModal', () => {
 		await expect.element(page.getByText("Couldn't remove this album")).toBeVisible();
 		await expect.element(page.getByRole('heading', { name: 'Remove Album' })).toBeVisible();
 		expect(ondeleted).not.toHaveBeenCalled();
+	});
+
+	it('asks an admin first when someone else has the album, then removes it for everyone', async () => {
+		signInAdmin();
+		const { ondeleted } = await renderModal();
+		await vi.waitFor(() => expect(api.calls(detailRoute)).toHaveLength(1));
+		api.use({
+			[removeRoute]: ({ query }) =>
+				query.get('for_everyone') === 'true'
+					? { id: 'local-1', removed_track_ids: [] }
+					: apiError(409, 'OTHERS_HAVE_IT', 'Someone else has this music in their library.')
+		});
+
+		await remove();
+
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent('Someone else has this in their library. Remove it for everyone?');
+		expect(ondeleted).not.toHaveBeenCalled();
+
+		await page.getByRole('button', { name: 'Remove for everyone' }).click();
+		await vi.waitFor(() => expect(ondeleted).toHaveBeenCalledOnce());
 	});
 
 	it('closes with the keyboard without removing the album', async () => {

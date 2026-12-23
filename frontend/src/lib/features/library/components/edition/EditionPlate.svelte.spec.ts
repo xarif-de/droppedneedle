@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
 	acquire: vi.fn(),
 	seal: vi.fn(),
 	leave: vi.fn(),
+	extras: vi.fn(),
 	downloads: [] as unknown[],
 	latest: null as Record<string, unknown> | null,
 	cancel: vi.fn(),
@@ -105,7 +106,7 @@ vi.mock('$lib/features/library/queries/EditionQueries.svelte', () => ({
 	getTagWriteQuery: () => ({ data: undefined, refetch: vi.fn() }),
 	createWriteEditionTagsMutation: () => mutation(),
 	createUndoTagWriteMutation: () => mutation(),
-	createRemoveEditionExtrasMutation: () => mutation(),
+	createRemoveEditionExtrasMutation: () => mutation((...args: unknown[]) => h.extras(...args)),
 	createMatchEditionFileMutation: () => mutation(),
 	createUnmatchEditionFileMutation: () => mutation(),
 	createSealCustomEditionMutation: () => mutation((...args: unknown[]) => h.seal(...args)),
@@ -349,6 +350,7 @@ beforeEach(async () => {
 	h.acquire.mockReset();
 	h.seal.mockReset();
 	h.leave.mockReset();
+	h.extras.mockReset();
 	h.downloads = [];
 	h.latest = null;
 	h.cancel.mockReset();
@@ -789,5 +791,35 @@ describe('multi-copy labels and immediate join in the edition sheet', () => {
 			.element(sheet().getByRole('button', { name: 'Undo this change' }))
 			.not.toBeInTheDocument();
 		expect(oncopychange).toHaveBeenCalledWith('local-1');
+	});
+
+	it('asks an admin before moving extras someone else has', async () => {
+		h.isAdmin = true;
+		const plan = cdPlan();
+		h.plans.current = {
+			...plan,
+			files: [
+				...plan.files,
+				{ ...plan.files[0], local_track_id: 'file-copy', fate: 'duplicate', edition_position: null }
+			],
+			duplicate_count: 1
+		};
+		h.extras.mockRejectedValueOnce(
+			new ApiError(409, 'Someone else has this music.', 'OTHERS_HAVE_IT')
+		);
+		await openSheet();
+
+		await sheet()
+			.getByRole('button', { name: /1 file not on this edition/ })
+			.click();
+		await sheet().getByRole('button', { name: 'Move to recycle bin' }).click();
+		await expect.element(page.getByText(/Remove it for everyone\?/)).toBeVisible();
+		await page.getByRole('button', { name: 'Remove for everyone' }).click();
+		await expect
+			.poll(() => h.extras.mock.calls.map(([vars]) => [vars.trackIds, vars.forEveryone]))
+			.toEqual([
+				[['file-copy'], false],
+				[['file-copy'], true]
+			]);
 	});
 });

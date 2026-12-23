@@ -77,8 +77,9 @@ vi.mock('$lib/features/playlists/queries/PlaylistV3Mutations.svelte', () => ({
 	forgetPlaylistSources: mockForgetSources
 }));
 
-// A row's Add album, stubbed as the playlist mutations are.
+// A row's Add song and Add album, stubbed as the playlist mutations are.
 vi.mock('$lib/features/library/queries/LibraryPlaces.svelte', () => ({
+	createAddSongsToLibraryMutation: () => ({ mutate: vi.fn(), isPending: false }),
 	createAddToLibraryMutation: () => ({ mutate: vi.fn(), isPending: false })
 }));
 
