@@ -57,7 +57,7 @@
 		</div>
 	{:else}
 		<p class="mb-6 max-w-md px-4 text-center text-sm text-muted sm:text-base">
-			Your library is being prepared. An admin is setting things up - check back soon.
+			Your library is empty. Search for music and add it to your library.
 		</p>
 		<Button variant="ghost" href={withBasePath('/library')}>Go to Library</Button>
 	{/if}
