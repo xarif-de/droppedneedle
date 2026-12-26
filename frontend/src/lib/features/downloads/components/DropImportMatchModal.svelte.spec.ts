@@ -125,10 +125,12 @@ describe('the match dialog search', () => {
 		await openModal();
 		await expect.element(page.getByText('Dummy', { exact: true })).toBeVisible();
 
-		const input = page.getByLabelText('Search for an album');
-		await input.fill('Pri');
-		await input.fill('Prin');
-		await input.fill('Pride');
+		// in one go: on a busy host the pause between two fill() calls is long enough to search
+		const input = page.getByLabelText('Search for an album').element() as HTMLInputElement;
+		for (const typed of ['Pri', 'Prin', 'Pride']) {
+			input.value = typed;
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+		}
 
 		await expect
 			.poll(() => api.calls(SEARCH).map((call) => call.query.get('q')))

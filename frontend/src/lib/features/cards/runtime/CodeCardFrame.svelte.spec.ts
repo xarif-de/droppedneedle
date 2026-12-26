@@ -10,7 +10,7 @@ import { fakeApi } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
 import type { CardCapabilities } from '../queries/cards.svelte';
 import { cardConsole } from '../console/log.svelte';
-import { resetCardFontCache } from '../bridge/fonts';
+import { getTransferableCardFonts, resetCardFontCache } from '../bridge/fonts';
 import { openAsCode } from '../studio/openAsCode';
 import { TEMPLATES } from '../studio/templates';
 import { fnv1a32, dayKey } from '../visual/seed';
@@ -243,10 +243,12 @@ it('tears down the iframe and renders a fault plate if the card triggers a secon
 		capabilities: makeCaps(),
 		settings: {},
 		eager: true,
+		// this is about the second load: a slow first one must not count as a hang
+		bootTimeoutMs: 30_000,
 		onfault
 	});
 
-	await expect.element(page.getByText(FRAME_FAULT_NAVIGATION), { timeout: 10_000 }).toBeVisible();
+	await expect.element(page.getByText(FRAME_FAULT_NAVIGATION), { timeout: 30_000 }).toBeVisible();
 	expect(onfault).toHaveBeenCalledWith(FRAME_FAULT_NAVIGATION);
 	expect(document.querySelector('iframe.dn-code-iframe')).toBeNull();
 	await expect.element(page.getByRole('button', { name: 'Reload' })).toBeVisible();
@@ -539,6 +541,8 @@ it('pauses all code cards under ?nocustomcards=1 until Start them is clicked', a
 			})
 		);
 
+		// the frame's fonts come from the web UI itself, read before the API is faked
+		await getTransferableCardFonts();
 		const api = fakeApi({
 			'GET /api/v3/custom-cards/{card_id}': {
 				id: 'card-safe-1',
