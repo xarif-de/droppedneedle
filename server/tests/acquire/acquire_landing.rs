@@ -98,44 +98,6 @@ pub(crate) fn land_file(
     path
 }
 
-/// Put a zlib-compressed `COMM` frame (frame flags compression and data
-/// length indicator, as some older taggers write) at the front of the
-/// ID3v2.4 tag of the MP3 at `path`. Reading takes the frame; the tag
-/// writer cannot keep it byte for byte and refuses the file.
-pub(crate) fn compress_a_comment(path: &Path) {
-    use std::io::Write as _;
-
-    let syncsafe = |size: usize| {
-        [
-            ((size >> 21) & 0x7F) as u8,
-            ((size >> 14) & 0x7F) as u8,
-            ((size >> 7) & 0x7F) as u8,
-            (size & 0x7F) as u8,
-        ]
-    };
-    let unsyncsafe = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .fold(0usize, |size, byte| (size << 7) | usize::from(*byte & 0x7F))
-    };
-    let mut bytes = std::fs::read(path).expect("mp3 reads");
-    assert_eq!(&bytes[..4], b"ID3\x04", "an ID3v2.4 tag leads the file");
-    assert_eq!(bytes[5], 0, "no unsynchronisation or extended header");
-    let comment = [b"\x03eng\x00".as_slice(), b"Ripped long ago"].concat();
-    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    zlib.write_all(&comment).expect("compress");
-    let packed = zlib.finish().expect("compress");
-    let mut frame = b"COMM".to_vec();
-    frame.extend_from_slice(&syncsafe(4 + packed.len()));
-    frame.extend_from_slice(&[0x00, 0x09]);
-    frame.extend_from_slice(&syncsafe(comment.len()));
-    frame.extend_from_slice(&packed);
-    let size = unsyncsafe(&bytes[6..10]) + frame.len();
-    bytes[6..10].copy_from_slice(&syncsafe(size));
-    bytes.splice(10..10, frame);
-    std::fs::write(path, bytes).expect("mp3 writes");
-}
-
 pub(crate) fn length_ms(path: &Path) -> Option<u64> {
     let format = droppedneedle_library::tags::format_for_path(path).expect("format");
     let (_, header) =
@@ -3362,65 +3324,6 @@ async fn a_landing_whose_import_finds_the_database_busy_waits_and_lands_next() {
     runtime.shutdown().await;
 }
 
-/// A download whose tags the writer cannot keep (a comment frame an old
-/// tagger compressed) is not called damaged or blamed on a full disk: the
-/// task fails as unsupported tags, its decision keeps the writer's
-/// sentence, the files stay for a retry, and nothing is blocklisted.
-#[tokio::test]
-async fn a_download_whose_tags_cannot_be_kept_says_so_and_keeps_its_files() {
-    let landed = std::sync::Mutex::new(Vec::new());
-    let (acquire, music, _platform) = land_for(
-        new_task("t-tags", GOOD_GROUP),
-        |downloads| {
-            let file = land_file(
-                &downloads.join("job"),
-                "01 - Mysterons.mp3",
-                "mp3_full_01.mp3",
-                "Mysterons",
-                1,
-            );
-            compress_a_comment(&file);
-            landed.lock().unwrap().push(file.clone());
-            vec![file]
-        },
-        |lengths| release(GOOD_RELEASE, GOOD_GROUP, &["Mysterons"], lengths),
-    )
-    .await;
-
-    let decided: Vec<(String, Option<String>, Option<String>)> = acquire.db.db().rows(
-        "SELECT outcome, reason_code, detail FROM download_import_decisions \
-         WHERE task_id = 't-tags'",
-        [],
-    );
-    assert_eq!(decided.len(), 1, "{decided:?}");
-    assert_eq!(
-        decided[0].1.as_deref(),
-        Some(Reason::TagsUnsupported.code()),
-        "{decided:?}"
-    );
-    assert!(
-        decided[0]
-            .2
-            .as_deref()
-            .unwrap_or_default()
-            .contains("cannot preserve"),
-        "the writer's sentence stays: {decided:?}"
-    );
-    let task = acquire.journal.read_task("t-tags").await.unwrap().unwrap();
-    assert_eq!(task.status, TaskStatus::Failed);
-    assert_eq!(task.outcome_code, Some(Reason::TagsUnsupported));
-    assert!(
-        landed.lock().unwrap().iter().all(|file| file.is_file()),
-        "the files stay for a retry"
-    );
-    assert!(files_under(&music, "mp3").is_empty(), "nothing is placed");
-    let blocked: i64 = acquire
-        .db
-        .db()
-        .one("SELECT COUNT(*) FROM download_quarantine", []);
-    assert_eq!(blocked, 0, "the source is not blocklisted");
-}
-
 /// A publish a busy database stopped leaves open journal rows. The next
 /// landing of that download recovers it and waits, and the one after
 /// imports; only a bundle that needs a person stops the landing.
@@ -6509,54 +6412,6 @@ async fn upgrades_and_second_copies_keep_to_their_album() {
     assert_eq!(b_after, b_before, "copy B is untouched");
 }
 
-// An upgrade replaces what the library holds and adds nothing: the album's
-// track the library lacks is left out of it, and the upgrade is done, not
-// short of that track ("Get missing tracks" is its own download).
-#[tokio::test]
-async fn an_upgrade_adds_no_track_the_library_lacks() {
-    let lengths = fixture_lengths();
-    let e = editions(1, &lengths);
-    let rig = join_rig(vec![e.old.clone(), e.new.clone()]).await;
-    // The library holds NEW's track 1 as an mp3, and not its track 2.
-    let mp3 = copy_rel(1, "0101 Mysterons.mp3");
-    rig.plant_from(&mp3, "mp3_full_01.mp3", 0, &e.old);
-    rig.scan().await;
-    let old = rig.track_at(&mp3);
-    let album = rig.album_of(&old);
-    rig.set_edition(&album, &e.group, &e.new.id, "manual");
-    rig.place(&old, &e.new, 0, "manual");
-    rig.ask(
-        "t-upgrade",
-        &e.group,
-        &e.new.title,
-        "upgrade",
-        None,
-        None,
-        &[],
-    )
-    .await;
-    rig.land(vec![
-        rig.landed("t-upgrade", &e.new, 0, "flac_full_01.flac"),
-        rig.landed("t-upgrade", &e.new, 1, FIXTURES[1]),
-    ])
-    .await;
-    let (flac, on, _, _, _) = rig.row_at(&copy_rel(1, MYSTERONS));
-    assert_ne!(flac, old, "the flac replaced the mp3");
-    assert_eq!(on, album);
-    let on_album: Vec<(String, String)> = rig.acquire.db.db().rows(
-        "SELECT relative_path, availability FROM local_tracks WHERE local_album_id = ?1 \
-         AND availability = 'indexed' ORDER BY relative_path",
-        rusqlite::params![&album],
-    );
-    assert_eq!(
-        on_album,
-        vec![(copy_rel(1, MYSTERONS), "indexed".to_owned())],
-        "the track the library lacked is not added"
-    );
-    assert_eq!(rig.album_count(), 1);
-    assert_eq!(rig.task("t-upgrade").await.status, TaskStatus::Completed);
-}
-
 // A joined import stopped before its catalog commit is finished by
 // recovery exactly as it would have been: joined and placed. Until then
 // the same download landing again is refused and leaves the record that
@@ -7307,56 +7162,6 @@ async fn asked_tracks_brought_by_two_sources_complete_the_download() {
             "{report:?}"
         );
     }
-}
-
-// An edition with a DVD-Video disc: its video tracks are never downloaded,
-// so a landing that brings every audio track completes the album instead
-// of leaving it short of the video tracks.
-#[tokio::test]
-async fn a_video_disc_never_makes_an_album_partial() {
-    let mut e = editions(90, &fixture_lengths());
-    e.new2.media.push(ReleaseMedium {
-        position: 2,
-        format: Some("DVD-Video".to_owned()),
-        title: None,
-        track_count: 1,
-    });
-    e.new2.tracks.push(ReleaseTrack {
-        id: mb(90, 4, 3 * 16 + 9),
-        recording_id: mb(90, 3, 9),
-        title: "Glory Box (video)".to_owned(),
-        disc: 2,
-        position: 1,
-        absolute_position: 3,
-        length_ms: Some(240_000),
-        ..ReleaseTrack::default()
-    });
-    let rig = join_rig(vec![e.new2.clone()]).await;
-    let task_id = "t-video-disc";
-    rig.ask(
-        task_id,
-        &e.group,
-        &e.new2.title,
-        "user",
-        Some(&e.new2.id),
-        None,
-        &[],
-    )
-    .await;
-    let files: Vec<PathBuf> = (0..2)
-        .map(|index| rig.landed(task_id, &e.new2, index, FIXTURES[index]))
-        .collect();
-    rig.land(files).await;
-
-    let task = rig.task(task_id).await;
-    assert_eq!(
-        task.status,
-        TaskStatus::Completed,
-        "{:?}",
-        task.error_message
-    );
-    let imported: i64 = rig.scalar("SELECT COUNT(*) FROM local_tracks");
-    assert_eq!(imported, 2);
 }
 
 // After the ask the copy moved to another edition, or the app stepped

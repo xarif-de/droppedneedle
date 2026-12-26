@@ -167,9 +167,8 @@ pub enum ImportFailure {
     /// A local-only album the library already has: the sentence says which
     /// album. Nothing landed.
     AlreadyInLibrary(String),
-    /// The tag writer refused a downloaded file: it could not keep the
-    /// file's tags safely (the sentence says why). The audio is not
-    /// judged; the files are kept for a retry.
+    /// The tag writer refused a downloaded file (corrupt or unwriteable tags).
+    /// Non-retryable: treated as a corrupt release source.
     TagRefused(String),
     /// Retagging was required, but tag writing is off, the format is not
     /// writable, or the destination folder keeps its own tags
