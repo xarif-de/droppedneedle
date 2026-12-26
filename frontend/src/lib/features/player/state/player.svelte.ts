@@ -271,11 +271,20 @@ function createPlayerStore() {
 	// then another tab may have stored a newer queue, or their phone saved one.
 	const goingOn = () => isPlaying || (isBuffering && !listenerPaused);
 
+	// A keeper's songs as stamped: one it sends again stays the same entry, so
+	// the song loaded ahead is still the next one.
+	const stamps = new WeakMap<QueueItem, QueueItem>();
+
+	function stamp(item: QueueItem): QueueItem {
+		if (item.entryId) return item;
+		const known = stamps.get(item) ?? { ...item, entryId: nextEntryId() };
+		stamps.set(item, known);
+		return known;
+	}
+
 	// A keeper's list comes in the order it plays.
 	function setList(items: QueueItem[], index: number): void {
-		const stamped = items.map((item) =>
-			item.entryId ? item : { ...item, entryId: nextEntryId() }
-		);
+		const stamped = items.map(stamp);
 		setQueue({ queue: stamped, currentIndex: index, shuffleEnabled: false, shuffleOrder: [] });
 		floorStopped = false;
 	}
