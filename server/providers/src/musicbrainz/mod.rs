@@ -46,6 +46,10 @@ pub const BRAINZMASH_MAX_COOLDOWN: std::time::Duration = std::time::Duration::fr
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Largest page MusicBrainz serves for search and browse requests.
 pub const MAX_PAGE_LIMIT: u32 = 100;
+/// Largest number of `resource=` URLs sent in one multi-resource `/ws/2/url`
+/// lookup. Live-verified against `api.brainzmash.cc/ws/2/url` (returns
+/// `{"urls": [...]}`); keeps query strings comfortably under proxy URL limits.
+pub const MAX_URL_BATCH: usize = 25;
 
 /// Which upstream answers: official MusicBrainz or a BrainzMash binding.
 #[derive(Debug, Clone)]
@@ -671,32 +675,6 @@ pub fn recording_release_group_rank(
         release_date.unwrap_or("9999-99-99").to_owned(),
         release_group_mbid.to_owned(),
     )
-}
-
-/// Best release group attached to one recording, plus its rank. Returns
-/// `None` when the recording carries no usable group. Never looks beyond
-/// this recording's own releases: cross-recording substitution is the
-/// caller's bug, and this signature makes it unwritable.
-pub fn best_release_group_for_recording(
-    releases: &[RecordingRelease],
-) -> Option<(&ReleaseGroupRef, ReleaseGroupRank)> {
-    releases
-        .iter()
-        .filter_map(|release| {
-            let group = release.release_group.as_ref()?;
-            if group.id.is_empty() {
-                return None;
-            }
-            let rank = recording_release_group_rank(
-                release.status.as_deref(),
-                &group.secondary_types,
-                group.primary_type.as_deref(),
-                release.date.as_deref(),
-                &group.id,
-            );
-            Some((group, rank))
-        })
-        .min_by(|left, right| left.1.cmp(&right.1))
 }
 
 #[cfg(test)]

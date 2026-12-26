@@ -58,19 +58,21 @@ use super::queue::build::{
 use super::queue::select::{MAX_PER_ARTIST, Shuffler, round_robin};
 use super::queue::store::QueueDb;
 use super::queue::{QueueSettings, SETTINGS_UNREADABLE};
+use super::skips::SkipProfile;
 use crate::discover::models::{
     ChartSection, PlaylistProfile, PlaylistSuggestionsRequest, PlaylistSuggestionsResponse,
     RadioMode, RadioPlanRequest, RadioPlanResponse, RadioPlanTrack, RadioReason, RadioRequest,
     RadioSeedItem, RadioSeedKind, SectionItem, SectionKind,
 };
 use crate::discover::ports::{BoxFuture, ProviderFailure, RadioFailure};
+use crate::local::models::LibraryViewKind;
 use crate::local::view::LibraryView;
 use crate::metadata::Catalog;
 use crate::metadata::error::CatalogError;
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::runtime_config::Live;
 use droppedneedle_kernel::runtime_config::secret_sections::{AdvancedSettings, YouTubeConnection};
-use droppedneedle_library::sound::{SoundError, SoundSearch};
+use droppedneedle_library::sound::{SoundError, SoundSearch, SoundViewScope};
 use droppedneedle_providers::error::ProviderError;
 use droppedneedle_providers::musicbrainz::is_valid_mbid;
 use droppedneedle_providers::preview::{PreviewClient, PreviewTrack};
@@ -95,13 +97,6 @@ const SUGGESTIONS_TITLE: &str = "Suggestions for your playlist";
 const SEED_TRACKS: usize = 20;
 /// Most tracks of an album a station by sound grows from: all of them.
 const ALBUM_SEED_TRACKS: i64 = 200;
-/// A skip this early in a track counts toward resting it.
-const EARLY_SKIP_MS: i64 = 30_000;
-/// How far back early skips are counted.
-const REST_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-/// Early skips on a station in that window that rest a track from
-/// stations.
-const REST_AFTER_SKIPS: i64 = 2;
 /// What a station asks while the sound analysis settings cannot be read:
 /// it waits rather than play as if analysis were off.
 const SOUND_SETTINGS_UNREADABLE: &str =
@@ -275,7 +270,6 @@ fn empty_shelf(title: &str, source: ListenSource, message: Option<String>) -> Ch
         items: Vec::new(),
         source: Some(source.into()),
         fallback_message: message,
-        connect_service: None,
         radio_seed_type: None,
         radio_seed_id: None,
     }
@@ -508,7 +502,6 @@ impl LiveRadio {
             items,
             source: Some(source.into()),
             fallback_message: None,
-            connect_service: None,
             radio_seed_type: Some(request.seed_type),
             radio_seed_id: Some(seed_id),
         })
@@ -1041,22 +1034,17 @@ impl LiveRadio {
         Ok(youtube.enabled && youtube.api_enabled && !youtube.api_key.expose().trim().is_empty())
     }
 
-    /// The library tracks `user_id` skipped early on a station often
-    /// enough lately to rest them from stations.
-    async fn rested(&self, user_id: &str) -> Result<HashSet<String>, RadioFailure> {
-        let since = self.clock.now_ms() - REST_WINDOW_MS;
-        Ok(self
-            .tracks
-            .rested(user_id, EARLY_SKIP_MS, since, REST_AFTER_SKIPS)
+    /// `user_id`'s private skip profile (rested exclusions + demotion penalties).
+    async fn skip_profile(&self, user_id: &str) -> Result<SkipProfile, RadioFailure> {
+        SkipProfile::load(self.tracks.db(), user_id, self.clock.now_ms())
             .await
-            .map_err(store)?
-            .into_iter()
-            .collect())
+            .map_err(store)
     }
 
     /// The next library tracks of a station grown from `seeds` by how they
     /// sound, each with its reason; `None` while sound analysis is off or
     /// holds none of the seeds.
+    #[allow(clippy::too_many_arguments)]
     async fn by_sound(
         &self,
         view: &LibraryView,
@@ -1064,6 +1052,7 @@ impl LiveRadio {
         seeds: &[sound::Seed],
         names: &HashMap<String, (String, String)>,
         excluded: &HashSet<String>,
+        skip_penalties: &HashMap<String, f32>,
         count: usize,
     ) -> Result<Option<Vec<RadioPlanTrack>>, RadioFailure> {
         if seeds.is_empty() {
@@ -1092,8 +1081,15 @@ impl LiveRadio {
                 .map_err(store)?
         };
         let search = self.sound.clone();
+        let user_id = view.user_id().to_owned();
+        let scope = if view.kind() == LibraryViewKind::Server {
+            SoundViewScope::Server
+        } else {
+            SoundViewScope::Mine
+        };
         let seeds = seeds.to_vec();
         let excluded = excluded.clone();
+        let skip_penalties = skip_penalties.clone();
         let not_this = request.not_this.clone();
         let played = station_ids(request);
         let sound_only = request.sound_only;
@@ -1109,11 +1105,16 @@ impl LiveRadio {
             {
                 return Ok(None);
             }
+            let allow = search.allow_for_user_id(&user_id, scope, &index)?;
             // "Not this artist" holds on a station too, except for the
             // artists the station itself grows from.
             let own: HashSet<String> = seeds
                 .iter()
-                .filter_map(|seed| index.track(&seed.track_id)?.artist_mbid.clone())
+                .filter_map(|seed| {
+                    index
+                        .track_artist_mbid(index.track(&seed.track_id)?)
+                        .map(str::to_owned)
+                })
                 .collect();
             let hidden_artist =
                 |artist: &str| !own.contains(artist) && feedback.hides_artist(Some(artist));
@@ -1123,9 +1124,12 @@ impl LiveRadio {
                 not_this: &not_this,
                 played: &played,
                 groups: &groups,
+                skip_penalties: &skip_penalties,
                 sound_only,
             };
-            Ok::<_, SoundError>(Some(sound::station(&index, &seeds, &steering, count)))
+            Ok::<_, SoundError>(Some(sound::station_in(
+                &index, &seeds, &steering, &allow, count,
+            )))
         })
         .await;
         let found = match searched {
@@ -1168,7 +1172,9 @@ impl LiveRadio {
         let hybrid = request.mode == RadioMode::Hybrid;
         let unowned = hybrid && self.plays_unowned()?;
         let library_only = hybrid && !unowned;
-        let mut excluded: HashSet<String> = self.rested(view.user_id()).await?;
+        let skips = self.skip_profile(view.user_id()).await?;
+        let mut excluded: HashSet<String> = skips.rested;
+        let skip_penalties = skips.demoted;
         excluded.extend(station_ids(request));
         excluded.extend(request.not_this.iter().cloned());
         if request.seed_type == RadioSeedKind::Items
@@ -1215,7 +1221,15 @@ impl LiveRadio {
             })
             .collect();
         let (library, artists) = match self
-            .by_sound(view, request, &seeds, &names, &excluded, count)
+            .by_sound(
+                view,
+                request,
+                &seeds,
+                &names,
+                &excluded,
+                &skip_penalties,
+                count,
+            )
             .await?
         {
             Some(library) => {

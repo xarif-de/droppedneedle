@@ -2,7 +2,7 @@
 // back; a refused part is marked on its own line and cannot be saved; a
 // saved version comes back into the editor without being saved again.
 import { flushSync } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import type { components } from '$lib/api/v3/openapi';
 import { AppearanceQueryKeyFactory } from '$lib/queries/featureKeys';
@@ -34,6 +34,7 @@ interface SharedThemeFixture {
 	owner_display_name: string;
 }
 type CssThemeFork = components['schemas']['CssThemeFork'];
+type CssThemePackage = components['schemas']['CssThemePackage'];
 
 let stored: MyAppearance;
 let saves: CssSave[];
@@ -67,6 +68,28 @@ function sharedSummary(theme: SharedThemeFixture): SharedCssThemeSummary {
 
 function themeNotFound() {
 	return apiError(404, 'CSS_THEME_NOT_FOUND', 'No CSS theme with that id.');
+}
+
+/** Records downloads started by an anchor click, and the blob each one carried. */
+function captureDownloads() {
+	const blobs: Blob[] = [];
+	const names: string[] = [];
+	const objectUrls = vi.spyOn(URL, 'createObjectURL').mockImplementation((object) => {
+		blobs.push(object as Blob);
+		return 'blob:theme-package';
+	});
+	const revocations = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+	const clicks = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+		this: HTMLAnchorElement
+	) {
+		names.push(this.download);
+	});
+	onTestFinished(() => {
+		objectUrls.mockRestore();
+		revocations.mockRestore();
+		clicks.mockRestore();
+	});
+	return { blobs, names };
 }
 
 function token(name: string): string {
@@ -136,6 +159,36 @@ beforeEach(async () => {
 				css: create.css,
 				revision: 1,
 				content_hash: 'fake-hash',
+				created_at: Date.now(),
+				updated_at: Date.now(),
+				visibility: 'private',
+				disabled: false
+			};
+			themes = [...themes, theme];
+			return theme;
+		},
+		'POST /api/v3/me/appearance/css-themes/import': ({ body }) => {
+			const pkg = body as CssThemePackage;
+			if (pkg.schema_version !== 1) {
+				return apiError(400, 'CSS_THEME_PACKAGE_INVALID', 'That CSS theme package is not valid.', {
+					field: 'schema_version'
+				});
+			}
+			if (pkg.content_hash === 'tampered-hash') {
+				return apiError(400, 'CSS_THEME_PACKAGE_INVALID', 'That CSS theme package is not valid.', {
+					field: 'content_hash'
+				});
+			}
+			const name = pkg.name.trim();
+			if (themes.some((candidate) => candidate.name.toLowerCase() === name.toLowerCase())) {
+				return apiError(409, 'CSS_THEME_NAME_TAKEN', 'You already have a theme with that name.');
+			}
+			const theme: CssTheme = {
+				id: `theme-${++themeSeq}`,
+				name,
+				css: pkg.css,
+				revision: 1,
+				content_hash: pkg.content_hash,
 				created_at: Date.now(),
 				updated_at: Date.now(),
 				visibility: 'private',
@@ -243,6 +296,23 @@ afterEach(async () => {
 	await clearUserSessionState();
 	flushSync();
 });
+
+/**
+ * Picks an item of a row's menu. The menu closes when the page still moves
+ * under it, which a busy host does for longer, so this opens it again.
+ */
+async function pick(menu: string, item: string): Promise<void> {
+	await expect
+		.poll(async () => {
+			const items = page.getByRole('menuitem');
+			if (items.elements().length === 0) await page.getByLabelText(menu).click();
+			const button = items.getByText(item, { exact: true }).elements()[0]?.closest('button');
+			if (!button || button.disabled) return false;
+			button.click();
+			return true;
+		})
+		.toBe(true);
+}
 
 describe('custom CSS editor', () => {
 	it('applies a saved sheet and Undo puts the previous one back', async () => {
@@ -386,14 +456,12 @@ describe('CSS themes', () => {
 		await expect.element(themeList.getByText('Alpha', { exact: true })).toBeVisible();
 
 		await editor().fill(':root { --dn-theme-b: 2px; }');
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Update with current CSS' }).click();
+		await pick('Actions for Alpha', 'Update with current CSS');
 		const updateDialog = page.getByRole('dialog', { name: 'Update CSS theme?' });
 		await updateDialog.getByRole('button', { name: 'Update theme' }).click();
 		await expect.element(page.getByText('Updated "Alpha".')).toBeVisible();
 
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Rename' }).click();
+		await pick('Actions for Alpha', 'Rename');
 		const renameDialog = page.getByRole('dialog', { name: 'Rename CSS theme' });
 		const renameInput = renameDialog.getByRole('textbox', { name: 'Theme name' });
 		await renameInput.fill('Beta');
@@ -476,8 +544,7 @@ describe('CSS themes', () => {
 		await expect.element(scopeSwitch.getByText('Shared (1)')).toBeVisible();
 
 		// Share/unshare and verify Disabled chip blocks re-sharing once unshared.
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Share' }).click();
+		await pick('Actions for Alpha', 'Share');
 		await expect
 			.poll(() => api.calls('PUT /api/v3/me/appearance/css-themes/{theme_id}').at(-1)?.body)
 			.toEqual({ visibility: 'shared' });
@@ -488,8 +555,7 @@ describe('CSS themes', () => {
 			queryKey: AppearanceQueryKeyFactory.cssThemes('user-css')
 		});
 		await expect.element(themeList.getByText('Disabled', { exact: true })).toBeVisible();
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Unshare' }).click();
+		await pick('Actions for Alpha', 'Unshare');
 		await expect
 			.poll(() => api.calls('PUT /api/v3/me/appearance/css-themes/{theme_id}').at(-1)?.body)
 			.toEqual({ visibility: 'private' });
@@ -515,8 +581,7 @@ describe('CSS themes', () => {
 		await page.getByRole('button', { name: 'Undo' }).click();
 		await expect.poll(() => token('--dn-shared')).toBe('');
 
-		await page.getByLabelText('Actions for shared House Panels').click();
-		await page.getByRole('menuitem', { name: 'Fork as my theme' }).click();
+		await pick('Actions for shared House Panels', 'Fork as my theme');
 		const forkDialog = page.getByRole('dialog', { name: 'Fork shared CSS theme' });
 		const forkInput = forkDialog.getByRole('textbox', { name: 'Theme name' });
 		await expect.element(forkInput).toHaveValue('House Panels');
@@ -530,8 +595,7 @@ describe('CSS themes', () => {
 		).toEqual([{ name: 'My Panels' }]);
 		await expect.element(scopeSwitch.getByText('Mine (2)')).toBeVisible();
 
-		await page.getByLabelText('Actions for shared House Panels').click();
-		await page.getByRole('menuitem', { name: 'Fork as my theme' }).click();
+		await pick('Actions for shared House Panels', 'Fork as my theme');
 		await forkInput.fill('my panels');
 		await forkDialog.getByRole('button', { name: 'Fork theme' }).click();
 		await expect
@@ -552,5 +616,164 @@ describe('CSS themes', () => {
 			.toBeDisabled();
 		await page.getByLabelText('Actions for shared House Panels').click();
 		await expect.element(page.getByRole('menuitem', { name: 'Fork as my theme' })).toBeDisabled();
+	});
+
+	it('exports an own theme as a package and offers no export for shared themes', async () => {
+		const captured = captureDownloads();
+		themes = [
+			{
+				id: 'theme-own',
+				name: 'Alpha',
+				css: ':root { --dn-theme-a: 1px; }',
+				revision: 2,
+				content_hash: 'a'.repeat(64),
+				created_at: Date.now() - 120_000,
+				updated_at: Date.now() - 60_000,
+				visibility: 'shared',
+				disabled: true
+			}
+		];
+		shared = [
+			{
+				id: 'shared-1',
+				name: 'House Panels',
+				css: ':root { --dn-shared: 4px; }',
+				revision: 3,
+				content_hash: 'b'.repeat(64),
+				created_at: Date.now() - 120_000,
+				updated_at: Date.now() - 60_000,
+				owner_display_name: 'ada'
+			}
+		];
+		await queryClient.invalidateQueries({
+			queryKey: AppearanceQueryKeyFactory.cssThemes('user-css')
+		});
+		await page.getByRole('tab', { name: /^Themes\b/ }).click();
+		const themeList = page.getByRole('list', { name: 'Saved CSS themes' });
+		await expect.element(themeList.getByText('Alpha', { exact: true })).toBeVisible();
+
+		await pick('Actions for Alpha', 'Export');
+		await expect.element(page.getByText('Exported "Alpha".')).toBeVisible();
+		expect(api.calls('GET /api/v3/me/appearance/css-themes/{theme_id}')).toHaveLength(1);
+		expect(captured.names).toEqual(['alpha.json']);
+		expect(captured.blobs).toHaveLength(1);
+		expect(JSON.parse(await captured.blobs[0].text())).toEqual({
+			schema_version: 1,
+			id: 'theme-own',
+			revision: 2,
+			content_hash: 'a'.repeat(64),
+			name: 'Alpha',
+			css: ':root { --dn-theme-a: 1px; }'
+		});
+
+		await page.getByRole('radiogroup', { name: 'Theme list' }).getByText('Shared (1)').click();
+		const sharedList = page.getByRole('list', { name: 'Shared CSS themes' });
+		await expect.element(sharedList.getByText('House Panels', { exact: true })).toBeVisible();
+		await page.getByLabelText('Actions for shared House Panels').click();
+		await expect.element(page.getByRole('menuitem', { name: 'Fork as my theme' })).toBeVisible();
+		await expect.element(page.getByRole('menuitem', { name: 'Export' })).not.toBeInTheDocument();
+	});
+
+	it('imports a package file under an edited name and shows package refusals in the dialog', async () => {
+		await page.getByRole('tab', { name: /^Themes\b/ }).click();
+		await expect.element(page.getByText(/No themes saved yet/)).toBeVisible();
+		const fileInput = page.getByLabelText('Choose a CSS theme package file');
+		const importDialog = page.getByRole('dialog', { name: 'Import CSS theme package' });
+
+		await fileInput.upload(new File(['{not json'], 'bad.json', { type: 'application/json' }));
+		await expect.element(page.getByText('That file is not a CSS theme package.')).toBeVisible();
+		expect(api.calls('POST /api/v3/me/appearance/css-themes/import')).toEqual([]);
+		await expect.element(importDialog).not.toBeInTheDocument();
+
+		const oversized = new File(['x'.repeat(256 * 1024 + 1)], 'huge.json', {
+			type: 'application/json'
+		});
+		await fileInput.upload(oversized);
+		await expect.element(page.getByText('That file is larger than 256 KB.')).toBeVisible();
+		expect(api.calls('POST /api/v3/me/appearance/css-themes/import')).toEqual([]);
+		await expect.element(importDialog).not.toBeInTheDocument();
+
+		const good = {
+			schema_version: 1,
+			id: 'pkg-theme-001',
+			revision: 3,
+			content_hash: 'a'.repeat(64),
+			name: 'Package Theme',
+			css: ':root { --dn-pkg: 7px; }',
+			description: 'extra fields are dropped'
+		};
+		// Switch to Shared first so importing proves it brings the new theme into view under Mine.
+		await page.getByRole('radiogroup', { name: 'Theme list' }).getByText('Shared (0)').click();
+		await fileInput.upload(
+			new File([JSON.stringify(good)], 'package.json', { type: 'application/json' })
+		);
+		await expect.element(importDialog).toBeVisible();
+		const nameInput = importDialog.getByRole('textbox', { name: 'Theme name' });
+		await expect.element(nameInput).toHaveValue('Package Theme');
+		await nameInput.fill('Imported Theme');
+		await importDialog.getByRole('button', { name: 'Import theme' }).click();
+		await expect.element(page.getByText('Imported as "Imported Theme".')).toBeVisible();
+		expect(
+			api.calls('POST /api/v3/me/appearance/css-themes/import').map((call) => call.body)
+		).toEqual([
+			{
+				schema_version: 1,
+				id: 'pkg-theme-001',
+				revision: 3,
+				content_hash: 'a'.repeat(64),
+				name: 'Imported Theme',
+				css: ':root { --dn-pkg: 7px; }'
+			}
+		]);
+		const themeList = page.getByRole('list', { name: 'Saved CSS themes' });
+		await expect.element(themeList.getByText('Imported Theme', { exact: true })).toBeVisible();
+
+		// The same folded name is refused in the dialog until renamed or cancelled.
+		await fileInput.upload(
+			new File([JSON.stringify({ ...good, name: 'imported theme' })], 'package.json', {
+				type: 'application/json'
+			})
+		);
+		await expect.element(importDialog).toBeVisible();
+		await importDialog.getByRole('button', { name: 'Import theme' }).click();
+		await expect
+			.element(importDialog.getByText('You already have a theme with that name.'))
+			.toBeVisible();
+		await importDialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect.element(importDialog).not.toBeInTheDocument();
+
+		// A tampered hash and an unsupported version name their field.
+		await fileInput.upload(
+			new File(
+				[JSON.stringify({ ...good, name: 'Tampered', content_hash: 'tampered-hash' })],
+				'package.json',
+				{ type: 'application/json' }
+			)
+		);
+		await expect.element(importDialog).toBeVisible();
+		await importDialog.getByRole('button', { name: 'Import theme' }).click();
+		await expect
+			.element(
+				importDialog.getByText("That CSS theme package's content hash does not match its CSS.")
+			)
+			.toBeVisible();
+		await importDialog.getByRole('button', { name: 'Cancel' }).click();
+
+		await fileInput.upload(
+			new File([JSON.stringify({ ...good, schema_version: 2, name: 'Future' })], 'package.json', {
+				type: 'application/json'
+			})
+		);
+		await expect.element(importDialog).toBeVisible();
+		await importDialog.getByRole('button', { name: 'Import theme' }).click();
+		await expect
+			.element(
+				importDialog.getByText(
+					'That CSS theme package uses a schema version this server does not understand.'
+				)
+			)
+			.toBeVisible();
+		await importDialog.getByRole('button', { name: 'Cancel' }).click();
+		expect(api.calls('POST /api/v3/me/appearance/css-themes/import')).toHaveLength(4);
 	});
 });

@@ -148,7 +148,8 @@ fn marks_stand_alone(tx: &Connection, album: &str, user_id: Option<&str>) -> rus
 /// that [`super::sql::LAND`] or [`super::sql::ADD`] left as theirs (or asked
 /// for) is whole. Their marks go but for songs taken out since `pressed_at`
 /// one by one, or since `asked_at` with the album. One they have in part
-/// while this waits for an admin keeps that part and notes the ask.
+/// while this waits for an admin keeps that part and notes the ask; answers
+/// how many of those did not wait before.
 pub(super) fn settle_whole(
     tx: &Connection,
     user_id: &str,
@@ -156,7 +157,8 @@ pub(super) fn settle_whole(
     state: HoldingState,
     pressed_at: i64,
     asked_at: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<usize> {
+    let mut newly = 0;
     let mut whole: Vec<&String> = Vec::with_capacity(albums.len());
     for album in albums {
         let Some(row) = album_row(tx, user_id, album)? else {
@@ -169,6 +171,9 @@ pub(super) fn settle_whole(
             && row.state == HoldingState::Added
             && let Some(mut partial) = partial_row(tx, user_id, album)?
         {
+            if !partial.whole_asked {
+                newly += 1;
+            }
             partial.whole_asked = true;
             partial.moved_from = None;
             set_partial(tx, user_id, album, &partial)?;
@@ -179,7 +184,7 @@ pub(super) fn settle_whole(
         whole.push(album);
     }
     if whole.is_empty() {
-        return Ok(());
+        return Ok(newly);
     }
     let list = json_ids(&whole)?;
     tx.prepare_cached(sql::DROP_PARTIALS.text())?
@@ -189,7 +194,7 @@ pub(super) fn settle_whole(
     for album in whole {
         marks_stand_alone(tx, album, Some(user_id))?;
     }
-    Ok(())
+    Ok(newly)
 }
 
 /// The albums among `placed` whose part person `user_id` got back only after
@@ -206,7 +211,7 @@ pub(super) fn beaten_by_removal(
 
 /// Songs `placed` land for `person` alone: the album becomes theirs in part
 /// when they had none of it. A song or an album they took out after
-/// `asked_at` stays out.
+/// `asked_at` stays out. Answers how many songs newly wait for an admin.
 pub(super) fn land_songs(
     tx: &Connection,
     person: &Principal,
@@ -214,9 +219,9 @@ pub(super) fn land_songs(
     approval: bool,
     asked_at: i64,
     at: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<usize> {
     if placed.tracks.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let user_id = person.user_id();
     let album = placed.album.as_str();
@@ -227,13 +232,18 @@ pub(super) fn land_songs(
         .as_ref()
         .is_some_and(|partial| partial.removed_at > asked_at)
     {
-        return Ok(());
+        return Ok(0);
     }
     let songs = json_ids(&placed.tracks)?;
     let mut waits = false;
+    let asks_more = state == HoldingState::Asked
+        && row
+            .as_ref()
+            .is_some_and(|row| row.state == HoldingState::Asked);
+    let mut newly = 0;
     match row {
         Some(row) if row.state == HoldingState::Removed && row.changed_at > asked_at => {
-            return Ok(());
+            return Ok(0);
         }
         Some(row) if row.state == HoldingState::Added => {
             waits = state == HoldingState::Asked;
@@ -273,18 +283,26 @@ pub(super) fn land_songs(
             )?;
             tx.prepare_cached(sql::SET_ALBUM_ROW.text())?
                 .execute(params![user_id, at, album, state])?;
+            if state == HoldingState::Asked {
+                newly = placed.tracks.len();
+            }
         }
     }
     tx.prepare_cached(sql::SETTLE_PARTIAL.text())?
         .execute(params![user_id, album])?;
     if waits {
-        tx.prepare_cached(sql::ASK_SONGS.text())?
+        newly = tx
+            .prepare_cached(sql::ASK_SONGS.text())?
             .execute(params![user_id, songs, asked_at, at])?;
     } else {
-        tx.prepare_cached(sql::UNMARK_SONGS.text())?
+        let shown = tx
+            .prepare_cached(sql::UNMARK_SONGS.text())?
             .execute(params![user_id, songs, asked_at])?;
+        if asks_more {
+            newly = shown;
+        }
     }
-    Ok(())
+    Ok(newly)
 }
 
 /// The songs `track_ids` the server knows, by album.
@@ -378,11 +396,12 @@ pub fn add_songs(
     track_ids: &[String],
     approval: bool,
     at: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<usize> {
+    let mut newly = 0;
     for placed in placed_songs(tx, track_ids)? {
-        land_songs(tx, person, &placed, approval, i64::MAX, at)?;
+        newly += land_songs(tx, person, &placed, approval, i64::MAX, at)?;
     }
-    Ok(())
+    Ok(newly)
 }
 
 /// Songs `track_ids` went into a playlist of `owner`'s own: they join the

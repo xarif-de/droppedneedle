@@ -96,6 +96,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/acquire/listenbrainz/playlists": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's own ListenBrainz playlists, each with the playlist here it
+         *     was imported to. `GET /api/v3/acquire/listenbrainz/playlists`.
+         */
+        get: operations["listenbrainz_playlists_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/listenbrainz/playlists/{id}/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import or re-import one of the caller's ListenBrainz playlists in place;
+         *     an already-imported playlist keeps its id, custom name, folder placement,
+         *     sharing, and cover while replacing its entries.
+         *     `POST /api/v3/acquire/listenbrainz/playlists/{id}/import`.
+         */
+        post: operations["import_listenbrainz_playlist_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/acquire/nzbget/status": {
         parameters: {
             query?: never;
@@ -182,6 +224,30 @@ export interface paths {
         get: operations["get_spotify_auth_url"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/followed-artists/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Follow the artists the caller follows on Spotify: queue the import
+         *     unless one is queued or running, and answer at once. The import follows
+         *     each artist MusicBrainz links to its Spotify page, with auto-download
+         *     off, then tells the caller's open tabs what it did
+         *     (`followed_artists_imported`). A link made before followed artists
+         *     could be read is refused until the caller reconnects.
+         */
+        post: operations["import_followed_artists"];
         delete?: never;
         options?: never;
         head?: never;
@@ -282,6 +348,30 @@ export interface paths {
         get: operations["get_spotify_redirect_uri"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/acquire/spotify/saved-albums/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import the caller's saved albums: queue the import unless one is
+         *     queued or running, and answer at once. The import favorites the albums
+         *     the library has and asks for the others it can prove, then tells the
+         *     caller's open tabs what it did (`saved_albums_imported`). A link made
+         *     before saved albums could be read is refused until the caller
+         *     reconnects.
+         */
+        post: operations["import_saved_albums"];
         delete?: never;
         options?: never;
         head?: never;
@@ -783,6 +873,59 @@ export interface paths {
          */
         post: operations["reset_all_layouts"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all admin notification targets (secrets masked). */
+        get: operations["list_admin_notifications"];
+        put?: never;
+        /** Create one named admin notification target (up to 10). */
+        post: operations["create_admin_notification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/notifications/test/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send a live test notification to one admin target (works even while globally off). */
+        post: operations["test_admin_notification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/admin/notifications/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update one named admin notification target (mask-means-keep for URL and signing secret). */
+        put: operations["update_admin_notification"];
+        post?: never;
+        /** Delete one named admin notification target and cancel queued deliveries. */
+        delete: operations["delete_admin_notification"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3401,8 +3544,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * The viewer's download queue, newest first. Admins see every user's
-         *     tasks. `GET /api/v3/downloads/tasks`.
+         * The viewer's download queue, active work ahead of failed/partial and
+         *     settled history, then newest first. Admins see every user's tasks.
+         *     `GET /api/v3/downloads/tasks`.
          */
         get: operations["list_tasks_handler"];
         put?: never;
@@ -5015,6 +5159,23 @@ export interface paths {
          *     edition still reference it.
          */
         post: operations["forget_album"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/library/albums/{id}/similar-by-ear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Acoustically similar albums by ear (works for matched and unmatched local albums). */
+        get: operations["get_similar_albums_by_ear"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -7532,6 +7693,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/me/appearance/css-themes/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import a portable CSS theme package as a new private theme of yours.
+         *     The package's version, source id, revision and content hash are checked
+         *     first; the name, sheet, site switch and theme limit then answer as for
+         *     saving a new theme, and no existing theme changes.
+         */
+        post: operations["import_my_css_theme"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/me/appearance/css-themes/{theme_id}": {
         parameters: {
             query?: never;
@@ -8091,6 +8274,94 @@ export interface paths {
         put?: never;
         /** Set the first local password on an account without one. */
         post: operations["post_local_password"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/me/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the signed-in user's personal notification destinations, event switches, and health. */
+        get: operations["get_my_notifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/me/notifications/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Instant-save the signed-in user's 5 personal event switches across their configured targets. */
+        patch: operations["patch_my_notification_events"];
+        trace?: never;
+    };
+    "/api/v3/me/notifications/targets/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Save or clear the signed-in user's personal `ntfy` topic or `discord` webhook. */
+        put: operations["put_my_notification_target"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/me/notifications/targets/{kind}/re-enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Re-enable a paused personal destination (after `server_changed` or `auto_disabled`). */
+        post: operations["re_enable_my_notification_target"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/me/notifications/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a live test notification concurrently to all of the caller's configured targets.
+         *     Refused with `409 NOTIFICATIONS_DISABLED` when notifications are turned off in Settings.
+         */
+        post: operations["test_my_notifications"];
         delete?: never;
         options?: never;
         head?: never;
@@ -12049,6 +12320,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/settings/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the instance-wide notification settings (secrets masked). */
+        get: operations["get_notification_settings"];
+        /**
+         * Save instance-wide notification settings with fail-closed `ntfy_server`
+         *     host-change handling (pauses user ntfy targets, clears masked token,
+         *     deletes pending ntfy outbox rows, and cancels queued ntfy jobs).
+         */
+        put: operations["put_notification_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/settings/notifications/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Probe a candidate or saved ntfy server configuration (works even while globally off). */
+        post: operations["test_notification_ntfy_server"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/settings/oidc": {
         parameters: {
             query?: never;
@@ -12408,6 +12718,159 @@ export interface paths {
         };
         /** Page through the current matching library tracks in the playlist's saved order. */
         get: operations["smart_playlist_tracks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/clock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Caller's strictly private Listening Clock and Time-of-Day mixes (read-only). */
+        get: operations["get_sound_clock"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/dj/picks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stateless Queue DJ picks for bridge, freeze, deep_cut, lineage, or scout (zero outbound HTTP). */
+        post: operations["post_sound_dj_picks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/journey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Build an A-to-B sonic journey between two analysed tracks. */
+        post: operations["create_sound_journey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/map": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** In-memory 2D Sound Map projection scoped to the caller's library or whole server. */
+        get: operations["get_sound_map"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/map/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Inspect metadata for 1 to 20 albums on the 2D Sound Map. */
+        post: operations["inspect_sound_map"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/map/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Gather playable, skip-filtered tracks spread across 1 to 500 selected map albums. */
+        post: operations["sound_map_tracks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Sound engine status for signed-in users (no admin paths, error traces, or private counts). */
+        get: operations["get_sound_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Live co-occurrence counts across the 14 curated sound tags. */
+        get: operations["get_sound_tags"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sound/tags/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Playable tracks matching 1 to 3 curated sound tags, ranked by calibrated lift. */
+        get: operations["get_sound_tag_tracks"];
         put?: never;
         post?: never;
         delete?: never;
@@ -13202,6 +13665,12 @@ export interface components {
              */
             updated_at: number;
         };
+        /** @description Admin operator event subscriptions (3 admin-scoped events). */
+        AdminEventsView: {
+            album_upgraded: boolean;
+            approval_waiting: boolean;
+            import_held: boolean;
+        };
         /** @description Albums an admin adds to people's libraries. */
         AdminLibraryAdd: {
             /** @description Local album ids, 1-100. */
@@ -13247,6 +13716,48 @@ export interface components {
              * @description Existing accounts whose library changed.
              */
             users: number;
+        };
+        /** @description Request body for `POST /api/v3/admin/notifications` and `PUT /api/v3/admin/notifications/{id}`. */
+        AdminTargetInput: {
+            allow_lan?: boolean;
+            enabled?: boolean;
+            events: components["schemas"]["AdminEventsView"];
+            kind: components["schemas"]["NotificationKind"];
+            name: string;
+            ntfy_topic?: string | null;
+            secret?: string | null;
+            url?: string | null;
+        };
+        /** @description One admin-configured notification target, secrets masked. */
+        AdminTargetView: {
+            allow_lan: boolean;
+            /** Format: int32 */
+            consecutive_failures: number;
+            enabled: boolean;
+            events: components["schemas"]["AdminEventsView"];
+            has_secret: boolean;
+            id: string;
+            kind: components["schemas"]["NotificationKind"];
+            /**
+             * Format: int64
+             * @description Last delivery error timestamp (Unix seconds).
+             */
+            last_error_at?: number | null;
+            last_error_code?: null | components["schemas"]["DeliveryErrorCode"];
+            /**
+             * Format: int64
+             * @description Last successful delivery (Unix seconds).
+             */
+            last_sent_at?: number | null;
+            name: string;
+            ntfy_topic?: string | null;
+            url_display: string;
+        };
+        /** @description Response of `GET /api/v3/admin/notifications`. */
+        AdminTargetsResponse: {
+            /** Format: int32 */
+            max_targets: number;
+            targets: components["schemas"]["AdminTargetView"][];
         };
         /** @description Admin user creation. */
         AdminUserCreate: {
@@ -15639,12 +16150,14 @@ export interface components {
          * @description Where a request batch came from.
          * @enum {string}
          */
-        BatchSource: "discover" | "playlist";
+        BatchSource: "discover" | "playlist" | "import";
         /** @description A library track on the sound bench. */
         BenchTrack: {
             /** @description The local album id. */
             album_id: string;
             album_title?: string | null;
+            /** @description True when the owning album is known to have no cover art. */
+            art_missing?: boolean;
             artist_name: string;
             /**
              * Format: int64
@@ -16680,8 +17193,6 @@ export interface components {
         };
         /** @description A titled shelf of rows: the unit both home and discover render. */
         ChartSection: {
-            /** @description Service the user must connect for the full shelf, when gated. */
-            connect_service?: null | components["schemas"]["ShelfSource"];
             /** @description Explanation shown in place of rows when the shelf could not fill. */
             fallback_message?: string | null;
             /** @description Shelf rows. */
@@ -16816,8 +17327,85 @@ export interface components {
              */
             cleared: number;
         };
+        /** @description One hydrated track inside a Time-of-Day mix on `GET /api/v3/sound/clock`. */
+        ClockMixTrackView: {
+            /** @description Owning local album id. */
+            album_id: string;
+            /** @description Album title, when known. */
+            album_title?: string | null;
+            /** @description True when the server knows cover routes for this album answer 404. */
+            art_missing: boolean;
+            /** @description Primary local track-artist id, when credited. */
+            artist_id?: string | null;
+            /** @description Track artist display name. */
+            artist_name: string;
+            /**
+             * Format: int64
+             * @description Disc number (> 0), when known.
+             */
+            disc_number?: number | null;
+            /**
+             * Format: double
+             * @description Track length in seconds, when known.
+             */
+            duration_seconds?: number | null;
+            /** @description Whether this track came from slot play history or sound proximity. */
+            kind: components["schemas"]["TimeMixTrackKind"];
+            /** @description Where the owning album stands in the caller's library. */
+            place: components["schemas"]["LibraryPlace"];
+            /** @description Whether the caller may directly play this track. */
+            playable: boolean;
+            /** @description Track title. */
+            title: string;
+            /** @description Local track id. */
+            track_id: string;
+            /**
+             * Format: int64
+             * @description Track number within the disc (> 0), when known.
+             */
+            track_number?: number | null;
+        };
+        /** @description Honest 3-state Listening Clock readiness status. */
+        ClockStatus: {
+            /** Format: int32 */
+            active_slots: number;
+            /** Format: int32 */
+            analysed_plays: number;
+            /** Format: int32 */
+            needed_plays: number;
+            /** Format: int32 */
+            needed_slots: number;
+            /** @enum {string} */
+            state: "collecting";
+        } | {
+            /** Format: int32 */
+            active_slots: number;
+            /** Format: int32 */
+            analysed_plays: number;
+            /** @enum {string} */
+            state: "steady";
+        } | {
+            shift_summary?: string | null;
+            /** @enum {string} */
+            state: "ready";
+        };
+        /** @description One hydrated Time-of-Day mix returned by `GET /api/v3/sound/clock`. */
+        ClockTimeMixView: {
+            /** @description Local calendar day (`YYYY-MM-DD`). */
+            day: string;
+            /** @description Deterministic mix id (`<user_id>:time:<slot>`). */
+            id: string;
+            /** @description Display name. */
+            name: string;
+            /** @description Circadian window. */
+            slot: components["schemas"]["TimeSlot"];
+            /** @description Top descriptive sound tags for this window. */
+            top_tags: string[];
+            /** @description Hydrated playable tracks in energy-arc order. */
+            tracks: components["schemas"]["ClockMixTrackView"][];
+        };
         /**
-         * @description How close a track sounds to the seed, in words.
+         * @description How close a track or album sounds to the seed, in words.
          * @enum {string}
          */
         Closeness: "very_close" | "close" | "further";
@@ -17394,6 +17982,37 @@ export interface components {
             /** @description The new theme's name; surrounding whitespace is trimmed. */
             name?: string;
         };
+        /**
+         * @description A portable CSS theme package (schema v1): one exact snapshot plus its
+         *     source identity. Import validates the version, source id, revision and
+         *     content hash, then creates a new private local theme; unknown extra
+         *     fields are ignored and never stored. The package carries no visibility,
+         *     disabled state or other metadata.
+         */
+        CssThemePackage: {
+            /** @description The lower-case SHA-256 of the exact `css` sheet. */
+            content_hash: string;
+            /** @description The sheet the package holds. */
+            css: string;
+            /**
+             * @description The source theme's id, kept for provenance checks only: an import
+             *     never reuses it as a local theme id.
+             */
+            id: string;
+            /** @description The theme's name; an import may edit it before submitting. */
+            name: string;
+            /**
+             * Format: int64
+             * @description The source theme's revision at export; validated, never kept as the
+             *     local theme's revision.
+             */
+            revision: number;
+            /**
+             * Format: int64
+             * @description The package schema version; only 1 is understood.
+             */
+            schema_version: number;
+        };
         /** @description One theme in a list: never the sheet itself. */
         CssThemeSummary: {
             /** @description True while an admin has disabled this shared theme. */
@@ -17440,6 +18059,14 @@ export interface components {
          * @enum {string}
          */
         CssThemeVisibility: "private" | "shared";
+        /**
+         * @description The 14 clean mood, vocal, texture and instrument tags exposed in Smart
+         *     Playlists (`library_track_sound_tags.tag_slug`) and the `/sound` Tags
+         *     explorer. Deliberately excludes broad genre labels to avoid duplicating
+         *     Smart Playlist Genre rules.
+         * @enum {string}
+         */
+        CuratedSoundTag: "mellow" | "chill" | "ambient" | "sad" | "happy" | "party" | "dance" | "experimental" | "acoustic" | "instrumental" | "guitar" | "electronic" | "female_vocals" | "male_vocals";
         /** @description Sealed HTML/CSS/JS payload and declared capabilities for a visual `custom` block. */
         CustomBlockCode: {
             /** @description Declared click-gated bridge actions. */
@@ -17874,6 +18501,12 @@ export interface components {
             /** @description Source that degraded (`listenbrainz`). */
             source: string;
         };
+        /**
+         * @description Closed set of persisted delivery health error codes.
+         *     Matches `app_notification_targets.last_error_code` CHECK.
+         * @enum {string}
+         */
+        DeliveryErrorCode: "auth_refused" | "endpoint_gone" | "address_wrong" | "blocked_address" | "page_answer" | "payload_refused" | "rate_limited" | "unreachable" | "secret_unreadable" | "server_changed" | "auto_disabled";
         /**
          * @description How far from what a person knows their picks go. Next door is the
          *     default and ranks and selects as the engine always has; home ground
@@ -18499,6 +19132,75 @@ export interface components {
             /** @description New display name, 1-64 chars after trimming. */
             display_name: string;
         };
+        /** @description Metadata for an unowned Discover pick (`DiscoverYoutube` / `DiscoverPreview`). */
+        DjDiscoverTrack: {
+            /** @description Album title, when known. */
+            album_title?: string | null;
+            /** @description MusicBrainz artist id, when known. */
+            artist_mbid?: string | null;
+            /** @description Artist display name. */
+            artist_name: string;
+            /** @description Cover URL (internal `/api/v3/covers/...` route), when known. */
+            cover_url?: string | null;
+            /**
+             * Format: double
+             * @description Track duration in seconds, when known.
+             */
+            duration_seconds?: number | null;
+            /** @description MusicBrainz release-group id, when known. */
+            release_group_mbid?: string | null;
+            /** @description Track or release title. */
+            title: string;
+        };
+        /** @description One Queue DJ pick with its evidence-backed trace. */
+        DjPick: {
+            /** @description Discover track metadata for `discover_youtube` / `discover_preview` picks. */
+            discover?: null | components["schemas"]["DjDiscoverTrack"];
+            /** @description Playback tier (`local`, `server_track`, `discover_youtube`, or `discover_preview`). */
+            kind: components["schemas"]["DjPickKind"];
+            /** @description Short evidence-backed trace (`<= 48` chars). */
+            trace: string;
+            /** @description Hydrated library track for `local` / `server_track` picks. */
+            track?: null | components["schemas"]["SoundTrackItem"];
+        };
+        /**
+         * @description Playback tier of one Queue DJ pick.
+         * @enum {string}
+         */
+        DjPickKind: "local" | "server_track" | "discover_youtube" | "discover_preview";
+        /** @description Request body for `POST /api/v3/sound/dj/picks`. */
+        DjPicksRequest: {
+            /** @description Optional locked anchor track id for `freeze`. */
+            anchor_track_id?: string | null;
+            /** @description Local track id currently playing (or tail before the album boundary). */
+            current_track_id: string;
+            /** @description Track or release-group ids already played/queued to exclude (`<= 200`). */
+            exclude_track_ids?: string[];
+            /** @description Whether `scout` may return 30-second preview picks when YouTube is off (default `true`). */
+            include_previews?: boolean | null;
+            /** @description Maximum picks to return (`1..=4`, default `2`; `bridge` chooses 0..=3 adaptively unless capped). */
+            limit?: number | null;
+            /**
+             * Format: int32
+             * @description Optional minimum star rating (`1..=5`): tracks rated strictly below this are excluded.
+             */
+            min_rating?: number | null;
+            /** @description Active Queue DJ personality. */
+            mode: components["schemas"]["QueueDjMode"];
+            /** @description Optional upcoming track id across the album boundary for `bridge`. */
+            next_track_id?: string | null;
+            /** @description Library scope (`mine` default, or `server`). */
+            view?: null | components["schemas"]["SoundViewScope"];
+        };
+        /** @description Response for `POST /api/v3/sound/dj/picks`. */
+        DjPicksResponse: {
+            /** @description Echoed DJ mode. */
+            mode: components["schemas"]["QueueDjMode"];
+            /** @description Selected picks in queue insertion order. */
+            picks: components["schemas"]["DjPick"][];
+            /** @description Honest human-readable note when 0 picks were needed or available. */
+            status_note?: string | null;
+        };
         /**
          * @description Who may download library files. `trusted` admits trusted and admin.
          * @enum {string}
@@ -18546,6 +19248,8 @@ export interface components {
         DownloadListResponse: {
             /** @description Enabled download clients with a blocking issue, admin only. */
             client_issues?: components["schemas"]["DownloadClientIssue"][];
+            /** @description True when further pages remain after this one. */
+            has_more: boolean;
             items: components["schemas"]["DownloadTaskResponse"][];
             /** Format: int64 */
             page: number;
@@ -18553,6 +19257,11 @@ export interface components {
             page_size: number;
             /** @description True when every enabled download source is blocked. */
             sources_paused?: boolean;
+            /**
+             * Format: int64
+             * @description Total matching visible tasks across all pages.
+             */
+            total: number;
         };
         /**
          * @description Download policy: quality tiers, recipe v2, timeouts, retry, retention,
@@ -19886,6 +20595,11 @@ export interface components {
              *     artist's own album instead.
              */
             listed_on?: string | null;
+            /**
+             * @description The Spotify album id of a song with no album found yet, for a
+             *     person to add that album to MusicBrainz.
+             */
+            spotify_album_id?: string | null;
             /** @description What it waits for. */
             state: components["schemas"]["PlaylistEntryState"];
         };
@@ -20315,6 +21029,31 @@ export interface components {
         FollowedArtistListResponse: {
             /** @description Followed artists. */
             artists: components["schemas"]["FollowedArtist"][];
+        };
+        /**
+         * @description `followed_artists_imported`: a Spotify followed-artists import
+         *     finished, with what it did.
+         */
+        FollowedArtistsImported: {
+            /**
+             * Format: int32
+             * @description Artists followed before.
+             */
+            already_following: number;
+            /** @description Id for de-duplication. */
+            event_id: string;
+            /**
+             * Format: int32
+             * @description Artists followed now.
+             */
+            followed: number;
+            /** @description Up to three names of artists MusicBrainz didn't link. */
+            not_found: string[];
+            /**
+             * Format: int32
+             * @description Total artists MusicBrainz didn't link.
+             */
+            not_found_count: number;
         };
         /** @description Request body to forget an empty album: the revisions the page showed. */
         ForgetAlbumBody: {
@@ -21542,6 +22281,8 @@ export interface components {
             navidrome: boolean;
             /** @description A Plex source is connected. */
             plex: boolean;
+            /** @description Sound analysis is switched on for this server. */
+            sound_analysis: boolean;
             /** @description YouTube playback is configured. */
             youtube: boolean;
             /** @description The YouTube data API (quota'd) is configured. */
@@ -21947,6 +22688,82 @@ export interface components {
             name: string;
             /** @description Liveness now. */
             state: components["schemas"]["LoopState"];
+        };
+        /** @description Request body for `POST /api/v3/sound/journey`. */
+        JourneyRequest: {
+            /** @description Starting local track id. */
+            from_track_id: string;
+            /** @description Total steps including start and end (`3..=30`, default 7). */
+            steps?: number | null;
+            /** @description Destination local track id. */
+            to_track_id: string;
+            /** @description Library scope (`mine` default, or `server`). */
+            view?: null | components["schemas"]["SoundViewScope"];
+        };
+        /** @description Complete A-to-B sonic journey response. */
+        JourneyResponse: {
+            /**
+             * Format: int32
+             * @description Mean transition smoothness across all hops, when `steps.len() >= 2`.
+             */
+            avg_smoothness_pct?: number | null;
+            /**
+             * Format: float
+             * @description Largest cosine hop distance along the path, when `steps.len() >= 2`.
+             */
+            max_hop_distance?: number | null;
+            /** @description Requested step count. */
+            requested_steps: number;
+            /** @description Ordered steps from `from_track_id` to `to_track_id`. */
+            steps: components["schemas"]["JourneyStepItem"][];
+            /** @description Index (`1..steps.len()`) of the largest acoustic jump, when `steps.len() >= 2`. */
+            weakest_hop_index?: number | null;
+        };
+        /** @description One step along an A-to-B sonic journey. */
+        JourneyStepItem: {
+            /** @description Owning local album id. */
+            album_id: string;
+            /** @description Album title, when known. */
+            album_title?: string | null;
+            /** @description True when the server knows cover routes for this album answer 404. */
+            art_missing: boolean;
+            /** @description Primary local track-artist id, when credited. */
+            artist_id?: string | null;
+            /** @description Track artist display name. */
+            artist_name: string;
+            /**
+             * Format: int64
+             * @description Disc number (> 0), when known.
+             */
+            disc_number?: number | null;
+            /**
+             * Format: double
+             * @description Track length in seconds, when known.
+             */
+            duration_seconds?: number | null;
+            /**
+             * Format: float
+             * @description Cosine distance from the previous step (`None` on step 0).
+             */
+            hop_distance?: number | null;
+            /** @description Where the owning album stands in the caller's library. */
+            place: components["schemas"]["LibraryPlace"];
+            /** @description Whether the caller may directly play this track. */
+            playable: boolean;
+            /**
+             * Format: int32
+             * @description Transition smoothness percentage (`5..=100`, `None` on step 0).
+             */
+            smoothness_pct?: number | null;
+            /** @description Track title. */
+            title: string;
+            /** @description Local track id. */
+            track_id: string;
+            /**
+             * Format: int64
+             * @description Track number within the disc (> 0), when known.
+             */
+            track_number?: number | null;
         };
         /** @description A copy a run kept. */
         KeptName: {
@@ -23398,11 +24215,6 @@ export interface components {
             ended?: boolean | null;
         };
         /**
-         * @description Whether a Spotify link may read Liked Songs.
-         * @enum {string}
-         */
-        LikedSongsAccess: "ready" | "needs_reconnect";
-        /**
          * @description The caller's own link to one server.
          * @enum {string}
          */
@@ -23453,6 +24265,28 @@ export interface components {
             user_token: string;
             /** @description ListenBrainz username. */
             username?: string;
+        };
+        /** @description The playlist a ListenBrainz import created or updated. */
+        ListenBrainzImportResponse: {
+            playlist_id: string;
+        };
+        /** @description One ListenBrainz playlist, without its songs. */
+        ListenBrainzPlaylist: {
+            /** @description The ListenBrainz user who made it. */
+            creator: string;
+            /** @description Its ListenBrainz id, an MBID. */
+            id: string;
+            /** @description The playlist here it was imported to, when it was. */
+            imported_as?: string | null;
+            /** @description Its title, empty when it has none. */
+            title: string;
+        };
+        /**
+         * @description The caller's own ListenBrainz playlists: the ones they made, then the
+         *     ones they edit.
+         */
+        ListenBrainzPlaylistsResponse: {
+            playlists: components["schemas"]["ListenBrainzPlaylist"][];
         };
         /** @description ListenBrainz settings: the switch for the app's ListenBrainz reads. */
         ListenBrainzSettings: {
@@ -25397,6 +26231,51 @@ export interface components {
         };
         /** @enum {string} */
         NoteEffect: "wider" | "narrower" | "same";
+        /**
+         * @description Delivery channel kind. Matches `app_notification_targets.kind` CHECK.
+         * @enum {string}
+         */
+        NotificationKind: "ntfy" | "discord" | "webhook";
+        /** @description Instance-wide outbound notification settings (`config_sections` key `"notifications"`). */
+        NotificationSettings: {
+            /**
+             * @description Master switch for automatic outbound notification delivery.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * @description Explicit opt-in allowing a self-hosted ntfy server on a private/LAN/loopback address
+             *     (and permitting plaintext `http://` on that LAN). Cloud metadata addresses stay blocked.
+             * @default false
+             */
+            ntfy_allow_lan: boolean;
+            /**
+             * @description Shared ntfy server base URL (empty disables ntfy targets).
+             * @default
+             */
+            ntfy_server: string;
+            /**
+             * @description Optional Bearer access token sent to `ntfy_server` (encrypted at rest).
+             * @default
+             */
+            ntfy_token: string;
+        };
+        /** @description Response of `PUT /api/v3/settings/notifications`. */
+        NotificationSettingsSaved: {
+            /**
+             * Format: int32
+             * @description Number of user ntfy targets paused because `ntfy_server` changed hosts.
+             */
+            paused_user_ntfy_count: number;
+            /** @description Saved settings with secrets masked. */
+            settings: components["schemas"]["NotificationSettings"];
+        };
+        /** @description Outcome of one live test send. */
+        NotificationTestOutcome: {
+            error_code?: null | components["schemas"]["DeliveryErrorCode"];
+            message: string;
+            ok: boolean;
+        };
         /**
          * @description One live session, already privacy-projected (same JSON as the
          *     `discover` now-playing shape, so clients see no difference).
@@ -29060,6 +29939,11 @@ export interface components {
              */
             missing: string[];
         };
+        /** @description Request body for `PUT /api/v3/me/notifications/targets/{kind}`. */
+        PutUserTargetRequest: {
+            discord_webhook?: string | null;
+            ntfy_topic?: string | null;
+        };
         /**
          * @description One ordered, closed format-quality recipe entry. Unknown keys are
          *     rejected at decode so a future setting cannot silently become a
@@ -29158,6 +30042,11 @@ export interface components {
              */
             running: number;
         };
+        /**
+         * @description Tape personality steering automatic queue picks.
+         * @enum {string}
+         */
+        QueueDjMode: "bridge" | "freeze" | "deep_cut" | "lineage" | "scout";
         /** @description Background loops, job queues and the latest checkpoint pass. */
         QueueStatsResponse: {
             /**
@@ -29476,7 +30365,7 @@ export interface components {
          * @description One reason, stored and sent by its snake_case spelling.
          * @enum {string}
          */
-        Reason: "weak_match" | "no_artist_evidence" | "mostly_unmatched" | "tag_mismatch" | "fingerprint_mismatch" | "fingerprint_unconfirmed" | "album_version_only" | "no_release" | "no_tracks" | "version_lower_quality" | "no_better_than_yours" | "owned_elsewhere" | "owned_on_album" | "album_needs_check" | "no_album_match" | "album_not_found" | "tags_disagree" | "not_chosen_edition" | "samples" | "too_many_files" | "interrupted" | "import_failed" | "held_by_earlier_version" | "format_not_listed" | "target_occupied" | "upgrade_blocked" | "library_changed" | "library_unavailable" | "naming_script_failed" | "library_folder_missing" | "library_off" | "local_fault" | "files_missing" | "files_unlisted" | "outside_downloads_folder" | "size_mismatch" | "corrupt" | "no_audio" | "sample" | "wrong_edition" | "not_pinned_edition" | "wrong_album" | "quality_rejected" | "not_an_upgrade" | "wrong_track" | "stalled" | "queue_timeout" | "queue_gave_way" | "never_started" | "deadline" | "source_failed" | "no_source" | "source_unanswered" | "download_failed" | "album_lookup_unavailable" | "recording_unknown" | "no_album_for_recording" | "no_album_folder" | "no_album_release" | "album_releases_exhausted" | "track_not_found" | "nothing_allowed" | "account_refused" | "client_dropped" | "no_download_source" | "settings_unreadable" | "journal_unreadable" | "musicbrainz_unavailable" | "acoustid_unavailable" | "held_for_review" | "tracks_missing" | "already_owned" | "cancelled" | "moved_on" | "no_better_copy" | "already_downloading" | "already_in_library";
+        Reason: "weak_match" | "no_artist_evidence" | "mostly_unmatched" | "tag_mismatch" | "fingerprint_mismatch" | "fingerprint_unconfirmed" | "album_version_only" | "no_release" | "no_tracks" | "version_lower_quality" | "no_better_than_yours" | "owned_elsewhere" | "owned_on_album" | "album_needs_check" | "no_album_match" | "album_not_found" | "tags_disagree" | "not_chosen_edition" | "samples" | "too_many_files" | "interrupted" | "import_failed" | "held_by_earlier_version" | "format_not_listed" | "target_occupied" | "upgrade_blocked" | "library_changed" | "library_unavailable" | "naming_script_failed" | "library_folder_missing" | "library_off" | "local_fault" | "tags_unsupported" | "files_missing" | "files_unlisted" | "outside_downloads_folder" | "size_mismatch" | "corrupt" | "no_audio" | "sample" | "wrong_edition" | "not_pinned_edition" | "wrong_album" | "quality_rejected" | "not_an_upgrade" | "wrong_track" | "stalled" | "queue_timeout" | "queue_gave_way" | "never_started" | "deadline" | "source_failed" | "no_source" | "source_unanswered" | "download_failed" | "album_lookup_unavailable" | "recording_unknown" | "no_album_for_recording" | "no_album_folder" | "no_album_release" | "album_releases_exhausted" | "track_not_found" | "nothing_allowed" | "account_refused" | "client_dropped" | "no_download_source" | "settings_unreadable" | "journal_unreadable" | "musicbrainz_unavailable" | "acoustid_unavailable" | "held_for_review" | "tracks_missing" | "already_owned" | "cancelled" | "moved_on" | "no_better_copy" | "already_downloading" | "already_in_library";
         /** @description How many reviews one reason holds. */
         ReasonCount: {
             /** Format: int64 */
@@ -31339,6 +32228,56 @@ export interface components {
              */
             expected_revision: number;
         };
+        /**
+         * @description `saved_albums_imported`: a Spotify saved-albums import finished, with
+         *     what it did.
+         */
+        SavedAlbumsImported: {
+            /** @description Id for de-duplication. */
+            event_id: string;
+            /**
+             * Format: int32
+             * @description Albums the library has that became favorites now.
+             */
+            favorited: number;
+            /**
+             * Format: int32
+             * @description Albums already in the user's library (or added now).
+             */
+            in_library: number;
+            /** @description Up to three `Artist - Album` names of albums MusicBrainz didn't prove. */
+            not_found: string[];
+            /**
+             * Format: int32
+             * @description Total albums MusicBrainz didn't prove.
+             */
+            not_found_count: number;
+            /**
+             * Format: int32
+             * @description Albums left un-asked because the user's request quota is full.
+             */
+            over_quota: number;
+            /**
+             * Format: int32
+             * @description Albums asked for.
+             */
+            requested: number;
+            /**
+             * Format: int32
+             * @description Albums already asked for, or rejected before.
+             */
+            skipped: number;
+            /**
+             * Format: int32
+             * @description Albums left un-asked because storage is full.
+             */
+            storage_full: number;
+            /**
+             * Format: int32
+             * @description Held albums waiting for an admin to approve adding to a restricted library.
+             */
+            waiting_approval: number;
+        };
         /** @description A pause, resume or stop request. */
         ScanControlBody: {
             /**
@@ -31629,6 +32568,8 @@ export interface components {
              *     this caller. Set from the same read as the preferences.
              */
             scrobble_to_servers?: boolean;
+            /** @description IANA timezone name for Listening Clock bucketing, or null to use the server timezone. */
+            timezone?: string | null;
             /** @description Opt-in to count imported ListenBrainz listens in Your year. */
             year_review_include_listens?: boolean;
         };
@@ -31659,6 +32600,11 @@ export interface components {
              * @default null
              */
             scrobble_to_listenbrainz: boolean | null;
+            /**
+             * @description New IANA timezone name (`""` clears to server default; absent keeps existing).
+             * @default null
+             */
+            timezone: string | null;
             /**
              * @description New Your year ListenBrainz opt-in switch.
              * @default null
@@ -32774,6 +33720,51 @@ export interface components {
          * @enum {string}
          */
         ShortcutTarget: "library" | "listening_room" | "discover" | "playlists" | "following" | "requests" | "downloads" | "your_year" | "approvals" | "check_albums" | "library_management" | "recycle_bin" | "settings";
+        /** @description One album sounding acoustically close to the asked album. */
+        SimilarAlbumByEarItem: {
+            /** @description Local album id. */
+            album_id: string;
+            /** @description True when the server knows cover routes for this album answer 404. */
+            art_missing: boolean;
+            /** @description Local album-artist id. */
+            artist_id: string;
+            /** @description Album artist display name. */
+            artist_name: string;
+            /** @description Acoustic closeness word. */
+            closeness: components["schemas"]["Closeness"];
+            /**
+             * Format: int32
+             * @description Calibrated similarity percentage (`5..=100`).
+             */
+            match_pct: number;
+            /** @description Where this album stands in the caller's library. */
+            place: components["schemas"]["LibraryPlace"];
+            /** @description Whether the caller may directly play tracks on this album. */
+            playable: boolean;
+            /** @description Linked release-group MBID, when matched (`None` for local-only albums). */
+            release_group_mbid?: string | null;
+            /** @description Album title. */
+            title: string;
+            /** @description Top curated sound tags for this album. */
+            top_tags: components["schemas"]["CuratedSoundTag"][];
+            /**
+             * Format: int32
+             * @description Indexed track count on this album.
+             */
+            track_count: number;
+            /**
+             * Format: int64
+             * @description Release year, when known.
+             */
+            year?: number | null;
+        };
+        /** @description Response for `GET /api/v3/library/albums/{id}/similar-by-ear`. */
+        SimilarAlbumsByEarResponse: {
+            /** @description Resolved current local album id. */
+            album_id: string;
+            /** @description Nearest albums by ear (works for both matched and local-only albums). */
+            albums: components["schemas"]["SimilarAlbumByEarItem"][];
+        };
         /** @description `GET /albums/{album_id}/similar`. */
         SimilarAlbumsResponse: {
             /** @description Albums by similar artists. */
@@ -32804,14 +33795,38 @@ export interface components {
             /** @description Services that failed, or are switched off, while the list was built. */
             unavailable_sources: components["schemas"]["ListenSource"][];
         };
+        /** @description Hydrated metadata for the seed track asked for on `/similar`. */
+        SimilarSeedView: {
+            /** @description The local album id. */
+            album_id: string;
+            album_title?: string | null;
+            /** @description True when the owning album is known to have no cover art. */
+            art_missing: boolean;
+            artist_name: string;
+            /**
+             * Format: double
+             * @description Track length in seconds, when known.
+             */
+            duration_seconds?: number | null;
+            title: string;
+            /** @description The local track id. */
+            track_id: string;
+        };
         /** @description One library track that sounds like the asked one. */
         SimilarTrackView: {
             /** @description The local album id. */
             album_id: string;
             album_title?: string | null;
+            /** @description True when the owning album is known to have no cover art. */
+            art_missing?: boolean;
             artist_name: string;
             /** @description That distance in words. */
             closeness: components["schemas"]["Closeness"];
+            /**
+             * Format: int64
+             * @description Disc number, when known (> 0).
+             */
+            disc_number?: number | null;
             /**
              * Format: float
              * @description Cosine distance from the asked track: 0 is the same sound. Never
@@ -32820,11 +33835,20 @@ export interface components {
             distance: number;
             /** Format: double */
             duration_seconds?: number | null;
+            /** @description Where the owning album stands in the caller's library. */
+            place: components["schemas"]["LibraryPlace"];
+            /** @description Whether the caller may directly play this track from library lists. */
+            playable: boolean;
             /** @description Tags among both tracks' five strongest, in the asked track's order. */
             shared_tags: string[];
             title: string;
             /** @description The local track id. */
             track_id: string;
+            /**
+             * Format: int64
+             * @description Track number, when known (> 0).
+             */
+            track_number?: number | null;
         };
         /** @description The library tracks that sound like one track. */
         SimilarTracksView: {
@@ -32833,6 +33857,8 @@ export interface components {
              * @description The analysis version the distances were read at.
              */
             analysis_version: number;
+            /** @description Hydrated seed track metadata, when visible in the requested scope. */
+            seed?: null | components["schemas"]["SimilarSeedView"];
             /** @description Nearest first. Short, or empty, when few tracks sound close. */
             tracks: components["schemas"]["SimilarTrackView"][];
         };
@@ -33063,6 +34089,158 @@ export interface components {
              */
             seed?: null | components["schemas"]["BenchTrack"];
         };
+        /** @description Strictly private (`S2-5`) Listening Clock response for `GET /api/v3/sound/clock`. */
+        SoundClockResponse: {
+            /** @description Caller's current circadian time slot. */
+            current_slot: components["schemas"]["TimeSlot"];
+            /** @description Caller's 24-hour play counts (index `0..24` in local time). */
+            hourly_plays: number[];
+            /** @description Hydrated Time-of-Day mixes passing the play and distinctiveness gate. */
+            mixes: components["schemas"]["ClockTimeMixView"][];
+            /**
+             * Format: int32
+             * @description Number of library tracks currently rested by caller's private skip learning.
+             */
+            rested_track_count: number;
+            /** @description Metadata summary for each of the four circadian slots. */
+            slots: components["schemas"]["SoundClockSlotView"][];
+            /** @description Honest 3-state circadian readiness status. */
+            status: components["schemas"]["ClockStatus"];
+            /** @description Effective IANA timezone name used to bucket plays. */
+            timezone: string;
+        };
+        /**
+         * @description Metadata summary for one circadian slot on `GET /api/v3/sound/clock`
+         *     (hydrated tracks live solely in top-level `mixes` to avoid duplicating payloads).
+         */
+        SoundClockSlotView: {
+            /** @description Whether this slot cleared the play/distinctiveness gate and has a mix. */
+            active: boolean;
+            /**
+             * Format: int32
+             * @description Distinct analysed tracks played in this discrete slot.
+             */
+            distinct_tracks: number;
+            /**
+             * Format: int32
+             * @description Analysed plays falling in this discrete slot over the last 365 days.
+             */
+            play_count: number;
+            /** @description Circadian time window. */
+            slot: components["schemas"]["TimeSlot"];
+            /** @description Top descriptive sound tags for this window. */
+            top_tags: string[];
+        };
+        /** @description Detailed hover/inspection metadata for one album on the 2D Sound Map. */
+        SoundMapAlbumDetail: {
+            /** @description Local album id. */
+            album_id: string;
+            /**
+             * Format: int32
+             * @description Analysed tracks contributing to this album's centroid.
+             */
+            analysed_count: number;
+            /** @description True when the server knows cover routes for this album answer 404. */
+            art_missing: boolean;
+            /** @description Local album-artist id. */
+            artist_id: string;
+            /** @description Album artist display name. */
+            artist_name: string;
+            /** @description Where this album stands in the caller's library. */
+            place: components["schemas"]["LibraryPlace"];
+            /** @description Whether the caller may directly play tracks on this album. */
+            playable: boolean;
+            /** @description First analysed track on this album for 1-click Play / Pin A / Pin B. */
+            sample_track_id?: string | null;
+            /** @description Album title. */
+            title: string;
+            /** @description Top curated sound tags for this album. */
+            top_tags: components["schemas"]["CuratedSoundTag"][];
+            /**
+             * Format: int32
+             * @description Total indexed tracks on this album.
+             */
+            track_count: number;
+            /**
+             * Format: int64
+             * @description Release year, when known.
+             */
+            year?: number | null;
+        };
+        /** @description Request body for `POST /api/v3/sound/map/inspect` (`1..=20` album ids). */
+        SoundMapInspectRequest: {
+            /** @description Local album ids to inspect (`1..=20`). */
+            album_ids: string[];
+            /** @description Library scope (`mine` default, or `server`). */
+            view?: null | components["schemas"]["SoundViewScope"];
+        };
+        /** @description Response for `POST /api/v3/sound/map/inspect`. */
+        SoundMapInspectResponse: {
+            /** @description Visible album details, in request order. */
+            albums: components["schemas"]["SoundMapAlbumDetail"][];
+        };
+        /** @description One organic spatial region label on the 2D Sound Map. */
+        SoundMapRegion: {
+            /**
+             * Format: int32
+             * @description Number of visible albums in this region's cell.
+             */
+            album_count: number;
+            /** @description Human-readable region label. */
+            label: string;
+            /** @description Canonical snake_case slug for styling/filtering. */
+            slug: string;
+            /**
+             * Format: int32
+             * @description Normalized X coordinate (`0..=65535`).
+             */
+            x: number;
+            /**
+             * Format: int32
+             * @description Normalized Y coordinate (`0..=65535`).
+             */
+            y: number;
+        };
+        /** @description Compact in-memory 2D Sound Map projection (`~160 KB` gzipped @ 10k albums). */
+        SoundMapResponse: {
+            /**
+             * @description Local album ids in parallel with `xs`, `ys`, `primary_tags`, `curated_masks`,
+             *     `artist_groups`, and `track_counts`.
+             */
+            album_ids: string[];
+            /** @description Dense per-caller artist group id for instant Artist Footprint Spotlight. */
+            artist_groups: number[];
+            /** @description 14-bit `CuratedSoundTag` bitmask per album for instant Tag Spotlight. */
+            curated_masks: number[];
+            /** @description Palette index into `tag_labels` (`0..tag_labels.len()`, or `255` = none). */
+            primary_tags: number[];
+            /** @description Organic collision-culled spatial region labels for caller-visible albums. */
+            regions: components["schemas"]["SoundMapRegion"][];
+            /** @description Palette labels matching `primary_tags` indices (`0..26`). */
+            tag_labels: string[];
+            /** @description Analysed track count per album. */
+            track_counts: number[];
+            /** @description Normalized X coordinates (`0..=65535`). */
+            xs: number[];
+            /** @description Normalized Y coordinates (`0..=65535`). */
+            ys: number[];
+        };
+        /** @description Request body for `POST /api/v3/sound/map/tracks` (`1..=500` album ids). */
+        SoundMapTracksRequest: {
+            /** @description Local album ids from a lasso or map selection (`1..=500`). */
+            album_ids: string[];
+            /** @description Track cap (`1..=100`, default 40). */
+            limit?: number | null;
+            /** @description Shuffle track selection across the selected albums (default false). */
+            shuffle?: boolean | null;
+            /** @description Library scope (`mine` default, or `server`). */
+            view?: null | components["schemas"]["SoundViewScope"];
+        };
+        /** @description Response for `POST /api/v3/sound/map/tracks`. */
+        SoundMapTracksResponse: {
+            /** @description Playable tracks spread across the selected albums, skip-filtered. */
+            tracks: components["schemas"]["SoundTrackItem"][];
+        };
         /** @description The last file sound analysis could not read. */
         SoundNotAnalysedView: {
             /** @description Why: `undecodable`, `too_short` or `over_time`. */
@@ -33089,6 +34267,167 @@ export interface components {
          * @enum {string}
          */
         SoundState: "off" | "starting" | "running" | "waiting" | "paused" | "done";
+        /**
+         * @description Public sound-engine status for signed-in users (no admin paths, error traces,
+         *     or per-user private counts).
+         */
+        SoundStatusResponse: {
+            /**
+             * Format: int64
+             * @description Albums currently mapped on the 2D Sound Map.
+             */
+            albums_mapped: number;
+            /**
+             * Format: int64
+             * @description Number of tracks currently analysed at the serving version.
+             */
+            analysed_count: number;
+            /** @description Whether sound analysis is switched on. */
+            enabled: boolean;
+            /** @description True while enabled, unpaused, and tracks remain to analyse. */
+            is_indexing: boolean;
+            /** @description Human-readable model label (`MSD MusiCNN`). */
+            model_label: string;
+            /** @description True when an admin paused background analysis. */
+            paused: boolean;
+            /**
+             * Format: int64
+             * @description Tracks still remaining to analyse.
+             */
+            remaining_count: number;
+            /** @description Readiness state (`off`, `indexing`, or `ready`). */
+            state: components["schemas"]["SoundStatusState"];
+            /**
+             * Format: int64
+             * @description Total indexed tracks on the server.
+             */
+            total_tracks: number;
+        };
+        /**
+         * @description High-level readiness state shown in the Sound hub (free of admin paths).
+         * @enum {string}
+         */
+        SoundStatusState: "off" | "indexing" | "ready";
+        /** @description One curated sound tag with its live co-occurrence count. */
+        SoundTagSummary: {
+            /**
+             * Format: int32
+             * @description Tracks matching `selected` union this tag under caller's scope.
+             */
+            count: number;
+            /** @description Human-readable label. */
+            label: string;
+            /** @description Wire/DB slug. */
+            slug: string;
+            /** @description Curated sound tag enum value. */
+            tag: components["schemas"]["CuratedSoundTag"];
+        };
+        /** @description Response for `GET /api/v3/sound/tags/tracks`. */
+        SoundTagTracksResponse: {
+            /** @description Queried curated sound tags (`1..=3`). */
+            tags: components["schemas"]["CuratedSoundTag"][];
+            /** @description Matching tracks ranked by calibrated lift geometric mean, artist-spread and skip-filtered. */
+            tracks: components["schemas"]["SoundTaggedTrackItem"][];
+        };
+        /** @description One track matching a curated multi-tag sound query. */
+        SoundTaggedTrackItem: {
+            /** @description Owning local album id. */
+            album_id: string;
+            /** @description Album title, when known. */
+            album_title?: string | null;
+            /** @description True when the server knows cover routes for this album answer 404. */
+            art_missing: boolean;
+            /** @description Primary local track-artist id, when credited. */
+            artist_id?: string | null;
+            /** @description Track artist display name. */
+            artist_name: string;
+            /**
+             * Format: int64
+             * @description Disc number (> 0), when known.
+             */
+            disc_number?: number | null;
+            /**
+             * Format: double
+             * @description Track length in seconds, when known.
+             */
+            duration_seconds?: number | null;
+            /** @description Where the owning album stands in the caller's library. */
+            place: components["schemas"]["LibraryPlace"];
+            /** @description Whether the caller may directly play this track. */
+            playable: boolean;
+            /**
+             * Format: int32
+             * @description Tag match strength (`1..=100`).
+             */
+            score_pct: number;
+            /** @description Track title. */
+            title: string;
+            /** @description Local track id. */
+            track_id: string;
+            /**
+             * Format: int64
+             * @description Track number within the disc (> 0), when known.
+             */
+            track_number?: number | null;
+        };
+        /** @description Response for `GET /api/v3/sound/tags`. */
+        SoundTagsResponse: {
+            /**
+             * Format: int32
+             * @description Tracks matching every tag in `selected`.
+             */
+            matching_tracks: number;
+            /** @description Currently selected tags (`0..=3`). */
+            selected: components["schemas"]["CuratedSoundTag"][];
+            /** @description All 14 curated tags with live co-occurrence counts. */
+            tags: components["schemas"]["SoundTagSummary"][];
+            /**
+             * Format: int32
+             * @description Total analysed tracks visible in the caller's scope.
+             */
+            total_analysed_tracks: number;
+        };
+        /** @description Hydrated playable library track returned across Sound Hub & Queue DJ routes. */
+        SoundTrackItem: {
+            /** @description Owning local album id. */
+            album_id: string;
+            /** @description Album title, when known. */
+            album_title?: string | null;
+            /** @description True when the server knows cover routes for this album answer 404. */
+            art_missing: boolean;
+            /** @description Primary local track-artist id, when credited. */
+            artist_id?: string | null;
+            /** @description Track artist display name. */
+            artist_name: string;
+            /**
+             * Format: int64
+             * @description Disc number (> 0), when known.
+             */
+            disc_number?: number | null;
+            /**
+             * Format: double
+             * @description Track length in seconds, when known.
+             */
+            duration_seconds?: number | null;
+            /** @description Where the owning album stands in the caller's library. */
+            place: components["schemas"]["LibraryPlace"];
+            /** @description Whether the caller may directly play this track. */
+            playable: boolean;
+            /** @description Track title. */
+            title: string;
+            /** @description Local track id. */
+            track_id: string;
+            /**
+             * Format: int64
+             * @description Track number within the disc (> 0), when known.
+             */
+            track_number?: number | null;
+        };
+        /**
+         * @description Which part of the server's library a sound query reads.
+         * @enum {string}
+         */
+        SoundViewScope: "mine" | "server";
         /**
          * @description Why the loop is waiting. It carries on by itself once the reason goes.
          * @enum {string}
@@ -33150,6 +34489,20 @@ export interface components {
             /** @description `accounts.spotify.com/authorize` URL with state. */
             auth_url: string;
         };
+        /** @description The artists the caller follows on Spotify, as the Import page lists them. */
+        SpotifyFollowedArtists: {
+            /** @description Whether the link may read them (`user-follow-read`). */
+            access: components["schemas"]["SpotifyScopeAccess"];
+            /**
+             * Format: int64
+             * @description How many there are, when the link may read them.
+             */
+            artist_count?: number | null;
+            /** @description Why the latest import failed, when it did. */
+            failure?: null | components["schemas"]["ImportFailureReason"];
+            /** @description An import of them is queued or running. */
+            importing: boolean;
+        };
         /** @description Import start. */
         SpotifyImportRequest: {
             /** @description Name for the internal playlist record. */
@@ -33166,7 +34519,7 @@ export interface components {
         /** @description The caller's Liked Songs, as the Import page lists them. */
         SpotifyLikedSongs: {
             /** @description Whether the link may read them. */
-            access: components["schemas"]["LikedSongsAccess"];
+            access: components["schemas"]["SpotifyScopeAccess"];
             /** @description Internal playlist id when already imported, else null. */
             imported_playlist_id?: string | null;
             /** @description The imported playlist is kept in sync. */
@@ -33179,8 +34532,10 @@ export interface components {
         };
         /** @description The caller's own Spotify link. */
         SpotifyLink: {
-            /** @description Whether the link may read Liked Songs; null when not linked. */
-            liked_songs?: null | components["schemas"]["LikedSongsAccess"];
+            /** @description Whether the link may read followed artists; null when not linked. */
+            followed_artists?: null | components["schemas"]["SpotifyScopeAccess"];
+            /** @description Whether the link may read Liked Songs and saved albums; null when not linked. */
+            liked_songs?: null | components["schemas"]["SpotifyScopeAccess"];
             /** @description A link is stored. */
             linked: boolean;
             /** @description The Spotify account's display name, when linked. */
@@ -33210,16 +34565,41 @@ export interface components {
         };
         /** @description Owned playlists. */
         SpotifyPlaylistListResponse: {
+            /** @description The artists the caller follows. */
+            followed_artists: components["schemas"]["SpotifyFollowedArtists"];
             /** @description The caller's Liked Songs. */
             liked_songs: components["schemas"]["SpotifyLikedSongs"];
             /** @description Playlists owned by the caller's Spotify account. */
             playlists: components["schemas"]["SpotifyPlaylistItem"][];
+            /** @description The caller's saved albums. */
+            saved_albums: components["schemas"]["SpotifySavedAlbums"];
         };
         /** @description The computed OAuth redirect URI. */
         SpotifyRedirectUri: {
             /** @description Byte-exact URI registered in the Spotify dashboard. */
             redirect_uri: string;
         };
+        /** @description The caller's saved albums, as the Import page lists them. */
+        SpotifySavedAlbums: {
+            /** @description Whether the link may read them: the permission Liked Songs needs. */
+            access: components["schemas"]["SpotifyScopeAccess"];
+            /**
+             * Format: int64
+             * @description How many there are, when the link may read them.
+             */
+            album_count?: number | null;
+            /** @description Why the latest import failed, when it did. */
+            failure?: null | components["schemas"]["ImportFailureReason"];
+            /** @description An import of them is queued or running. */
+            importing: boolean;
+        };
+        /**
+         * @description Whether the caller's Spotify link carries the OAuth scope for an import
+         *     surface. A link made before a scope was added keeps working for other
+         *     surfaces until the user reconnects.
+         * @enum {string}
+         */
+        SpotifyScopeAccess: "ready" | "needs_reconnect";
         /** @description Admin Spotify app settings (issue #298). */
         SpotifySettings: {
             /** @description Spotify app client id, returned unmasked. */
@@ -33470,6 +34850,16 @@ export interface components {
             /** @enum {string} */
             event: "playlist_sync_changed";
         } | {
+            /** @description To one user: their Spotify saved-albums import finished. */
+            data: components["schemas"]["SavedAlbumsImported"];
+            /** @enum {string} */
+            event: "saved_albums_imported";
+        } | {
+            /** @description To one user: their Spotify followed-artists import finished. */
+            data: components["schemas"]["FollowedArtistsImported"];
+            /** @enum {string} */
+            event: "followed_artists_imported";
+        } | {
             /** @description To one user: their drop-import job moved. */
             data: components["schemas"]["DropImportUpdated"];
             /** @enum {string} */
@@ -33604,7 +34994,7 @@ export interface components {
          * @description Why a track was suggested: the pool it came from.
          * @enum {string}
          */
-        SuggestionReason: "recent" | "rediscover" | "surprise" | "same_era";
+        SuggestionReason: "recent" | "rediscover" | "surprise" | "same_era" | "by_ear";
         /** @description One suggested track, tagged with why it was picked. */
         SuggestionTrack: {
             /** @description Owning local album id. */
@@ -33623,6 +35013,11 @@ export interface components {
             /** @description True when the owning album has a folder image or an embedded picture. */
             cover_available: boolean;
             /**
+             * Format: int64
+             * @description Disc number, when known (> 0).
+             */
+            disc_number?: number | null;
+            /**
              * Format: double
              * @description Duration, seconds.
              */
@@ -33637,6 +35032,11 @@ export interface components {
             title: string;
             /** @description Local track id. */
             track_id: string;
+            /**
+             * Format: int64
+             * @description Track number within the disc, when known (> 0).
+             */
+            track_number?: number | null;
             /**
              * Format: int64
              * @description Release year, when known.
@@ -33920,11 +35320,28 @@ export interface components {
             /** @description Server version, when known. */
             version?: string | null;
         };
+        /** @description Request body for `POST /api/v3/settings/notifications/test`. */
+        TestNtfyServerRequest: {
+            ntfy_allow_lan?: boolean;
+            ntfy_server: string;
+            ntfy_token?: string;
+            topic?: string | null;
+        };
         /**
          * @description The theme a person chose.
          * @enum {string}
          */
         ThemeChoice: "system" | "light" | "dark" | "midnight";
+        /**
+         * @description How a track came to be on a Listening Clock Time-of-Day mix.
+         * @enum {string}
+         */
+        TimeMixTrackKind: "history" | "sound";
+        /**
+         * @description One circadian window of a person's Listening Clock.
+         * @enum {string}
+         */
+        TimeSlot: "morning" | "afternoon" | "evening" | "late_night";
         /**
          * @description What a link's token check found.
          * @enum {string}
@@ -34402,6 +35819,11 @@ export interface components {
             /** @enum {string} */
             field: "lossless";
             value: boolean;
+        } | {
+            /** @enum {string} */
+            field: "sound_tag";
+            op: components["schemas"]["MembershipOperator"];
+            value: components["schemas"]["CuratedSoundTag"];
         };
         /**
          * @description A validated compound filter over library tracks: leaf rules plus at most
@@ -35024,6 +36446,27 @@ export interface components {
             /** @description Users. */
             users: components["schemas"]["UserDirectoryEntry"][];
         };
+        /** @description Per-user event subscriptions (5 user-scoped events). */
+        UserEventsView: {
+            follow_release_queued: boolean;
+            request_decided: boolean;
+            request_failed: boolean;
+            request_ready: boolean;
+            wanted_arrived: boolean;
+        };
+        /** @description Response of `GET /api/v3/me/notifications`. */
+        UserNotificationsView: {
+            /** @description Whether notifications are globally enabled in Settings. */
+            available: boolean;
+            discord: components["schemas"]["UserTargetView"];
+            events: components["schemas"]["UserEventsView"];
+            has_targets: boolean;
+            ntfy: components["schemas"]["UserTargetView"];
+            /** @description Whether an admin has configured `ntfy_server`. */
+            ntfy_server_configured: boolean;
+            /** @description Display host of `ntfy_server` (no path/credentials/token). */
+            ntfy_server_host?: string | null;
+        };
         /** @description Release-type filters for discovery and search. */
         UserPreferences: {
             /**
@@ -35079,6 +36522,37 @@ export interface components {
             username?: string | null;
             /** @description Preferred username casing, when set. */
             username_display?: string | null;
+        };
+        /**
+         * @description User-facing channel kind (Profile supports personal ntfy + Discord only).
+         * @enum {string}
+         */
+        UserTargetKind: "ntfy" | "discord";
+        /** @description One user destination (ntfy or Discord) with delivery health. */
+        UserTargetView: {
+            configured: boolean;
+            /** Format: int32 */
+            consecutive_failures: number;
+            enabled: boolean;
+            kind: components["schemas"]["UserTargetKind"];
+            /**
+             * Format: int64
+             * @description Last delivery error timestamp (Unix seconds).
+             */
+            last_error_at?: number | null;
+            last_error_code?: null | components["schemas"]["DeliveryErrorCode"];
+            /**
+             * Format: int64
+             * @description Last successful delivery (Unix seconds).
+             */
+            last_sent_at?: number | null;
+            ntfy_topic?: string | null;
+            url_display?: string | null;
+        };
+        /** @description Response of `POST /api/v3/me/notifications/test`. */
+        UserTestResponse: {
+            discord?: null | components["schemas"]["NotificationTestOutcome"];
+            ntfy?: null | components["schemas"]["NotificationTestOutcome"];
         };
         /**
          * @description Per-user year-in-review. `loved_tracks_count` and `total_listens_estimated`
@@ -36528,6 +38002,101 @@ export interface operations {
             };
         };
     };
+    listenbrainz_playlists_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListenBrainzPlaylistsResponse"];
+                };
+            };
+            /** @description ListenBrainz is off or not connected */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description ListenBrainz rejected the caller's token */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description ListenBrainz did not answer */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    import_listenbrainz_playlist_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description ListenBrainz playlist id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListenBrainzImportResponse"];
+                };
+            };
+            /** @description Not a playlist the caller can import */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description ListenBrainz rejected the caller's token */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description ListenBrainz did not answer */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_nzbget_status: {
         parameters: {
             query?: never;
@@ -36633,6 +38202,51 @@ export interface operations {
             };
             /** @description Spotify is not set up, or no Redirect Origin is set and the request names no address to build one from */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    import_followed_artists: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Spotify is not linked (IMPORT_NOT_CONFIGURED) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The link cannot read followed artists (SPOTIFY_RECONNECT_NEEDED) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36794,6 +38408,51 @@ export interface operations {
             };
             /** @description No Redirect Origin is set and the request names no address to build one from */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    import_saved_albums: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Spotify is not linked (IMPORT_NOT_CONFIGURED) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The link cannot read saved albums (SPOTIFY_RECONNECT_NEEDED) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38082,6 +39741,265 @@ export interface operations {
             };
             /** @description Server busy (`SERVER_BUSY`) */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_admin_notifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Admin notification targets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTargetsResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_admin_notification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminTargetInput"];
+            };
+        };
+        responses: {
+            /** @description Admin notification target created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTargetView"];
+                };
+            };
+            /** @description Invalid target configuration or limit reached */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    test_admin_notification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Admin notification target id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live test outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTestOutcome"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Target not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_admin_notification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Admin notification target id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminTargetInput"];
+            };
+        };
+        responses: {
+            /** @description Admin notification target updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTargetView"];
+                };
+            };
+            /** @description Invalid target configuration */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Target not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_admin_notification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Admin notification target id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Admin notification target deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Target not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -49678,6 +51596,70 @@ export interface operations {
             };
         };
     };
+    get_similar_albums_by_ear: {
+        parameters: {
+            query?: {
+                /** @description Maximum albums returned (`1..=30`, default 8). */
+                limit?: number;
+                /** @description Library scope (`mine` default, or `server`). */
+                view?: components["schemas"]["SoundViewScope"];
+            };
+            header?: never;
+            path: {
+                /** @description Local album id or alias */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Albums sounding close to this album */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimilarAlbumsByEarResponse"];
+                };
+            };
+            /** @description Invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unknown album */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     album_status: {
         parameters: {
             query?: never;
@@ -56711,6 +58693,8 @@ export interface operations {
                 limit?: number;
                 /** @description Era anchor for the `same_era` pool, e.g. 1990. */
                 decade?: number;
+                /** @description Optional currently playing local track id for `by_ear` acoustic suggestions. */
+                seed_track_id?: string;
             };
             header?: never;
             path?: never;
@@ -57311,6 +59295,11 @@ export interface operations {
             query?: {
                 /** @description Tracks to list, 1 to 50 (10 by default); more is read as 50. */
                 limit?: number;
+                /**
+                 * @description `mine` (default: caller's own library) or `server` (whole server,
+                 *     marking `place` and `playable` per track).
+                 */
+                view?: components["schemas"]["SoundViewScope"];
             };
             header?: never;
             path: {
@@ -57688,6 +59677,57 @@ export interface operations {
                 };
             };
             /** @description The name is invalid (`CSS_THEME_NAME_INVALID`), the CSS empty (`CSS_THEME_EMPTY`), refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Custom CSS is turned off on this server (`CUSTOM_CSS_TURNED_OFF`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The folded name is taken (`CSS_THEME_NAME_TAKEN`) or the theme limit is reached (`CSS_THEME_LIMIT_REACHED`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    import_my_css_theme: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CssThemePackage"];
+            };
+        };
+        responses: {
+            /** @description The new private theme */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CssTheme"];
+                };
+            };
+            /** @description The package is invalid (`CSS_THEME_PACKAGE_INVALID`, the field in `details`), the name is invalid (`CSS_THEME_NAME_INVALID`), the CSS empty (`CSS_THEME_EMPTY`), refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -59233,6 +61273,219 @@ export interface operations {
             };
             /** @description Password sign-in is turned off */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_my_notifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Caller notification settings and delivery health */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserNotificationsView"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    patch_my_notification_events: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserEventsView"];
+            };
+        };
+        responses: {
+            /** @description Updated caller notification settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserNotificationsView"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No notification targets configured yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_my_notification_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Personal channel kind (ntfy or discord) */
+                kind: components["schemas"]["UserTargetKind"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutUserTargetRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated caller notification settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserNotificationsView"];
+                };
+            };
+            /** @description Invalid topic or Discord webhook URL */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    re_enable_my_notification_target: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Personal channel kind (ntfy or discord) */
+                kind: components["schemas"]["UserTargetKind"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Re-enabled caller notification settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserNotificationsView"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Target not configured */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description ntfy server not configured */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    test_my_notifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live test results per configured target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserTestResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Notifications are disabled in Settings or no targets are configured */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -68151,6 +70404,155 @@ export interface operations {
             };
         };
     };
+    get_notification_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Notification settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationSettings"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_notification_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationSettings"];
+            };
+        };
+        responses: {
+            /** @description Saved notification settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationSettingsSaved"];
+                };
+            };
+            /** @description Invalid ntfy server address or access token */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    test_notification_ntfy_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestNtfyServerRequest"];
+            };
+        };
+        responses: {
+            /** @description Live ntfy probe outcome */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTestOutcome"];
+                };
+            };
+            /** @description Invalid ntfy server, topic, or token */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Admin role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_oidc: {
         parameters: {
             query?: never;
@@ -69098,6 +71500,463 @@ export interface operations {
             };
             /** @description No such owned playlist */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sound_clock: {
+        parameters: {
+            query?: {
+                /** @description Optional IANA timezone override (e.g. `America/New_York`). */
+                tz?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Private 24h listening clock and time-of-day mixes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SoundClockResponse"];
+                };
+            };
+            /** @description Invalid IANA timezone */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_UNREADABLE: settings could not be read */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_sound_dj_picks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DjPicksRequest"];
+            };
+        };
+        responses: {
+            /** @description Evidence-backed Queue DJ picks */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DjPicksResponse"];
+                };
+            };
+            /** @description Invalid mode arguments, exclude list, min_rating, or limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_sound_journey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["JourneyRequest"];
+            };
+        };
+        responses: {
+            /** @description Ordered sonic journey with hop smoothness */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JourneyResponse"];
+                };
+            };
+            /** @description Invalid track ids or step count */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Start or destination track not found or not analysed */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sound_map: {
+        parameters: {
+            query?: {
+                /** @description `mine` (default: caller's own library) or `server` (whole server). */
+                view?: components["schemas"]["SoundViewScope"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 2D Sound Map projection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SoundMapResponse"];
+                };
+            };
+            /** @description Bad query string */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    inspect_sound_map: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SoundMapInspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Album details for hovered or selected map points */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SoundMapInspectResponse"];
+                };
+            };
+            /** @description album_ids must contain between 1 and 20 ids */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    sound_map_tracks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SoundMapTracksRequest"];
+            };
+        };
+        responses: {
+            /** @description Playable tracks from selected map albums */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SoundMapTracksResponse"];
+                };
+            };
+            /** @description Invalid album_ids or limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sound_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sound analysis readiness and counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SoundStatusResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_UNREADABLE: settings could not be read */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sound_tags: {
+        parameters: {
+            query?: {
+                /** @description Library scope (`mine` default, or `server`). */
+                view?: components["schemas"]["SoundViewScope"];
+                /** @description 0 to 3 unique comma-separated curated tag slugs for live co-occurrence counts. */
+                selected?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Curated sound tag co-occurrence counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SoundTagsResponse"];
+                };
+            };
+            /** @description Invalid or duplicate curated tag selection */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sound_tag_tracks: {
+        parameters: {
+            query: {
+                /** @description 1 to 3 unique comma-separated curated tag slugs. */
+                tags: string;
+                /** @description Library scope (`mine` default, or `server`). */
+                view?: components["schemas"]["SoundViewScope"];
+                /** @description Track cap (`1..=100`, default 50). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tracks matching the selected curated sound tags */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SoundTagTracksResponse"];
+                };
+            };
+            /** @description Invalid tags or limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

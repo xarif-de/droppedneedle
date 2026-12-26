@@ -21,10 +21,6 @@
 //! 0231 triggers on the same state) and every reader of the albums a whole
 //! library hides use that one definition.
 
-// `sql!` joins one token per part, so a part built by a macro is written
-// in parentheses.
-#![allow(unused_parens)]
-
 use droppedneedle_auth::LibraryMode;
 
 use super::{HoldingState, songs::MarkState};
@@ -368,6 +364,13 @@ droppedneedle_kernel::sql! {
          library_mode, adds_need_approval";
     /// One account by id.
     pub(super) ACCOUNT = "SELECT " + ACCOUNT_COLUMNS + " FROM auth_users WHERE id = ?1";
+    /// Whether the person sees one of songs `:tracks` (a JSON list) while none
+    /// of them waits for an admin.
+    pub(super) SEES_LANDED = "SELECT COALESCE(MAX(" + (view_sees_track!("t")) + "), 0) = 1 \
+         AND NOT EXISTS (SELECT 1 FROM json_each(:tracks) w JOIN library_user_track_marks m \
+           ON m.user_id = :view_user AND m.local_track_id = w.value \
+           WHERE m.state = 'asked' AND :view_open = 0) \
+         FROM json_each(:tracks) j JOIN local_tracks t ON t.id = j.value";
     pub(super) row Account for [ACCOUNT] {
         id: String,
         role: String,
@@ -543,7 +546,7 @@ droppedneedle_kernel::sql! {
     /// The same, for songs that wait for an admin.
     pub(super) ASK_SONGS = "UPDATE library_user_track_marks SET state = 'asked', \
          changed_at = ?4, by_album = 0, kept_copy = NULL WHERE user_id = ?1 \
-         AND local_track_id IN (SELECT value FROM json_each(?2)) \
+         AND local_track_id IN (SELECT value FROM json_each(?2)) AND state <> 'asked' \
          AND NOT (state = 'removed' AND changed_at > ?3)";
     /// Person `?1` took out albums `?2` (a JSON list): every song they saw
     /// there is marked removed with it, as of the album's own row. One an own

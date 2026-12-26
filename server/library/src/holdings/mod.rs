@@ -40,6 +40,31 @@ use std::collections::HashMap;
 use droppedneedle_auth::{LibraryMode, LibrarySetting, Principal, Role};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+/// Where an album stands in the caller's library, best first.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryPlace {
+    /// In their library.
+    Yours,
+    /// Asked for, waiting for an administrator.
+    Waiting,
+    /// On the server, not in their library.
+    OnServer,
+    /// Not on the server.
+    #[default]
+    NotHeld,
+}
+
+droppedneedle_kernel::spelled!(LibraryPlace {
+    Yours => "yours",
+    Waiting => "waiting",
+    OnServer => "on_server",
+    NotHeld => "not_held",
+});
 
 /// Where an album stands in one person's library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,28 +202,75 @@ pub fn json_ids<S: Serialize>(ids: &[S]) -> rusqlite::Result<String> {
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
+/// A restricted user for whom a [`land`] left albums or songs waiting that did
+/// not wait before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedLanded {
+    pub user_id: String,
+    pub requester_name: Option<String>,
+    pub count: usize,
+    /// Whether `count` is of songs, not albums.
+    pub songs: bool,
+}
+
+/// Whether `user_id`'s library shows what `placed` brought: at least one of its
+/// songs, and none of them waits for an admin. With nothing placed, whether
+/// nothing of theirs waits.
+pub fn user_sees_landed(
+    conn: &Connection,
+    user_id: &str,
+    placed: &[Placed],
+) -> rusqlite::Result<bool> {
+    let Some(person) = account(conn, user_id)? else {
+        return Ok(false);
+    };
+    let tracks: Vec<&String> = placed.iter().flat_map(|placed| &placed.tracks).collect();
+    if tracks.is_empty() {
+        return Ok(asks_open(&person));
+    }
+    let mut sees = conn.prepare_cached(sql::SEES_LANDED.text())?;
+    bind_view(&mut sees, &person)?;
+    if let Some(index) = sees.parameter_index(":tracks")? {
+        sees.raw_bind_parameter(index, json_ids(&tracks)?)?;
+    }
+    let mut rows = sees.raw_query();
+    rows.next()?.map_or(Ok(false), |row| row.get(0))
+}
+
 /// Music was placed: each holder gains the albums or songs they asked for
 /// under [`state_for`]. Keyed on where the files went, so a partial landing,
 /// a late identification and a replayed commit land the same. Reads each
 /// holder's account by primary key inside the write loop (one PK seek per
 /// holder, measured faster than passing a JSON id list or scanning
-/// `auth_users`).
+/// `auth_users`). Answers the holders for whom something newly waits for an
+/// admin.
 pub fn land(
     tx: &Connection,
     placed: &[Placed],
     holders: &[Holder],
     at: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<AskedLanded>> {
     if placed.is_empty() || holders.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut asked = Vec::new();
     for holder in holders {
         let Some(person) = account(tx, &holder.user_id)? else {
             continue;
         };
         if holder.wants == Wants::Songs {
+            let mut count = 0;
             for placed in placed {
-                songs::land_songs(tx, &person, placed, holder.approval, holder.asked_at, at)?;
+                count +=
+                    songs::land_songs(tx, &person, placed, holder.approval, holder.asked_at, at)?;
+            }
+            if count > 0 {
+                asked.push(AskedLanded {
+                    user_id: holder.user_id.clone(),
+                    requester_name: Some(person.username_display().to_owned()),
+                    count,
+                    songs: true,
+                });
             }
             continue;
         }
@@ -209,14 +281,14 @@ pub fn land(
             }
         }
         let state = state_for(&person, holder.approval);
-        if let [album] = albums.as_slice() {
+        let waits = if let [album] = albums.as_slice() {
             tx.prepare_cached(sql::LAND.text())?.execute(params![
                 holder.user_id,
                 at,
                 album,
                 state,
                 holder.asked_at
-            ])?;
+            ])?
         } else {
             tx.prepare_cached(sql::LAND_MANY.text())?.execute(params![
                 holder.user_id,
@@ -224,9 +296,9 @@ pub fn land(
                 json_ids(&albums)?,
                 state,
                 holder.asked_at
-            ])?;
-        }
-        songs::settle_whole(
+            ])?
+        };
+        let parts = songs::settle_whole(
             tx,
             &holder.user_id,
             &albums,
@@ -234,8 +306,16 @@ pub fn land(
             holder.pressed_at.unwrap_or(holder.asked_at),
             holder.asked_at,
         )?;
+        if state == HoldingState::Asked && waits + parts > 0 {
+            asked.push(AskedLanded {
+                user_id: holder.user_id.clone(),
+                requester_name: Some(person.username_display().to_owned()),
+                count: waits + parts,
+                songs: false,
+            });
+        }
     }
-    Ok(())
+    Ok(asked)
 }
 
 /// Songs `track_ids` went into a playlist of `owner`'s own: they join the
@@ -273,7 +353,8 @@ pub fn follow_moved_albums(tx: &Connection) -> rusqlite::Result<()> {
 /// skipped) from the server, under [`state_for`]: an album with no row
 /// joins, one they removed comes back, and one already theirs or asked for
 /// stays as it is. So a removal followed by an Add asks again while their
-/// adds wait. Answers how many rows were inserted or updated.
+/// adds wait. Answers how many albums changed: while adds wait, those that
+/// newly do.
 pub fn add(
     tx: &Connection,
     person: &Principal,
@@ -292,8 +373,12 @@ pub fn add(
     let added =
         tx.prepare_cached(sql::ADD.text())?
             .execute(params![person.user_id(), at, list, state])?;
-    songs::settle_whole(tx, person.user_id(), album_ids, state, i64::MAX, i64::MAX)?;
-    Ok(added + usize::try_from(partly).unwrap_or(0))
+    let parts = songs::settle_whole(tx, person.user_id(), album_ids, state, i64::MAX, i64::MAX)?;
+    Ok(added
+        + match state {
+            HoldingState::Asked => parts,
+            _ => usize::try_from(partly).unwrap_or(0),
+        })
 }
 
 /// `person` takes `album_ids` out of their library. Files never move. An

@@ -560,6 +560,118 @@ describe('the Playlists page', () => {
 		expect(patches()[2].body).toEqual({ parent_id: null });
 	});
 
+	it('files a playlist or a folder dropped on a folder or a step of the trail', async () => {
+		const FOLDERS: PlaylistFoldersV3 = {
+			folders: [
+				{ id: 'trips', name: 'Trips', parent_id: null, sort_order: 1 },
+				{ id: 'summer', name: 'Summer', parent_id: 'trips', sort_order: 1 },
+				{ id: 'work', name: 'Work', parent_id: null, sort_order: 2 }
+			],
+			placements: []
+		};
+		const sharedMix = playlist('sams-mix', "Sam's Weekly Mix", {
+			kind: 'weekly_mix',
+			source_ref: 'weekly_mix:u2',
+			is_owner: false,
+			can_edit: false,
+			can_delete: false,
+			is_public: true,
+			owner_name: 'Sam'
+		});
+		const api = routes([...LISTS, sharedMix], false, FOLDERS);
+		api.use({
+			'PUT /api/v3/playlists/{playlist_id}/folder': FOLDERS,
+			'PATCH /api/v3/playlist-folders/{folder_id}': FOLDERS
+		});
+		await renderWithQuery(PlaylistsPage, {});
+		const heading = (name: string) => page.getByRole('heading', { name, exact: true });
+		const row = (name: string) => heading(name).element().closest('article') as HTMLElement;
+		const link = (name: string) => heading(name).element().closest('a') as HTMLAnchorElement;
+		// Whether the target took the drop; dispatches dragstart on the inner link as real drags do.
+		const drag = async (from: string, onto: () => Element) => {
+			await expect.element(heading(from)).toBeVisible();
+			const to = onto();
+			const data = new DataTransfer();
+			const fire = (node: Element, type: string) => {
+				const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data });
+				node.dispatchEvent(event);
+				return event.defaultPrevented;
+			};
+			const sourceLink = link(from);
+			expect(sourceLink.getAttribute('draggable')).toBe('false');
+			fire(sourceLink, 'dragstart');
+			fire(to, 'dragenter');
+			fire(to, 'dragover');
+			const took = fire(to, 'drop');
+			fire(sourceLink, 'dragend');
+			return took;
+		};
+		const puts = () => api.calls('PUT /api/v3/playlists/{playlist_id}/folder');
+		const patches = () => api.calls('PATCH /api/v3/playlist-folders/{folder_id}');
+
+		expect(await drag('Liked Songs', () => row('Work'))).toBe(true);
+		await expect.poll(() => puts().length).toBe(1);
+		expect(puts()[0].params.playlist_id).toBe('liked');
+		expect(puts()[0].body).toEqual({ folder_id: 'work' });
+
+		// Shared app-kept mixes stay non-draggable so they cannot be filed.
+		await expect.element(heading("Sam's Weekly Mix")).toBeVisible();
+		expect(row("Sam's Weekly Mix").draggable).toBe(false);
+
+		// A folder never goes into itself.
+		expect(await drag('Trips', () => row('Trips'))).toBe(false);
+		expect(await drag('Trips', () => row('Work'))).toBe(true);
+		await expect.poll(() => patches().length).toBe(1);
+		expect(patches()[0].params.folder_id).toBe('trips');
+		expect(patches()[0].body).toEqual({ parent_id: 'work' });
+
+		// External drags without the filing MIME type never highlight or drop onto a folder.
+		const work = row('Work');
+		const external = new DataTransfer();
+		external.setData('text/uri-list', 'https://example.com');
+		const extOver = new DragEvent('dragover', {
+			bubbles: true,
+			cancelable: true,
+			dataTransfer: external
+		});
+		work.dispatchEvent(extOver);
+		expect(extOver.defaultPrevented).toBe(false);
+		expect(work.dataset.dropOver).toBeUndefined();
+		const extDrop = new DragEvent('drop', {
+			bubbles: true,
+			cancelable: true,
+			dataTransfer: external
+		});
+		work.dispatchEvent(extDrop);
+		expect(extDrop.defaultPrevented).toBe(false);
+		expect(puts()).toHaveLength(1);
+		expect(patches()).toHaveLength(1);
+
+		// Cancelling a drag clears data-drop-over on window dragend even without dragleave.
+		const cancelData = new DataTransfer();
+		link('Liked Songs').dispatchEvent(
+			new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: cancelData })
+		);
+		work.dispatchEvent(
+			new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: cancelData })
+		);
+		expect(work.dataset.dropOver).toBe('');
+		window.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true }));
+		expect(work.dataset.dropOver).toBeUndefined();
+		row('Liked Songs').dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true }));
+
+		// From inside a folder, the trail takes it back to the top.
+		testPage.url = new URL('http://localhost/playlists?folder=trips');
+		const top = page.getByRole('navigation', { name: 'Folder' }).getByRole('link', {
+			name: 'Your playlists'
+		});
+		await expect.element(top).toBeVisible();
+		expect(await drag('Summer', () => top.element())).toBe(true);
+		await expect.poll(() => patches().length).toBe(2);
+		expect(patches()[1].params.folder_id).toBe('summer');
+		expect(patches()[1].body).toEqual({ parent_id: null });
+	});
+
 	it('keeps a way to create the first playlist and to delete an ownerless private one', async () => {
 		routes([
 			{ id: 'stray', track_count: 2, owner_name: null, can_delete: true, is_redacted: true }

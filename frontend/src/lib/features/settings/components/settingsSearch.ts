@@ -5,9 +5,9 @@ import {
 	Activity,
 	Archive,
 	AudioLines,
+	Bell,
 	Blocks,
 	CalendarClock,
-	CloudDownload,
 	Code,
 	CopyCheck,
 	Database,
@@ -21,7 +21,6 @@ import {
 	Gauge,
 	Gem,
 	Gift,
-	Globe,
 	HardDrive,
 	Heart,
 	HeartPulse,
@@ -39,13 +38,10 @@ import {
 	LogIn,
 	MapPin,
 	MicVocal,
-	PackagePlus,
 	Palette,
 	Puzzle,
-	Radio,
 	RefreshCw,
 	RotateCcw,
-	Rss,
 	Search,
 	ShieldCheck,
 	ShoppingBag,
@@ -56,11 +52,21 @@ import {
 	Ticket,
 	TrendingUp,
 	UserPlus,
-	Users
+	Users,
+	Webhook
 } from 'lucide-svelte';
+import DeezerIcon from '$lib/media/icons/DeezerIcon.svelte';
+import GitHubIcon from '$lib/media/icons/GitHubIcon.svelte';
 import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
+import LastFmIcon from '$lib/media/icons/LastFmIcon.svelte';
+import LidarrIcon from '$lib/media/icons/LidarrIcon.svelte';
+import ListenBrainzIcon from '$lib/media/icons/ListenBrainzIcon.svelte';
+import MusicBrainzIcon from '$lib/media/icons/MusicBrainzIcon.svelte';
 import NavidromeIcon from '$lib/media/icons/NavidromeIcon.svelte';
+import NzbgetIcon from '$lib/media/icons/NzbgetIcon.svelte';
 import PlexIcon from '$lib/media/icons/PlexIcon.svelte';
+import SabnzbdIcon from '$lib/media/icons/SabnzbdIcon.svelte';
+import SlskdIcon from '$lib/media/icons/SlskdIcon.svelte';
 import SpotifyIcon from '$lib/media/icons/SpotifyIcon.svelte';
 import YouTubeIcon from '$lib/media/icons/YouTubeIcon.svelte';
 import {
@@ -135,7 +141,7 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	'musicbrainz-source': {
 		label: 'MusicBrainz source',
-		icon: Globe,
+		icon: MusicBrainzIcon,
 		words: 'musicbrainz metadata mirror brainzmash mb source community official server',
 		settings: [
 			['MusicBrainz data source', 'brainzmash official mirror community'],
@@ -203,7 +209,7 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	slskd: {
 		label: 'slskd',
-		icon: Radio,
+		icon: SlskdIcon,
 		words: 'soulseek p2p download client use enable',
 		settings: [
 			['slskd URL', 'address'],
@@ -214,7 +220,7 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	sabnzbd: {
 		label: 'SABnzbd',
-		icon: Rss,
+		icon: SabnzbdIcon,
 		words: 'usenet nzb download client use enable',
 		settings: [
 			['SABnzbd URL', 'address'],
@@ -225,7 +231,7 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	nzbget: {
 		label: 'NZBGet',
-		icon: Rss,
+		icon: NzbgetIcon,
 		words: 'usenet nzb download client use enable',
 		settings: [
 			['NZBGet URL', 'address'],
@@ -237,7 +243,7 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	deemix: {
 		label: 'Deemix',
-		icon: AudioLines,
+		icon: DeezerIcon,
 		words: 'deezer arl download client use enable',
 		settings: [
 			['Deemix URL', 'address'],
@@ -370,13 +376,13 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	lastfm: {
 		label: 'Last.fm',
-		icon: Radio,
+		icon: LastFmIcon,
 		words: 'lastfm scrobble scrobbling now playing',
 		settings: [['Allow Last.fm scrobbling'], ['API key'], ['Shared secret']]
 	},
 	listenbrainz: {
 		label: 'ListenBrainz',
-		icon: AudioLines,
+		icon: ListenBrainzIcon,
 		words: 'recommendations scrobble popular lists genres',
 		settings: [['ListenBrainz recommendations']]
 	},
@@ -410,9 +416,31 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	'lidarr-import': {
 		label: 'Lidarr import',
-		icon: CloudDownload,
+		icon: LidarrIcon,
 		words: 'lidarr monitored artists follow sync',
 		settings: [['Lidarr URL', 'address'], ['Lidarr API key'], ['Import artists', 'artist sync']]
+	},
+	notifications: {
+		label: 'Notifications',
+		icon: Bell,
+		words: 'ntfy discord webhook alerts push notify',
+		settings: [
+			['ntfy server', 'address url'],
+			['ntfy access token', 'access token'],
+			['Allow private / LAN server', 'lan http'],
+			['Allow notifications', 'enable on off']
+		]
+	},
+	'admin-notifications': {
+		label: 'Admin notifications',
+		icon: Webhook,
+		words: 'ntfy discord webhook alerts approvals held imports upgrades',
+		settings: [
+			['Add target', 'destination'],
+			['Approvals waiting'],
+			['Imports held'],
+			['Albums upgraded']
+		]
 	},
 	accounts: {
 		label: 'Accounts',
@@ -615,7 +643,7 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 	},
 	'install-plugin': {
 		label: 'Install from GitHub',
-		icon: PackagePlus,
+		icon: GitHubIcon,
 		words: 'install plugin'
 	},
 	version: {

@@ -56,6 +56,8 @@ pub struct Sent {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Body,
+    /// Whether the request restricted connections to publicly routable addresses.
+    pub public_only: bool,
     /// Whether the request used the direct always-blocked-filtered client.
     pub safe_lan: bool,
 }
@@ -177,6 +179,7 @@ impl Wire for ScriptedWire {
                         .map(|(name, value)| ((*name).to_owned(), value.clone()))
                         .collect(),
                     body: request.body.clone(),
+                    public_only: prepared.public_only,
                     safe_lan: prepared.safe_lan,
                 });
             match self.next(request.method, prepared.url) {
@@ -256,6 +259,7 @@ impl ProviderEndpoints {
             github_api: "http://127.0.0.1:9/github".to_owned(),
             github_codeload: "http://127.0.0.1:9/codeload".to_owned(),
             spotify_api: "http://127.0.0.1:9/spotify".to_owned(),
+            spotify_links: "http://127.0.0.1:9/spotify-links".to_owned(),
             spotify_accounts: "http://127.0.0.1:9/spotify-accounts".to_owned(),
             spotify_cover_cdn: None,
             plex_tv: "http://127.0.0.1:9/plex".to_owned(),
@@ -327,5 +331,51 @@ impl Providers {
             Arc::new(droppedneedle_kernel::clock::SystemClock),
             ProviderEndpoints::closed(),
         )
+    }
+}
+
+impl<T: Send + Sync + 'static, E: Send + Sync + 'static> crate::singleflight::Singleflight<T, E> {
+    /// Wait until every in-flight fetch in this table has finished.
+    pub async fn drain(&self) {
+        loop {
+            let active: Vec<crate::singleflight::Flight<T, E>> = self
+                .pending
+                .lock()
+                .await
+                .values()
+                .filter(|entry| entry.running())
+                .map(|entry| entry.flight.clone())
+                .collect();
+            if active.is_empty() {
+                return;
+            }
+            for flight in active {
+                let _ = flight.await;
+            }
+        }
+    }
+
+    /// Wait until any running flight whose key starts with `prefix` has at
+    /// least `min_followers` coalesced waiters.
+    pub async fn wait_followers_prefix(&self, prefix: &str, min_followers: usize) {
+        // The flight table holds 1 Shared clone, and both the leader and each
+        // awaiting follower hold 2 (`flight` plus `flight.clone().await`), so
+        // `3 + 2 * min_followers` proves at least `min_followers` followers
+        // joined the active flight.
+        let target = 3 + 2 * min_followers;
+        loop {
+            let ready = {
+                let pending = self.pending.lock().await;
+                pending.iter().any(|(key, entry)| {
+                    key.starts_with(prefix)
+                        && entry.running()
+                        && entry.flight.strong_count().unwrap_or(0) >= target
+                })
+            };
+            if ready {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 }

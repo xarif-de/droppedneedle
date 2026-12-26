@@ -24,6 +24,7 @@
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import Button from '$lib/ui/Button.svelte';
 	import ConfirmDialog from '$lib/ui/ConfirmDialog.svelte';
+	import { dedupeById } from '$lib/utils/dedupe';
 
 	import DownloadClientBanner from './DownloadClientBanner.svelte';
 	import DownloadItem from './DownloadItem.svelte';
@@ -34,8 +35,12 @@
 	import WantedCard from './WantedCard.svelte';
 
 	const query = getDownloadsQuery();
-	const clientIssues = $derived(query.data?.client_issues ?? []);
-	const sourcesPaused = $derived(query.data?.sources_paused ?? false);
+	const pages = $derived(query.data?.pages ?? []);
+	const allItems = $derived(dedupeById(pages.flatMap((page) => page.items)));
+	const latestPage = $derived(pages.at(-1));
+	const clientIssues = $derived(latestPage?.client_issues ?? []);
+	const sourcesPaused = $derived(latestPage?.sources_paused ?? false);
+	const totalTasks = $derived(latestPage?.total ?? allItems.length);
 	const isAdmin = $derived(authStore.isAdmin);
 	const quarantineQuery = getQuarantineQuery(() => isAdmin);
 	// Every download and upload whose files wait for a decision, one entry each.
@@ -50,11 +55,7 @@
 	);
 	// A download that grabbed the wrong edition can hunt again from its entry.
 	const verdictTaskIds = $derived(
-		new Set(
-			(query.data?.items ?? [])
-				.filter((task) => task.wrong_product_verdict_at != null)
-				.map((task) => task.id)
-		)
+		new Set(allItems.filter((task) => task.wrong_product_verdict_at != null).map((task) => task.id))
 	);
 	function verdictTaskOf(entry: (typeof held)[number]): string | null {
 		if (entry.origin !== 'download') return null;
@@ -71,9 +72,7 @@
 
 	// collapse auto-retry chains so each album is one row (latest attempt), then group into
 	// the dashboard's stacked sections
-	const tasks = $derived(
-		collapseRetryChains(query.data?.items ?? []).filter((task) => !heldTaskIds.has(task.id))
-	);
+	const tasks = $derived(collapseRetryChains(allItems).filter((task) => !heldTaskIds.has(task.id)));
 	const sections = $derived(bucketSections(tasks));
 	const liveTwins = $derived(indexLiveTwins(tasks));
 
@@ -162,7 +161,7 @@
 			<div class="skeleton h-24 w-full rounded-box"></div>
 			<div class="skeleton h-24 w-full rounded-box"></div>
 		</div>
-	{:else if query.isError}
+	{:else if query.isError && !query.data}
 		<div class="alert alert-error">Couldn't load your downloads - retrying shortly.</div>
 	{:else}
 		<DownloadClientBanner issues={clientIssues} paused={sourcesPaused} />
@@ -347,6 +346,27 @@
 					{/if}
 				</div>
 			{/if}
+		{/if}
+		{#if query.hasNextPage || query.isFetchNextPageError}
+			<div class="flex flex-col items-center gap-2 pt-2">
+				{#if totalTasks > allItems.length}
+					<p class="font-mono text-xs text-muted">
+						{allItems.length} of {totalTasks} downloads loaded
+					</p>
+				{/if}
+				{#if query.isFetchNextPageError}
+					<p role="alert" class="text-sm text-error">Couldn't load more downloads - try again.</p>
+				{/if}
+				<Button
+					variant="outline"
+					class="max-sm:min-h-11"
+					loading={query.isFetchingNextPage}
+					loadingLabel="Loading downloads..."
+					onclick={() => void query.fetchNextPage()}
+				>
+					Load more downloads
+				</Button>
+			</div>
 		{/if}
 	{/if}
 </div>

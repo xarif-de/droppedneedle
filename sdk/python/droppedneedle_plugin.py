@@ -39,6 +39,7 @@ import asyncio
 import contextvars
 import dataclasses
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -724,13 +725,38 @@ class _Server:
                 self._method("resolve_stream"), params.get("recording_mbid", ""), params.get("user_id", "")
             )
         if method == "indexer.search_album":
+            call = self._method("search_album")
+            kwargs: dict[str, Any] = {"timeout": float(params.get("timeout") or 30.0)}
+            # Older plugins do not accept release_group_mbid; inspect the
+            # signature and pass it (None when unknown) only when the callable
+            # accepts it by keyword or **kwargs. Fail closed if uninspectable.
+            try:
+                signature = inspect.signature(call)
+            except (TypeError, ValueError):
+                signature = None
+            if signature is not None:
+                param = signature.parameters.get("release_group_mbid")
+                accepts_mbid = (
+                    param is not None
+                    and param.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                ) or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in signature.parameters.values()
+                )
+                if accepts_mbid:
+                    mbid = params.get("release_group_mbid")
+                    kwargs["release_group_mbid"] = mbid if mbid else None
             found = await _call(
-                self._method("search_album"),
+                call,
                 params.get("artist_name", ""),
                 params.get("album_title", ""),
                 params.get("year"),
                 params.get("track_count"),
-                timeout=float(params.get("timeout") or 30.0),
+                **kwargs,
             )
             return _search_results(found)
         if method == "indexer.search_track":

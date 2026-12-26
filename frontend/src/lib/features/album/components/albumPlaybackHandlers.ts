@@ -17,12 +17,14 @@ import {
 	normalizeDiscNumber
 } from '$lib/features/player/playback/queueHelpers';
 import { getCoverUrl } from '$lib/utils/errorHandling';
+import { isValidMbid } from '$lib/utils/formatting';
 import { launchRemotePlayback } from '$lib/features/player/playback/launchRemotePlayback';
 import { launchLocalPlayback } from '$lib/features/player/playback/launchLocalPlayback';
 import { queueMenuItems } from '$lib/features/player/state/queueMenu';
 import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
 import { ListMusic, Download, Layers, Link, Radio, Trash2 } from 'lucide-svelte';
 import { startRadio } from '$lib/features/player/playback/launchRadio';
+import { soundTrackMenuItems } from '$lib/features/sound/state/soundMenu';
 import {
 	downloadAlbumArchive,
 	downloadTrackFile
@@ -186,6 +188,7 @@ export function getTrackContextMenuItems(
 	onRemoveLocalFile?: (fileId: string) => void,
 	onShare?: () => void,
 	onFindCopies?: () => void,
+	soundAnalysisEnabled?: boolean,
 	placeItems: MenuItem[] = []
 ): MenuItem[] {
 	const queueItem = buildTrackQueueItem(
@@ -217,6 +220,24 @@ export function getTrackContextMenuItems(
 			icon: Radio,
 			onclick: () => void startRadio({ seed_type: 'track', seed_id: resolvedLocal.track_file_id })
 		});
+		const localAlbumId = resolvedLocal.album_id?.trim() ?? '';
+		const releaseGroupMbid =
+			!localAlbumId && isValidMbid(album.musicbrainz_id) ? album.musicbrainz_id : null;
+		const coverUrl = !localAlbumId
+			? (resolvedLocal.cover_url ?? (releaseGroupMbid ? null : (album.cover_url ?? null)))
+			: null;
+		items.push(
+			...soundTrackMenuItems(resolvedLocal.track_file_id, soundAnalysisEnabled, {
+				title: track.title,
+				artist_name: album.artist_name,
+				album_id: localAlbumId,
+				release_group_mbid: releaseGroupMbid,
+				cover_url: coverUrl,
+				album_title: album.title,
+				art_missing: resolvedLocal.art_missing,
+				duration_seconds: resolvedLocal.duration_seconds ?? null
+			})
+		);
 		// Only a verified recording has copies to find, so the caller passes
 		// this for those tracks alone.
 		if (onFindCopies) {

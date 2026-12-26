@@ -174,7 +174,11 @@ pub fn acquire_hosted(
     AcquireSetup::build(
         platform,
         users,
-        AcquireStores::open(platform, ticks),
+        AcquireStores::open(
+            platform,
+            ticks,
+            Arc::new(droppedneedle_acquire::notifications_port::NoopNotificationSink),
+        ),
         AcquirePorts {
             library: landing,
             edition_plans: Arc::new(crate::common::library::operations(library)),
@@ -683,6 +687,7 @@ pub fn media_at(
         Arc::new(droppedneedle_acquire::requests::mix::MixGrantHooks::new(
             acquire.mixer.clone(),
         )),
+        Arc::new(droppedneedle_media::playback::listening_routes::NoTimezoneHooks),
         playback,
         platform.clock.clone(),
         super::history_store(platform),
@@ -870,6 +875,7 @@ pub fn settings_at(
             platform.events.clone(),
             store.live(),
             store.live(),
+            Arc::new(|| Box::pin(async {})),
         )),
     );
     droppedneedle::settings::wiring::SettingsSetup::build(

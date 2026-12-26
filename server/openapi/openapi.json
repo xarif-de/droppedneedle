@@ -226,6 +226,133 @@
         ]
       }
     },
+    "/api/v3/acquire/listenbrainz/playlists": {
+      "get": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "The caller's own ListenBrainz playlists, each with the playlist here it\nwas imported to. `GET /api/v3/acquire/listenbrainz/playlists`.",
+        "operationId": "listenbrainz_playlists_handler",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenBrainzPlaylistsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "ListenBrainz is off or not connected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ListenBrainz rejected the caller's token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ListenBrainz did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/acquire/listenbrainz/playlists/{id}/import": {
+      "post": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Import or re-import one of the caller's ListenBrainz playlists in place;\nan already-imported playlist keeps its id, custom name, folder placement,\nsharing, and cover while replacing its entries.\n`POST /api/v3/acquire/listenbrainz/playlists/{id}/import`.",
+        "operationId": "import_listenbrainz_playlist_handler",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "ListenBrainz playlist id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenBrainzImportResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a playlist the caller can import",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ListenBrainz rejected the caller's token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ListenBrainz did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v3/acquire/nzbget/status": {
       "get": {
         "tags": [
@@ -376,6 +503,57 @@
           },
           "400": {
             "description": "Spotify is not set up, or no Redirect Origin is set and the request names no address to build one from",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/acquire/spotify/followed-artists/import": {
+      "post": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Follow the artists the caller follows on Spotify: queue the import\nunless one is queued or running, and answer at once. The import follows\neach artist MusicBrainz links to its Spotify page, with auto-download\noff, then tells the caller's open tabs what it did\n(`followed_artists_imported`). A link made before followed artists\ncould be read is refused until the caller reconnects.",
+        "operationId": "import_followed_artists",
+        "responses": {
+          "202": {
+            "description": "Import queued"
+          },
+          "400": {
+            "description": "Spotify is not linked (IMPORT_NOT_CONFIGURED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The link cannot read followed artists (SPOTIFY_RECONNECT_NEEDED)",
             "content": {
               "application/json": {
                 "schema": {
@@ -610,6 +788,57 @@
           {
             "session": [
               "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/acquire/spotify/saved-albums/import": {
+      "post": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Import the caller's saved albums: queue the import unless one is\nqueued or running, and answer at once. The import favorites the albums\nthe library has and asks for the others it can prove, then tells the\ncaller's open tabs what it did (`saved_albums_imported`). A link made\nbefore saved albums could be read is refused until the caller\nreconnects.",
+        "operationId": "import_saved_albums",
+        "responses": {
+          "202": {
+            "description": "Import queued"
+          },
+          "400": {
+            "description": "Spotify is not linked (IMPORT_NOT_CONFIGURED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The link cannot read saved albums (SPOTIFY_RECONNECT_NEEDED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
             ]
           }
         ]
@@ -2380,6 +2609,348 @@
           },
           "503": {
             "description": "Server busy (`SERVER_BUSY`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/admin/notifications": {
+      "get": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "List all admin notification targets (secrets masked).",
+        "operationId": "list_admin_notifications",
+        "responses": {
+          "200": {
+            "description": "Admin notification targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminTargetsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Create one named admin notification target (up to 10).",
+        "operationId": "create_admin_notification",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminTargetInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Admin notification target created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminTargetView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid target configuration or limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/admin/notifications/test/{id}": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Send a live test notification to one admin target (works even while globally off).",
+        "operationId": "test_admin_notification",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Admin notification target id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live test outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationTestOutcome"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/admin/notifications/{id}": {
+      "put": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Update one named admin notification target (mask-means-keep for URL and signing secret).",
+        "operationId": "update_admin_notification",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Admin notification target id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminTargetInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Admin notification target updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminTargetView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid target configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Delete one named admin notification target and cancel queued deliveries.",
+        "operationId": "delete_admin_notification",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Admin notification target id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Admin notification target deleted"
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -11476,7 +12047,7 @@
         "tags": [
           "downloads"
         ],
-        "summary": "The viewer's download queue, newest first. Admins see every user's\ntasks. `GET /api/v3/downloads/tasks`.",
+        "summary": "The viewer's download queue, active work ahead of failed/partial and\nsettled history, then newest first. Admins see every user's tasks.\n`GET /api/v3/downloads/tasks`.",
         "operationId": "list_tasks_handler",
         "parameters": [
           {
@@ -18899,6 +19470,104 @@
           {
             "session": [
               "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/library/albums/{id}/similar-by-ear": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Acoustically similar albums by ear (works for matched and unmatched local albums).",
+        "operationId": "get_similar_albums_by_ear",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Local album id or alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum albums returned (`1..=30`, default 8).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "Library scope (`mine` default, or `server`).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SoundViewScope"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Albums sounding close to this album",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimilarAlbumsByEarResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown album",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
             ]
           }
         ]
@@ -29129,6 +29798,15 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "seed_track_id",
+            "in": "query",
+            "description": "Optional currently playing local track id for `by_ear` acoustic suggestions.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -30114,6 +30792,15 @@
               "format": "int32",
               "minimum": 0
             }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "`mine` (default: caller's own library) or `server` (whole server,\nmarking `place` and `playable` per track).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SoundViewScope"
+            }
           }
         ],
         "responses": {
@@ -30655,6 +31342,74 @@
           },
           "400": {
             "description": "The name is invalid (`CSS_THEME_NAME_INVALID`), the CSS empty (`CSS_THEME_EMPTY`), refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Custom CSS is turned off on this server (`CUSTOM_CSS_TURNED_OFF`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The folded name is taken (`CSS_THEME_NAME_TAKEN`) or the theme limit is reached (`CSS_THEME_LIMIT_REACHED`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/appearance/css-themes/import": {
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Import a portable CSS theme package as a new private theme of yours.\nThe package's version, source id, revision and content hash are checked\nfirst; the name, sheet, site switch and theme limit then answer as for\nsaving a new theme, and no existing theme changes.",
+        "operationId": "import_my_css_theme",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CssThemePackage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new private theme",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CssTheme"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The package is invalid (`CSS_THEME_PACKAGE_INVALID`, the field in `details`), the name is invalid (`CSS_THEME_NAME_INVALID`), the CSS empty (`CSS_THEME_EMPTY`), refused (`CUSTOM_CSS_REFUSED`, its problems in `details`) or too long (`CUSTOM_CSS_TOO_LONG`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -32775,6 +33530,298 @@
           },
           "403": {
             "description": "Password sign-in is turned off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/notifications": {
+      "get": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Read the signed-in user's personal notification destinations, event switches, and health.",
+        "operationId": "get_my_notifications",
+        "responses": {
+          "200": {
+            "description": "Caller notification settings and delivery health",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserNotificationsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/notifications/events": {
+      "patch": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Instant-save the signed-in user's 5 personal event switches across their configured targets.",
+        "operationId": "patch_my_notification_events",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserEventsView"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated caller notification settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserNotificationsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No notification targets configured yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/notifications/targets/{kind}": {
+      "put": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Save or clear the signed-in user's personal `ntfy` topic or `discord` webhook.",
+        "operationId": "put_my_notification_target",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "Personal channel kind (ntfy or discord)",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserTargetKind"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutUserTargetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated caller notification settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserNotificationsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid topic or Discord webhook URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/notifications/targets/{kind}/re-enable": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Re-enable a paused personal destination (after `server_changed` or `auto_disabled`).",
+        "operationId": "re_enable_my_notification_target",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "Personal channel kind (ntfy or discord)",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserTargetKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Re-enabled caller notification settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserNotificationsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ntfy server not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/me/notifications/test": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Send a live test notification concurrently to all of the caller's configured targets.\nRefused with `409 NOTIFICATIONS_DISABLED` when notifications are turned off in Settings.",
+        "operationId": "test_my_notifications",
+        "responses": {
+          "200": {
+            "description": "Live test results per configured target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserTestResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Notifications are disabled in Settings or no targets are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
             "content": {
               "application/json": {
                 "schema": {
@@ -46209,6 +47256,198 @@
         ]
       }
     },
+    "/api/v3/settings/notifications": {
+      "get": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Read the instance-wide notification settings (secrets masked).",
+        "operationId": "get_notification_settings",
+        "responses": {
+          "200": {
+            "description": "Notification settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Save instance-wide notification settings with fail-closed `ntfy_server`\nhost-change handling (pauses user ntfy targets, clears masked token,\ndeletes pending ntfy outbox rows, and cancels queued ntfy jobs).",
+        "operationId": "put_notification_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved notification settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationSettingsSaved"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid ntfy server address or access token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/settings/notifications/test": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Probe a candidate or saved ntfy server configuration (works even while globally off).",
+        "operationId": "test_notification_ntfy_server",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestNtfyServerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Live ntfy probe outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationTestOutcome"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid ntfy server, topic, or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Admin role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v3/settings/oidc": {
       "get": {
         "tags": [
@@ -47579,6 +48818,640 @@
           },
           "404": {
             "description": "No such owned playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/clock": {
+      "get": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Caller's strictly private Listening Clock and Time-of-Day mixes (read-only).",
+        "operationId": "get_sound_clock",
+        "parameters": [
+          {
+            "name": "tz",
+            "in": "query",
+            "description": "Optional IANA timezone override (e.g. `America/New_York`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Private 24h listening clock and time-of-day mixes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundClockResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid IANA timezone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_UNREADABLE: settings could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/dj/picks": {
+      "post": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Stateless Queue DJ picks for bridge, freeze, deep_cut, lineage, or scout (zero outbound HTTP).",
+        "operationId": "post_sound_dj_picks",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DjPicksRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Evidence-backed Queue DJ picks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DjPicksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid mode arguments, exclude list, min_rating, or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/journey": {
+      "post": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Build an A-to-B sonic journey between two analysed tracks.",
+        "operationId": "create_sound_journey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JourneyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Ordered sonic journey with hop smoothness",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JourneyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid track ids or step count",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Start or destination track not found or not analysed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/map": {
+      "get": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "In-memory 2D Sound Map projection scoped to the caller's library or whole server.",
+        "operationId": "get_sound_map",
+        "parameters": [
+          {
+            "name": "view",
+            "in": "query",
+            "description": "`mine` (default: caller's own library) or `server` (whole server).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SoundViewScope"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "2D Sound Map projection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundMapResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad query string",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/map/inspect": {
+      "post": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Inspect metadata for 1 to 20 albums on the 2D Sound Map.",
+        "operationId": "inspect_sound_map",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SoundMapInspectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Album details for hovered or selected map points",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundMapInspectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "album_ids must contain between 1 and 20 ids",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/map/tracks": {
+      "post": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Gather playable, skip-filtered tracks spread across 1 to 500 selected map albums.",
+        "operationId": "sound_map_tracks",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SoundMapTracksRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Playable tracks from selected map albums",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundMapTracksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid album_ids or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/status": {
+      "get": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Sound engine status for signed-in users (no admin paths, error traces, or private counts).",
+        "operationId": "get_sound_status",
+        "responses": {
+          "200": {
+            "description": "Sound analysis readiness and counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_UNREADABLE: settings could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/tags": {
+      "get": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Live co-occurrence counts across the 14 curated sound tags.",
+        "operationId": "get_sound_tags",
+        "parameters": [
+          {
+            "name": "view",
+            "in": "query",
+            "description": "Library scope (`mine` default, or `server`).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SoundViewScope"
+            }
+          },
+          {
+            "name": "selected",
+            "in": "query",
+            "description": "0 to 3 unique comma-separated curated tag slugs for live co-occurrence counts.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Curated sound tag co-occurrence counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundTagsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or duplicate curated tag selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sound/tags/tracks": {
+      "get": {
+        "tags": [
+          "sound"
+        ],
+        "summary": "Playable tracks matching 1 to 3 curated sound tags, ranked by calibrated lift.",
+        "operationId": "get_sound_tag_tracks",
+        "parameters": [
+          {
+            "name": "tags",
+            "in": "query",
+            "description": "1 to 3 unique comma-separated curated tag slugs.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "Library scope (`mine` default, or `server`).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SoundViewScope"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Track cap (`1..=100`, default 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tracks matching the selected curated sound tags",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundTagTracksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid tags or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SOUND_ANALYSIS_OFF or SOUND_ANALYSIS_UNREADABLE",
             "content": {
               "application/json": {
                 "schema": {
@@ -49952,6 +51825,26 @@
           }
         }
       },
+      "AdminEventsView": {
+        "type": "object",
+        "description": "Admin operator event subscriptions (3 admin-scoped events).",
+        "required": [
+          "approval_waiting",
+          "import_held",
+          "album_upgraded"
+        ],
+        "properties": {
+          "album_upgraded": {
+            "type": "boolean"
+          },
+          "approval_waiting": {
+            "type": "boolean"
+          },
+          "import_held": {
+            "type": "boolean"
+          }
+        }
+      },
       "AdminLibraryAdd": {
         "type": "object",
         "description": "Albums an admin adds to people's libraries.",
@@ -50052,6 +51945,149 @@
             "format": "int32",
             "description": "Existing accounts whose library changed.",
             "minimum": 0
+          }
+        }
+      },
+      "AdminTargetInput": {
+        "type": "object",
+        "description": "Request body for `POST /api/v3/admin/notifications` and `PUT /api/v3/admin/notifications/{id}`.",
+        "required": [
+          "name",
+          "kind",
+          "events"
+        ],
+        "properties": {
+          "allow_lan": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "events": {
+            "$ref": "#/components/schemas/AdminEventsView"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ntfy_topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AdminTargetView": {
+        "type": "object",
+        "description": "One admin-configured notification target, secrets masked.",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "url_display",
+          "has_secret",
+          "allow_lan",
+          "enabled",
+          "events",
+          "consecutive_failures"
+        ],
+        "properties": {
+          "allow_lan": {
+            "type": "boolean"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "events": {
+            "$ref": "#/components/schemas/AdminEventsView"
+          },
+          "has_secret": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          },
+          "last_error_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last delivery error timestamp (Unix seconds)."
+          },
+          "last_error_code": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeliveryErrorCode"
+              }
+            ]
+          },
+          "last_sent_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last successful delivery (Unix seconds)."
+          },
+          "name": {
+            "type": "string"
+          },
+          "ntfy_topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url_display": {
+            "type": "string"
+          }
+        }
+      },
+      "AdminTargetsResponse": {
+        "type": "object",
+        "description": "Response of `GET /api/v3/admin/notifications`.",
+        "required": [
+          "targets",
+          "max_targets"
+        ],
+        "properties": {
+          "max_targets": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminTargetView"
+            }
           }
         }
       },
@@ -55529,7 +57565,8 @@
         "description": "Where a request batch came from.",
         "enum": [
           "discover",
-          "playlist"
+          "playlist",
+          "import"
         ]
       },
       "BenchTrack": {
@@ -55551,6 +57588,10 @@
               "string",
               "null"
             ]
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the owning album is known to have no cover art."
           },
           "artist_name": {
             "type": "string"
@@ -57803,17 +59844,6 @@
           "items"
         ],
         "properties": {
-          "connect_service": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ShelfSource"
-              }
-            ],
-            "description": "Service the user must connect for the full shelf, when gated."
-          },
           "fallback_message": {
             "type": [
               "string",
@@ -58102,9 +60132,231 @@
           }
         }
       },
+      "ClockMixTrackView": {
+        "type": "object",
+        "description": "One hydrated track inside a Time-of-Day mix on `GET /api/v3/sound/clock`.",
+        "required": [
+          "kind",
+          "track_id",
+          "album_id",
+          "title",
+          "artist_name",
+          "art_missing",
+          "place",
+          "playable"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "Owning local album id."
+          },
+          "album_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Album title, when known."
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the server knows cover routes for this album answer 404."
+          },
+          "artist_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary local track-artist id, when credited."
+          },
+          "artist_name": {
+            "type": "string",
+            "description": "Track artist display name."
+          },
+          "disc_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Disc number (> 0), when known."
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Track length in seconds, when known."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TimeMixTrackKind",
+            "description": "Whether this track came from slot play history or sound proximity."
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "Where the owning album stands in the caller's library."
+          },
+          "playable": {
+            "type": "boolean",
+            "description": "Whether the caller may directly play this track."
+          },
+          "title": {
+            "type": "string",
+            "description": "Track title."
+          },
+          "track_id": {
+            "type": "string",
+            "description": "Local track id."
+          },
+          "track_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Track number within the disc (> 0), when known."
+          }
+        }
+      },
+      "ClockStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Fewer than 2 circadian slots have enough analysed plays yet.",
+            "required": [
+              "analysed_plays",
+              "needed_plays",
+              "active_slots",
+              "needed_slots",
+              "state"
+            ],
+            "properties": {
+              "active_slots": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "analysed_plays": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "needed_plays": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "needed_slots": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "collecting"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Enough listening exists across slots, but acoustic taste does not shift\nmeaningfully by time of day.",
+            "required": [
+              "analysed_plays",
+              "active_slots",
+              "state"
+            ],
+            "properties": {
+              "active_slots": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "analysed_plays": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "steady"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "At least 2 distinct circadian slots exist with Time-of-Day mixes.",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "shift_summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "ready"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Honest 3-state Listening Clock readiness status."
+      },
+      "ClockTimeMixView": {
+        "type": "object",
+        "description": "One hydrated Time-of-Day mix returned by `GET /api/v3/sound/clock`.",
+        "required": [
+          "id",
+          "slot",
+          "name",
+          "day",
+          "top_tags",
+          "tracks"
+        ],
+        "properties": {
+          "day": {
+            "type": "string",
+            "description": "Local calendar day (`YYYY-MM-DD`)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Deterministic mix id (`<user_id>:time:<slot>`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "slot": {
+            "$ref": "#/components/schemas/TimeSlot",
+            "description": "Circadian window."
+          },
+          "top_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Top descriptive sound tags for this window."
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClockMixTrackView"
+            },
+            "description": "Hydrated playable tracks in energy-arc order."
+          }
+        }
+      },
       "Closeness": {
         "type": "string",
-        "description": "How close a track sounds to the seed, in words.",
+        "description": "How close a track or album sounds to the seed, in words.",
         "enum": [
           "very_close",
           "close",
@@ -59286,6 +61538,46 @@
           }
         }
       },
+      "CssThemePackage": {
+        "type": "object",
+        "description": "A portable CSS theme package (schema v1): one exact snapshot plus its\nsource identity. Import validates the version, source id, revision and\ncontent hash, then creates a new private local theme; unknown extra\nfields are ignored and never stored. The package carries no visibility,\ndisabled state or other metadata.",
+        "required": [
+          "schema_version",
+          "id",
+          "revision",
+          "content_hash",
+          "name",
+          "css"
+        ],
+        "properties": {
+          "content_hash": {
+            "type": "string",
+            "description": "The lower-case SHA-256 of the exact `css` sheet."
+          },
+          "css": {
+            "type": "string",
+            "description": "The sheet the package holds."
+          },
+          "id": {
+            "type": "string",
+            "description": "The source theme's id, kept for provenance checks only: an import\nnever reuses it as a local theme id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The theme's name; an import may edit it before submitting."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The source theme's revision at export; validated, never kept as the\nlocal theme's revision."
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The package schema version; only 1 is understood."
+          }
+        }
+      },
       "CssThemeSummary": {
         "type": "object",
         "description": "One theme in a list: never the sheet itself.",
@@ -59357,6 +61649,26 @@
         "enum": [
           "private",
           "shared"
+        ]
+      },
+      "CuratedSoundTag": {
+        "type": "string",
+        "description": "The 14 clean mood, vocal, texture and instrument tags exposed in Smart\nPlaylists (`library_track_sound_tags.tag_slug`) and the `/sound` Tags\nexplorer. Deliberately excludes broad genre labels to avoid duplicating\nSmart Playlist Genre rules.",
+        "enum": [
+          "mellow",
+          "chill",
+          "ambient",
+          "sad",
+          "happy",
+          "party",
+          "dance",
+          "experimental",
+          "acoustic",
+          "instrumental",
+          "guitar",
+          "electronic",
+          "female_vocals",
+          "male_vocals"
         ]
       },
       "CustomBlockCode": {
@@ -60472,6 +62784,23 @@
             "description": "Source that degraded (`listenbrainz`)."
           }
         }
+      },
+      "DeliveryErrorCode": {
+        "type": "string",
+        "description": "Closed set of persisted delivery health error codes.\nMatches `app_notification_targets.last_error_code` CHECK.",
+        "enum": [
+          "auth_refused",
+          "endpoint_gone",
+          "address_wrong",
+          "blocked_address",
+          "page_answer",
+          "payload_refused",
+          "rate_limited",
+          "unreachable",
+          "secret_unreadable",
+          "server_changed",
+          "auto_disabled"
+        ]
       },
       "Depth": {
         "type": "string",
@@ -62000,6 +64329,212 @@
           }
         }
       },
+      "DjDiscoverTrack": {
+        "type": "object",
+        "description": "Metadata for an unowned Discover pick (`DiscoverYoutube` / `DiscoverPreview`).",
+        "required": [
+          "title",
+          "artist_name"
+        ],
+        "properties": {
+          "album_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Album title, when known."
+          },
+          "artist_mbid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "MusicBrainz artist id, when known."
+          },
+          "artist_name": {
+            "type": "string",
+            "description": "Artist display name."
+          },
+          "cover_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cover URL (internal `/api/v3/covers/...` route), when known."
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Track duration in seconds, when known."
+          },
+          "release_group_mbid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "MusicBrainz release-group id, when known."
+          },
+          "title": {
+            "type": "string",
+            "description": "Track or release title."
+          }
+        }
+      },
+      "DjPick": {
+        "type": "object",
+        "description": "One Queue DJ pick with its evidence-backed trace.",
+        "required": [
+          "kind",
+          "trace"
+        ],
+        "properties": {
+          "discover": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DjDiscoverTrack"
+              }
+            ],
+            "description": "Discover track metadata for `discover_youtube` / `discover_preview` picks."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DjPickKind",
+            "description": "Playback tier (`local`, `server_track`, `discover_youtube`, or `discover_preview`)."
+          },
+          "trace": {
+            "type": "string",
+            "description": "Short evidence-backed trace (`<= 48` chars)."
+          },
+          "track": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SoundTrackItem"
+              }
+            ],
+            "description": "Hydrated library track for `local` / `server_track` picks."
+          }
+        }
+      },
+      "DjPickKind": {
+        "type": "string",
+        "description": "Playback tier of one Queue DJ pick.",
+        "enum": [
+          "local",
+          "server_track",
+          "discover_youtube",
+          "discover_preview"
+        ]
+      },
+      "DjPicksRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v3/sound/dj/picks`.",
+        "required": [
+          "mode",
+          "current_track_id"
+        ],
+        "properties": {
+          "anchor_track_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional locked anchor track id for `freeze`."
+          },
+          "current_track_id": {
+            "type": "string",
+            "description": "Local track id currently playing (or tail before the album boundary)."
+          },
+          "exclude_track_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Track or release-group ids already played/queued to exclude (`<= 200`)."
+          },
+          "include_previews": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether `scout` may return 30-second preview picks when YouTube is off (default `true`)."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Maximum picks to return (`1..=4`, default `2`; `bridge` chooses 0..=3 adaptively unless capped).",
+            "minimum": 0
+          },
+          "min_rating": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional minimum star rating (`1..=5`): tracks rated strictly below this are excluded.",
+            "minimum": 0
+          },
+          "mode": {
+            "$ref": "#/components/schemas/QueueDjMode",
+            "description": "Active Queue DJ personality."
+          },
+          "next_track_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional upcoming track id across the album boundary for `bridge`."
+          },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SoundViewScope"
+              }
+            ],
+            "description": "Library scope (`mine` default, or `server`)."
+          }
+        }
+      },
+      "DjPicksResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v3/sound/dj/picks`.",
+        "required": [
+          "mode",
+          "picks"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/QueueDjMode",
+            "description": "Echoed DJ mode."
+          },
+          "picks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DjPick"
+            },
+            "description": "Selected picks in queue insertion order."
+          },
+          "status_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Honest human-readable note when 0 picks were needed or available."
+          }
+        }
+      },
       "DownloadAccess": {
         "type": "string",
         "description": "Who may download library files. `trusted` admits trusted and admin.",
@@ -62102,7 +64637,9 @@
         "required": [
           "items",
           "page",
-          "page_size"
+          "page_size",
+          "total",
+          "has_more"
         ],
         "properties": {
           "client_issues": {
@@ -62111,6 +64648,10 @@
               "$ref": "#/components/schemas/DownloadClientIssue"
             },
             "description": "Enabled download clients with a blocking issue, admin only."
+          },
+          "has_more": {
+            "type": "boolean",
+            "description": "True when further pages remain after this one."
           },
           "items": {
             "type": "array",
@@ -62129,6 +64670,11 @@
           "sources_paused": {
             "type": "boolean",
             "description": "True when every enabled download source is blocked."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total matching visible tasks across all pages."
           }
         }
       },
@@ -64906,6 +67452,13 @@
             ],
             "description": "The album Spotify lists the song on, when a sync asks for it on the\nartist's own album instead."
           },
+          "spotify_album_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Spotify album id of a song with no album found yet, for a\nperson to add that album to MusicBrainz."
+          },
           "state": {
             "$ref": "#/components/schemas/PlaylistEntryState",
             "description": "What it waits for."
@@ -65819,6 +68372,48 @@
               "$ref": "#/components/schemas/FollowedArtist"
             },
             "description": "Followed artists."
+          }
+        }
+      },
+      "FollowedArtistsImported": {
+        "type": "object",
+        "description": "`followed_artists_imported`: a Spotify followed-artists import\nfinished, with what it did.",
+        "required": [
+          "followed",
+          "already_following",
+          "not_found",
+          "not_found_count",
+          "event_id"
+        ],
+        "properties": {
+          "already_following": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Artists followed before.",
+            "minimum": 0
+          },
+          "event_id": {
+            "type": "string",
+            "description": "Id for de-duplication."
+          },
+          "followed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Artists followed now.",
+            "minimum": 0
+          },
+          "not_found": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to three names of artists MusicBrainz didn't link."
+          },
+          "not_found_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total artists MusicBrainz didn't link.",
+            "minimum": 0
           }
         }
       },
@@ -68713,7 +71308,8 @@
           "youtube_api",
           "plex",
           "library",
-          "localfiles"
+          "localfiles",
+          "sound_analysis"
         ],
         "properties": {
           "download_client": {
@@ -68747,6 +71343,10 @@
           "plex": {
             "type": "boolean",
             "description": "A Plex source is connected."
+          },
+          "sound_analysis": {
+            "type": "boolean",
+            "description": "Sound analysis is switched on for this server."
           },
           "youtube": {
             "type": "boolean",
@@ -69492,6 +72092,188 @@
           "state": {
             "$ref": "#/components/schemas/LoopState",
             "description": "Liveness now."
+          }
+        }
+      },
+      "JourneyRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v3/sound/journey`.",
+        "required": [
+          "from_track_id",
+          "to_track_id"
+        ],
+        "properties": {
+          "from_track_id": {
+            "type": "string",
+            "description": "Starting local track id."
+          },
+          "steps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Total steps including start and end (`3..=30`, default 7).",
+            "minimum": 0
+          },
+          "to_track_id": {
+            "type": "string",
+            "description": "Destination local track id."
+          },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SoundViewScope"
+              }
+            ],
+            "description": "Library scope (`mine` default, or `server`)."
+          }
+        }
+      },
+      "JourneyResponse": {
+        "type": "object",
+        "description": "Complete A-to-B sonic journey response.",
+        "required": [
+          "steps",
+          "requested_steps"
+        ],
+        "properties": {
+          "avg_smoothness_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Mean transition smoothness across all hops, when `steps.len() >= 2`.",
+            "minimum": 0
+          },
+          "max_hop_distance": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Largest cosine hop distance along the path, when `steps.len() >= 2`."
+          },
+          "requested_steps": {
+            "type": "integer",
+            "description": "Requested step count.",
+            "minimum": 0
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JourneyStepItem"
+            },
+            "description": "Ordered steps from `from_track_id` to `to_track_id`."
+          },
+          "weakest_hop_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Index (`1..steps.len()`) of the largest acoustic jump, when `steps.len() >= 2`.",
+            "minimum": 0
+          }
+        }
+      },
+      "JourneyStepItem": {
+        "type": "object",
+        "description": "One step along an A-to-B sonic journey.",
+        "required": [
+          "track_id",
+          "album_id",
+          "title",
+          "artist_name",
+          "art_missing",
+          "place",
+          "playable"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "Owning local album id."
+          },
+          "album_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Album title, when known."
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the server knows cover routes for this album answer 404."
+          },
+          "artist_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary local track-artist id, when credited."
+          },
+          "artist_name": {
+            "type": "string",
+            "description": "Track artist display name."
+          },
+          "disc_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Disc number (> 0), when known."
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Track length in seconds, when known."
+          },
+          "hop_distance": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Cosine distance from the previous step (`None` on step 0)."
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "Where the owning album stands in the caller's library."
+          },
+          "playable": {
+            "type": "boolean",
+            "description": "Whether the caller may directly play this track."
+          },
+          "smoothness_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Transition smoothness percentage (`5..=100`, `None` on step 0).",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Track title."
+          },
+          "track_id": {
+            "type": "string",
+            "description": "Local track id."
+          },
+          "track_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Track number within the disc (> 0), when known."
           }
         }
       },
@@ -72234,14 +75016,6 @@
           }
         }
       },
-      "LikedSongsAccess": {
-        "type": "string",
-        "description": "Whether a Spotify link may read Liked Songs.",
-        "enum": [
-          "ready",
-          "needs_reconnect"
-        ]
-      },
       "LinkState": {
         "type": "string",
         "description": "The caller's own link to one server.",
@@ -72320,6 +75094,63 @@
           "username": {
             "type": "string",
             "description": "ListenBrainz username."
+          }
+        }
+      },
+      "ListenBrainzImportResponse": {
+        "type": "object",
+        "description": "The playlist a ListenBrainz import created or updated.",
+        "required": [
+          "playlist_id"
+        ],
+        "properties": {
+          "playlist_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ListenBrainzPlaylist": {
+        "type": "object",
+        "description": "One ListenBrainz playlist, without its songs.",
+        "required": [
+          "id",
+          "title",
+          "creator"
+        ],
+        "properties": {
+          "creator": {
+            "type": "string",
+            "description": "The ListenBrainz user who made it."
+          },
+          "id": {
+            "type": "string",
+            "description": "Its ListenBrainz id, an MBID."
+          },
+          "imported_as": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The playlist here it was imported to, when it was."
+          },
+          "title": {
+            "type": "string",
+            "description": "Its title, empty when it has none."
+          }
+        }
+      },
+      "ListenBrainzPlaylistsResponse": {
+        "type": "object",
+        "description": "The caller's own ListenBrainz playlists: the ones they made, then the\nones they edit.",
+        "required": [
+          "playlists"
+        ],
+        "properties": {
+          "playlists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListenBrainzPlaylist"
+            }
           }
         }
       },
@@ -76985,6 +79816,87 @@
           "narrower",
           "same"
         ]
+      },
+      "NotificationKind": {
+        "type": "string",
+        "description": "Delivery channel kind. Matches `app_notification_targets.kind` CHECK.",
+        "enum": [
+          "ntfy",
+          "discord",
+          "webhook"
+        ]
+      },
+      "NotificationSettings": {
+        "type": "object",
+        "description": "Instance-wide outbound notification settings (`config_sections` key `\"notifications\"`).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Master switch for automatic outbound notification delivery.",
+            "default": false
+          },
+          "ntfy_allow_lan": {
+            "type": "boolean",
+            "description": "Explicit opt-in allowing a self-hosted ntfy server on a private/LAN/loopback address\n(and permitting plaintext `http://` on that LAN). Cloud metadata addresses stay blocked.",
+            "default": false
+          },
+          "ntfy_server": {
+            "type": "string",
+            "description": "Shared ntfy server base URL (empty disables ntfy targets).",
+            "default": ""
+          },
+          "ntfy_token": {
+            "type": "string",
+            "description": "Optional Bearer access token sent to `ntfy_server` (encrypted at rest).",
+            "default": ""
+          }
+        }
+      },
+      "NotificationSettingsSaved": {
+        "type": "object",
+        "description": "Response of `PUT /api/v3/settings/notifications`.",
+        "required": [
+          "settings",
+          "paused_user_ntfy_count"
+        ],
+        "properties": {
+          "paused_user_ntfy_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of user ntfy targets paused because `ntfy_server` changed hosts.",
+            "minimum": 0
+          },
+          "settings": {
+            "$ref": "#/components/schemas/NotificationSettings",
+            "description": "Saved settings with secrets masked."
+          }
+        }
+      },
+      "NotificationTestOutcome": {
+        "type": "object",
+        "description": "Outcome of one live test send.",
+        "required": [
+          "ok",
+          "message"
+        ],
+        "properties": {
+          "error_code": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeliveryErrorCode"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
       },
       "NowPlayingEntry": {
         "type": "object",
@@ -85141,6 +88053,24 @@
           }
         }
       },
+      "PutUserTargetRequest": {
+        "type": "object",
+        "description": "Request body for `PUT /api/v3/me/notifications/targets/{kind}`.",
+        "properties": {
+          "discord_webhook": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ntfy_topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "QualityRecipeEntry": {
         "type": "object",
         "description": "One ordered, closed format-quality recipe entry. Unknown keys are\nrejected at decode so a future setting cannot silently become a\ndifferent recipe.",
@@ -85316,6 +88246,17 @@
             "minimum": 0
           }
         }
+      },
+      "QueueDjMode": {
+        "type": "string",
+        "description": "Tape personality steering automatic queue picks.",
+        "enum": [
+          "bridge",
+          "freeze",
+          "deep_cut",
+          "lineage",
+          "scout"
+        ]
       },
       "QueueStatsResponse": {
         "type": "object",
@@ -85997,6 +88938,7 @@
           "library_folder_missing",
           "library_off",
           "local_fault",
+          "tags_unsupported",
           "files_missing",
           "files_unlisted",
           "outside_downloads_folder",
@@ -90430,6 +93372,83 @@
         },
         "additionalProperties": false
       },
+      "SavedAlbumsImported": {
+        "type": "object",
+        "description": "`saved_albums_imported`: a Spotify saved-albums import finished, with\nwhat it did.",
+        "required": [
+          "requested",
+          "favorited",
+          "in_library",
+          "waiting_approval",
+          "skipped",
+          "over_quota",
+          "storage_full",
+          "not_found",
+          "not_found_count",
+          "event_id"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "description": "Id for de-duplication."
+          },
+          "favorited": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums the library has that became favorites now.",
+            "minimum": 0
+          },
+          "in_library": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums already in the user's library (or added now).",
+            "minimum": 0
+          },
+          "not_found": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to three `Artist - Album` names of albums MusicBrainz didn't prove."
+          },
+          "not_found_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total albums MusicBrainz didn't prove.",
+            "minimum": 0
+          },
+          "over_quota": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums left un-asked because the user's request quota is full.",
+            "minimum": 0
+          },
+          "requested": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums asked for.",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums already asked for, or rejected before.",
+            "minimum": 0
+          },
+          "storage_full": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Albums left un-asked because storage is full.",
+            "minimum": 0
+          },
+          "waiting_approval": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Held albums waiting for an admin to approve adding to a restricted library.",
+            "minimum": 0
+          }
+        }
+      },
       "ScanControlBody": {
         "type": "object",
         "description": "A pause, resume or stop request.",
@@ -91165,6 +94184,13 @@
             "type": "boolean",
             "description": "Read-only: at least one admin-listed scrobble server is active for\nthis caller. Set from the same read as the preferences."
           },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IANA timezone name for Listening Clock bucketing, or null to use the server timezone."
+          },
           "year_review_include_listens": {
             "type": "boolean",
             "description": "Opt-in to count imported ListenBrainz listens in Your year."
@@ -91217,6 +94243,14 @@
               "null"
             ],
             "description": "New ListenBrainz forwarding switch.",
+            "default": null
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New IANA timezone name (`\"\"` clears to server default; absent keeps existing).",
             "default": null
           },
           "year_review_include_listens": {
@@ -93707,6 +96741,112 @@
           "settings"
         ]
       },
+      "SimilarAlbumByEarItem": {
+        "type": "object",
+        "description": "One album sounding acoustically close to the asked album.",
+        "required": [
+          "album_id",
+          "title",
+          "artist_name",
+          "artist_id",
+          "track_count",
+          "closeness",
+          "match_pct",
+          "top_tags",
+          "art_missing",
+          "place",
+          "playable"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "Local album id."
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the server knows cover routes for this album answer 404."
+          },
+          "artist_id": {
+            "type": "string",
+            "description": "Local album-artist id."
+          },
+          "artist_name": {
+            "type": "string",
+            "description": "Album artist display name."
+          },
+          "closeness": {
+            "$ref": "#/components/schemas/Closeness",
+            "description": "Acoustic closeness word."
+          },
+          "match_pct": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Calibrated similarity percentage (`5..=100`).",
+            "minimum": 0
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "Where this album stands in the caller's library."
+          },
+          "playable": {
+            "type": "boolean",
+            "description": "Whether the caller may directly play tracks on this album."
+          },
+          "release_group_mbid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Linked release-group MBID, when matched (`None` for local-only albums)."
+          },
+          "title": {
+            "type": "string",
+            "description": "Album title."
+          },
+          "top_tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CuratedSoundTag"
+            },
+            "description": "Top curated sound tags for this album."
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Indexed track count on this album.",
+            "minimum": 0
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Release year, when known."
+          }
+        }
+      },
+      "SimilarAlbumsByEarResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v3/library/albums/{id}/similar-by-ear`.",
+        "required": [
+          "album_id",
+          "albums"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "Resolved current local album id."
+          },
+          "albums": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimilarAlbumByEarItem"
+            },
+            "description": "Nearest albums by ear (works for both matched and local-only albums)."
+          }
+        }
+      },
       "SimilarAlbumsResponse": {
         "type": "object",
         "description": "`GET /albums/{album_id}/similar`.",
@@ -93780,6 +96920,51 @@
           }
         }
       },
+      "SimilarSeedView": {
+        "type": "object",
+        "description": "Hydrated metadata for the seed track asked for on `/similar`.",
+        "required": [
+          "track_id",
+          "title",
+          "artist_name",
+          "album_id",
+          "art_missing"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "The local album id."
+          },
+          "album_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the owning album is known to have no cover art."
+          },
+          "artist_name": {
+            "type": "string"
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Track length in seconds, when known."
+          },
+          "title": {
+            "type": "string"
+          },
+          "track_id": {
+            "type": "string",
+            "description": "The local track id."
+          }
+        }
+      },
       "SimilarTrackView": {
         "type": "object",
         "description": "One library track that sounds like the asked one.",
@@ -93788,6 +96973,8 @@
           "title",
           "artist_name",
           "album_id",
+          "place",
+          "playable",
           "distance",
           "closeness",
           "shared_tags"
@@ -93803,12 +96990,24 @@
               "null"
             ]
           },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the owning album is known to have no cover art."
+          },
           "artist_name": {
             "type": "string"
           },
           "closeness": {
             "$ref": "#/components/schemas/Closeness",
             "description": "That distance in words."
+          },
+          "disc_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Disc number, when known (> 0)."
           },
           "distance": {
             "type": "number",
@@ -93821,6 +97020,14 @@
               "null"
             ],
             "format": "double"
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "Where the owning album stands in the caller's library."
+          },
+          "playable": {
+            "type": "boolean",
+            "description": "Whether the caller may directly play this track from library lists."
           },
           "shared_tags": {
             "type": "array",
@@ -93835,6 +97042,14 @@
           "track_id": {
             "type": "string",
             "description": "The local track id."
+          },
+          "track_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Track number, when known (> 0)."
           }
         }
       },
@@ -93850,6 +97065,17 @@
             "type": "integer",
             "format": "int64",
             "description": "The analysis version the distances were read at."
+          },
+          "seed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SimilarSeedView"
+              }
+            ],
+            "description": "Hydrated seed track metadata, when visible in the requested scope."
           },
           "tracks": {
             "type": "array",
@@ -94283,6 +97509,414 @@
           }
         }
       },
+      "SoundClockResponse": {
+        "type": "object",
+        "description": "Strictly private (`S2-5`) Listening Clock response for `GET /api/v3/sound/clock`.",
+        "required": [
+          "status",
+          "timezone",
+          "current_slot",
+          "hourly_plays",
+          "slots",
+          "mixes",
+          "rested_track_count"
+        ],
+        "properties": {
+          "current_slot": {
+            "$ref": "#/components/schemas/TimeSlot",
+            "description": "Caller's current circadian time slot."
+          },
+          "hourly_plays": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Caller's 24-hour play counts (index `0..24` in local time)."
+          },
+          "mixes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClockTimeMixView"
+            },
+            "description": "Hydrated Time-of-Day mixes passing the play and distinctiveness gate."
+          },
+          "rested_track_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of library tracks currently rested by caller's private skip learning.",
+            "minimum": 0
+          },
+          "slots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SoundClockSlotView"
+            },
+            "description": "Metadata summary for each of the four circadian slots."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ClockStatus",
+            "description": "Honest 3-state circadian readiness status."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "Effective IANA timezone name used to bucket plays."
+          }
+        }
+      },
+      "SoundClockSlotView": {
+        "type": "object",
+        "description": "Metadata summary for one circadian slot on `GET /api/v3/sound/clock`\n(hydrated tracks live solely in top-level `mixes` to avoid duplicating payloads).",
+        "required": [
+          "slot",
+          "play_count",
+          "distinct_tracks",
+          "active",
+          "top_tags"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "description": "Whether this slot cleared the play/distinctiveness gate and has a mix."
+          },
+          "distinct_tracks": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Distinct analysed tracks played in this discrete slot.",
+            "minimum": 0
+          },
+          "play_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Analysed plays falling in this discrete slot over the last 365 days.",
+            "minimum": 0
+          },
+          "slot": {
+            "$ref": "#/components/schemas/TimeSlot",
+            "description": "Circadian time window."
+          },
+          "top_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Top descriptive sound tags for this window."
+          }
+        }
+      },
+      "SoundMapAlbumDetail": {
+        "type": "object",
+        "description": "Detailed hover/inspection metadata for one album on the 2D Sound Map.",
+        "required": [
+          "album_id",
+          "title",
+          "artist_name",
+          "artist_id",
+          "track_count",
+          "analysed_count",
+          "top_tags",
+          "art_missing",
+          "place",
+          "playable"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "Local album id."
+          },
+          "analysed_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Analysed tracks contributing to this album's centroid.",
+            "minimum": 0
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the server knows cover routes for this album answer 404."
+          },
+          "artist_id": {
+            "type": "string",
+            "description": "Local album-artist id."
+          },
+          "artist_name": {
+            "type": "string",
+            "description": "Album artist display name."
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "Where this album stands in the caller's library."
+          },
+          "playable": {
+            "type": "boolean",
+            "description": "Whether the caller may directly play tracks on this album."
+          },
+          "sample_track_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First analysed track on this album for 1-click Play / Pin A / Pin B."
+          },
+          "title": {
+            "type": "string",
+            "description": "Album title."
+          },
+          "top_tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CuratedSoundTag"
+            },
+            "description": "Top curated sound tags for this album."
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total indexed tracks on this album.",
+            "minimum": 0
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Release year, when known."
+          }
+        }
+      },
+      "SoundMapInspectRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v3/sound/map/inspect` (`1..=20` album ids).",
+        "required": [
+          "album_ids"
+        ],
+        "properties": {
+          "album_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Local album ids to inspect (`1..=20`)."
+          },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SoundViewScope"
+              }
+            ],
+            "description": "Library scope (`mine` default, or `server`)."
+          }
+        }
+      },
+      "SoundMapInspectResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v3/sound/map/inspect`.",
+        "required": [
+          "albums"
+        ],
+        "properties": {
+          "albums": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SoundMapAlbumDetail"
+            },
+            "description": "Visible album details, in request order."
+          }
+        }
+      },
+      "SoundMapRegion": {
+        "type": "object",
+        "description": "One organic spatial region label on the 2D Sound Map.",
+        "required": [
+          "label",
+          "slug",
+          "x",
+          "y",
+          "album_count"
+        ],
+        "properties": {
+          "album_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of visible albums in this region's cell.",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string",
+            "description": "Human-readable region label."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Canonical snake_case slug for styling/filtering."
+          },
+          "x": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Normalized X coordinate (`0..=65535`).",
+            "minimum": 0
+          },
+          "y": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Normalized Y coordinate (`0..=65535`).",
+            "minimum": 0
+          }
+        }
+      },
+      "SoundMapResponse": {
+        "type": "object",
+        "description": "Compact in-memory 2D Sound Map projection (`~160 KB` gzipped @ 10k albums).",
+        "required": [
+          "album_ids",
+          "xs",
+          "ys",
+          "primary_tags",
+          "curated_masks",
+          "artist_groups",
+          "track_counts",
+          "tag_labels",
+          "regions"
+        ],
+        "properties": {
+          "album_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Local album ids in parallel with `xs`, `ys`, `primary_tags`, `curated_masks`,\n`artist_groups`, and `track_counts`."
+          },
+          "artist_groups": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Dense per-caller artist group id for instant Artist Footprint Spotlight."
+          },
+          "curated_masks": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "14-bit `CuratedSoundTag` bitmask per album for instant Tag Spotlight."
+          },
+          "primary_tags": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Palette index into `tag_labels` (`0..tag_labels.len()`, or `255` = none)."
+          },
+          "regions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SoundMapRegion"
+            },
+            "description": "Organic collision-culled spatial region labels for caller-visible albums."
+          },
+          "tag_labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Palette labels matching `primary_tags` indices (`0..26`)."
+          },
+          "track_counts": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Analysed track count per album."
+          },
+          "xs": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Normalized X coordinates (`0..=65535`)."
+          },
+          "ys": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Normalized Y coordinates (`0..=65535`)."
+          }
+        }
+      },
+      "SoundMapTracksRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v3/sound/map/tracks` (`1..=500` album ids).",
+        "required": [
+          "album_ids"
+        ],
+        "properties": {
+          "album_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Local album ids from a lasso or map selection (`1..=500`)."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Track cap (`1..=100`, default 40).",
+            "minimum": 0
+          },
+          "shuffle": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Shuffle track selection across the selected albums (default false)."
+          },
+          "view": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SoundViewScope"
+              }
+            ],
+            "description": "Library scope (`mine` default, or `server`)."
+          }
+        }
+      },
+      "SoundMapTracksResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v3/sound/map/tracks`.",
+        "required": [
+          "tracks"
+        ],
+        "properties": {
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SoundTrackItem"
+            },
+            "description": "Playable tracks spread across the selected albums, skip-filtered."
+          }
+        }
+      },
       "SoundNotAnalysedView": {
         "type": "object",
         "description": "The last file sound analysis could not read.",
@@ -94344,6 +97978,345 @@
           "waiting",
           "paused",
           "done"
+        ]
+      },
+      "SoundStatusResponse": {
+        "type": "object",
+        "description": "Public sound-engine status for signed-in users (no admin paths, error traces,\nor per-user private counts).",
+        "required": [
+          "enabled",
+          "state",
+          "analysed_count",
+          "total_tracks",
+          "remaining_count",
+          "albums_mapped",
+          "model_label",
+          "is_indexing",
+          "paused"
+        ],
+        "properties": {
+          "albums_mapped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Albums currently mapped on the 2D Sound Map.",
+            "minimum": 0
+          },
+          "analysed_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of tracks currently analysed at the serving version.",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether sound analysis is switched on."
+          },
+          "is_indexing": {
+            "type": "boolean",
+            "description": "True while enabled, unpaused, and tracks remain to analyse."
+          },
+          "model_label": {
+            "type": "string",
+            "description": "Human-readable model label (`MSD MusiCNN`)."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "True when an admin paused background analysis."
+          },
+          "remaining_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tracks still remaining to analyse.",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/SoundStatusState",
+            "description": "Readiness state (`off`, `indexing`, or `ready`)."
+          },
+          "total_tracks": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total indexed tracks on the server.",
+            "minimum": 0
+          }
+        }
+      },
+      "SoundStatusState": {
+        "type": "string",
+        "description": "High-level readiness state shown in the Sound hub (free of admin paths).",
+        "enum": [
+          "off",
+          "indexing",
+          "ready"
+        ]
+      },
+      "SoundTagSummary": {
+        "type": "object",
+        "description": "One curated sound tag with its live co-occurrence count.",
+        "required": [
+          "tag",
+          "slug",
+          "label",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tracks matching `selected` union this tag under caller's scope.",
+            "minimum": 0
+          },
+          "label": {
+            "type": "string",
+            "description": "Human-readable label."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Wire/DB slug."
+          },
+          "tag": {
+            "$ref": "#/components/schemas/CuratedSoundTag",
+            "description": "Curated sound tag enum value."
+          }
+        }
+      },
+      "SoundTagTracksResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v3/sound/tags/tracks`.",
+        "required": [
+          "tags",
+          "tracks"
+        ],
+        "properties": {
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CuratedSoundTag"
+            },
+            "description": "Queried curated sound tags (`1..=3`)."
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SoundTaggedTrackItem"
+            },
+            "description": "Matching tracks ranked by calibrated lift geometric mean, artist-spread and skip-filtered."
+          }
+        }
+      },
+      "SoundTaggedTrackItem": {
+        "type": "object",
+        "description": "One track matching a curated multi-tag sound query.",
+        "required": [
+          "track_id",
+          "album_id",
+          "title",
+          "artist_name",
+          "art_missing",
+          "place",
+          "playable",
+          "score_pct"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "Owning local album id."
+          },
+          "album_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Album title, when known."
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the server knows cover routes for this album answer 404."
+          },
+          "artist_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary local track-artist id, when credited."
+          },
+          "artist_name": {
+            "type": "string",
+            "description": "Track artist display name."
+          },
+          "disc_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Disc number (> 0), when known."
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Track length in seconds, when known."
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "Where the owning album stands in the caller's library."
+          },
+          "playable": {
+            "type": "boolean",
+            "description": "Whether the caller may directly play this track."
+          },
+          "score_pct": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tag match strength (`1..=100`).",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Track title."
+          },
+          "track_id": {
+            "type": "string",
+            "description": "Local track id."
+          },
+          "track_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Track number within the disc (> 0), when known."
+          }
+        }
+      },
+      "SoundTagsResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v3/sound/tags`.",
+        "required": [
+          "total_analysed_tracks",
+          "selected",
+          "matching_tracks",
+          "tags"
+        ],
+        "properties": {
+          "matching_tracks": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tracks matching every tag in `selected`.",
+            "minimum": 0
+          },
+          "selected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CuratedSoundTag"
+            },
+            "description": "Currently selected tags (`0..=3`)."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SoundTagSummary"
+            },
+            "description": "All 14 curated tags with live co-occurrence counts."
+          },
+          "total_analysed_tracks": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Total analysed tracks visible in the caller's scope.",
+            "minimum": 0
+          }
+        }
+      },
+      "SoundTrackItem": {
+        "type": "object",
+        "description": "Hydrated playable library track returned across Sound Hub & Queue DJ routes.",
+        "required": [
+          "track_id",
+          "album_id",
+          "title",
+          "artist_name",
+          "art_missing",
+          "place",
+          "playable"
+        ],
+        "properties": {
+          "album_id": {
+            "type": "string",
+            "description": "Owning local album id."
+          },
+          "album_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Album title, when known."
+          },
+          "art_missing": {
+            "type": "boolean",
+            "description": "True when the server knows cover routes for this album answer 404."
+          },
+          "artist_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary local track-artist id, when credited."
+          },
+          "artist_name": {
+            "type": "string",
+            "description": "Track artist display name."
+          },
+          "disc_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Disc number (> 0), when known."
+          },
+          "duration_seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Track length in seconds, when known."
+          },
+          "place": {
+            "$ref": "#/components/schemas/LibraryPlace",
+            "description": "Where the owning album stands in the caller's library."
+          },
+          "playable": {
+            "type": "boolean",
+            "description": "Whether the caller may directly play this track."
+          },
+          "title": {
+            "type": "string",
+            "description": "Track title."
+          },
+          "track_id": {
+            "type": "string",
+            "description": "Local track id."
+          },
+          "track_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Track number within the disc (> 0), when known."
+          }
+        }
+      },
+      "SoundViewScope": {
+        "type": "string",
+        "description": "Which part of the server's library a sound query reads.",
+        "enum": [
+          "mine",
+          "server"
         ]
       },
       "SoundWaitReason": {
@@ -94472,6 +98445,43 @@
           }
         }
       },
+      "SpotifyFollowedArtists": {
+        "type": "object",
+        "description": "The artists the caller follows on Spotify, as the Import page lists them.",
+        "required": [
+          "access",
+          "importing"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SpotifyScopeAccess",
+            "description": "Whether the link may read them (`user-follow-read`)."
+          },
+          "artist_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How many there are, when the link may read them."
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ImportFailureReason"
+              }
+            ],
+            "description": "Why the latest import failed, when it did."
+          },
+          "importing": {
+            "type": "boolean",
+            "description": "An import of them is queued or running."
+          }
+        }
+      },
       "SpotifyImportRequest": {
         "type": "object",
         "description": "Import start.",
@@ -94507,7 +98517,7 @@
         ],
         "properties": {
           "access": {
-            "$ref": "#/components/schemas/LikedSongsAccess",
+            "$ref": "#/components/schemas/SpotifyScopeAccess",
             "description": "Whether the link may read them."
           },
           "imported_playlist_id": {
@@ -94538,16 +98548,27 @@
           "linked"
         ],
         "properties": {
+          "followed_artists": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpotifyScopeAccess"
+              }
+            ],
+            "description": "Whether the link may read followed artists; null when not linked."
+          },
           "liked_songs": {
             "oneOf": [
               {
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/LikedSongsAccess"
+                "$ref": "#/components/schemas/SpotifyScopeAccess"
               }
             ],
-            "description": "Whether the link may read Liked Songs; null when not linked."
+            "description": "Whether the link may read Liked Songs and saved albums; null when not linked."
           },
           "linked": {
             "type": "boolean",
@@ -94620,9 +98641,15 @@
         "description": "Owned playlists.",
         "required": [
           "playlists",
-          "liked_songs"
+          "liked_songs",
+          "saved_albums",
+          "followed_artists"
         ],
         "properties": {
+          "followed_artists": {
+            "$ref": "#/components/schemas/SpotifyFollowedArtists",
+            "description": "The artists the caller follows."
+          },
           "liked_songs": {
             "$ref": "#/components/schemas/SpotifyLikedSongs",
             "description": "The caller's Liked Songs."
@@ -94633,6 +98660,10 @@
               "$ref": "#/components/schemas/SpotifyPlaylistItem"
             },
             "description": "Playlists owned by the caller's Spotify account."
+          },
+          "saved_albums": {
+            "$ref": "#/components/schemas/SpotifySavedAlbums",
+            "description": "The caller's saved albums."
           }
         }
       },
@@ -94648,6 +98679,51 @@
             "description": "Byte-exact URI registered in the Spotify dashboard."
           }
         }
+      },
+      "SpotifySavedAlbums": {
+        "type": "object",
+        "description": "The caller's saved albums, as the Import page lists them.",
+        "required": [
+          "access",
+          "importing"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/SpotifyScopeAccess",
+            "description": "Whether the link may read them: the permission Liked Songs needs."
+          },
+          "album_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How many there are, when the link may read them."
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ImportFailureReason"
+              }
+            ],
+            "description": "Why the latest import failed, when it did."
+          },
+          "importing": {
+            "type": "boolean",
+            "description": "An import of them is queued or running."
+          }
+        }
+      },
+      "SpotifyScopeAccess": {
+        "type": "string",
+        "description": "Whether the caller's Spotify link carries the OAuth scope for an import\nsurface. A link made before a scope was added keeps working for other\nsurfaces until the user reconnects.",
+        "enum": [
+          "ready",
+          "needs_reconnect"
+        ]
       },
       "SpotifySettings": {
         "type": "object",
@@ -95262,6 +99338,46 @@
           },
           {
             "type": "object",
+            "description": "To one user: their Spotify saved-albums import finished.",
+            "required": [
+              "data",
+              "event"
+            ],
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/SavedAlbumsImported",
+                "description": "To one user: their Spotify saved-albums import finished."
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "saved_albums_imported"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "To one user: their Spotify followed-artists import finished.",
+            "required": [
+              "data",
+              "event"
+            ],
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/FollowedArtistsImported",
+                "description": "To one user: their Spotify followed-artists import finished."
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "followed_artists_imported"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "To one user: their drop-import job moved.",
             "required": [
               "data",
@@ -95651,7 +99767,8 @@
           "recent",
           "rediscover",
           "surprise",
-          "same_era"
+          "same_era",
+          "by_ear"
         ]
       },
       "SuggestionTrack": {
@@ -95696,6 +99813,14 @@
             "type": "boolean",
             "description": "True when the owning album has a folder image or an embedded picture."
           },
+          "disc_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Disc number, when known (> 0)."
+          },
           "duration_seconds": {
             "type": [
               "number",
@@ -95726,6 +99851,14 @@
           "track_id": {
             "type": "string",
             "description": "Local track id."
+          },
+          "track_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Track number within the disc, when known (> 0)."
           },
           "year": {
             "type": [
@@ -96339,6 +100472,30 @@
           }
         }
       },
+      "TestNtfyServerRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v3/settings/notifications/test`.",
+        "required": [
+          "ntfy_server"
+        ],
+        "properties": {
+          "ntfy_allow_lan": {
+            "type": "boolean"
+          },
+          "ntfy_server": {
+            "type": "string"
+          },
+          "ntfy_token": {
+            "type": "string"
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ThemeChoice": {
         "type": "string",
         "description": "The theme a person chose.",
@@ -96347,6 +100504,24 @@
           "light",
           "dark",
           "midnight"
+        ]
+      },
+      "TimeMixTrackKind": {
+        "type": "string",
+        "description": "How a track came to be on a Listening Clock Time-of-Day mix.",
+        "enum": [
+          "history",
+          "sound"
+        ]
+      },
+      "TimeSlot": {
+        "type": "string",
+        "description": "One circadian window of a person's Listening Clock.",
+        "enum": [
+          "morning",
+          "afternoon",
+          "evening",
+          "late_night"
         ]
       },
       "TokenCheck": {
@@ -97627,6 +101802,29 @@
               },
               "value": {
                 "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Filter by curated sound analysis tag (`library_track_sound_tags.tag_slug`).",
+            "required": [
+              "op",
+              "value",
+              "field"
+            ],
+            "properties": {
+              "field": {
+                "type": "string",
+                "enum": [
+                  "sound_tag"
+                ]
+              },
+              "op": {
+                "$ref": "#/components/schemas/MembershipOperator"
+              },
+              "value": {
+                "$ref": "#/components/schemas/CuratedSoundTag"
               }
             }
           }
@@ -99117,6 +103315,75 @@
           }
         }
       },
+      "UserEventsView": {
+        "type": "object",
+        "description": "Per-user event subscriptions (5 user-scoped events).",
+        "required": [
+          "request_ready",
+          "request_failed",
+          "request_decided",
+          "wanted_arrived",
+          "follow_release_queued"
+        ],
+        "properties": {
+          "follow_release_queued": {
+            "type": "boolean"
+          },
+          "request_decided": {
+            "type": "boolean"
+          },
+          "request_failed": {
+            "type": "boolean"
+          },
+          "request_ready": {
+            "type": "boolean"
+          },
+          "wanted_arrived": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UserNotificationsView": {
+        "type": "object",
+        "description": "Response of `GET /api/v3/me/notifications`.",
+        "required": [
+          "available",
+          "ntfy_server_configured",
+          "ntfy",
+          "discord",
+          "events",
+          "has_targets"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Whether notifications are globally enabled in Settings."
+          },
+          "discord": {
+            "$ref": "#/components/schemas/UserTargetView"
+          },
+          "events": {
+            "$ref": "#/components/schemas/UserEventsView"
+          },
+          "has_targets": {
+            "type": "boolean"
+          },
+          "ntfy": {
+            "$ref": "#/components/schemas/UserTargetView"
+          },
+          "ntfy_server_configured": {
+            "type": "boolean",
+            "description": "Whether an admin has configured `ntfy_server`."
+          },
+          "ntfy_server_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display host of `ntfy_server` (no path/credentials/token)."
+          }
+        }
+      },
       "UserPreferences": {
         "type": "object",
         "description": "Release-type filters for discovery and search.",
@@ -99225,6 +103492,104 @@
               "null"
             ],
             "description": "Preferred username casing, when set."
+          }
+        }
+      },
+      "UserTargetKind": {
+        "type": "string",
+        "description": "User-facing channel kind (Profile supports personal ntfy + Discord only).",
+        "enum": [
+          "ntfy",
+          "discord"
+        ]
+      },
+      "UserTargetView": {
+        "type": "object",
+        "description": "One user destination (ntfy or Discord) with delivery health.",
+        "required": [
+          "kind",
+          "configured",
+          "enabled",
+          "consecutive_failures"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/UserTargetKind"
+          },
+          "last_error_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last delivery error timestamp (Unix seconds)."
+          },
+          "last_error_code": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeliveryErrorCode"
+              }
+            ]
+          },
+          "last_sent_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last successful delivery (Unix seconds)."
+          },
+          "ntfy_topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url_display": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UserTestResponse": {
+        "type": "object",
+        "description": "Response of `POST /api/v3/me/notifications/test`.",
+        "properties": {
+          "discord": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NotificationTestOutcome"
+              }
+            ]
+          },
+          "ntfy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NotificationTestOutcome"
+              }
+            ]
           }
         }
       },

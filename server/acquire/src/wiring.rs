@@ -37,6 +37,7 @@ use crate::imports::handlers::ImportsDeps;
 use crate::imports::jobs::{SpotifyImportJobs, SpotifyImports};
 use crate::imports::lidarr::LidarrClient;
 use crate::imports::playlist_identify::PlaylistIdentifyJobs;
+use crate::imports::saved_albums::SavedAlbumsFiling;
 use crate::imports::spotify::SpotifyImportService;
 use crate::imports::spotify_albums::AlbumResolver;
 use crate::imports::spotify_client::SpotifyClient;
@@ -327,25 +328,23 @@ pub struct AcquireStores {
 
 impl AcquireStores {
     /// The stores over the platform's database and clock, announcing flow
-    /// outcomes on `ticks`.
-    pub fn open(platform: &Platform, ticks: Arc<dyn TickSink>) -> Self {
-        Self::over(
-            AcquireDb::new(platform.db.clone(), platform.clock.clone()),
-            ticks,
-            HeldFolders {
-                held: platform.config.cache_dir.join("held"),
-                drop: platform.config.imports_dir().join("drop"),
-            },
-        )
-    }
-
-    fn over(db: AcquireDb, ticks: Arc<dyn TickSink>, folders: HeldFolders) -> Self {
+    /// outcomes on `ticks` and recording transactional alerts on `notifications`.
+    pub fn open(
+        platform: &Platform,
+        ticks: Arc<dyn TickSink>,
+        notifications: Arc<dyn crate::notifications_port::NotificationSink>,
+    ) -> Self {
+        let db = AcquireDb::open(platform.db.clone(), platform.clock.clone(), notifications);
+        let journal = Journal::open(db.clone(), ticks.clone(), platform.settings.live());
         Self {
-            journal: Arc::new(Journal::new(db.clone(), ticks.clone())),
+            journal: Arc::new(journal),
             wanted: WantedStore::new(db.clone()),
             db,
             ticks,
-            folders,
+            folders: HeldFolders {
+                held: platform.config.cache_dir.join("held"),
+                drop: platform.config.imports_dir().join("drop"),
+            },
         }
     }
 }
@@ -928,7 +927,16 @@ impl AcquireSetup {
             resolver.clone(),
             sync_store.clone(),
         ));
-        let spotify_import_jobs = Arc::new(SpotifyImportJobs::new(spotify_service, events.clone()));
+        let saved_albums = Arc::new(SavedAlbumsFiling::new(
+            core.requests.clone(),
+            collections.favorites.clone(),
+        ));
+        let spotify_import_jobs = Arc::new(SpotifyImportJobs::new(
+            spotify_service,
+            saved_albums,
+            core.requests.follows.clone(),
+            events.clone(),
+        ));
         let playlist_identify_jobs = Arc::new(PlaylistIdentifyJobs::new(
             collections.playlists.clone(),
             resolver.clone(),

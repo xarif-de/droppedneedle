@@ -8,9 +8,11 @@ import { DiscoverQueryKeyFactory } from '$lib/features/discover/queries/Discover
 import { ConnectionsQueryKeyFactory } from '$lib/features/profile/queries/ConnectionsQueryKeyFactory';
 import {
 	HomeQueryKeyFactory,
+	ListenBrainzQueryKeyFactory,
 	ListeningHistoryQueryKeyFactory,
 	ScrobblePreferencesQueryKeyFactory,
 	SectionPrefsQueryKeyFactory,
+	SoundQueryKeyFactory,
 	SpotifyQueryKeyFactory,
 	YearReviewQueryKeyFactory
 } from '$lib/queries/featureKeys';
@@ -23,6 +25,7 @@ export const LISTENING_EFFECTS = {
 	connectionsChanged: (userId: UserId): Sweep[] => [
 		{ key: ConnectionsQueryKeyFactory.list(userId) },
 		{ key: SpotifyQueryKeyFactory.link(userId) },
+		{ key: ListenBrainzQueryKeyFactory.playlists(userId) },
 		{ key: ScrobblePreferencesQueryKeyFactory.status(userId) },
 		// a ListenBrainz link decides whether Weekly Exploration can show on Home
 		{ key: LayoutQueryKeyFactory.me(userId, 'home') }
@@ -48,7 +51,8 @@ export const LISTENING_EFFECTS = {
 		{ key: DiscoverQueryKeyFactory.v3.root(userId), dropSaved: true },
 		{ key: HomeQueryKeyFactory.home(userId), dropSaved: true },
 		{ key: ListeningHistoryQueryKeyFactory.get(userId) },
-		{ key: YearReviewQueryKeyFactory.all(userId) }
+		{ key: YearReviewQueryKeyFactory.all(userId) },
+		{ key: SoundQueryKeyFactory.clockPrefix(userId), dropSaved: true }
 	],
 	/**
 	 * The caller uploaded or asked for a ListenBrainz export: where their
@@ -65,6 +69,10 @@ export const LISTENING_EFFECTS = {
 	yearReviewListensChanged: (userId: UserId): Sweep[] => [
 		{ key: YearReviewQueryKeyFactory.all(userId) },
 		{ key: ScrobblePreferencesQueryKeyFactory.get(userId) }
+	],
+	/** The caller's Listening Clock timezone or scrobble preferences changed. */
+	soundClockChanged: (userId: UserId): Sweep[] => [
+		{ key: SoundQueryKeyFactory.clockPrefix(userId) }
 	],
 	/**
 	 * Where recommendations come from changed (the ListenBrainz switch or the

@@ -21,6 +21,8 @@
 	} from '$lib/features/player/playback/queueHelpers';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
 	import { queueMenuItems, songNamed } from '$lib/features/player/state/queueMenu';
+	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
+	import { soundTrackMenuItems } from '$lib/features/sound/state/soundMenu';
 	import { toastStore } from '$lib/stores/toast';
 	import NowPlayingIndicator from '$lib/features/player/components/NowPlayingIndicator.svelte';
 	import AlbumImage from '$lib/media/AlbumImage.svelte';
@@ -574,6 +576,7 @@
 		void queue.shuffleAll(browse.q, browse.favorites, filters);
 	}
 
+	const integrations = useIntegrationStatus();
 	let songPlace = $state<SongPlaceActions>();
 
 	function getTrackMenuItems(track: TrackView): MenuItem[] {
@@ -589,6 +592,14 @@
 				icon: Radio,
 				onclick: () => void startRadio({ seed_type: 'track', seed_id: track.id })
 			},
+			...soundTrackMenuItems(track.id, integrations.current.sound_analysis, {
+				title: track.title,
+				artist_name: track.artist_name,
+				album_id: track.album_id,
+				album_title: track.album_title,
+				art_missing: track.art_missing,
+				duration_seconds: track.duration_seconds ?? null
+			}),
 			...place
 		];
 	}

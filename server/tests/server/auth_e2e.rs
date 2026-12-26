@@ -289,6 +289,7 @@ impl E2e {
             Arc::new(droppedneedle_acquire::requests::mix::MixGrantHooks::new(
                 acquire.mixer.clone(),
             )),
+            Arc::new(droppedneedle_media::playback::listening_routes::NoTimezoneHooks),
             playback,
             p.clock.clone(),
             crate::common::history_store(p),
@@ -363,6 +364,11 @@ impl E2e {
         let settings = crate::common::bundles::settings_closed(p);
         let layouts = droppedneedle::layouts::wiring::LayoutsSetup::build(p);
         let cards = droppedneedle::cards::wiring::CardsSetup::build(p);
+        let notifications = droppedneedle::notifications::wiring::NotificationsSetup::build(
+            p,
+            droppedneedle_kernel::jobs::queue::JobQueue::new(p.db.clone(), p.clock.clone()),
+            p.clock.clone(),
+        );
         let setup = Arc::new(droppedneedle::setup::SetupFinder::new(
             p.http.lan_probe().clone(),
             droppedneedle::setup::SetupCandidates::all_at("http://127.0.0.1:9"),
@@ -384,6 +390,7 @@ impl E2e {
             settings,
             layouts,
             cards,
+            notifications,
             setup,
             jobs,
             plugins,

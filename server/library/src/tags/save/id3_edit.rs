@@ -5,7 +5,7 @@ use lofty::TextEncoding;
 use lofty::config::WriteOptions;
 use lofty::file::TaggedFileExt as _;
 use lofty::id3::v2::{
-    ExtendedTextFrame, Frame, FrameId, Id3v2Tag, Id3v2Version, TextInformationFrame,
+    ExtendedTextFrame, Frame, FrameId, Id3v2Tag, Id3v2TagFlags, Id3v2Version, TextInformationFrame,
     UniqueFileIdentifierFrame, UnsynchronizedTextFrame,
 };
 use lofty::tag::{TagExt as _, TagType};
@@ -21,7 +21,8 @@ use super::id3_bytes::{
     is_key_value_id, people_pairs, people_payload, people_sources, performer_pair, performer_text,
     replace_people, role_owns,
 };
-use super::{PictureSpec, Refusal, TagEdit, lofty_picture, save_failed};
+use super::{PictureSpec, Refusal, TagEdit, io_error, lofty_picture, lofty_save_error};
+use crate::tags::TagsError;
 use crate::tags::fields::{INVOLVED_ROLES, Id3Target, Role, Slot, TagField};
 
 /// One edit at its home in an ID3 tag. No values removes it.
@@ -410,7 +411,7 @@ pub(super) fn apply(
     edits: &[Id3Edit],
     pictures: Option<&[PictureSpec]>,
     temp: &std::path::Path,
-) -> Result<(), Refusal> {
+) -> Result<(), TagsError> {
     let mut native = tagged
         .tag(TagType::Id3v2)
         .cloned()
@@ -513,13 +514,22 @@ pub(super) fn apply(
                     &mut head,
                 )
             })
-            .map_err(save_failed)?;
+            .map_err(|source| io_error(temp, source))?;
         head
     };
+    // Every frame goes out as the bytes the truth holds, unsynchronisation
+    // undone, so the tag must not say it is unsynchronised: lofty keeps the
+    // flag it read and would write it over synchronised frames.
+    native.set_flags(Id3v2TagFlags {
+        unsynchronisation: false,
+        ..*native.flags()
+    });
     let options = WriteOptions::new()
         .use_id3v23(pin_v23)
         .parse_options(save_parse_options(truth.is_some(), &head));
-    native.save_to_path(temp, options).map_err(save_failed)
+    native
+        .save_to_path(temp, options)
+        .map_err(|error| lofty_save_error(temp, error))
 }
 
 /// The options lofty's save checks an MP3's type from its bytes with.

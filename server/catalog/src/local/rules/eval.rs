@@ -32,7 +32,7 @@ use crate::local::view::sql::{
 };
 use crate::local::view::{FILTER_KEEPS, Seen, Walked, every_row, one_past};
 
-pub(super) fn seeded_cte_binds(user_id: &str, seed: &SeedBinds, residual_json: &str) -> Vec<Value> {
+pub fn seeded_cte_binds(user_id: &str, seed: &SeedBinds, residual_json: &str) -> Vec<Value> {
     let seed_user = |used: bool| {
         if used {
             Value::Text(user_id.to_owned())
@@ -59,24 +59,25 @@ pub(super) fn seeded_cte_binds(user_id: &str, seed: &SeedBinds, residual_json: &
         Value::Text(serde_json::to_string(&seed.added).unwrap_or_else(|_| "[]".to_owned())),
         Value::Text(album_artists.clone()),
         Value::Text(album_artists),
+        Value::Text(serde_json::to_string(&seed.sound_tags).unwrap_or_else(|_| "[]".to_owned())),
         Value::Text(residual_json.to_owned()),
     ]
 }
 
 /// Residual `user_id` binds for album and artist rule predicates (rating
 /// unrated, rating range, favorite).
-pub(crate) fn residual_pred_binds(user_id: &str) -> [Value; 3] {
+pub fn residual_pred_binds(user_id: &str) -> [Value; 3] {
     std::array::from_fn(|_| Value::Text(user_id.to_owned()))
 }
 
 /// Residual `user_id` binds for the residual track predicate (rating unrated,
 /// rating range, favorite, play_count zero, play_count range, last_played
 /// never, last_played in_last, last_played not_in_last).
-pub(super) fn track_residual_pred_binds(user_id: &str) -> [Value; 8] {
+pub fn track_residual_pred_binds(user_id: &str) -> [Value; 8] {
     std::array::from_fn(|_| Value::Text(user_id.to_owned()))
 }
 
-pub(crate) fn effective_fav_binds(user_id: &str, effective_favorites: bool) -> [Value; 2] {
+pub fn effective_fav_binds(user_id: &str, effective_favorites: bool) -> [Value; 2] {
     let v = text(effective_favorites.then_some(user_id));
     [v.clone(), v]
 }
@@ -86,10 +87,10 @@ pub(crate) fn effective_fav_binds(user_id: &str, effective_favorites: bool) -> [
 /// filters unset read one list, and a new filter field fails to compile
 /// until it is placed in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Toolbar<F>(u32, PhantomData<F>);
+pub struct Toolbar<F>(u32, PhantomData<F>);
 
 impl<F: Copy + Into<u32>> Toolbar<F> {
-    pub(crate) fn of(fields: impl IntoIterator<Item = (F, bool)>) -> Self {
+    pub fn of(fields: impl IntoIterator<Item = (F, bool)>) -> Self {
         let bits = fields
             .into_iter()
             .filter(|(_, set)| *set)
@@ -98,17 +99,17 @@ impl<F: Copy + Into<u32>> Toolbar<F> {
     }
 
     /// Whether no filter is set.
-    pub(crate) fn is_empty(self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.0 == 0
     }
 
     /// Whether `field` is the one filter set.
-    pub(crate) fn only(self, field: F) -> bool {
+    pub fn only(self, field: F) -> bool {
         self.0 == field.into()
     }
 
     /// Whether any of `fields` is set.
-    pub(crate) fn any(self, fields: &[F]) -> bool {
+    pub fn any(self, fields: &[F]) -> bool {
         fields.iter().any(|field| self.0 & (*field).into() != 0)
     }
 }
@@ -162,7 +163,7 @@ fn track_toolbar(filter: &TrackFilter, favorites: bool) -> Toolbar<TrackField> {
 
 /// The binds of a track walk over `plan`, in its statement's order, before
 /// its page.
-pub(crate) fn build_walk_binds(
+pub fn build_walk_binds(
     plan: &SmartPlan,
     user_id: &str,
     sort: SmartSort,
@@ -274,7 +275,7 @@ fn kept(
 
 /// Number of indexed tracks carrying `genre` (capped at `SEED_CAP + 1`),
 /// remembered per catalog revision in `memo`.
-pub(crate) fn genre_track_count(
+pub fn genre_track_count(
     conn: &Connection,
     memo: &CatalogMemo,
     genre: &str,
@@ -294,7 +295,7 @@ pub(crate) fn genre_track_count(
 /// genre filter where that genre's tracks are fewer than the rows the
 /// cheapest lead reads. The genre's own share of the tracks, once probed,
 /// is the share a walk keeps.
-pub(crate) fn by_genre(
+pub fn by_genre(
     conn: &Connection,
     seen: &Seen,
     memo: &CatalogMemo,
@@ -406,6 +407,7 @@ struct Counted {
     user_id: String,
     group: TrackRuleGroup,
     now_ms: i64,
+    sound_enabled: bool,
     short: Option<ListLen>,
     genre: Option<String>,
     effective_favorites: bool,
@@ -424,6 +426,7 @@ impl Counted {
             &self.group,
             self.effective_favorites,
             self.now_ms,
+            self.sound_enabled,
         )?;
         if lead == ViewLead::Everything || self.effective_favorites {
             return Ok(plan);
@@ -569,7 +572,7 @@ impl Counted {
 /// One page of streamable tracks the view keeps inside an already-open WAL
 /// snapshot, filtered by the filter's smart [`TrackRuleGroup`] when present.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn list_smart_tracks_on_conn(
+pub fn list_smart_tracks_on_conn(
     conn: &Connection,
     seen: &Seen,
     memo: &CatalogMemo,
@@ -602,7 +605,7 @@ pub(crate) fn list_smart_tracks_on_conn(
 /// [`list_smart_tracks_on_conn`] for a served window: only the id and
 /// duration are mapped, and the caller's known length skips the count walk.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn list_smart_tracks_window_on_conn(
+pub fn list_smart_tracks_window_on_conn(
     conn: &Connection,
     seen: &Seen,
     memo: &CatalogMemo,
@@ -750,7 +753,14 @@ where
         kept: kept(filter, read.toolbar, &read.group, seen, &read.memo),
     };
     let key = total_key("tracks", filter, &read.group, None);
-    let plan = plan_track_rules(conn, user_id, &read.group, favorites, read.now_ms)?;
+    let plan = plan_track_rules(
+        conn,
+        user_id,
+        &read.group,
+        favorites,
+        read.now_ms,
+        read.sound_enabled,
+    )?;
     let (plan, raw_lead) = if favorites {
         (plan, seen.track_page(walked, covered).0)
     } else {
@@ -999,7 +1009,7 @@ where
 /// Letter index counts for the tracks [`list_smart_tracks_on_conn`] lists,
 /// inside an already-open WAL snapshot.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn smart_track_letters_on_conn(
+pub fn smart_track_letters_on_conn(
     conn: &Connection,
     seen: &Seen,
     memo: &CatalogMemo,
@@ -1033,17 +1043,20 @@ impl Counted {
             user_id: user_id.to_owned(),
             group: TrackRuleGroup::default(),
             now_ms: 0,
+            sound_enabled: false,
         });
         let effective_favorites = filter.favorites_of.is_some() || sort == SmartSort::Favorited;
         let personal = effective_favorites
             || filter.rating.is_some()
             || rules.group.is_personal()
-            || rules.group.uses_clock();
+            || rules.group.uses_clock()
+            || rules.group.uses_sound();
         (
             Self {
                 user_id: rules.user_id,
                 group: rules.group,
                 now_ms: rules.now_ms,
+                sound_enabled: rules.sound_enabled,
                 short,
                 genre: filter
                     .genre
@@ -1059,7 +1072,7 @@ impl Counted {
     }
 }
 
-pub(crate) fn fold_letter_counts(rows: impl IntoIterator<Item = (i64, i64)>) -> Vec<u64> {
+pub fn fold_letter_counts(rows: impl IntoIterator<Item = (i64, i64)>) -> Vec<u64> {
     let mut counts = vec![0; LETTERS];
     for (letter, counted) in rows {
         if let Some(slot) = usize::try_from(letter)
@@ -1075,7 +1088,7 @@ pub(crate) fn fold_letter_counts(rows: impl IntoIterator<Item = (i64, i64)>) -> 
 impl LocalCatalog {
     /// Resolve a batch of artist identifiers through live rows, aliases, and
     /// retired-into merges, returning `asked_id -> live_id`.
-    pub(crate) async fn resolve_current_artists(
+    pub async fn resolve_current_artists(
         &self,
         artist_ids: Vec<String>,
     ) -> Result<HashMap<String, String>, StoreError> {

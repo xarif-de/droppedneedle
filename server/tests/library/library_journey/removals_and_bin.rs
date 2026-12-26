@@ -778,17 +778,20 @@ async fn an_upgrade_held_for_one_file_keeps_that_files_old_copy() {
             .collect();
         library
             .imports
-            .import_download(&DownloadImport {
-                task_id: task.to_owned(),
-                origin: ImportOrigin::Download,
-                staging: None,
-                release: release.clone(),
-                files,
-                extras: Vec::new(),
-                actor: None,
-                holders: Vec::new(),
-                require_tag_write: false,
-            })
+            .import_download_joined(
+                &DownloadImport {
+                    task_id: task.to_owned(),
+                    origin: ImportOrigin::Download,
+                    staging: None,
+                    release: release.clone(),
+                    files,
+                    extras: Vec::new(),
+                    actor: None,
+                    holders: Vec::new(),
+                    require_tag_write: false,
+                },
+                None,
+            )
             .expect("imported")
     };
     let relative = |path: &Path| {
@@ -931,7 +934,7 @@ async fn an_upgrade_plans_again_when_a_replaced_track_comes_back() {
     };
     let first = library
         .imports
-        .import_download(&import("task-mp3", "management_full.mp3", Vec::new()))
+        .import_download_joined(&import("task-mp3", "management_full.mp3", Vec::new()), None)
         .expect("imported");
     let old = first.paths[0]
         .strip_prefix(&music)
@@ -971,7 +974,7 @@ async fn an_upgrade_plans_again_when_a_replaced_track_comes_back() {
 
     let landed = library
         .imports
-        .import_download(&upgrade)
+        .import_download_joined(&upgrade, None)
         .expect("imported on the next plan");
     assert_eq!(landed.paths, std::slice::from_ref(&new));
     assert!(!music.join(&old).exists(), "the old copy left");
@@ -1591,15 +1594,17 @@ async fn a_plugin_write_past_its_budget_is_never_placed() {
     ] {
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
-        let budget = if late {
-            Duration::from_millis(200)
+        let deadline = if late {
+            Instant::now() + Duration::from_millis(5)
         } else {
-            Duration::from_secs(30)
+            Instant::now() + Duration::from_secs(30)
         };
         library.publishing.set_publish_hooks(
             Some(Box::new(move |_: &Path| {
                 if late {
-                    std::thread::sleep(Duration::from_millis(400));
+                    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(remaining + Duration::from_millis(1));
+                    }
                 } else {
                     flag.store(true, Ordering::SeqCst);
                 }
@@ -1610,7 +1615,7 @@ async fn a_plugin_write_past_its_budget_is_never_placed() {
             "notes",
             "plugin/late.txt",
             b"hello".to_vec(),
-            Instant::now() + budget,
+            deadline,
             &cancelled,
             &|_, _| Ok(true),
             &|_, _, _| Ok(()),
@@ -1706,22 +1711,25 @@ async fn a_switched_off_library_takes_no_file_changes() {
     std::fs::create_dir_all(download.parent().expect("parent")).expect("mkdir");
     std::fs::copy(fixtures_dir().join("management_full.mp3"), &download).expect("download");
     let land = || {
-        library.imports.import_download(&DownloadImport {
-            task_id: "task-off".to_owned(),
-            origin: ImportOrigin::Download,
-            staging: None,
-            release: release.clone(),
-            files: vec![ImportSource {
-                path: download.clone(),
-                track: 0,
-                replaces: Vec::new(),
-                set_aside: false,
-            }],
-            extras: Vec::new(),
-            actor: None,
-            holders: Vec::new(),
-            require_tag_write: false,
-        })
+        library.imports.import_download_joined(
+            &DownloadImport {
+                task_id: "task-off".to_owned(),
+                origin: ImportOrigin::Download,
+                staging: None,
+                release: release.clone(),
+                files: vec![ImportSource {
+                    path: download.clone(),
+                    track: 0,
+                    replaces: Vec::new(),
+                    set_aside: false,
+                }],
+                extras: Vec::new(),
+                actor: None,
+                holders: Vec::new(),
+                require_tag_write: false,
+            },
+            None,
+        )
     };
     let before = snapshot_tree(&music);
 
@@ -2009,12 +2017,20 @@ async fn expiry_and_an_empty_at_once_mark_every_copy() {
         .await
         .expect("expiry thread")
         .expect("expiry runs");
-    // The runner's work runs on blocking threads: the bound is wall time.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while recycle_bin::state(publishing).await.expect("state") != EmptyingState::Idle {
-        assert!(std::time::Instant::now() < deadline, "the empty finishes");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    // The runner's work runs on blocking threads and commits its completion to
+    // SQLite, so wake on `db.commits()` instead of sleeping in a poll loop.
+    let mut commits = library.db.commits();
+    tokio::time::timeout(crate::common::PATIENCE, async {
+        loop {
+            commits.borrow_and_update();
+            if recycle_bin::state(publishing).await.expect("state") == EmptyingState::Idle {
+                return;
+            }
+            commits.changed().await.expect("database stays open");
+        }
+    })
+    .await
+    .expect("the empty finishes");
 
     for (copy, row) in &copies {
         assert!(!copy.exists());
@@ -2030,12 +2046,9 @@ async fn expiry_and_an_empty_at_once_mark_every_copy() {
         "each copy is counted once"
     );
 
-    supervisor.token().cancel();
     let runner = droppedneedle_kernel::jobs::queue::runner::runner_name(recycle_bin::EMPTY);
-    while supervisor.is_running(&runner) {
-        assert!(std::time::Instant::now() < deadline, "the runner stops");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    supervisor.cancel(&runner, crate::common::PATIENCE).await;
+    assert!(!supervisor.is_running(&runner), "the runner stops");
     let d = remove("D");
     recycle_bin::request_empty(publishing, library.clock.now_ms(), "admin").expect("queued");
     conn.execute(
@@ -3457,7 +3470,7 @@ async fn a_library_folder_reached_through_a_symlink_takes_writes() {
         .expect("settings normalized");
 
     let edit = Management::new(&library)
-        .create_tag_edit(
+        .submit_tag_edit(
             TagEditRequest {
                 local_track_id: track.clone(),
                 mode: TagEditMode::SaveOverride,
@@ -3472,9 +3485,17 @@ async fn a_library_folder_reached_through_a_symlink_takes_writes() {
                 fields: vec![("title".to_owned(), serde_json::json!("Linked Title"))],
                 idempotency_key: Some("linked-edit".to_owned()),
             },
+            false,
             "admin",
         )
         .expect("edit preview");
+    let edit = droppedneedle_library::management::models::PreviewHandle {
+        job_id: edit.job_id,
+        preview_token: edit.preview_token,
+        created_at: edit.created_at,
+        expires_at: edit.expires_at,
+        existing: edit.existing,
+    };
     assert!(management_step(&library).await, "edit planning runs");
     let applied = management_apply(&library, &edit).await;
     assert_eq!(applied.job.state.as_str(), "succeeded");

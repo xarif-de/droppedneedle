@@ -1681,9 +1681,10 @@ impl HeldService {
         Ok(acted)
     }
 
-    /// The import may have made the album whole: then a failed or partial
-    /// source task completes, so it stops waiting on a retry it no longer
-    /// needs. Best effort: the import already stuck.
+    /// The import may have made the album whole (or finished replacing an
+    /// upgrade's held tracks): then a failed or partial source task
+    /// completes, so it stops waiting on a retry it no longer needs. Best
+    /// effort: the import already stuck.
     async fn settle_task(
         &self,
         library: &Arc<dyn LandingLibrary>,
@@ -1710,16 +1711,18 @@ impl HeldService {
                 return;
             }
         }
-        if task.download_type != "track" {
+        if task.download_type != "track" && task.origin != DispatchOrigin::Upgrade {
             let owned = library.owned(&release.release_group_id, None).await;
-            let whole = release.tracks.iter().all(|track| {
-                owned
-                    .release_tracks
-                    .contains(&track.id.to_ascii_lowercase())
-                    || owned
-                        .recordings
-                        .contains(&track.recording_id.to_ascii_lowercase())
-            });
+            let mut audio = release.audio_tracks().peekable();
+            let whole = audio.peek().is_some()
+                && audio.all(|(_, track)| {
+                    owned
+                        .release_tracks
+                        .contains(&track.id.to_ascii_lowercase())
+                        || owned
+                            .recordings
+                            .contains(&track.recording_id.to_ascii_lowercase())
+                });
             if !whole {
                 return;
             }

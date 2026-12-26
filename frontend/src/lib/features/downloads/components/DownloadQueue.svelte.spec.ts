@@ -2,11 +2,10 @@ import { get } from 'svelte/store';
 import { page } from 'vitest/browser';
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 
-import { toAuthUser } from '$lib/features/auth/queries/types';
 import { queryClient } from '$lib/queries/QueryClient';
-import { authStore } from '$lib/stores/authStore.svelte';
 import { toastStore } from '$lib/stores/toast';
-import { fakeApi } from '$lib/test/api';
+import { apiError, fakeApi, type FakeRoutes, type RouteData } from '$lib/test/api';
+import { signInAs } from '$lib/test/fixtures';
 import { renderWithQuery } from '$lib/test/render';
 import type { DownloadTask, HeldEntry, HeldFile } from '$lib/features/downloads/queries/types';
 
@@ -136,27 +135,35 @@ const settled = (code: 'already_in_library' | 'already_downloading') => ({
 const keptUntil = (ms: number) =>
 	`Kept until ${new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`;
 
+type TasksResponse = RouteData<'GET /api/v3/downloads/tasks'>;
+
+function tasksPage(items: DownloadTask[] = [], extra: Partial<TasksResponse> = {}): TasksResponse {
+	return {
+		items,
+		page: 1,
+		page_size: 100,
+		total: items.length,
+		has_more: false,
+		...extra
+	};
+}
+
+function serve(overrides: FakeRoutes = {}) {
+	return fakeApi({
+		'GET /api/v3/downloads/tasks': tasksPage(),
+		'GET /api/v3/held': { entries: [] },
+		...overrides
+	});
+}
+
 beforeEach(() => {
 	localStorage.clear();
-	authStore.setUser(
-		toAuthUser({
-			id: 'curator-1',
-			display_name: 'Curator',
-			role: 'trusted',
-			email: null,
-			avatar_url: null,
-			username: 'curator',
-			username_display: 'Curator'
-		})
-	);
+	signInAs('trusted', { id: 'curator-1', display_name: 'Curator', username: 'curator' });
 });
 
 describe('the held list on the Downloads queue', () => {
 	it('shows a held download and a held upload as two entries with the same actions', async () => {
-		const api = fakeApi({
-			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
-			'GET /api/v3/held': { entries: [download, upload] }
-		});
+		const api = serve({ 'GET /api/v3/held': { entries: [download, upload] } });
 		await renderWithQuery(DownloadQueue, {});
 
 		await expect.element(page.getByText('2 to decide', { exact: true })).toBeVisible();
@@ -191,8 +198,7 @@ describe('a held file retried by itself', () => {
 		const at = new Date(year + 1, 0, 2, 9, 30);
 		const day = at.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 		const time = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-		fakeApi({
-			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
+		serve({
 			'GET /api/v3/held': {
 				entries: [
 					{
@@ -213,18 +219,13 @@ describe('a held file retried by itself', () => {
 
 describe('finished downloads on the Downloads queue', () => {
 	it('files a settled stop with finished work and counts only real misses', async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [
-					task('done', { status: 'completed' }),
-					task('owned', { reason: settled('already_in_library') }),
-					task('stopped'),
-					task('broke', { status: 'failed' })
-				],
-				page: 1,
-				page_size: 100
-			},
-			'GET /api/v3/held': { entries: [] }
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([
+				task('done', { status: 'completed' }),
+				task('owned', { reason: settled('already_in_library') }),
+				task('stopped'),
+				task('broke', { status: 'failed' })
+			])
 		});
 		await renderWithQuery(DownloadQueue, {});
 
@@ -248,21 +249,16 @@ describe('finished downloads on the Downloads queue', () => {
 	});
 
 	it("links a stop to another user's download fetching the same album", async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [
-					task('live', {
-						user_id: 'listener-2',
-						status: 'downloading',
-						release_group_mbid: 'RG-1',
-						created_at: 2
-					}),
-					task('waited', { release_group_mbid: 'rg-1', reason: settled('already_downloading') })
-				],
-				page: 1,
-				page_size: 100
-			},
-			'GET /api/v3/held': { entries: [] }
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([
+				task('live', {
+					user_id: 'listener-2',
+					status: 'downloading',
+					release_group_mbid: 'RG-1',
+					created_at: 2
+				}),
+				task('waited', { release_group_mbid: 'rg-1', reason: settled('already_downloading') })
+			])
 		});
 		await renderWithQuery(DownloadQueue, {});
 
@@ -278,13 +274,8 @@ describe('finished downloads on the Downloads queue', () => {
 	});
 
 	it('settles Retry when it joins a download already running', async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [task('broke', { status: 'failed' })],
-				page: 1,
-				page_size: 100
-			},
-			'GET /api/v3/held': { entries: [] },
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([task('broke', { status: 'failed' })]),
 			'POST /api/v3/downloads/tasks/{task_id}/retry': { success: true, task_id: 'elsewhere' }
 		});
 		onTestFinished(() => {
@@ -304,56 +295,51 @@ describe('finished downloads on the Downloads queue', () => {
 	});
 
 	it('shows the failure box only where a source failed or found nothing', async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [
-					task('upgrade', {
-						status: 'cancelled',
-						outcome_code: 'no_better_copy',
-						reason: {
-							code: 'no_better_copy',
-							kind: 'settled',
-							text: 'No better copy was found, so yours stays.',
-							action: 'Nothing to do. To choose a copy yourself, use Pick a source.'
-						}
-					}),
-					task('stalled', {
-						status: 'failed',
-						outcome_code: 'stalled',
-						reason: {
-							code: 'stalled',
-							kind: 'source',
-							text: 'The transfer stopped moving and timed out.',
-							action: 'Nothing to do: DroppedNeedle retries later, or retry it now.'
-						}
-					}),
-					task('none', {
-						status: 'failed',
-						outcome_code: 'no_source',
-						reason: {
-							code: 'no_source',
-							kind: 'source',
-							text: 'No download source had this release.',
-							action:
-								'DroppedNeedle retries later. You can also search by hand or pick another edition.'
-						}
-					}),
-					task('unanswered', {
-						status: 'failed',
-						outcome_code: 'source_unanswered',
-						reason: {
-							code: 'source_unanswered',
-							kind: 'source',
-							text: "A download source didn't answer, so this release may still be out there.",
-							action:
-								'DroppedNeedle retries later. If it keeps happening, check your download sources in Settings.'
-						}
-					})
-				],
-				page: 1,
-				page_size: 100
-			},
-			'GET /api/v3/held': { entries: [] }
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([
+				task('upgrade', {
+					status: 'cancelled',
+					outcome_code: 'no_better_copy',
+					reason: {
+						code: 'no_better_copy',
+						kind: 'settled',
+						text: 'No better copy was found, so yours stays.',
+						action: 'Nothing to do. To choose a copy yourself, use Pick a source.'
+					}
+				}),
+				task('stalled', {
+					status: 'failed',
+					outcome_code: 'stalled',
+					reason: {
+						code: 'stalled',
+						kind: 'source',
+						text: 'The transfer stopped moving and timed out.',
+						action: 'Nothing to do: DroppedNeedle retries later, or retry it now.'
+					}
+				}),
+				task('none', {
+					status: 'failed',
+					outcome_code: 'no_source',
+					reason: {
+						code: 'no_source',
+						kind: 'source',
+						text: 'No download source had this release.',
+						action:
+							'DroppedNeedle retries later. You can also search by hand or pick another edition.'
+					}
+				}),
+				task('unanswered', {
+					status: 'failed',
+					outcome_code: 'source_unanswered',
+					reason: {
+						code: 'source_unanswered',
+						kind: 'source',
+						text: "A download source didn't answer, so this release may still be out there.",
+						action:
+							'DroppedNeedle retries later. If it keeps happening, check your download sources in Settings.'
+					}
+				})
+			])
 		});
 		await renderWithQuery(DownloadQueue, {});
 
@@ -371,25 +357,20 @@ describe('finished downloads on the Downloads queue', () => {
 	});
 
 	it('shows the held box for a format the settings do not list', async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [
-					task('unlisted', {
-						status: 'failed',
-						outcome_code: 'format_not_listed',
-						reason: {
-							code: 'format_not_listed',
-							kind: 'hold',
-							text: "The files are in a format or quality your download settings don't list.",
-							action:
-								'Import them from the held list if you want them. DroppedNeedle tries another source.'
-						}
-					})
-				],
-				page: 1,
-				page_size: 100
-			},
-			'GET /api/v3/held': { entries: [] }
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([
+				task('unlisted', {
+					status: 'failed',
+					outcome_code: 'format_not_listed',
+					reason: {
+						code: 'format_not_listed',
+						kind: 'hold',
+						text: "The files are in a format or quality your download settings don't list.",
+						action:
+							'Import them from the held list if you want them. DroppedNeedle tries another source.'
+					}
+				})
+			])
 		});
 		await renderWithQuery(DownloadQueue, {});
 
@@ -404,29 +385,15 @@ describe('finished downloads on the Downloads queue', () => {
 
 describe('download client health on the Downloads queue', () => {
 	it('shows an admin every blocking client issue with a Fix link', async () => {
-		authStore.setUser(
-			toAuthUser({
-				id: 'admin-1',
-				display_name: 'Admin',
-				role: 'admin',
-				email: null,
-				avatar_url: null,
-				username: 'admin',
-				username_display: 'Admin'
-			})
-		);
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [task('live', { status: 'downloading' })],
-				page: 1,
-				page_size: 100,
+		signInAs('admin');
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([task('live', { status: 'downloading' })], {
 				client_issues: [
 					{ client: 'deemix', kind: 'not_signed_in' },
 					{ client: 'slskd', kind: 'unreachable' }
 				],
 				sources_paused: true
-			},
-			'GET /api/v3/held': { entries: [] },
+			}),
 			'GET /api/v3/downloads/quarantine': { items: [], next_cursor: null, total: 0 }
 		});
 		await renderWithQuery(DownloadQueue, {});
@@ -451,15 +418,7 @@ describe('download client health on the Downloads queue', () => {
 	});
 
 	it('tells a plain user downloads are paused without naming a client or offering a fix', async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [],
-				page: 1,
-				page_size: 100,
-				sources_paused: true
-			},
-			'GET /api/v3/held': { entries: [] }
-		});
+		serve({ 'GET /api/v3/downloads/tasks': tasksPage([], { sources_paused: true }) });
 		await renderWithQuery(DownloadQueue, {});
 
 		await expect
@@ -473,15 +432,7 @@ describe('download client health on the Downloads queue', () => {
 	});
 
 	it('shows no pause note while a download source is healthy', async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [],
-				page: 1,
-				page_size: 100,
-				sources_paused: false
-			},
-			'GET /api/v3/held': { entries: [] }
-		});
+		serve({ 'GET /api/v3/downloads/tasks': tasksPage([], { sources_paused: false }) });
 		await renderWithQuery(DownloadQueue, {});
 
 		await expect.element(page.getByText('Nothing on the turntable')).toBeVisible();
@@ -493,33 +444,28 @@ describe('why a source was turned down', () => {
 	const finding = 'the download holds no audio tracks';
 
 	it('shows what the check found on the download', async () => {
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [
-					task('empty', {
-						status: 'failed',
-						outcome_code: 'no_audio',
-						reason: {
-							code: 'no_audio',
-							kind: 'source',
-							text: 'The download contains no music files.',
-							action: 'Nothing to do: DroppedNeedle tries another source.'
-						},
-						decision: {
-							outcome: 'rejected',
-							reason_code: 'no_audio',
-							detail: finding,
-							files_total: 1,
-							files_imported: 0,
-							files_held: 0,
-							decided_at: 1
-						}
-					})
-				],
-				page: 1,
-				page_size: 100
-			},
-			'GET /api/v3/held': { entries: [] }
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([
+				task('empty', {
+					status: 'failed',
+					outcome_code: 'no_audio',
+					reason: {
+						code: 'no_audio',
+						kind: 'source',
+						text: 'The download contains no music files.',
+						action: 'Nothing to do: DroppedNeedle tries another source.'
+					},
+					decision: {
+						outcome: 'rejected',
+						reason_code: 'no_audio',
+						detail: finding,
+						files_total: 1,
+						files_imported: 0,
+						files_held: 0,
+						decided_at: 1
+					}
+				})
+			])
 		});
 		await renderWithQuery(DownloadQueue, {});
 
@@ -530,33 +476,28 @@ describe('why a source was turned down', () => {
 
 	it('keeps a fault on our side to its sentence', async () => {
 		const fault = 'database is locked';
-		fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [
-					task('local', {
-						status: 'failed',
-						outcome_code: 'local_fault',
-						reason: {
-							code: 'local_fault',
-							kind: 'library',
-							text: 'Something on this server stopped the import.',
-							action: 'Nothing to do: DroppedNeedle retries later.'
-						},
-						decision: {
-							outcome: 'rejected',
-							reason_code: 'local_fault',
-							detail: fault,
-							files_total: 1,
-							files_imported: 0,
-							files_held: 0,
-							decided_at: 1
-						}
-					})
-				],
-				page: 1,
-				page_size: 100
-			},
-			'GET /api/v3/held': { entries: [] }
+		serve({
+			'GET /api/v3/downloads/tasks': tasksPage([
+				task('local', {
+					status: 'failed',
+					outcome_code: 'local_fault',
+					reason: {
+						code: 'local_fault',
+						kind: 'library',
+						text: 'Something on this server stopped the import.',
+						action: 'Nothing to do: DroppedNeedle retries later.'
+					},
+					decision: {
+						outcome: 'rejected',
+						reason_code: 'local_fault',
+						detail: fault,
+						files_total: 1,
+						files_imported: 0,
+						files_held: 0,
+						decided_at: 1
+					}
+				})
+			])
 		});
 		await renderWithQuery(DownloadQueue, {});
 
@@ -569,20 +510,8 @@ describe('why a source was turned down', () => {
 	});
 
 	it('shows what the check found on the blocklist', async () => {
-		authStore.setUser(
-			toAuthUser({
-				id: 'admin-1',
-				display_name: 'Admin',
-				role: 'admin',
-				email: null,
-				avatar_url: null,
-				username: 'admin',
-				username_display: 'Admin'
-			})
-		);
-		fakeApi({
-			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
-			'GET /api/v3/held': { entries: [] },
+		signInAs('admin');
+		serve({
 			'GET /api/v3/downloads/quarantine': ({ query }) =>
 				query.get('cursor') === 'page-2'
 					? {
@@ -689,21 +618,9 @@ describe('why a source was turned down', () => {
 	});
 
 	it('clears the whole blocklist after one confirm', async () => {
-		authStore.setUser(
-			toAuthUser({
-				id: 'admin-1',
-				display_name: 'Admin',
-				role: 'admin',
-				email: null,
-				avatar_url: null,
-				username: 'admin',
-				username_display: 'Admin'
-			})
-		);
+		signInAs('admin');
 		let cleared = false;
-		const api = fakeApi({
-			'GET /api/v3/downloads/tasks': { items: [], page: 1, page_size: 100 },
-			'GET /api/v3/held': { entries: [] },
+		const api = serve({
 			'GET /api/v3/downloads/quarantine': () => ({
 				items: cleared
 					? []
@@ -755,17 +672,7 @@ describe("an admin seeing another user's album-version hold", () => {
 	const RECORDING = '6d0b7a1e-0000-4000-8000-000000001081';
 
 	it('asks for every held entry and offers Get it from the album', async () => {
-		authStore.setUser(
-			toAuthUser({
-				id: 'admin-1',
-				display_name: 'Admin',
-				role: 'admin',
-				email: null,
-				avatar_url: null,
-				username: 'admin',
-				username_display: 'Admin'
-			})
-		);
+		signInAs('admin');
 		const albumOnly: HeldEntry = {
 			...download,
 			id: 3,
@@ -782,19 +689,15 @@ describe("an admin seeing another user's album-version hold", () => {
 				})
 			]
 		};
-		const api = fakeApi({
-			'GET /api/v3/downloads/tasks': {
-				items: [
-					task('task-1', {
-						user_id: 'listener-2',
-						download_type: 'track',
-						recording_mbid: RECORDING,
-						held_for_review: true
-					})
-				],
-				page: 1,
-				page_size: 100
-			},
+		const api = serve({
+			'GET /api/v3/downloads/tasks': tasksPage([
+				task('task-1', {
+					user_id: 'listener-2',
+					download_type: 'track',
+					recording_mbid: RECORDING,
+					held_for_review: true
+				})
+			]),
 			'GET /api/v3/held': ({ query }) => ({
 				entries: query.get('all') === 'true' ? [albumOnly] : []
 			}),
@@ -821,5 +724,64 @@ describe("an admin seeing another user's album-version hold", () => {
 			.toBe(1);
 		const [fromAlbumCall] = api.calls('POST /api/v3/requests/tracks/{musicbrainz_id}/from-album');
 		expect(fromAlbumCall?.params).toEqual({ musicbrainz_id: RECORDING });
+	});
+});
+
+describe('long download queues', () => {
+	it('loads later pages, deduplicates shifting ids, and recovers from a failed page load', async () => {
+		const first = Array.from({ length: 100 }, (_, i) => task(`a-${i}`, { status: 'queued' }));
+		// `a-99` repeats on page 2 as happens when a new task shifts the offset.
+		const second = [task('a-99', { status: 'queued' }), task('b-0', { status: 'queued' })];
+		let page2Attempts = 0;
+		const api = serve({
+			'GET /api/v3/downloads/tasks': ({ query }) => {
+				const pageNumber = Number(query.get('page') ?? '1');
+				if (pageNumber === 1) {
+					return tasksPage(first, { total: 101, has_more: true });
+				}
+				page2Attempts += 1;
+				if (page2Attempts === 1) {
+					return apiError(500, 'INTERNAL', 'Temporary error');
+				}
+				return tasksPage(second, { page: 2, total: 101 });
+			}
+		});
+
+		await renderWithQuery(DownloadQueue, {});
+
+		await expect.element(page.getByText('100 cueing up', { exact: true })).toBeVisible();
+		await expect.element(page.getByText('100 of 101 downloads loaded')).toBeVisible();
+
+		// First attempt to load page 2 fails: keep page 1 visible and show inline alert.
+		await page.getByRole('button', { name: 'Load more downloads' }).click();
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent("Couldn't load more downloads - try again.");
+		await expect.element(page.getByText('100 cueing up', { exact: true })).toBeVisible();
+
+		// Retry succeeds with an overlapping ID and clears the button when has_more is false.
+		await page.getByRole('button', { name: 'Load more downloads' }).click();
+		await expect.element(page.getByText('101 cueing up', { exact: true })).toBeVisible();
+		await expect.element(page.getByRole('alert')).not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('button', { name: 'Load more downloads' }))
+			.not.toBeInTheDocument();
+		expect(api.calls('GET /api/v3/downloads/tasks').map((call) => call.query.get('page'))).toEqual([
+			'1',
+			'2',
+			'2'
+		]);
+	});
+
+	it('hides Load more downloads on an exact-page queue when has_more is false', async () => {
+		const exactPage = Array.from({ length: 100 }, (_, i) => task(`e-${i}`, { status: 'queued' }));
+		serve({ 'GET /api/v3/downloads/tasks': tasksPage(exactPage) });
+
+		await renderWithQuery(DownloadQueue, {});
+
+		await expect.element(page.getByText('100 cueing up', { exact: true })).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: 'Load more downloads' }))
+			.not.toBeInTheDocument();
 	});
 });

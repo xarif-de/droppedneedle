@@ -24,8 +24,9 @@ use crate::dispatch::DispatchOrigin;
 use crate::edition::EditionMode;
 use crate::held::store::{FileState, HeldRows};
 use crate::reason::Reason;
-use crate::requests::settle::copy_is_short;
-use crate::requests::settle::{clear_request_release, land_library_copy, relink};
+use crate::requests::settle::{
+    clear_request_release, copy_is_short, land_library_copy, push_asked_events, relink,
+};
 use crate::requests::waits;
 
 /// Tasks asked about held files per statement while clearing, well under
@@ -307,7 +308,15 @@ impl DownloadStore<'_> {
             params![task.id, ms(now), outcome.code(), log],
         )?;
         if held && let Some(key) = task.request_key() {
-            land_library_copy(self.conn, &key, &task.release_group_mbid, ms(now))?;
+            let at_ms = ms(now);
+            let (_, asked) = land_library_copy(self.conn, &key, &task.release_group_mbid, at_ms)?;
+            push_asked_events(
+                &mut self.notifications.borrow_mut(),
+                asked,
+                &key,
+                at_ms,
+                self.notify_mask,
+            );
         }
         Ok(changed > 0)
     }
@@ -606,25 +615,43 @@ pub struct ActivitySummary {
 }
 
 impl DownloadStore<'_> {
-    /// The viewer's tasks, newest first.
+    /// The viewer's tasks, active first then newest first, plus the total
+    /// count of matching visible tasks read on the same WAL snapshot.
     pub fn queue_page(
         &self,
         viewer: &Viewer,
         filter: &ListFilter,
-    ) -> Result<Vec<QueueTask>, StoreError> {
-        let offset = (filter.page.max(1) - 1) * filter.page_size;
+    ) -> Result<(Vec<QueueTask>, i64), StoreError> {
+        let offset = (filter.page.max(1) - 1).saturating_mul(filter.page_size);
+        let owner = viewer.owner_filter();
+        let status = filter.status.map(TaskStatus::as_str);
+        let release_group = filter.release_group_mbid.as_deref();
         let mut stmt = self.conn.prepare_cached(sql::QUEUE_PAGE.text())?;
-        let rows = stmt.query_map(
-            params![
-                viewer.owner_filter(),
-                filter.status.map(TaskStatus::as_str),
-                filter.release_group_mbid.as_deref(),
-                filter.page_size,
-                offset,
-            ],
-            QueueTask::from_row,
-        )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut rows = stmt.query(params![
+            owner,
+            status,
+            release_group,
+            filter.page_size,
+            offset,
+        ])?;
+        let mut tasks = Vec::new();
+        let mut total: Option<i64> = None;
+        while let Some(row) = rows.next()? {
+            if total.is_none() {
+                total = Some(row.get::<_, i64>("total_count")?);
+            }
+            tasks.push(QueueTask::from_row(row)?);
+        }
+        let total = match total {
+            Some(count) => count,
+            None if offset > 0 => self.conn.query_row(
+                sql::QUEUE_COUNT.text(),
+                params![owner, status, release_group],
+                |row| row.get(0),
+            )?,
+            None => 0,
+        };
+        Ok((tasks, total))
     }
 
     /// One task as the queue view reads it, unscoped (the caller checks

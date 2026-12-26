@@ -2,10 +2,6 @@
 //! tables (the page cache, activity, what people told Discover, the
 //! release-group map and the genres builds learned).
 
-// `sql!` joins one token per part, so a part built by a definition macro
-// is written in parentheses.
-#![allow(unused_parens, clippy::double_parens)]
-
 use droppedneedle_kernel::db::statement::ListLen;
 use droppedneedle_kernel::db::time::Millis;
 
@@ -166,14 +162,6 @@ droppedneedle_kernel::sql! {
          FROM catalog_playlist_tracks p \
          JOIN local_tracks t ON t.id = p.library_file_id AND t.availability = 'indexed' \
          WHERE p.playlist_id = ?1 ORDER BY p.position";
-    /// The library tracks person `?1` skipped within `?2` ms of their start
-    /// on a station at least `?4` times since `?3`. How a play ended is no
-    /// play count, scrobble or statistic: a station only rests such a
-    /// track.
-    pub(super) RADIO_RESTED = "SELECT local_track_id FROM media_playback_events \
-         WHERE user_id = ?1 AND ended_at >= ?3 AND came_from = 'radio' \
-         AND ended_by = 'skipped' AND listened_ms < ?2 AND local_track_id IS NOT NULL \
-         GROUP BY local_track_id HAVING COUNT(*) >= ?4";
     /// Person `?1`'s artists that sit in one of their taste groups, by
     /// MusicBrainz id lowercased.
     pub(super) RADIO_TASTE_GROUPS = "SELECT artist_mbid_lower, group_no \
@@ -272,7 +260,7 @@ droppedneedle_kernel::sql! {
     /// fours, and ones or twos. Copies of one verified recording count once
     /// per artist, at the latest rating (SQLite takes the bare `rating`
     /// from the row `MAX` picks).
-    pub(crate) SEED_RATINGS = "WITH s(rating, artist_id) AS (\
+    pub SEED_RATINGS = "WITH s(rating, artist_id) AS (\
          SELECT rating, item_id FROM catalog_user_ratings \
            WHERE user_id = ?1 AND item_kind = 'artist' \
          UNION ALL SELECT f.rating, a.album_artist_id FROM catalog_user_ratings f \
@@ -982,7 +970,9 @@ droppedneedle_kernel::sql! {
          + (not_yet_identified!("a"))
          + " THEN t.embedded_release_group_mbid END)) AS release_group_mbid, \
          t.replaygain_track_gain AS track_gain, \
-         CASE WHEN m.outcome = 'measured' THEN m.blocks END AS measured_blocks \
+         CASE WHEN m.outcome = 'measured' THEN m.blocks END AS measured_blocks, "
+         + (track_codec!("t"))
+         + " AS file_format, t.duration_seconds AS duration_seconds \
          FROM local_tracks t \
          JOIN local_albums a ON a.id = t.local_album_id \
          LEFT JOIN local_track_artists ta ON ta.local_track_id = t.id AND ta.position = 0 \
@@ -1015,6 +1005,8 @@ droppedneedle_kernel::sql! {
         release_group_mbid: Option<String>,
         track_gain: Option<f64>,
         measured_blocks: Option<Vec<u8>>,
+        file_format: Option<String>,
+        duration_seconds: Option<f64>,
     }
     /// Person `?1`'s plays of library tracks since `?2`.
     pub(super) MIX_PLAYS = "SELECT local_track_id, played_at FROM library_play_history \
@@ -1076,15 +1068,32 @@ droppedneedle_kernel::sql! {
         file_format: Option<String>,
         duration_seconds: Option<f64>,
     }
-    /// Of the people in the JSON list `?1`, each with a taste build, and
-    /// whether they have a pool build.
-    pub(super) MIXES_DUE = "SELECT b.user_id AS user_id, EXISTS (SELECT 1 \
-         FROM catalog_discover_pool_builds p WHERE p.user_id = b.user_id) AS has_pool \
-         FROM catalog_taste_builds b WHERE b.user_id IN (SELECT value FROM json_each(?1))";
+    /// Of the people in the JSON list `?1`, each with a taste build or local
+    /// listening history (for sound-backed Time-of-Day mixes), and whether
+    /// they have a pool build.
+    pub(super) MIXES_DUE = "WITH asked(u) AS (SELECT value FROM json_each(?1)) \
+         SELECT u AS user_id, EXISTS (SELECT 1 \
+             FROM catalog_discover_pool_builds p WHERE p.user_id = u) AS has_pool \
+         FROM ( \
+             SELECT b.user_id AS u FROM catalog_taste_builds b \
+             WHERE b.user_id IN (SELECT u FROM asked) \
+             UNION \
+             SELECT a.u AS u FROM asked a \
+             WHERE EXISTS (SELECT 1 FROM library_play_history h \
+                 WHERE h.user_id = a.u AND h.local_track_id IS NOT NULL) \
+         )";
     pub(super) row MixDue for [MIXES_DUE] {
         user_id: String,
         has_pool: bool,
     }
+    /// Users with stored Time-of-Day mixes or published time-mix app playlists,
+    /// read strictly from covering indexes so switching sound analysis off or on
+    /// refreshes `discover.app_lists` immediately.
+    pub(super) TIME_MIX_APP_LIST_USERS = "SELECT user_id FROM catalog_time_mixes \
+         UNION \
+         SELECT user_id FROM catalog_playlists \
+         WHERE source_ref IS NOT NULL \
+           AND substr(source_ref, 1, 23) = 'discover-list:time-mix:'";
 }
 
 /// `len` placeholders for an `IN (...)` list.
@@ -1108,7 +1117,7 @@ pub(super) fn mix_artist_tracks(rule: MineRule) -> String {
     rule.text(format!(
         "SELECT * FROM ({MIX_TRACK_SELECT}{}) WHERE artist_mbid IN (SELECT value FROM json_each(?1)) \
          OR album_artist_mbid IN (SELECT value FROM json_each(?1)) ORDER BY id",
-        rule.on("a", "id")
+        rule.on_track("t")
     ))
 }
 
@@ -1116,7 +1125,7 @@ pub(super) fn mix_artist_tracks(rule: MineRule) -> String {
 pub(super) fn mix_tracks_by_id(rule: MineRule) -> String {
     rule.text(format!(
         "SELECT * FROM ({MIX_TRACK_SELECT}{}) WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id",
-        rule.on("a", "id")
+        rule.on_track("t")
     ))
 }
 

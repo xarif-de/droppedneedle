@@ -481,6 +481,14 @@ pub(crate) async fn build_on(
     let cover_warm_jobs = Arc::new(droppedneedle_catalog::artwork::warm::CoverWarmJobs::new(
         artwork.clone(),
     ));
+    // Outbound notifications bundle built before AcquireStores so the
+    // transactional sink is constructor-injected without late-binding slots.
+    let notifications = crate::notifications::wiring::NotificationsSetup::build(
+        p,
+        queues.queue().clone(),
+        queues.clock(),
+    );
+    notifications.init_mask().await;
     // Flow outcomes (fulfilled requests among them) go to plugins and the
     // event stream.
     let acquire_stores = AcquireStores::open(
@@ -489,6 +497,7 @@ pub(crate) async fn build_on(
             plugin_host.clone(),
             p.events.clone(),
         )),
+        notifications.sink(),
     );
     let album_cleanup = Arc::new(AcquireAlbumCleanup::new(&acquire_stores));
     // Read live, so a source switch in Settings reaches the long-lived
@@ -560,6 +569,7 @@ pub(crate) async fn build_on(
     let mix_hooks = Arc::new(droppedneedle_acquire::requests::mix::MixGrantHooks::new(
         acquire.mixer.clone(),
     ));
+    let timezone_hooks = Arc::new(DiscoverTimezoneHooks(catalog_setup.discover.due.clone()));
     let (media, media_workers) = MediaSetup::build(
         p,
         auth.users.clone(),
@@ -571,6 +581,7 @@ pub(crate) async fn build_on(
         outbound.ffmpeg.clone(),
         &providers,
         mix_hooks.clone(),
+        timezone_hooks,
         playback,
         queues.clock(),
         history,
@@ -596,6 +607,7 @@ pub(crate) async fn build_on(
         &library,
         &catalog_setup,
         &acquire,
+        &notifications,
         cover_warm_jobs,
         album_cleanup,
     );
@@ -688,6 +700,7 @@ pub(crate) async fn build_on(
         settings,
         layouts,
         cards,
+        notifications,
         setup,
         jobs.clone(),
         plugins,
@@ -751,15 +764,18 @@ async fn run_startup_recovery(
 
 /// Every durable job kind that can be enqueued, so none waits with nothing to
 /// run it.
+#[allow(clippy::too_many_arguments)]
 fn build_job_handlers(
     p: &Platform,
     media: &MediaSetup,
     library: &LibrarySetup,
     catalog_setup: &CatalogSetup,
     acquire: &AcquireSetup,
+    notifications: &crate::notifications::wiring::NotificationsSetup,
     cover_warm_jobs: Arc<droppedneedle_catalog::artwork::warm::CoverWarmJobs>,
     album_cleanup: Arc<AcquireAlbumCleanup>,
 ) -> Handlers {
+    let (notify_spec, notify_handler) = notifications.job_handler();
     media
         .scrobble_jobs()
         .into_iter()
@@ -850,6 +866,7 @@ fn build_job_handlers(
             ),
         )
         .with(library_removal::SPEC, album_cleanup)
+        .with(notify_spec, notify_handler)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -866,6 +883,7 @@ fn build_settings_and_effects(
 ) -> SettingsSetup {
     let download_worker = acquire.worker.clone();
     let roots_library = library.scans.clone();
+    let sound_due = catalog_setup.discover.due.clone();
     // Each section's declared effects run after every committed change to
     // it, whoever saved it; settings routes wait for them before answering.
     let (effects, effects_runner) = Effects::new(
@@ -877,6 +895,12 @@ fn build_settings_and_effects(
             p.events.clone(),
             p.settings.live(),
             p.settings.live(),
+            Arc::new(move || {
+                let due = sound_due.clone();
+                Box::pin(async move {
+                    due.nudge_app_lists_for_sound_change().await;
+                })
+            }),
         )),
     );
     if supervisor
@@ -1040,4 +1064,18 @@ async fn prepare_web(config: &AppConfig) -> Result<Option<WebUi>, BootError> {
         ),
     }
     Ok(prepared)
+}
+
+/// Triggers a `discover.mixes` rebuild when a user's stored timezone changes.
+struct DiscoverTimezoneHooks(Arc<droppedneedle_catalog::discover::due::Due>);
+
+impl droppedneedle_media::playback::listening_routes::TimezoneHooks for DiscoverTimezoneHooks {
+    fn on_timezone_change<'a>(
+        &'a self,
+        user_id: &'a str,
+    ) -> droppedneedle_media::playback::listening::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.0.nudge_mixes(user_id).await;
+        })
+    }
 }

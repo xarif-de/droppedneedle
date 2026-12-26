@@ -942,6 +942,7 @@ fn album(artist: &str, title: &str) -> SearchTarget {
     SearchTarget {
         artist: artist.to_owned(),
         album_title: title.to_owned(),
+        release_group_mbid: String::new(),
         year: None,
         tracklist: Vec::new(),
         barcode: None,
@@ -1354,16 +1355,19 @@ class UsenetFeed:
     async def health_check(self) -> ServiceStatus:
         return ServiceStatus(status="ok")
 
-    async def search_album(self, artist_name, album_title, year=None, track_count=None, *, timeout=30.0):
+    async def search_album(
+        self, artist_name, album_title, year=None, track_count=None, *, timeout=30.0, release_group_mbid
+    ):
         if album_title == "Boom":
             raise RuntimeError("usenet feed down")
         return [
             IndexerResult(
                 source="usenet",
                 plugin=PluginSearchResult(
-                    title=f"{artist_name} - {album_title} [FLAC]",
+                    title=f"{artist_name} - {album_title} [FLAC]"
+                    + (f" {release_group_mbid}" if release_group_mbid else ""),
                     size_bytes=314572800,
-                    payload="feed-1",
+                    payload=f"feed-1:{release_group_mbid}" if release_group_mbid else "feed-1",
                     nzb_url="http://127.0.0.1:9/nzb/feed-1",
                 ),
             ),
@@ -1672,6 +1676,56 @@ async fn plugins_conform() {
         search.hits.len(),
         1,
         "a release without an NZB link is dropped"
+    );
+
+    // PluginIndexers forwards the target's release-group MBID and the helper
+    // passes it to an indexer whose signature accepts it. An older indexer
+    // without the parameter still answers when the host sends one.
+    let mut mbid_target = album("Radiohead", "In Rainbows");
+    mbid_target.release_group_mbid = "mbid-123".to_owned();
+    let with_mbid = indexers
+        .search(&IndexerQuery::Album(&mbid_target), USER)
+        .await;
+    assert!(with_mbid.complete);
+    assert_eq!(with_mbid.hits.len(), 1);
+    assert_eq!(with_mbid.hits[0].usenet.guid, "feed-1:mbid-123");
+    let older = rig
+        .host
+        .search_album(
+            "plugin:local-folder-client",
+            "Test Artist",
+            "Fixtures",
+            None,
+            None,
+            Some("mbid-old"),
+        )
+        .await;
+    assert!(older.complete);
+    assert_eq!(older.value.len(), 1);
+
+    // A plugin download source passes its target's release-group MBID too.
+    let mbid_journal = journal_with_task("t-mbid", "Radiohead", "In Rainbows").await;
+    let mbid_source = PluginDownloadSource::new(
+        rig.host.clone(),
+        "usenet".to_owned(),
+        mbid_journal.clone(),
+        ReleasePolicy {
+            usenet: UsenetPolicy::v2_defaults(),
+            ignored_terms: Vec::new(),
+            required_terms: Vec::new(),
+            auto_accept: 0.70,
+            manual_min: 0.50,
+        },
+        no_targets(&mbid_journal).await,
+    );
+    let listed = mbid_source
+        .search(&mbid_target)
+        .await
+        .expect("plugin source searches");
+    assert!(
+        listed
+            .iter()
+            .any(|candidate| candidate.view.title.contains("mbid-123"))
     );
 
     let boom = album("Radiohead", "Boom");
@@ -4260,6 +4314,7 @@ async fn soulseek_and_usenet_enforce_ignored_terms_required_terms_and_max_size_m
     let target = SearchTarget {
         artist: "Portishead".to_owned(),
         album_title: "Dummy".to_owned(),
+        release_group_mbid: String::new(),
         year: Some(1994),
         tracklist: Vec::new(),
         barcode: None,

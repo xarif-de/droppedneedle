@@ -127,8 +127,13 @@ pub static MIGRATIONS: &[Migration<'static>] = &[
     migration!(237, "0237_css_theme_sharing.sql"),
     migration!(238, "0238_playlist_track_batches.sql"),
     migration!(239, "0239_acquire_held_audio_specs.sql"),
-    migration!(240, "0240_per_track_libraries.sql"),
-    migration!(241, "0241_unheld_songs.sql"),
+    migration!(240, "0240_notifications.sql"),
+    migration!(241, "0241_acquire_held_tags_unsupported.sql"),
+    migration!(242, "0242_playlist_missing_album_index.sql"),
+    migration!(243, "0243_import_request_batches.sql"),
+    migration!(244, "0244_sound_engine_unleashed.sql"),
+    migration!(245, "0245_per_track_libraries.sql"),
+    migration!(246, "0246_unheld_songs.sql"),
 ];
 
 /// The stamp of a database made by the migration chain the baseline

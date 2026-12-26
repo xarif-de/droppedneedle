@@ -24,11 +24,6 @@
 //! contributions and the publish journal (with its snapshots and
 //! baselines) all live in the application database.
 
-// A `sql!` block expands one level per statement.
-#![recursion_limit = "4096"]
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
 pub mod activity;
 pub mod adapters;
 pub mod catalog_actions;

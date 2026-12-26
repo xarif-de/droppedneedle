@@ -4,10 +4,12 @@
 	import { browser } from '$app/environment';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
 	import { queueMenuItems } from '$lib/features/player/state/queueMenu';
+	import { soundTrackMenuItems } from '$lib/features/sound/state/soundMenu';
 	import { toastStore } from '$lib/stores/toast';
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import { setQueueMutationToastsSuppressed } from '$lib/features/player/state/playerUtils';
 	import { deckFocus } from '$lib/features/player/state/deckFocus.svelte';
+	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
 	import { withBasePath } from '$lib/utils/basePath';
 	import { libraryAlbumHref } from '$lib/utils/entityRoutes';
 	import { count, formatBytes } from '$lib/utils/formatting';
@@ -95,13 +97,30 @@
 		}, waitMs);
 	}
 
+	const integrations = useIntegrationStatus();
+	const soundAnalysisEnabled = $derived(integrations.current.sound_analysis);
+	const crateSeedTrackId = $derived(
+		soundAnalysisEnabled &&
+			playerStore.nowPlaying?.sourceType === 'local' &&
+			playerStore.nowPlaying.trackSourceId
+			? playerStore.nowPlaying.trackSourceId
+			: undefined
+	);
+	const crateTunedTo = $derived(
+		crateSeedTrackId ? (playerStore.nowPlaying?.trackName ?? null) : null
+	);
+
 	const recentQuery = getLocalRecentV3Query(() => 20);
 	const rediscoverQuery = getLocalAlbumsV3Query(() => ({
 		limit: 20,
 		sort: 'rediscover',
 		order: 'asc'
 	}));
-	const suggestionsQuery = getLocalSuggestionsV3Query(() => eraDecade);
+	const suggestionsQuery = getLocalSuggestionsV3Query(
+		() => eraDecade,
+		undefined,
+		() => crateSeedTrackId
+	);
 	// When the crate was last answered, with a mix or an error: the countdown runs from there.
 	const crateAnsweredAt = $derived(
 		Math.max(suggestionsQuery.dataUpdatedAt, suggestionsQuery.errorUpdatedAt)
@@ -144,20 +163,23 @@
 	let deckHeight = $state(0);
 
 	function crateToQueueItem(t: CrateTrack): QueueItem {
+		const coverUrl = crateCoverUrl(t);
 		return {
 			trackSourceId: t.track_file_id,
 			trackName: t.title,
 			artistName: t.artist_name,
 			artistId: t.artist_id ?? undefined,
-			trackNumber: 0,
-			discNumber: 1,
+			trackNumber: t.track_number ?? 0,
+			discNumber: t.disc_number ?? 1,
 			albumId: t.album_mbid ?? t.album_id,
 			albumName: t.album_name,
-			coverUrl: crateCoverUrl(t),
+			coverUrl,
 			sourceType: 'local',
 			format: (t.format ?? '').toLowerCase(),
 			duration: t.duration_seconds ?? undefined,
-			playedFrom: { kind: 'library' }
+			playedFrom: { kind: 'library' },
+			localAlbumId: t.album_id,
+			artMissing: !coverUrl
 		};
 	}
 
@@ -181,7 +203,17 @@
 			void suggestionsQuery.refetch();
 			return [crateToQueueItem(t)];
 		};
-		return queueMenuItems(take, { nextFirst: true, library: true });
+		return [
+			...queueMenuItems(take, { nextFirst: true, library: true }),
+			...soundTrackMenuItems(t.track_file_id, integrations.current.sound_analysis, {
+				title: t.title,
+				artist_name: t.artist_name,
+				album_id: t.album_id,
+				album_title: t.album_name || null,
+				art_missing: !crateCoverUrl(t),
+				duration_seconds: t.duration_seconds ?? null
+			})
+		];
 	}
 
 	async function playAlbum(album: SpinAlbum, shuffle = false) {
@@ -348,6 +380,7 @@
 			<Turntable
 				stats={plateStats}
 				{reducedMotion}
+				{soundAnalysisEnabled}
 				onDropPlay={playCrateTrack}
 				onDropAlbum={(a) => playAlbum(a)}
 				onPlayAll={playAll}
@@ -370,6 +403,7 @@
 					refreshNonce={crateAnsweredAt}
 					refreshIntervalMs={CRATE_REFRESH_MS}
 					{upcomingCount}
+					tunedTo={crateTunedTo}
 					onRefresh={() => suggestionsQuery.refetch()}
 					onPlay={playCrateTrack}
 					onQueue={queueCrateTrack}

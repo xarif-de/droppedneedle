@@ -6,10 +6,6 @@
 //! their task finishes or their album reaches the library, linking rows to
 //! a new download, and the sweep that finds rows left behind.
 
-// `sql!` joins one token per part, so a part built by a definition macro
-// is written in parentheses.
-#![allow(unused_parens, clippy::double_parens)]
-
 use droppedneedle_kernel::db::statement::ListLen;
 
 use super::sqlite::HistoryOrder;
@@ -305,7 +301,49 @@ droppedneedle_kernel::sql! {
     /// The album's watch (`?1`) is fulfilled, with outcome `?2` at `?3`.
     pub(crate) FULFIL_WATCH = "UPDATE wanted_watches SET state = 'fulfilled', \
              last_outcome = ?2, last_checked_at = ?3, new_candidate_count = 0 \
-         WHERE release_group_mbid_lower = lower(?1)";
+         WHERE release_group_mbid_lower = lower(?1) AND state = 'watching' \
+         RETURNING user_id, artist_name, album_title, release_group_mbid_lower";
+    pub(crate) row FulfilledWatch for [FULFIL_WATCH] {
+        user_id: String,
+        artist_name: String,
+        album_title: String,
+        release_group_mbid_lower: String,
+    }
+    /// Prior link state of request `?1` before linking a download task.
+    pub(crate) PRIOR_LINK_INFO = "SELECT origin, download_task_id, user_id, artist_name, album_title \
+         FROM request_history WHERE musicbrainz_id_lower = ?1";
+    pub(crate) row PriorLinkInfo for [PRIOR_LINK_INFO] {
+        origin: String,
+        download_task_id: Option<String>,
+        user_id: Option<String>,
+        artist_name: String,
+        album_title: String,
+    }
+    /// Metadata for building a notification from request `?1`.
+    pub(crate) REQUEST_NOTIFY_INFO = "SELECT request_kind, origin, artist_name, album_title, \
+         track_title, track_release_group_mbid, user_id, requested_by_name \
+         FROM request_history WHERE musicbrainz_id_lower = ?1";
+    pub(crate) row RequestNotifyInfo for [REQUEST_NOTIFY_INFO] {
+        request_kind: String,
+        origin: String,
+        artist_name: String,
+        album_title: String,
+        track_title: Option<String>,
+        track_release_group_mbid: Option<String>,
+        user_id: Option<String>,
+        requested_by_name: Option<String>,
+    }
+    /// Non-dismissed requesters (primary owner and co-requesters) of request `?1`.
+    pub(crate) ACTIVE_REQUESTERS = "SELECT uid FROM ( \
+             SELECT user_id AS uid FROM request_history \
+             WHERE musicbrainz_id_lower = ?1 AND user_id IS NOT NULL \
+             UNION \
+             SELECT user_id AS uid FROM request_history_requesters \
+             WHERE musicbrainz_id_lower = ?1 \
+         ) WHERE NOT EXISTS ( \
+             SELECT 1 FROM request_history_dismissals d \
+             WHERE d.musicbrainz_id_lower = ?1 AND d.user_id = uid \
+         )";
     /// Link one row (`?1`) to a new download (`?2`) behind the optional
     /// generation guard `?3`. Only a row a download may serve moves; it
     /// then reads downloading.
@@ -742,6 +780,10 @@ droppedneedle_kernel::sql! {
          WHERE t.download_task_id = d.id AND d.user_id = ?1 AND t.availability = 'indexed'";
     /// Owned tracks of several release groups, by recording.
     family MIX_LIBRARY_FILES = mix_library_files;
+    /// User `?1`'s playlists imported from ListenBrainz, as
+    /// `(source_ref, id)`. Range predicate uses `idx_catalog_playlists_user_source_ref`.
+    pub(crate) LISTENBRAINZ_IMPORTS = "SELECT source_ref, id FROM catalog_playlists \
+         WHERE user_id = ?1 AND source_ref >= 'listenbrainz:' AND source_ref < 'listenbrainz;'";
     /// Users with a live ListenBrainz link.
     pub(crate) LISTENBRAINZ_USERS = "SELECT user_id FROM user_connections \
          WHERE service = 'listenbrainz' AND enabled = 1 ORDER BY user_id";
@@ -804,17 +846,17 @@ droppedneedle_kernel::sql! {
     fragment CARD_REQUEST = "h.musicbrainz_id_lower = i.item_key \
          AND h.request_kind = b.request_kind AND h.generation = i.request_generation \
          AND h.user_id = b.user_id";
-    /// The playlist batches with an item whose request waits for approval,
-    /// oldest first: the approval cards. Driven from `request_history` so
-    /// SQLite seeks `status = 'awaiting_approval'` then `item_key` even
-    /// without `sqlite_stat1`.
+    /// The playlist and import batches with an item whose request waits for
+    /// approval, oldest first: the approval cards. Driven from
+    /// `request_history` so SQLite seeks `status = 'awaiting_approval'` then
+    /// `item_key` even without `sqlite_stat1`.
     pub(crate) WAITING_CARDS = "SELECT DISTINCT b.id AS batch_id, b.source, b.request_kind, \
          b.name, b.created_at, COALESCE(u.display_name, u.username, '') AS requester_name \
          FROM request_history h \
          CROSS JOIN acquire_discovery_batch_items i ON i.item_key = h.musicbrainz_id_lower \
          JOIN acquire_discovery_batches b ON b.id = i.batch_id \
          LEFT JOIN auth_users u ON u.id = b.user_id \
-         WHERE h.status = 'awaiting_approval' AND b.source = 'playlist' \
+         WHERE h.status = 'awaiting_approval' AND b.source IN ('playlist', 'import') \
            AND i.outcome = 'requested' AND h.request_kind = b.request_kind \
            AND h.generation = i.request_generation AND h.user_id = b.user_id \
          ORDER BY b.created_at, b.id";
@@ -827,8 +869,8 @@ droppedneedle_kernel::sql! {
         created_at: i64,
         requester_name: String,
     }
-    /// Playlist batch `?1`'s items whose requests wait for approval, in
-    /// the press's order, each with its request's generation.
+    /// Playlist or import batch `?1`'s items whose requests wait for approval,
+    /// in the press's order, each with its request's generation.
     pub(crate) CARD_ITEMS = "SELECT CASE WHEN b.request_kind = 'track' \
              THEN lower(COALESCE(i.recording_mbid, '')) \
              ELSE lower(i.release_group_mbid) END AS musicbrainz_id, \
@@ -836,7 +878,7 @@ droppedneedle_kernel::sql! {
          i.album_name, i.artist_name, i.track_title, i.song_count, h.generation \
          FROM acquire_discovery_batch_items i JOIN acquire_discovery_batches b ON b.id = i.batch_id \
          JOIN request_history h ON " + CARD_REQUEST + " \
-         WHERE i.batch_id = ?1 AND b.source = 'playlist' AND i.outcome = 'requested' \
+         WHERE i.batch_id = ?1 AND b.source IN ('playlist', 'import') AND i.outcome = 'requested' \
            AND h.status = 'awaiting_approval' \
          ORDER BY i.added_at, i.rowid";
     /// One item waiting on an approval card.
@@ -856,7 +898,7 @@ droppedneedle_kernel::sql! {
          FROM request_history h \
          CROSS JOIN acquire_discovery_batch_items i ON i.item_key = h.musicbrainz_id_lower \
          JOIN acquire_discovery_batches b ON b.id = i.batch_id \
-         WHERE h.status = 'awaiting_approval' AND b.source = 'playlist' \
+         WHERE h.status = 'awaiting_approval' AND b.source IN ('playlist', 'import') \
            AND i.outcome = 'requested' AND h.request_kind = b.request_kind \
            AND h.generation = i.request_generation AND h.user_id = b.user_id";
     /// Drop item `?2` (`item_key`) from batch `?1`.

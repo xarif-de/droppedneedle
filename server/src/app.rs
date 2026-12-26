@@ -76,7 +76,7 @@ use droppedneedle_auth::session::{
     event_stream, middleware::require_session, rate_limit::rate_limit,
 };
 use droppedneedle_catalog::{
-    artwork, collections, discover, local, metadata, search, version, wrapped, youtube,
+    artwork, collections, discover, local, metadata, search, sound, version, wrapped, youtube,
 };
 use droppedneedle_compat::{
     http::{canonicalize_case, preflight, stamp_cors},
@@ -215,6 +215,12 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
             state.layouts.clone()
         })
         .area(crate::cards::wiring::routes(), |state| state.cards.clone())
+        .area(crate::notifications::wiring::settings_routes(), |state| {
+            (state.notifications.clone(), state.settings.clone())
+        })
+        .area(crate::notifications::wiring::routes(), |state| {
+            state.notifications.clone()
+        })
         .area(droppedneedle_plugins::wiring::routes(), |state| {
             state.plugins.clone()
         })
@@ -252,6 +258,7 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
             state.catalog.local.clone()
         })
         .area(discover::routes(), |state| state.catalog.discover.clone())
+        .area(sound::routes(), |state| state.catalog.sound.clone())
         .area(collections::routes(), |state| {
             state.catalog.collections.clone()
         })

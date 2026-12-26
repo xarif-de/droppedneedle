@@ -1315,6 +1315,7 @@ async fn a_wrong_album_copy_the_search_review_took_is_passed_over() {
     let target = SearchTarget {
         artist: "Artist".to_owned(),
         album_title: "Album".to_owned(),
+        release_group_mbid: String::new(),
         year: None,
         tracklist: Vec::new(),
         barcode: None,
@@ -1675,6 +1676,7 @@ async fn album_search_finds_the_same_title_with_different_punctuation() {
     let target = SearchTarget {
         artist: "Artist".to_owned(),
         album_title: "Album 1959–1986".to_owned(),
+        release_group_mbid: String::new(),
         year: Some(2024),
         tracklist: ["Alpha", "Beta"]
             .into_iter()
@@ -1805,6 +1807,7 @@ async fn soulseek_picks_follow_the_saved_quality_policy() {
     let target = SearchTarget {
         artist: "Artist".to_owned(),
         album_title: "Album".to_owned(),
+        release_group_mbid: String::new(),
         year: None,
         tracklist: Vec::new(),
         barcode: None,
@@ -1869,6 +1872,7 @@ async fn soulseek_counts_only_readable_files_as_audio() {
     let target = SearchTarget {
         artist: "Artist".to_owned(),
         album_title: "Album".to_owned(),
+        release_group_mbid: String::new(),
         year: None,
         tracklist: Vec::new(),
         barcode: None,
@@ -2640,8 +2644,9 @@ async fn search_cache_reuses_complete_non_empty_results_until_ttl_and_skips_empt
 
 #[tokio::test]
 async fn self_titled_album_keeps_year_at_rung_zero_and_bounds_unyeared_fallback() {
-    // With year: rung 0 and 1 carry the year with default limits; un-yeared
-    // fallback carries bounded limits (30 responses / 2,000 files).
+    // Wire-level check: yeared rungs omit limits while the un-yeared fallback
+    // serializes bounded limits (30 responses / 2,000 files). Pure rung
+    // matrices (including no-year self-titled) live in `slskd::query::tests`.
     let mock = MockSlskd::start().await.expect("mock starts");
     mock.script_responses(Vec::new());
     mock.script_query("Weezer Weezer", vec![album_peer("alice", "flac")]);
@@ -2656,22 +2661,6 @@ async fn self_titled_album_keeps_year_at_rung_zero_and_bounds_unyeared_fallback(
         ["Weezer Weezer 2016", "*eezer Weezer 2016", "Weezer Weezer"]
     );
     assert_eq!(mock.search_limits(), [None, None, Some((30, 2_000))]);
-
-    // Without year: every self-titled rung is bounded.
-    let no_year_mock = MockSlskd::start().await.expect("mock starts");
-    no_year_mock.script_responses(Vec::new());
-    let no_year_repo = repository(&no_year_mock);
-    let empty = no_year_repo
-        .search_album("Weezer", "Weezer", None)
-        .await
-        .expect("search succeeds");
-    assert!(empty.is_empty());
-    let limits = no_year_mock.search_limits();
-    assert!(!limits.is_empty());
-    assert!(
-        limits.iter().all(|limit| *limit == Some((30, 2_000))),
-        "self-titled without year must bound every rung: {limits:?}"
-    );
 }
 
 #[tokio::test]
@@ -2710,6 +2699,7 @@ async fn ladder_escalates_when_rung_zero_has_only_blocklisted_or_zero_coverage_f
     let target = SearchTarget {
         artist: "Artist".to_owned(),
         album_title: "Album 1959–1986".to_owned(),
+        release_group_mbid: String::new(),
         year: Some(2024),
         tracklist: ["Alpha", "Beta"]
             .into_iter()
@@ -2786,6 +2776,7 @@ async fn ladder_does_not_run_artist_only_when_title_rung_has_viable_partial() {
     let target = SearchTarget {
         artist: "Artist".to_owned(),
         album_title: "Album".to_owned(),
+        release_group_mbid: String::new(),
         year: None,
         tracklist: (1..=11)
             .map(|n| ExpectedTrack {
@@ -3143,6 +3134,7 @@ async fn slskd_enqueue_500_peer_errors_map_to_peer_offline_without_catching_clie
 
     for body in [
         "User alice appears to be offline",
+        "Failed to connect to user alice: Failed to establish a direct or indirect message connection to alice",
         "User is offline",
         "Peer is not connected",
         "User is not connected",
@@ -3164,6 +3156,8 @@ async fn slskd_enqueue_500_peer_errors_map_to_peer_offline_without_catching_clie
         "The Soulseek client is not connected",
         "Not connected to the Soulseek network",
         "The server connection must be connected and logged in",
+        "The wait timed out after 5000 milliseconds",
+        "Failed to connect to user alice: The Soulseek client is not connected",
     ] {
         let client = SlskdClient::new(Fixed500Http(body.to_owned()));
         let err = client

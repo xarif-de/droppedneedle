@@ -4,9 +4,9 @@
 import {
 	AudioLines,
 	AtSign,
+	Bell,
 	Eye,
 	History,
-	Radio,
 	Share2,
 	Smartphone,
 	Star,
@@ -31,6 +31,8 @@ import {
 	Waypoints
 } from 'lucide-svelte';
 import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
+import LastFmIcon from '$lib/media/icons/LastFmIcon.svelte';
+import ListenBrainzIcon from '$lib/media/icons/ListenBrainzIcon.svelte';
 import NavidromeIcon from '$lib/media/icons/NavidromeIcon.svelte';
 import PlexIcon from '$lib/media/icons/PlexIcon.svelte';
 import SpotifyIcon from '$lib/media/icons/SpotifyIcon.svelte';
@@ -54,7 +56,10 @@ export const PROFILE_SECTION_CODE: Record<ProfileSectionId, SectionCode> = {
 	appearance: { line: 'How DroppedNeedle looks for you, on every device.', icon: SunMoon },
 	discover: { line: 'What gets picked for you, and when.', icon: Compass },
 	scrobbling: { line: 'Where your plays go, and who sees them.', icon: RadioTower },
-	accounts: { line: 'Your own login on each service, so plays count as you.', icon: Link2 },
+	accounts: {
+		line: 'Your own login on each service and where alerts go.',
+		icon: Link2
+	},
 	apps: { line: 'Music apps you use, and links you have given out.', icon: Waypoints },
 	music: { line: 'What you can play, and how ratings work.', icon: Library }
 };
@@ -89,7 +94,8 @@ const SEARCH: Record<ProfileBlockId, SearchBlock> = {
 			['Use my CSS'],
 			['Live preview'],
 			['Save as theme', 'css themes presets saved'],
-			['Shared themes', 'share unshare fork']
+			['Shared themes', 'share unshare fork'],
+			['Theme packages', 'export import package json']
 		]
 	},
 	'discover-sections': {
@@ -121,13 +127,13 @@ const SEARCH: Record<ProfileBlockId, SearchBlock> = {
 	},
 	'my-listenbrainz': {
 		label: 'ListenBrainz',
-		icon: RadioTower,
+		icon: ListenBrainzIcon,
 		words: 'scrobble scrobbling link token account recommendations',
 		settings: [['Scrobble to ListenBrainz'], ['User token'], ['Also import my listening history']]
 	},
 	'my-lastfm': {
 		label: 'Last.fm',
-		icon: Radio,
+		icon: LastFmIcon,
 		words: 'scrobble scrobbling link account now playing lastfm',
 		settings: [['Scrobble to Last.fm'], ['Last.fm API key', 'shared secret']]
 	},
@@ -139,7 +145,7 @@ const SEARCH: Record<ProfileBlockId, SearchBlock> = {
 	},
 	'navidrome-scrobbles': {
 		label: 'Navidrome sends them',
-		icon: AudioLines,
+		icon: NavidromeIcon,
 		words: 'navidrome scrobbles external twice handle'
 	},
 	'now-playing': {
@@ -173,6 +179,20 @@ const SEARCH: Record<ProfileBlockId, SearchBlock> = {
 		label: 'Spotify',
 		icon: SpotifyIcon,
 		words: 'playlists liked songs import sync account link'
+	},
+	'my-notifications': {
+		label: 'Notifications',
+		icon: Bell,
+		words: 'ntfy discord alerts push notify webhook topic',
+		settings: [
+			['ntfy topic'],
+			['Discord webhook'],
+			['Request ready'],
+			['Request failed'],
+			['Request approved or declined'],
+			['Wanted album arrived'],
+			['Followed artist release queued']
+		]
 	},
 	'my-app-passwords': {
 		label: 'App-passwords',

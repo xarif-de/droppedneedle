@@ -27,7 +27,7 @@ use crate::local::view::sql::{MineRule, ViewLead, ViewRule, hydrate_track_page};
 
 droppedneedle_kernel::sql_choice! {
     /// Whether residual rules require every rule to match or any rule to match.
-    pub(crate) enum MatchMode {
+    pub enum MatchMode {
         All,
         Any,
     }
@@ -35,7 +35,7 @@ droppedneedle_kernel::sql_choice! {
 
 droppedneedle_kernel::sql_choice! {
     /// How residual track rules combine: flat all/any, or all-of-any / any-of-all clauses.
-    pub(crate) enum TrackMatch {
+    pub enum TrackMatch {
         All,
         Any,
         AllOfAny,
@@ -45,7 +45,7 @@ droppedneedle_kernel::sql_choice! {
 
 droppedneedle_kernel::sql_choice! {
     /// Positive seed arm for capped-driver probing (`LIMIT 5001`).
-    pub(crate) enum TrackSeedProbe {
+    pub enum TrackSeedProbe {
         Favorite,
         Rating,
         Artist,
@@ -55,12 +55,13 @@ droppedneedle_kernel::sql_choice! {
         Recent,
         Added,
         AlbumArtist,
+        SoundTag,
     }
 }
 
 droppedneedle_kernel::sql_choice! {
     /// Album-cover order for saved playlist summaries: the four index orders.
-    pub(crate) enum CoverSort {
+    pub enum CoverSort {
         Title,
         DateAdded,
         Artist,
@@ -70,7 +71,7 @@ droppedneedle_kernel::sql_choice! {
 
 impl CoverSort {
     /// The cover order's equivalent summary order.
-    pub(crate) const fn to_summary_sort(self) -> SummarySort {
+    pub const fn to_summary_sort(self) -> SummarySort {
         match self {
             Self::Title => SummarySort::Title,
             Self::DateAdded => SummarySort::DateAdded,
@@ -83,7 +84,7 @@ impl CoverSort {
 droppedneedle_kernel::sql_choice! {
     /// Orders a saved smart playlist summary can take: the four cover orders
     /// plus a limited playlist's personal order.
-    pub(crate) enum SummarySort {
+    pub enum SummarySort {
         Title,
         DateAdded,
         Artist,
@@ -95,7 +96,7 @@ droppedneedle_kernel::sql_choice! {
 }
 
 impl SummarySort {
-    pub(crate) const fn smart(self) -> SmartSort {
+    pub const fn smart(self) -> SmartSort {
         match self {
             Self::Title => SmartSort::Title,
             Self::DateAdded => SmartSort::DateAdded,
@@ -111,7 +112,7 @@ impl SummarySort {
 droppedneedle_kernel::sql_choice! {
     /// Orders a rule-filtered track page takes: every library track order plus
     /// the caller's own plays, stars and last play.
-    pub(crate) enum SmartSort {
+    pub enum SmartSort {
         ServerPlays,
         Title,
         DateAdded,
@@ -127,7 +128,7 @@ droppedneedle_kernel::sql_choice! {
 
 impl SmartSort {
     /// The base library order, or `None` for a personal order.
-    pub(crate) const fn base(self) -> Option<TrackSort> {
+    pub const fn base(self) -> Option<TrackSort> {
         match self {
             Self::ServerPlays => Some(TrackSort::ServerPlays),
             Self::Title => Some(TrackSort::Title),
@@ -157,10 +158,10 @@ impl From<TrackSort> for SmartSort {
 
 droppedneedle_kernel::sql_choice! {
     /// Packs track page dimensions to stay within `sql!`'s 4-parameter builder limit.
-    pub(crate) struct SmartTrackShape {
-        pub(crate) mode: TrackMatch,
-        pub(crate) descending: bool,
-        pub(crate) after_cursor: bool,
+    pub struct SmartTrackShape {
+        pub mode: TrackMatch,
+        pub descending: bool,
+        pub after_cursor: bool,
     }
 }
 
@@ -168,7 +169,7 @@ droppedneedle_kernel::sql! {
     /// Resolve referenced artist identifiers through live rows, merged aliases,
     /// and direct `retired_into_artist_id` pointers in one batched read.
     /// Binds one JSON array of artist identifiers.
-    pub(crate) CURRENT_ARTISTS = "WITH resolved(asked_id, live_id) AS ( \
+    pub CURRENT_ARTISTS = "WITH resolved(asked_id, live_id) AS ( \
         SELECT q.value, COALESCE( \
             (SELECT a.id FROM local_artists a \
              WHERE a.id = q.value AND a.retired_into_artist_id IS NULL), \
@@ -185,7 +186,7 @@ droppedneedle_kernel::sql! {
     LEFT JOIN local_artists a ON a.id = r.live_id";
 
     /// Resolved artist row returned by [`CURRENT_ARTISTS`].
-    pub(crate) row ResolvedArtist for [CURRENT_ARTISTS] {
+    pub row ResolvedArtist for [CURRENT_ARTISTS] {
         asked_id: String,
         live_id: Option<String>,
         display_name: Option<String>,
@@ -202,7 +203,7 @@ droppedneedle_kernel::sql! {
     /// `s_artist` JSON, `s_genre` JSON, `s_year` JSON, `s_plays` JSON,
     /// `user_id`, `s_plays` JSON, `s_recent` JSON, `user_id`, `s_added` JSON,
     /// `s_album_artist` JSON, `s_album_artist` JSON, `residual` JSON.
-    pub(crate) fragment TRACK_SEED_WITH = "WITH \
+    pub fragment TRACK_SEED_WITH = "WITH \
         seed(track_id) AS MATERIALIZED ( \
             SELECT fav.item_id \
             FROM catalog_user_favorites fav \
@@ -270,6 +271,15 @@ droppedneedle_kernel::sql! {
                 ON lb2.local_artist_id = ab2.value \
             CROSS JOIN local_tracks tc INDEXED BY idx_local_tracks_album_order \
                 ON tc.local_album_id = lb2.local_album_id \
+            UNION \
+            SELECT st.local_track_id \
+            FROM json_each(?) stg \
+            CROSS JOIN library_track_sound_tags st INDEXED BY idx_library_track_sound_tags_lookup \
+                ON st.analysis_version = CAST(json_extract(stg.value, '$.n1') AS INTEGER) \
+               AND st.tag_slug = json_extract(stg.value, '$.s') \
+            CROSS JOIN local_tracks st_t \
+                ON st_t.id = st.local_track_id \
+               AND st_t.stat_revision = st.stat_revision \
         ), \
         residual_rules(g, k, op, n1, n2, s) AS MATERIALIZED ( \
             SELECT \
@@ -285,7 +295,7 @@ droppedneedle_kernel::sql! {
 
     /// Catalog CTE: materializes `residual_rules` once per query without a
     /// seed CTE. Binds: `residual` JSON.
-    pub(crate) fragment TRACK_CATALOG_WITH = "WITH \
+    pub fragment TRACK_CATALOG_WITH = "WITH \
         residual_rules(g, k, op, n1, n2, s) AS MATERIALIZED ( \
             SELECT \
                 CAST(json_extract(value, '$.g') AS INTEGER), \
@@ -300,7 +310,7 @@ droppedneedle_kernel::sql! {
 
     /// Optional effective-favourites predicate for `Catalog` queries that do
     /// not already join `FAVORITE_TRACKS`. Binds `user_id` twice or NULL twice.
-    pub(crate) fragment EFFECTIVE_FAV_PRED = " AND (? IS NULL OR EXISTS ( \
+    pub fragment EFFECTIVE_FAV_PRED = " AND (? IS NULL OR EXISTS ( \
         SELECT 1 FROM catalog_user_favorites ef \
         WHERE ef.user_id = ? AND ef.item_kind = 'track' AND ef.item_id = t.id \
     ))";
@@ -325,7 +335,7 @@ droppedneedle_kernel::sql! {
 
     /// Seeded live-track count used by the single-rule complement fast-path
     /// for saved smart playlist summaries.
-    pub(crate) SMART_PLAYLIST_SEEDED_COUNT = TRACK_SEED_WITH
+    pub SMART_PLAYLIST_SEEDED_COUNT = TRACK_SEED_WITH
         + "SELECT COUNT(*) \
         FROM seed \
         CROSS JOIN local_tracks t ON t.id = seed.track_id AND +t.availability = 'indexed' \
@@ -336,7 +346,7 @@ droppedneedle_kernel::sql! {
     family SMART_PLAYLIST_SUMMARY_SEEDED = smart_playlist_summary_seeded;
 
     /// Row returned by [`SMART_PLAYLIST_SUMMARY_SEEDED`].
-    pub(crate) row SmartPlaylistSummaryRow for family [smart_playlist_summary_seeded] {
+    pub row SmartPlaylistSummaryRow for family [smart_playlist_summary_seeded] {
         row_kind: i64,
         track_count: i64,
         cover_url: Option<String>,
@@ -350,7 +360,7 @@ droppedneedle_kernel::sql! {
     family SMART_PLAYLIST_CATALOG_COUNT = smart_playlist_catalog_count;
 
     /// Row returned by [`SMART_PLAYLIST_CATALOG_COUNT`].
-    pub(crate) row SmartPlaylistCount for family [smart_playlist_catalog_count] {
+    pub row SmartPlaylistCount for family [smart_playlist_catalog_count] {
         track_count: i64,
         seconds: i64,
     }
@@ -361,14 +371,14 @@ droppedneedle_kernel::sql! {
     family SMART_PLAYLIST_CATALOG_COVERS = smart_playlist_catalog_covers;
 
     /// Row returned by [`SMART_PLAYLIST_CATALOG_COVERS`].
-    pub(crate) row SmartPlaylistCoverRow for family [smart_playlist_catalog_covers] {
+    pub row SmartPlaylistCoverRow for family [smart_playlist_catalog_covers] {
         cover_url: Option<String>,
         album_id: String,
         release_group_mbid: Option<String>,
     }
 
     /// Letter counts returned by the smart track letters families.
-    pub(crate) row SmartLetterCount for family [
+    pub row SmartLetterCount for family [
         smart_track_seeded_letters_like,
         smart_track_seeded_letters_words,
         smart_track_catalog_letters_like,
@@ -380,7 +390,7 @@ droppedneedle_kernel::sql! {
 }
 
 /// Capped (`LIMIT 5001`) covering-index probe for one positive track seed arm.
-pub(crate) fn track_seed_probe(probe: TrackSeedProbe) -> String {
+pub fn track_seed_probe(probe: TrackSeedProbe) -> String {
     match probe {
         TrackSeedProbe::Favorite => "SELECT COUNT(*) FROM ( \
             SELECT fav.item_id \
@@ -454,6 +464,13 @@ pub(crate) fn track_seed_probe(probe: TrackSeedProbe) -> String {
             CROSS JOIN local_tracks tc INDEXED BY idx_local_tracks_album_order \
                 ON tc.local_album_id = lb2.local_album_id \
             WHERE lb2.local_artist_id = ? \
+            LIMIT 5001 \
+        )"
+        .to_owned(),
+        TrackSeedProbe::SoundTag => "SELECT COUNT(*) FROM ( \
+            SELECT st.local_track_id \
+            FROM library_track_sound_tags st INDEXED BY idx_library_track_sound_tags_lookup \
+            WHERE st.analysis_version = ? AND st.tag_slug = ? \
             LIMIT 5001 \
         )"
         .to_owned(),
@@ -532,6 +549,13 @@ fn track_rule_pred() -> &'static str {
         WHEN 'lossless' THEN ((instr(r.s, ',' || LOWER(",
         track_codec!("t"),
         ") || ',') > 0) = r.n1) \
+        WHEN 'sound_tag' THEN (r.n2 > 0 AND (EXISTS ( \
+            SELECT 1 FROM library_track_sound_tags st_r \
+            WHERE st_r.local_track_id = t.id \
+              AND st_r.analysis_version = r.n2 \
+              AND st_r.tag_slug = r.s \
+              AND st_r.stat_revision = t.stat_revision \
+        ) = r.n1)) \
         ELSE 0 \
     END"
     )
@@ -584,7 +608,7 @@ fn rating_sort_join() -> &'static str {
 }
 
 /// The join a personal or base track order needs, in the slot after the seed row.
-pub(crate) fn smart_sort_join(sort: SmartSort, seeded: bool) -> &'static str {
+pub fn smart_sort_join(sort: SmartSort, seeded: bool) -> &'static str {
     match sort {
         SmartSort::Plays | SmartSort::LastPlayed => plays_sort_join(seeded),
         SmartSort::Rating => rating_sort_join(),
@@ -593,7 +617,7 @@ pub(crate) fn smart_sort_join(sort: SmartSort, seeded: bool) -> &'static str {
 }
 
 /// The keys of one smart order. Personal orders break ties by title then id.
-pub(crate) fn smart_sort_keys(sort: SmartSort, descending: bool) -> Vec<OrderKey> {
+pub fn smart_sort_keys(sort: SmartSort, descending: bool) -> Vec<OrderKey> {
     match sort {
         SmartSort::Plays => vec![
             ("COALESCE(up.plays, 0)", descending),
@@ -620,12 +644,7 @@ pub(crate) fn smart_sort_keys(sort: SmartSort, descending: bool) -> Vec<OrderKey
 /// The binds a personal sort join consumes: the user, and the snapshot clock
 /// for play-history orders (twice per seeded track for the count and last
 /// played subqueries).
-pub(crate) fn smart_sort_binds(
-    sort: SmartSort,
-    user_id: &str,
-    at_ms: i64,
-    seeded: bool,
-) -> Vec<Value> {
+pub fn smart_sort_binds(sort: SmartSort, user_id: &str, at_ms: i64, seeded: bool) -> Vec<Value> {
     match sort {
         SmartSort::Plays | SmartSort::LastPlayed => {
             let pair = || [Value::Text(user_id.to_owned()), Value::Integer(at_ms)];
@@ -801,7 +820,7 @@ fn catalog_top(
     catalog_walk_inner(shape, sort, lead, text)
 }
 
-pub(crate) fn smart_track_seeded_page_like(
+pub fn smart_track_seeded_page_like(
     sort: SmartSort,
     shape: SmartTrackShape,
     rule: ViewRule,
@@ -809,7 +828,7 @@ pub(crate) fn smart_track_seeded_page_like(
     seeded_page(sort, shape, rule, TRACK_LIKE)
 }
 
-pub(crate) fn smart_track_seeded_page_words(
+pub fn smart_track_seeded_page_words(
     short: ListLen,
     sort: TrackSort,
     shape: SmartTrackShape,
@@ -818,7 +837,7 @@ pub(crate) fn smart_track_seeded_page_words(
     seeded_page(sort.into(), shape, rule, &track_words(short))
 }
 
-pub(crate) fn smart_track_seeded_key_at_like(
+pub fn smart_track_seeded_key_at_like(
     mode: TrackMatch,
     sort: SmartSort,
     descending: bool,
@@ -830,7 +849,7 @@ pub(crate) fn smart_track_seeded_key_at_like(
     )
 }
 
-pub(crate) fn smart_track_seeded_key_at_words(
+pub fn smart_track_seeded_key_at_words(
     short: ListLen,
     mode: TrackMatch,
     sort: SmartSort,
@@ -849,7 +868,7 @@ pub(crate) fn smart_track_seeded_key_at_words(
     )
 }
 
-pub(crate) fn smart_track_seeded_letters_like(
+pub fn smart_track_seeded_letters_like(
     mode: TrackMatch,
     sort: TrackSort,
     rule: ViewRule,
@@ -860,7 +879,7 @@ pub(crate) fn smart_track_seeded_letters_like(
     )
 }
 
-pub(crate) fn smart_track_seeded_letters_words(
+pub fn smart_track_seeded_letters_words(
     short: ListLen,
     mode: TrackMatch,
     sort: TrackSort,
@@ -872,7 +891,7 @@ pub(crate) fn smart_track_seeded_letters_words(
     )
 }
 
-pub(crate) fn smart_track_seeded_count_like(mode: TrackMatch, rule: ViewRule) -> String {
+pub fn smart_track_seeded_count_like(mode: TrackMatch, rule: ViewRule) -> String {
     let residual = residual_clause(mode);
     format!(
         "{TRACK_SEED_WITH}SELECT COUNT(*) FROM seed CROSS JOIN local_tracks t ON t.id = seed.track_id WHERE {TRACK_LIKE}{TRACK_SCOPE}{residual}{}",
@@ -880,11 +899,7 @@ pub(crate) fn smart_track_seeded_count_like(mode: TrackMatch, rule: ViewRule) ->
     )
 }
 
-pub(crate) fn smart_track_seeded_count_words(
-    short: ListLen,
-    mode: TrackMatch,
-    rule: ViewRule,
-) -> String {
+pub fn smart_track_seeded_count_words(short: ListLen, mode: TrackMatch, rule: ViewRule) -> String {
     let residual = residual_clause(mode);
     format!(
         "{TRACK_SEED_WITH}SELECT COUNT(*) FROM seed CROSS JOIN local_tracks t ON t.id = seed.track_id WHERE {}{TRACK_SCOPE}{residual}{}",
@@ -893,7 +908,7 @@ pub(crate) fn smart_track_seeded_count_words(
     )
 }
 
-pub(crate) fn smart_track_catalog_page_like(
+pub fn smart_track_catalog_page_like(
     sort: SmartSort,
     shape: SmartTrackShape,
     lead: ViewLead,
@@ -902,7 +917,7 @@ pub(crate) fn smart_track_catalog_page_like(
     catalog_page(sort, shape, lead, &text)
 }
 
-pub(crate) fn smart_track_catalog_page_words(
+pub fn smart_track_catalog_page_words(
     short: ListLen,
     sort: TrackSort,
     shape: SmartTrackShape,
@@ -915,7 +930,7 @@ pub(crate) fn smart_track_catalog_page_words(
     catalog_page(sort.into(), shape, lead, &text)
 }
 
-pub(crate) fn smart_track_catalog_key_at_like(
+pub fn smart_track_catalog_key_at_like(
     mode: TrackMatch,
     sort: SmartSort,
     descending: bool,
@@ -928,7 +943,7 @@ pub(crate) fn smart_track_catalog_key_at_like(
     )
 }
 
-pub(crate) fn smart_track_catalog_key_at_words(
+pub fn smart_track_catalog_key_at_words(
     short: ListLen,
     mode: TrackMatch,
     sort: SmartSort,
@@ -942,7 +957,7 @@ pub(crate) fn smart_track_catalog_key_at_words(
     )
 }
 
-pub(crate) fn smart_track_catalog_letters_like(
+pub fn smart_track_catalog_letters_like(
     mode: TrackMatch,
     sort: TrackSort,
     lead: ViewLead,
@@ -954,7 +969,7 @@ pub(crate) fn smart_track_catalog_letters_like(
     )
 }
 
-pub(crate) fn smart_track_catalog_letters_words(
+pub fn smart_track_catalog_letters_words(
     short: ListLen,
     mode: TrackMatch,
     sort: TrackSort,
@@ -967,7 +982,7 @@ pub(crate) fn smart_track_catalog_letters_words(
     )
 }
 
-pub(crate) fn smart_track_catalog_count_like(mode: TrackMatch, lead: ViewLead) -> String {
+pub fn smart_track_catalog_count_like(mode: TrackMatch, lead: ViewLead) -> String {
     let residual = residual_clause(mode);
     let (from, view) = lead.tracks();
     format!(
@@ -976,11 +991,7 @@ pub(crate) fn smart_track_catalog_count_like(mode: TrackMatch, lead: ViewLead) -
     )
 }
 
-pub(crate) fn smart_track_catalog_count_words(
-    short: ListLen,
-    mode: TrackMatch,
-    lead: ViewLead,
-) -> String {
+pub fn smart_track_catalog_count_words(short: ListLen, mode: TrackMatch, lead: ViewLead) -> String {
     let residual = residual_clause(mode);
     let (from, view) = lead.tracks();
     format!(
@@ -989,7 +1000,7 @@ pub(crate) fn smart_track_catalog_count_words(
     )
 }
 
-pub(crate) fn smart_playlist_summary_seeded(
+pub fn smart_playlist_summary_seeded(
     mode: TrackMatch,
     sort: SummarySort,
     descending: bool,
@@ -1050,7 +1061,7 @@ pub(crate) fn smart_playlist_summary_seeded(
     )
 }
 
-pub(crate) fn smart_playlist_catalog_count(mode: TrackMatch, rule: MineRule) -> String {
+pub fn smart_playlist_catalog_count(mode: TrackMatch, rule: MineRule) -> String {
     let residual = residual_clause(mode);
     let kept = rule.on_track("t");
     format!(
@@ -1060,7 +1071,7 @@ pub(crate) fn smart_playlist_catalog_count(mode: TrackMatch, rule: MineRule) -> 
     )
 }
 
-pub(crate) fn smart_playlist_catalog_covers(
+pub fn smart_playlist_catalog_covers(
     mode: TrackMatch,
     sort: SummarySort,
     descending: bool,

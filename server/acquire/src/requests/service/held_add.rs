@@ -40,6 +40,10 @@ use rusqlite::{Connection, params};
 
 use super::RequestsService;
 use crate::db::AcquireDb;
+use crate::notifications_port::{
+    NotificationAudience, NotificationEvent, NotificationEventKind, NotificationPayload,
+    NotificationSink,
+};
 use crate::requests::batches::models::{
     CardDecisionResult, LibraryAddsCard, LibraryAddsDecision, LibraryAddsItem,
 };
@@ -186,6 +190,45 @@ pub(crate) async fn held_for(
     Ok(held)
 }
 
+/// What of a person's add newly waits for an admin.
+enum Asks {
+    Albums(usize),
+    Songs(usize),
+}
+
+/// Tell the admins that `asks` of `person` wait for them; nothing when none
+/// newly do.
+fn tell_admins(
+    tx: &rusqlite::Transaction<'_>,
+    notifications: &Arc<dyn NotificationSink>,
+    person: &Principal,
+    asks: Asks,
+    at: i64,
+) -> Result<(), DbError> {
+    let (count, scope, request_kind) = match asks {
+        Asks::Albums(count) => (count, "add_held", None),
+        Asks::Songs(count) => (count, "add_songs", Some("track".to_owned())),
+    };
+    if count == 0 || !notifications.accepts(NotificationEventKind::ApprovalWaiting) {
+        return Ok(());
+    }
+    notifications.record(
+        tx,
+        NotificationEvent {
+            kind: NotificationEventKind::ApprovalWaiting,
+            audience: NotificationAudience::Admins,
+            dedupe_key: format!("approval_waiting:{scope}:{}:{at}", person.user_id()),
+            payload: NotificationPayload {
+                subject: Some("library_add".to_owned()),
+                requester_name: Some(person.username_display().to_owned()),
+                count: Some(u32::try_from(count).unwrap_or(u32::MAX)),
+                request_kind,
+                ..Default::default()
+            },
+        },
+    )
+}
+
 /// `principal`'s ask for `albums`, held complete, adds them under the
 /// approval rule (`approval` when a grant or an admin covers the ask);
 /// nothing downloads. Answers where each now stands for them.
@@ -197,8 +240,12 @@ pub(crate) async fn add_held(
 ) -> Result<HashMap<String, LibraryPlace>, RequestsError> {
     let person = principal.clone();
     let at = db.clock().now_ms();
+    let notifications = db.notifications().clone();
     db.write("requests.held_add", move |tx| {
-        holdings::add(tx, &person, &albums, approval, at)?;
+        let changed = holdings::add(tx, &person, &albums, approval, at)?;
+        if holdings::state_for(&person, approval) == holdings::HoldingState::Asked {
+            tell_admins(tx, &notifications, &person, Asks::Albums(changed), at)?;
+        }
         // Where each stands now, read in the write: an album the server
         // holds no music of is `not_held`.
         let held: Vec<String> = tx
@@ -267,6 +314,7 @@ pub(crate) async fn add_held_tracks(
     }
     let person = principal.clone();
     let at = db.clock().now_ms();
+    let notifications = db.notifications().clone();
     db.write("requests.held_add_songs", move |tx| {
         let mut songs: Vec<(String, Vec<String>)> = Vec::with_capacity(held.len());
         for (key, album) in held {
@@ -274,7 +322,8 @@ pub(crate) async fn add_held_tracks(
             songs.push((key, tracks));
         }
         let ids: Vec<String> = songs.iter().flat_map(|(_, ids)| ids.clone()).collect();
-        holdings::add_songs(tx, &person, &ids, false, at)?;
+        let asked = holdings::add_songs(tx, &person, &ids, false, at)?;
+        tell_admins(tx, &notifications, &person, Asks::Songs(asked), at)?;
         let places = song_places_on_conn(tx, &LibraryView::mine(&person), &ids)?;
         Ok::<_, DbError>(
             songs
@@ -290,16 +339,17 @@ pub(crate) async fn add_held_tracks(
     .map_err(|error| lane_error("requests.held_add_songs", error))
 }
 
-/// A Discover batch's albums `keys` (lowercased release groups) the server
-/// holds any copy of join `principal`'s library under the approval rule,
-/// whatever the copy proves. A copy proven short joins with the songs it
-/// has, and only where they have nothing of the album: no ask brings its
-/// rest. Answers those keys.
+/// A batch's albums `keys` (lowercased release groups) the server holds any
+/// copy of join `principal`'s library under the approval rule, whatever the
+/// copy proves. A copy proven short joins with the songs it has, and only
+/// where they have nothing of the album: no ask brings its rest. Answers each
+/// held release group with its resolved local album id and where it now stands
+/// for `principal`.
 pub(crate) async fn add_any_held(
     db: &AcquireDb,
     principal: &Principal,
     keys: &[String],
-) -> Result<HashSet<String>, RequestsError> {
+) -> Result<HashMap<String, (String, LibraryPlace)>, RequestsError> {
     let held = held_for(db, RequestKind::Album, keys).await?;
     let (short, albums): (Vec<&Held>, Vec<&Held>) = held
         .values()
@@ -307,26 +357,51 @@ pub(crate) async fn add_any_held(
     let ids = |held: Vec<&Held>| -> Vec<String> {
         held.into_iter().map(|copy| copy.album_id.clone()).collect()
     };
+    let mut places = HashMap::new();
     if !albums.is_empty() {
-        add_held(db, principal, ids(albums), false).await?;
+        places = add_held(db, principal, ids(albums), false).await?;
     }
     if !short.is_empty() {
-        let (person, albums) = (principal.clone(), ids(short));
-        let at = db.clock().now_ms();
-        db.write("requests.held_add_parts", move |tx| {
-            let places = album_places_on_conn(tx, &LibraryView::mine(&person), &albums)?;
-            for album in &albums {
-                if places.get(album) == Some(&LibraryPlace::OnServer) {
-                    let songs = holdings::album_songs(tx, album)?;
-                    holdings::add_songs(tx, &person, &songs, false, at)?;
-                }
-            }
-            Ok::<_, DbError>(())
-        })
-        .await
-        .map_err(|error| lane_error("requests.held_add_parts", error))?;
+        places.extend(add_held_parts(db, principal, ids(short)).await?);
     }
-    Ok(held.into_keys().collect())
+    Ok(held
+        .into_iter()
+        .map(|(key, copy)| {
+            let place = places
+                .get(&copy.album_id)
+                .copied()
+                .unwrap_or(LibraryPlace::OnServer);
+            (key, (copy.album_id, place))
+        })
+        .collect())
+}
+
+/// The songs the server has of each of `albums` join `principal`'s library
+/// under the approval rule, where they have nothing of the album yet. Answers
+/// where each album now stands for them.
+async fn add_held_parts(
+    db: &AcquireDb,
+    principal: &Principal,
+    albums: Vec<String>,
+) -> Result<HashMap<String, LibraryPlace>, RequestsError> {
+    let person = principal.clone();
+    let at = db.clock().now_ms();
+    let notifications = db.notifications().clone();
+    db.write("requests.held_add_parts", move |tx| {
+        let view = LibraryView::mine(&person);
+        let mut asked = 0;
+        let places = album_places_on_conn(tx, &view, &albums)?;
+        for album in &albums {
+            if places.get(album) == Some(&LibraryPlace::OnServer) {
+                let songs = holdings::album_songs(tx, album)?;
+                asked += holdings::add_songs(tx, &person, &songs, false, at)?;
+            }
+        }
+        tell_admins(tx, &notifications, &person, Asks::Songs(asked), at)?;
+        Ok::<_, DbError>(album_places_on_conn(tx, &view, &albums)?)
+    })
+    .await
+    .map_err(|error| lane_error("requests.held_add_parts", error))
 }
 
 impl RequestsService {
@@ -559,9 +634,12 @@ impl RequestsService {
         let (person, albums) = (principal.clone(), albums.to_vec());
         let at = self.library.clock().now_ms();
         let asked = ids.clone();
+        let notifications = self.library.notifications().clone();
         let places = self
             .library
             .write("requests.library_restore", move |tx| {
+                let waits = holdings::state_for(&person, false) == holdings::HoldingState::Asked;
+                let (mut whole_asked, mut songs_asked) = (0, 0);
                 for album in &albums {
                     let songs: Vec<String> = holdings::placed_songs(tx, &album.track_ids)?
                         .into_iter()
@@ -570,11 +648,15 @@ impl RequestsService {
                         .collect();
                     if album.whole {
                         let whole = std::slice::from_ref(&album.album_id);
-                        holdings::add(tx, &person, whole, false, at)?;
+                        let changed = holdings::add(tx, &person, whole, false, at)?;
+                        whole_asked += if waits { changed } else { 0 };
                         holdings::remove_songs(tx, &person, &songs, at)?;
                     } else {
-                        holdings::add_songs(tx, &person, &songs, false, at)?;
+                        songs_asked += holdings::add_songs(tx, &person, &songs, false, at)?;
                     }
+                }
+                for asks in [Asks::Albums(whole_asked), Asks::Songs(songs_asked)] {
+                    tell_admins(tx, &notifications, &person, asks, at)?;
                 }
                 let held: Vec<String> = tx
                     .prepare_cached(sql::HELD_ALBUMS.text())?
@@ -614,6 +696,7 @@ impl RequestsService {
         check_tracks(track_ids)?;
         let (person, ids) = (principal.clone(), track_ids.to_vec());
         let at = self.library.clock().now_ms();
+        let notifications = self.library.notifications().clone();
         let places = self
             .library
             .write("requests.library_add_tracks", move |tx| {
@@ -621,7 +704,8 @@ impl RequestsService {
                     .prepare_cached(sql::HELD_SONGS.text())?
                     .query_map([holdings::json_ids(&ids)?], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
-                holdings::add_songs(tx, &person, &held, false, at)?;
+                let asked = holdings::add_songs(tx, &person, &held, false, at)?;
+                tell_admins(tx, &notifications, &person, Asks::Songs(asked), at)?;
                 Ok::<_, DbError>(song_places_on_conn(tx, &LibraryView::mine(&person), &held)?)
             })
             .await
@@ -701,6 +785,8 @@ impl RequestsService {
         }
         let user = user_id.to_owned();
         let at = self.library.clock().now_ms();
+        let notifications = self.library.notifications().clone();
+        let chunk_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let progress = Arc::new(Mutex::new(Progress::default()));
         let write_progress = Arc::clone(&progress);
         let write_result = self
@@ -712,6 +798,8 @@ impl RequestsService {
                 MAX_LIBRARY_ALBUMS,
                 &CancelFlag::never(),
                 move |chunk, tx| {
+                    let chunk_idx =
+                        chunk_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut chunk_approve = Vec::new();
                     let mut chunk_reject = Vec::new();
                     for item in chunk {
@@ -741,6 +829,62 @@ impl RequestsService {
                             .transpose()?,
                         _ => None,
                     };
+                    if chunk_approved > 0
+                        && notifications
+                            .accepts(crate::notifications_port::NotificationEventKind::RequestReady)
+                    {
+                        notifications.record(
+                            tx,
+                            crate::notifications_port::NotificationEvent {
+                                kind:
+                                    crate::notifications_port::NotificationEventKind::RequestReady,
+                                audience: crate::notifications_port::NotificationAudience::Users(
+                                    vec![user.clone()],
+                                ),
+                                dedupe_key: format!(
+                                    "request_ready:library_add:{user}:{at}:{chunk_idx}"
+                                ),
+                                payload: crate::notifications_port::NotificationPayload {
+                                    subject: Some("library_add".to_owned()),
+                                    title: (chunk_approved == 1)
+                                        .then(|| only.as_ref().map(|(_, t)| t.clone()))
+                                        .flatten(),
+                                    count: Some(u32::try_from(chunk_approved).unwrap_or(u32::MAX)),
+                                    ..Default::default()
+                                },
+                            },
+                        )?;
+                    }
+                    if !declined.is_empty()
+                        && notifications.accepts(
+                            crate::notifications_port::NotificationEventKind::RequestDecided,
+                        )
+                    {
+                        notifications.record(
+                            tx,
+                            crate::notifications_port::NotificationEvent {
+                                kind:
+                                    crate::notifications_port::NotificationEventKind::RequestDecided,
+                                audience: crate::notifications_port::NotificationAudience::Users(
+                                    vec![user.clone()],
+                                ),
+                                dedupe_key: format!(
+                                    "request_decided:library_add:{user}:{at}:{chunk_idx}"
+                                ),
+                                payload: crate::notifications_port::NotificationPayload {
+                                    subject: Some("library_add".to_owned()),
+                                    title: (chunk_rejected == 1)
+                                        .then(|| only.as_ref().map(|(_, t)| t.clone()))
+                                        .flatten(),
+                                    approved: Some(0),
+                                    rejected: Some(
+                                        u32::try_from(chunk_rejected).unwrap_or(u32::MAX),
+                                    ),
+                                    ..Default::default()
+                                },
+                            },
+                        )?;
+                    }
                     let mut state = write_progress
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());

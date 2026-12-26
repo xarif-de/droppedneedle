@@ -5,14 +5,18 @@
 //! removed, moved or added back.
 
 use axum::http::StatusCode;
-use droppedneedle_acquire::imports::spotify_albums::{SpotifyAlbum, pick_own_group};
+use droppedneedle_acquire::imports::spotify_albums::{
+    SpotifyAlbum, pick_own_group, pick_own_group_unproven,
+};
 use droppedneedle_acquire::imports::spotify_oauth::SpotifyConnection;
 use droppedneedle_providers::musicbrainz::models::RecordingSearchHit;
 use droppedneedle_testkit::imports::{
     MockRecorder, MockServer, SPOTIFY_LIKED_DEFAULT, SPOTIFY_REFRESH, SPOTIFY_SCOPES,
     SPOTIFY_TOKEN, SPOTIFY_USER_ID, serve_spotify, spotify_track,
 };
-use droppedneedle_testkit::musicbrainz::{MockMusicBrainz, sync_group, sync_recording};
+use droppedneedle_testkit::musicbrainz::{
+    MockMusicBrainz, sync_artist, sync_group, sync_recording,
+};
 use serde_json::{Value, json};
 
 use crate::common::library::libraries_holding;
@@ -297,8 +301,9 @@ fn song(n: u32) -> Value {
 
 /// Playlist sync lifecycle: backfilling ISRCs on old entries, incremental
 /// updates/deletes/save-failure recovery, seeding pre-source-song playlists,
-/// racing queued imports, Liked Songs top-insertion/scopes, and turning sync
-/// off / refused token recovery.
+/// racing queued imports, Liked Songs top-insertion/scopes, saved albums
+/// as favorites and requests, followed artists as follows, and turning
+/// sync off / refused token recovery.
 #[tokio::test]
 async fn spotify_sync_playlist_lifecycle_and_recovery() {
     let rig = rig("spotify-sync-lifecycle").await;
@@ -314,6 +319,10 @@ async fn spotify_sync_playlist_lifecycle_and_recovery() {
     an_import_queued_before_sync_leaves_the_playlist_to_it(&rig, &ada).await;
     rig.reset_phase().await;
     liked_songs_take_new_likes_at_the_top_from_the_first_page(&rig, &ada).await;
+    rig.reset_phase().await;
+    saved_albums_become_favorites_and_requests(&rig, &ada).await;
+    rig.reset_phase().await;
+    followed_artists_are_followed_on_proof(&rig, &ada).await;
     rig.reset_phase().await;
     // Runs last because it configures the mock accounts server to refuse refreshes.
     sync_off_cancels_and_a_refused_link_reads_not_linked(&rig, &ada).await;
@@ -685,6 +694,60 @@ async fn liked_songs_take_new_likes_at_the_top_from_the_first_page(rig: &Rig, ad
         "new likes on top"
     );
 
+    // Song 7 is in the library: as it links it becomes Ada's favorite,
+    // once, and one she unfavorites stays so.
+    rig.app
+        .seed(format!(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_id, grouping_source, created_at, updated_at) VALUES ('alb-lk-7', 'r', \
+             'g-lk-7', 'Album 7', 'album 7', '00000000-0000-4000-8000-000000000002', \
+             'automatic', 1, 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             album_title, album_title_folded, file_format, ingest_source, imported_at, \
+             membership_source) VALUES ('trk-lk-7', 'alb-lk-7', 'r', '/m/lk-7', 'lk-7', \
+             'h-lk-7', 1, 1, '1:1', 'Song 7', 'song 7', 'Album 7', 'album 7', 'flac', 'scan', 1, \
+             'automatic'); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, \
+             release_group_mbid, decision_source, selected_at) VALUES ('alb-lk-7', \
+             'musicbrainz', '{}', 'manual', 1);",
+            sync_group(7)
+        ))
+        .await;
+    let open_and_read_favorites = || async {
+        let (status, body) = rig
+            .call(
+                ada,
+                "POST",
+                &format!("/api/v3/playlists/{playlist_id}/resolve-sources"),
+                None,
+            )
+            .await;
+        assert!(status.is_success(), "{status} {body}");
+        rig.app
+            .db()
+            .prepare(
+                "SELECT item_id FROM catalog_user_favorites \
+                 WHERE user_id = ?1 AND item_kind = 'track'",
+            )
+            .unwrap()
+            .query_map([&ada.user_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap()
+    };
+    assert_eq!(open_and_read_favorites().await, ["trk-lk-7"]);
+    let (status, body) = rig
+        .call(
+            ada,
+            "PUT",
+            "/api/v3/favorites/track/trk-lk-7",
+            Some(json!({"favorited": false})),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert!(open_and_read_favorites().await.is_empty());
+
     rig.link(ada, "playlist-read-private", SPOTIFY_TOKEN).await;
     rig.switch(ada, &playlist_id, false).await;
     let (status, body) = rig.switch(ada, &playlist_id, true).await;
@@ -695,6 +758,493 @@ async fn liked_songs_take_new_likes_at_the_top_from_the_first_page(rig: &Rig, ad
 /// Turning sync off cancels its queued pass. A link Spotify no longer
 /// honours (the token refused, then the refresh refused) is recorded as
 /// one closed reason, never Spotify's own words.
+/// Saved albums: held albums join the user's library (favorited only once
+/// `added`, never while `asked` for restricted users), missing proven albums
+/// file as one `import` Approval Card for plain users, lazy 1-then-2 track
+/// ISRC fetching skips track 2 when track 1 proves the album and falls back
+/// to track 2 otherwise, and re-importing caches track ISRCs so neither
+/// proven nor recently-unproven albums re-fetch tracks from Spotify.
+async fn saved_albums_become_favorites_and_requests(rig: &Rig, ada: &Login) {
+    rig.link(ada, SPOTIFY_SCOPES, SPOTIFY_TOKEN).await;
+    rig.app
+        .seed(format!(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_id, grouping_source, created_at, updated_at) VALUES ('alb-sv-71', \
+             'r', 'g-sv-71', 'Album 71', 'album 71', '00000000-0000-4000-8000-000000000002', \
+             'automatic', 1, 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             album_title, album_title_folded, file_format, ingest_source, imported_at, \
+             membership_source) VALUES ('trk-sv-71', 'alb-sv-71', 'r', '/m/sv-71', 'sv-71', \
+             'h-sv-71', 1, 1, '1:1', 'Song 71', 'song 71', 'Album 71', 'album 71', \
+             'flac', 'scan', 1, 'automatic'); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, \
+             release_group_mbid, decision_source, selected_at) VALUES ('alb-sv-71', \
+             'musicbrainz', '{}', 'manual', 1);",
+            sync_group(71)
+        ))
+        .await;
+    let artist = "Aurora Current";
+    let sv_track = |id: &str, title: &str, album_id: &str, album_title: &str, isrc: &str| {
+        spotify_track(id, title, artist, (album_id, album_title), isrc)
+    };
+    rig.spotify.set_saved_albums(vec![
+        (
+            "spSv71",
+            "Album 71",
+            artist,
+            vec![
+                sv_track(
+                    "spTrack71a",
+                    "Song 71",
+                    "spSv71",
+                    "Album 71",
+                    "QZSYN2600071",
+                ),
+                sv_track(
+                    "spTrack71b",
+                    "Song 71 B",
+                    "spSv71",
+                    "Album 71",
+                    "QZSYN2600999",
+                ),
+            ],
+        ),
+        (
+            "spSv72",
+            "Album 72",
+            artist,
+            vec![
+                sv_track(
+                    "spTrack72u",
+                    "Unmatched 72",
+                    "spSv72",
+                    "Album 72",
+                    "QZSYN2600902",
+                ),
+                sv_track(
+                    "spTrack72b",
+                    "Song 72",
+                    "spSv72",
+                    "Album 72",
+                    "QZSYN2600072",
+                ),
+            ],
+        ),
+        (
+            "spSv73",
+            "Album 73",
+            artist,
+            vec![
+                sv_track(
+                    "bad-id/73",
+                    "Invalid Id",
+                    "spSv73",
+                    "Album 73",
+                    "QZSYN2600903",
+                ),
+                sv_track(
+                    "spTrack73a",
+                    "Song 73",
+                    "spSv73",
+                    "Album 73",
+                    "QZSYN2600073",
+                ),
+            ],
+        ),
+        (
+            "spSv901",
+            "Album 901",
+            artist,
+            vec![sv_track(
+                "spTrack901a",
+                "Song 901",
+                "spSv901",
+                "Album 901",
+                "QZSYN2600901",
+            )],
+        ),
+    ]);
+    let (status, body) = rig
+        .call(ada, "GET", "/api/v3/acquire/spotify/playlists", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["saved_albums"]["album_count"], 4, "{body}");
+    let favorites_of = |who: &Login| -> Vec<String> {
+        rig.app
+            .db()
+            .prepare(
+                "SELECT item_id FROM catalog_user_favorites \
+                 WHERE user_id = ?1 AND item_kind = 'album'",
+            )
+            .unwrap()
+            .query_map([&who.user_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let track_paths = || -> Vec<String> {
+        rig.spotify
+            .snapshot()
+            .spotify_paths
+            .into_iter()
+            .filter(|path| path.starts_with("/tracks/"))
+            .collect()
+    };
+
+    async fn import_for(rig: &Rig, who: &Login) {
+        let before_id: i64 = rig
+            .app
+            .db()
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM durable_jobs WHERE kind = 'spotify.import'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let (status, body) = rig
+            .call(
+                who,
+                "POST",
+                "/api/v3/acquire/spotify/saved-albums/import",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let key = format!("spotify:import:{}:albums", who.user_id);
+        rig.app
+            .until("the saved albums import", || async {
+                let state: Option<String> = rig
+                    .app
+                    .db()
+                    .query_row(
+                        "SELECT state || ':' || COALESCE(last_error, '') FROM durable_jobs \
+                         WHERE kind = 'spotify.import' AND idempotency_key = ?1 AND id > ?2 \
+                         ORDER BY id DESC LIMIT 1",
+                        rusqlite::params![key, before_id],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                (state.as_deref() == Some("done:")).then_some(())
+            })
+            .await;
+    }
+
+    import_for(rig, ada).await;
+    let (_, body) = rig
+        .call(ada, "GET", "/api/v3/acquire/spotify/playlists", None)
+        .await;
+    assert_eq!(body["saved_albums"]["importing"], false, "{body}");
+    assert_eq!(
+        favorites_of(ada),
+        ["alb-sv-71"],
+        "the album the library has"
+    );
+    let added: String = rig
+        .app
+        .db()
+        .query_row(
+            "SELECT state FROM library_user_albums WHERE user_id = ?1 AND local_album_id = 'alb-sv-71'",
+            [&ada.user_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(added, "added", "it joins the user's library");
+    let mut expected_groups = vec![sync_group(72), sync_group(73)];
+    expected_groups.sort();
+    assert_eq!(
+        requests_of(&rig.app, ada),
+        (expected_groups.clone(), 2),
+        "both missing proven albums wait for approval; the unknown one is left"
+    );
+    let paths = track_paths();
+    assert_eq!(
+        paths.len(),
+        5,
+        "lazy 1-then-2 skips spTrack71b and invalid bad-id/73: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.contains("spTrack71b")),
+        "track 2 is never fetched when track 1 proves the album: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.contains("spTrack72b")),
+        "track 2 IS fetched when track 1 did not prove the album: {paths:?}"
+    );
+
+    // Plain user's missing saved albums land as ONE grouped Approval Card.
+    let adm = admin(rig).await;
+    assert_eq!(
+        badge(rig, &adm).await,
+        1,
+        "grouped card counts as 1 on badge"
+    );
+    let (status, singles) = rig
+        .call(&adm, "GET", "/api/v3/requests/approvals", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{singles}");
+    assert_eq!(
+        singles["count"], 0,
+        "card items stay off standalone single approvals: {singles}"
+    );
+    let (status, cards) = rig
+        .call(&adm, "GET", "/api/v3/requests/approvals/batches", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cards}");
+    let card_list = cards["cards"].as_array().expect("cards array");
+    assert_eq!(card_list.len(), 1, "one grouped approval card: {cards}");
+    assert_eq!(card_list[0]["source"], "import", "{cards}");
+    assert_eq!(card_list[0]["name"], "Spotify Saved Albums", "{cards}");
+    assert_eq!(card_list[0]["waiting"], 2, "{cards}");
+    let batch_id = card_list[0]["id"].as_str().expect("batch id").to_owned();
+
+    // Re-importing asks for nothing twice and hits 0 new Spotify track reads.
+    import_for(rig, ada).await;
+    assert_eq!(favorites_of(ada), ["alb-sv-71"]);
+    assert_eq!(requests_of(&rig.app, ada), (expected_groups, 2));
+    assert_eq!(
+        track_paths().len(),
+        5,
+        "proven albums and cached unproven track ISRCs trigger 0 repeat track reads"
+    );
+
+    // Admin decides the grouped import card: approve 72, reject 73.
+    let (status, decided) = rig
+        .call(
+            &adm,
+            "POST",
+            &format!("/api/v3/requests/approvals/batches/{batch_id}/decide"),
+            Some(json!({"approve": [sync_group(72)]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["approved"], 1, "{decided}");
+    assert_eq!(decided["rejected"], 1, "{decided}");
+    assert_eq!(badge(rig, &adm).await, 0, "card leaves badge once decided");
+
+    // Restricted user whose adds wait for approval: held album enters `asked`
+    // and is NOT favorited until approved.
+    let bea = rig.app.login_user("bea_saved").await;
+    rig.link(&bea, SPOTIFY_SCOPES, SPOTIFY_TOKEN).await;
+    rig.app
+        .seed(format!(
+            "UPDATE auth_users SET library_mode = 'own', adds_need_approval = 1 WHERE id = '{}';",
+            bea.user_id
+        ))
+        .await;
+    rig.spotify.set_saved_albums(vec![(
+        "spSv71",
+        "Album 71",
+        artist,
+        vec![sv_track(
+            "spTrack71a",
+            "Song 71",
+            "spSv71",
+            "Album 71",
+            "QZSYN2600071",
+        )],
+    )]);
+    import_for(rig, &bea).await;
+    let bea_state: String = rig
+        .app
+        .db()
+        .query_row(
+            "SELECT state FROM library_user_albums WHERE user_id = ?1 AND local_album_id = 'alb-sv-71'",
+            [&bea.user_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bea_state, "asked", "restricted user add waits for approval");
+    assert!(
+        favorites_of(&bea).is_empty(),
+        "asked album must NOT be favorited before approval"
+    );
+
+    // Once approved, re-importing favorites the now-added album.
+    let (status, decided_add) = rig
+        .call(
+            &adm,
+            "POST",
+            &format!(
+                "/api/v3/requests/approvals/library-adds/{}/decide",
+                bea.user_id
+            ),
+            Some(json!({"approve_ids": ["alb-sv-71"], "reject_ids": []})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decided_add}");
+    import_for(rig, &bea).await;
+    assert_eq!(
+        favorites_of(&bea),
+        ["alb-sv-71"],
+        "approved held album becomes favorite on re-import"
+    );
+
+    rig.app
+        .seed(
+            "DELETE FROM acquire_discovery_batches; \
+             DELETE FROM catalog_user_favorites WHERE item_id = 'alb-sv-71'; \
+             DELETE FROM library_user_albums WHERE local_album_id = 'alb-sv-71'; \
+             DELETE FROM local_album_external_identities WHERE local_album_id = 'alb-sv-71'; \
+             DELETE FROM local_tracks WHERE id = 'trk-sv-71'; \
+             DELETE FROM local_albums WHERE id = 'alb-sv-71';",
+        )
+        .await;
+}
+
+/// Followed artists: each one MusicBrainz links to its Spotify page is
+/// followed (with canonical MB name and auto-download off), already-followed
+/// artists keep their name and auto-download setting untouched, unlinked
+/// artists are left out, lookups are batched into one `/ws/2/url` call and
+/// cached under the Spotify id, and a link without the follow scope is told
+/// to reconnect on both `/playlists` and `/link`.
+async fn followed_artists_are_followed_on_proof(rig: &Rig, ada: &Login) {
+    rig.link(ada, SPOTIFY_SCOPES, SPOTIFY_TOKEN).await;
+    // Seed an already-followed artist with a distinct canonical name and
+    // auto_download = 1 so we prove import never overwrites existing follows.
+    rig.app
+        .seed(format!(
+            "INSERT INTO acquire_followed_artists \
+             (user_id, artist_mbid, artist_mbid_lower, artist_name, auto_download, \
+              followed_at, updated_at) \
+             VALUES ('{}', '{mbid}', '{mbid}', 'Canonical Artist Two', 1, 1000, 1000);",
+            ada.user_id,
+            mbid = sync_artist(2)
+        ))
+        .await;
+    rig.spotify.set_followed(&[
+        ("spArtist0001", "Spotify Alias 1"),
+        ("spArtist0002", "Spotify Alias 2"),
+        ("spArtist0901", "Artist 901"),
+    ]);
+    let (status, body) = rig
+        .call(ada, "GET", "/api/v3/acquire/spotify/playlists", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["followed_artists"]["access"], "ready", "{body}");
+    assert_eq!(body["followed_artists"]["artist_count"], 3, "{body}");
+    let follows = || -> Vec<(String, String, i64, i64)> {
+        rig.app
+            .db()
+            .prepare(
+                "SELECT artist_mbid_lower, artist_name, auto_download, updated_at \
+                 FROM acquire_followed_artists \
+                 WHERE user_id = ?1 ORDER BY artist_mbid_lower",
+            )
+            .unwrap()
+            .query_map([&ada.user_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let url_reads = || {
+        rig.musicbrainz
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("/ws/2/url"))
+            .count()
+    };
+    let import = || async {
+        let before_id: i64 = rig
+            .app
+            .db()
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM durable_jobs WHERE kind = 'spotify.import'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let (status, body) = rig
+            .call(
+                ada,
+                "POST",
+                "/api/v3/acquire/spotify/followed-artists/import",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        rig.app
+            .until("the followed artists import", || async {
+                let state: Option<String> = rig
+                    .app
+                    .db()
+                    .query_row(
+                        "SELECT state FROM durable_jobs WHERE kind = 'spotify.import' \
+                         AND idempotency_key LIKE '%:artists' AND id > ?1 \
+                         ORDER BY id DESC LIMIT 1",
+                        [before_id],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                (state.as_deref() == Some("done")).then_some(())
+            })
+            .await;
+    };
+    import().await;
+    let rows = follows();
+    assert_eq!(rows.len(), 2, "unlinked artist 901 is left out: {rows:?}");
+    assert_eq!(rows[0].0, sync_artist(1));
+    assert_eq!(
+        rows[0].1, "Artist 1",
+        "new follow uses canonical MB artist name, not Spotify alias"
+    );
+    assert_eq!(rows[0].2, 0, "new follow has auto_download off");
+    assert_eq!(rows[1].0, sync_artist(2));
+    assert_eq!(
+        rows[1].1, "Canonical Artist Two",
+        "already-followed artist keeps its stored name"
+    );
+    assert_eq!(
+        rows[1].2, 1,
+        "already-followed artist keeps its auto_download setting"
+    );
+    assert_eq!(
+        rows[1].3, 1000,
+        "already-followed artist row is untouched (no redundant write)"
+    );
+    assert_eq!(
+        url_reads(),
+        1,
+        "all 3 artists resolved in one batched /ws/2/url call"
+    );
+    import().await;
+    assert_eq!(follows(), rows, "re-import changes nothing");
+    assert_eq!(url_reads(), 1, "answers are kept under the Spotify id");
+
+    rig.link(ada, "user-library-read", SPOTIFY_TOKEN).await;
+    let (_, link_body) = rig
+        .call(ada, "GET", "/api/v3/acquire/spotify/link", None)
+        .await;
+    assert_eq!(
+        link_body["liked_songs"], "ready",
+        "library scope still ready: {link_body}"
+    );
+    assert_eq!(
+        link_body["followed_artists"], "needs_reconnect",
+        "profile link reports followed_artists needs_reconnect: {link_body}"
+    );
+    let (_, body) = rig
+        .call(ada, "GET", "/api/v3/acquire/spotify/playlists", None)
+        .await;
+    assert_eq!(
+        body["followed_artists"]["access"], "needs_reconnect",
+        "{body}"
+    );
+    let (status, body) = rig
+        .call(
+            ada,
+            "POST",
+            "/api/v3/acquire/spotify/followed-artists/import",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "SPOTIFY_RECONNECT_NEEDED");
+    rig.app.seed("DELETE FROM acquire_followed_artists").await;
+}
+
 async fn sync_off_cancels_and_a_refused_link_reads_not_linked(rig: &Rig, ada: &Login) {
     rig.link(ada, SPOTIFY_SCOPES, SPOTIFY_TOKEN).await;
     rig.spotify.set_playlist("sp-gone", "v1", vec![song(1)]);
@@ -1044,6 +1594,16 @@ async fn a_plain_users_sync_requests_only_under_its_grant(rig: &Rig, admin: &Log
         Some("added"),
         "a song the approved sync took"
     );
+    let favorites: i64 = rig
+        .app
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM catalog_user_favorites WHERE user_id = ?1",
+            [&ada.user_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(favorites, 0, "regular playlists do not auto-favorite");
 
     let under_grant = requests_of(&rig.app, &ada).0.len();
     decide(rig, admin, &playlist_id, "revoke").await;
@@ -1072,7 +1632,7 @@ async fn a_trusted_sync_asks_for_each_album_once(rig: &Rig, admin: &Login) {
     let mut twin = song(901);
     twin["album"] = song(1)["album"].clone();
     rig.spotify
-        .set_playlist("sp-albums", "v1", vec![song(1), twin, song(3)]);
+        .set_playlist("sp-albums", "v1", vec![song(1), twin.clone(), song(3)]);
     let playlist_id = rig.import(&tess, "sp-albums", 3).await;
     let (status, body) = rig
         .call(
@@ -1089,12 +1649,176 @@ async fn a_trusted_sync_asks_for_each_album_once(rig: &Rig, admin: &Login) {
             rig.checked_at(&playlist_id).map(|_| ())
         })
         .await;
-    let asked = vec![sync_group(1), sync_group(3)];
+    let mut asked = vec![sync_group(1), sync_group(3)];
     assert_eq!(
         requests_of(&rig.app, &tess),
         (asked.clone(), 0),
         "one ask an album"
     );
+
+    // Album 1 lands as an edition without songs 1 and 901, and the library
+    // already holds album 61 without song 61: each is then asked for by
+    // itself, once. Song 901 is not on album 1 in MusicBrainz, so it waits.
+    let mut held = format!(
+        "UPDATE request_history SET status = 'imported' WHERE musicbrainz_id_lower = '{}';",
+        sync_group(1)
+    );
+    for n in [1, 61] {
+        held.push_str(&format!(
+            "INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+             album_artist_id, grouping_source, created_at, updated_at) VALUES ('alb-ed-{n}', \
+             'r', 'g-ed-{n}', 'Album {n}', 'album {n}', '00000000-0000-4000-8000-000000000002', \
+             'automatic', 1, 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+             path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+             album_title, album_title_folded, file_format, ingest_source, imported_at, \
+             membership_source) VALUES ('trk-ed-{n}', 'alb-ed-{n}', 'r', '/m/ed-{n}', 'ed-{n}', \
+             'h-ed-{n}', 1, 1, '1:1', 'Other Song', 'other song', 'Album {n}', 'album {n}', \
+             'flac', 'scan', 1, 'automatic'); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, \
+             release_group_mbid, decision_source, selected_at) VALUES ('alb-ed-{n}', \
+             'musicbrainz', '{}', 'manual', 1);",
+            sync_group(n)
+        ));
+    }
+    rig.app.seed(held).await;
+    rig.spotify.set_playlist(
+        "sp-albums",
+        "v1b",
+        vec![song(1), twin.clone(), song(3), song(61)],
+    );
+    rig.pass(&tess, "sp-albums", &playlist_id).await;
+    asked.extend([1, 61].map(|n| format!("track:{}", sync_recording(n))));
+    assert_eq!(
+        requests_of(&rig.app, &tess),
+        (asked.clone(), 0),
+        "songs on a held album are asked for by themselves"
+    );
+    let (look_901, done_901) = next_look_of(&rig.app, &playlist_id, "sp-song-901");
+    assert!(
+        look_901.is_some() && done_901,
+        "unresolvable song on a held album backs off instead of retrying every pass: {look_901:?}"
+    );
+    // Album 3 lands with Song 3 (no ISRC/recording tags) while Spotify has no
+    // new songs: follow_landed links the library copy first instead of filing
+    // a duplicate solo request.
+    rig.app
+        .seed(format!(
+            "UPDATE request_history SET status = 'imported' WHERE musicbrainz_id_lower = '{g3}'; \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+              album_artist_id, grouping_source, created_at, updated_at) VALUES ('alb-ed-3', \
+              'r', 'g-ed-3', 'Album 3', 'album 3', '00000000-0000-4000-8000-000000000002', \
+              'automatic', 1, 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+              path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+              album_title, album_title_folded, file_format, ingest_source, imported_at, \
+              membership_source) VALUES ('trk-ed-3', 'alb-ed-3', 'r', '/m/ed-3', 'ed-3', \
+              'h-ed-3', 1, 1, '1:1', 'Song 3', 'song 3', 'Album 3', 'album 3', \
+              'flac', 'scan', 1, 'automatic'); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, \
+              release_group_mbid, decision_source, selected_at) VALUES ('alb-ed-3', \
+              'musicbrainz', '{g3}', 'manual', 1);",
+            g3 = sync_group(3)
+        ))
+        .await;
+    rig.spotify.set_playlist(
+        "sp-albums",
+        "v1c",
+        vec![song(1), twin.clone(), song(3), song(61)],
+    );
+    rig.pass(&tess, "sp-albums", &playlist_id).await;
+    assert_eq!(
+        requests_of(&rig.app, &tess),
+        (asked.clone(), 0),
+        "and only once, linking a landed copy without filing a solo ask"
+    );
+    let linked_3: Option<String> = rig
+        .app
+        .db()
+        .query_row(
+            "SELECT library_file_id FROM catalog_playlist_tracks \
+             WHERE playlist_id = ?1 AND track_name = 'Song 3'",
+            [&playlist_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        linked_3.as_deref(),
+        Some("trk-ed-3"),
+        "follow_landed links the landed library track"
+    );
+
+    // A song skipped because its recording was already rejected in
+    // request_history stays done at the track level even after the ledger
+    // prunes that rejection and the library holds its album without it.
+    let (status, body) = rig
+        .call(
+            &tess,
+            "PUT",
+            &format!("/api/v3/playlists/{playlist_id}/sync"),
+            Some(json!({"enabled": true, "whole_albums": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    rig.app
+        .seed(format!(
+            "INSERT INTO request_history (musicbrainz_id_lower, musicbrainz_id, artist_name, \
+              album_title, requested_at, status, request_kind, track_title, \
+              track_release_group_mbid) VALUES ('track:{rec}', '{rec}', 'Aurora Current', \
+              'Album 62', 1, 'rejected', 'track', 'Song 62', '{grp}')",
+            rec = sync_recording(62),
+            grp = sync_group(62),
+        ))
+        .await;
+    rig.spotify.set_playlist(
+        "sp-albums",
+        "v1d",
+        vec![song(1), twin.clone(), song(3), song(61), song(62)],
+    );
+    rig.pass(&tess, "sp-albums", &playlist_id).await;
+    assert_eq!(
+        requests_of(&rig.app, &tess),
+        (asked.clone(), 0),
+        "rejected track is skipped"
+    );
+    rig.app
+        .seed(format!(
+            "DELETE FROM request_history WHERE musicbrainz_id_lower = 'track:{rec}'; \
+             INSERT INTO local_albums (id, root_id, grouping_key, title, title_folded, \
+              album_artist_id, grouping_source, created_at, updated_at) VALUES ('alb-ed-62', \
+              'r', 'g-ed-62', 'Album 62', 'album 62', '00000000-0000-4000-8000-000000000002', \
+              'automatic', 1, 1); \
+             INSERT INTO local_tracks (id, local_album_id, root_id, file_path, relative_path, \
+              path_hash, file_size_bytes, file_mtime_ns, stat_revision, title, title_folded, \
+              album_title, album_title_folded, file_format, ingest_source, imported_at, \
+              membership_source) VALUES ('trk-ed-62', 'alb-ed-62', 'r', '/m/ed-62', 'ed-62', \
+              'h-ed-62', 1, 1, '1:1', 'Other Song', 'other song', 'Album 62', 'album 62', \
+              'flac', 'scan', 1, 'automatic'); \
+             INSERT INTO local_album_external_identities (local_album_id, provider, \
+              release_group_mbid, decision_source, selected_at) VALUES ('alb-ed-62', \
+              'musicbrainz', '{grp}', 'manual', 1);",
+            rec = sync_recording(62),
+            grp = sync_group(62),
+        ))
+        .await;
+    rig.spotify.set_playlist(
+        "sp-albums",
+        "v1e",
+        vec![song(1), twin, song(3), song(61), song(62)],
+    );
+    rig.pass(&tess, "sp-albums", &playlist_id).await;
+    assert_eq!(
+        requests_of(&rig.app, &tess),
+        (asked.clone(), 0),
+        "pruned track rejection is never re-requested by follow_landed"
+    );
+    rig.app
+        .seed(
+            "DELETE FROM local_album_external_identities WHERE local_album_id LIKE 'alb-ed-%'; \
+             DELETE FROM local_tracks WHERE id LIKE 'trk-ed-%'; \
+             DELETE FROM local_albums WHERE id LIKE 'alb-ed-%';",
+        )
+        .await;
 
     set_role(rig, admin, &tess, "user").await;
     rig.spotify
@@ -1153,9 +1877,14 @@ async fn request_missing_leaves_the_syncs_songs_to_it(rig: &Rig, admin: &Login) 
     let state_of = || async {
         let (status, state) = rig.call(&tess, "GET", &state_path, None).await;
         assert_eq!(status, StatusCode::OK, "{state}");
-        let queued: Vec<String> = state["entries"]
-            .as_array()
-            .expect("entries")
+        let entries = state["entries"].as_array().expect("entries");
+        assert!(
+            entries.iter().all(
+                |entry| entry["state"] == "no_album_yet" || entry["spotify_album_id"].is_null()
+            ),
+            "only a song with no album names its Spotify album: {state}"
+        );
+        let queued: Vec<String> = entries
             .iter()
             .filter(|entry| entry["state"] == "queued")
             .filter_map(|entry| entry["entry_id"].as_str().map(str::to_owned))
@@ -1506,6 +2235,137 @@ fn a_compilation_song_moves_to_the_artists_own_album_only_on_proof() {
         None,
         "an album Spotify files as the artist's own is left alone"
     );
+
+    let unlisted_single = filed("Rhapsody Sessions", "Queen", "single");
+    assert_eq!(
+        pick_own_group(&unlisted_single, &hits(|_| {})),
+        None,
+        "proven-mode compilation rule never moves an unlisted single"
+    );
+    assert_eq!(
+        pick_own_group_unproven(&unlisted_single, &hits(|_| {})).map(|own| own.group),
+        Some(NIGHT_AT_THE_OPERA.to_owned()),
+        "an unproven single MusicBrainz doesn't list goes to the album with its recording"
+    );
+    let listed_single = filed(
+        "Bohemian Rhapsody / I’m in Love With My Car",
+        "Queen",
+        "single",
+    );
+    assert_eq!(
+        pick_own_group_unproven(&listed_single, &hits(|_| {})),
+        None,
+        "a single MusicBrainz lists is left alone"
+    );
+    let unlisted_album = filed("Rhapsody Sessions", "Queen", "album");
+    assert_eq!(
+        pick_own_group_unproven(&unlisted_album, &hits(|_| {})),
+        None,
+        "an album MusicBrainz doesn't list waits for MusicBrainz"
+    );
+}
+
+/// A song on a Spotify single MusicBrainz doesn't list is asked for on the
+/// artist's album that has its recording, and its row says where Spotify
+/// lists it.
+async fn a_song_on_a_single_musicbrainz_lacks_goes_to_the_artists_album(rig: &Rig, admin: &Login) {
+    let tess = rig.app.login_user("tess_single").await;
+    set_role(rig, admin, &tess, "trusted").await;
+    rig.link(&tess, SPOTIFY_SCOPES, SPOTIFY_TOKEN).await;
+    let mut single = on_a_compilation();
+    single["album"] = json!({
+        "id": "sp-rhapsody-sessions", "name": "Rhapsody Sessions", "images": [],
+        "artists": [{"name": "Queen"}], "album_type": "single", "total_tracks": 1,
+    });
+    let playlist_id = synced(rig, &tess, "sp-single", vec![single]).await;
+    assert_eq!(
+        filings(&rig.app, &playlist_id),
+        vec![(
+            Some(NIGHT_AT_THE_OPERA.to_owned()),
+            "A Night at the Opera".to_owned(),
+            Some("own_album".to_owned()),
+        )]
+    );
+    assert_eq!(
+        requests_of(&rig.app, &tess).0,
+        [format!("track:{ON_THE_ALBUM}")]
+    );
+    let (status, state) = rig
+        .call(
+            &tess,
+            "GET",
+            &format!("/api/v3/playlists/{playlist_id}/request-state"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(
+        state["entries"][0]["listed_on"], "Rhapsody Sessions",
+        "{state}"
+    );
+}
+
+/// An already-proven Spotify single whose `rg_studio` cache is cold stays on
+/// its proven release group and is never moved by the unlisted-single rule.
+async fn a_proven_single_stays_on_its_proven_group(rig: &Rig, admin: &Login) {
+    let tess = rig.app.login_user("tess_proven_single").await;
+    set_role(rig, admin, &tess, "trusted").await;
+    rig.link(&tess, SPOTIFY_SCOPES, SPOTIFY_TOKEN).await;
+    let mut single = on_a_compilation();
+    single["album"] = json!({
+        "id": "sp-proven-rhapsody-single", "name": "Rhapsody Sessions", "images": [],
+        "artists": [{"name": "Queen"}], "album_type": "single", "total_tracks": 1,
+    });
+    rig.spotify
+        .set_playlist("sp-proven-single", "v1", vec![single]);
+    let playlist_id = rig.import(&tess, "sp-proven-single", 1).await;
+    rig.app
+        .seed(format!(
+            "UPDATE catalog_playlist_tracks SET album_id = '{THE_1975_SINGLE}' \
+             WHERE playlist_id = '{playlist_id}'"
+        ))
+        .await;
+    let (status, body) = rig
+        .call(
+            admin,
+            "POST",
+            "/api/v3/admin/cache/clear",
+            Some(json!({"scope": "provider_data"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = rig.switch(&tess, &playlist_id, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    rig.app
+        .until("the first pass", || async {
+            rig.checked_at(&playlist_id).map(|_| ())
+        })
+        .await;
+    assert_eq!(
+        filings(&rig.app, &playlist_id),
+        vec![(
+            Some(THE_1975_SINGLE.to_owned()),
+            "Rhapsody Sessions".to_owned(),
+            None,
+        )],
+        "an already-proven single with cold rg_studio cache stays on its proven group"
+    );
+    let track_group: Option<String> = rig
+        .app
+        .db()
+        .query_row(
+            "SELECT track_release_group_mbid FROM request_history \
+             WHERE musicbrainz_id_lower = ?1",
+            [format!("track:{ON_THE_ALBUM}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        track_group.as_deref(),
+        Some(THE_1975_SINGLE),
+        "requested on the single's proven group"
+    );
 }
 
 /// _Bohemian Rhapsody_ as Spotify files it on a various-artists
@@ -1559,6 +2419,10 @@ async fn spotify_sync_compilation_move_and_keep() {
     a_moved_song_can_be_kept_on_spotifys_album(&rig, &admin).await;
     rig.reset_phase().await;
     a_song_on_a_compilation_musicbrainz_lacks_goes_to_the_artists_album(&rig, &admin).await;
+    rig.reset_phase().await;
+    a_song_on_a_single_musicbrainz_lacks_goes_to_the_artists_album(&rig, &admin).await;
+    rig.reset_phase().await;
+    a_proven_single_stays_on_its_proven_group(&rig, &admin).await;
     rig.reset_phase().await;
     unproven_non_compilation_songs_make_no_extra_isrc_calls(&rig, &admin).await;
     rig.reset_phase().await;
@@ -1837,6 +2701,26 @@ async fn unproven_non_compilation_songs_make_no_extra_isrc_calls(rig: &Rig, admi
         vec![(None, "Unlisted Studio".to_owned(), None); 4]
     );
     assert!(requests_of(&rig.app, &tess).0.is_empty());
+    let (status, state) = rig
+        .call(
+            &tess,
+            "GET",
+            &format!("/api/v3/playlists/{playlist_id}/request-state"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    let albums: Vec<(&Value, &Value)> = state["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| (&entry["state"], &entry["spotify_album_id"]))
+        .collect();
+    assert_eq!(
+        albums,
+        vec![(&json!("no_album_yet"), &json!("sp-unlisted-studio")); 4],
+        "a song with no album names its Spotify album, for Harmony"
+    );
 }
 
 /// `playlist_id`'s one entry, and the path that keeps it on Spotify's album.

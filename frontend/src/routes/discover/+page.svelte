@@ -49,7 +49,7 @@
 	import PastWeeksRow from '$lib/features/discover/components/PastWeeksRow.svelte';
 	import GapsShelf from '$lib/features/discover/components/GapsShelf.svelte';
 	import FromYourShelves from '$lib/features/discover/components/FromYourShelves.svelte';
-	import SoundBench from '$lib/features/discover/components/SoundBench.svelte';
+	import SoundBenchTeaser from '$lib/features/discover/components/SoundBenchTeaser.svelte';
 	import SoundAnalysisHint from '$lib/features/discover/components/SoundAnalysisHint.svelte';
 	import { soundAnalysisHint } from '$lib/features/discover/state/soundAnalysisHint.svelte';
 	import StatedArtists from '$lib/features/discover/components/StatedArtists.svelte';
@@ -80,6 +80,7 @@
 	import { playerStore } from '$lib/features/player/state/player.svelte';
 	import { dayDate, longDayDate } from '$lib/features/discover/state/weekWords';
 	import { authStore } from '$lib/stores/authStore.svelte';
+	import { createUserChoice } from '$lib/stores/userChoice.svelte';
 	import type {
 		ChartSection,
 		Gap,
@@ -532,18 +533,20 @@
 
 	let arriving = $state(false);
 	const ARRIVAL_MS = 1600;
+	const lastArrivalWeek = createUserChoice<string | null>({
+		keyPrefix: 'dn:discover-arrival',
+		fallback: null,
+		parse: (raw) => raw || null,
+		serialize: (value) => value ?? ''
+	});
 	$effect(() => {
 		const weekAt = set?.week_start_at;
-		const userId = authStore.user?.id;
-		if (status !== 'ready' || !weekAt || !userId || prefersReducedMotion.current) return;
-		const key = `dn:discover-arrival:${userId}`;
+		if (status !== 'ready' || !weekAt || !authStore.user?.id || prefersReducedMotion.current)
+			return;
+		const stamp = String(weekAt);
 		untrack(() => {
-			try {
-				if (localStorage.getItem(key) === String(weekAt)) return;
-				localStorage.setItem(key, String(weekAt));
-			} catch {
-				return;
-			}
+			if (lastArrivalWeek.value === stamp) return;
+			lastArrivalWeek.set(stamp);
 			arriving = true;
 			setTimeout(() => (arriving = false), ARRIVAL_MS);
 		});
@@ -1136,9 +1139,9 @@
 		{@render kickerRow(block.kicker)}
 		<FromYourShelves shelves={block.shelves} />
 	{:else if block.kind === 'sound-bench'}
-		<SoundBench bench={block.bench}>
+		<SoundBenchTeaser bench={block.bench}>
 			{#snippet head()}{@render kickerRow(block.kicker)}{/snippet}
-		</SoundBench>
+		</SoundBenchTeaser>
 	{:else if block.kind === 'sound-hint'}
 		{@render kickerRow(block.kicker)}
 		<SoundAnalysisHint look="note" />

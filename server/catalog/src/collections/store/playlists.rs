@@ -42,6 +42,10 @@ use droppedneedle_kernel::jobs::queue::JobQueue;
 /// How many track covers a summary carries.
 const SUMMARY_COVER_COUNT: i64 = 4;
 
+/// Import provenance (`catalog_playlists.source_ref`) for a user's Spotify
+/// Liked Songs playlist.
+pub const SPOTIFY_LIKED_SOURCE_REF: &str = "spotify:liked";
+
 /// One playlist with its list aggregates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistRow {
@@ -187,6 +191,16 @@ pub struct SourceAlbum {
     pub kind: Option<SourceAlbumKind>,
     /// Tracks on the album, as the source counts them.
     pub tracks: Option<u32>,
+}
+
+/// The album a playlist entry's source lists it on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntrySourceAlbum {
+    /// The source's album id.
+    pub source_id: Option<String>,
+    /// The album's title, when a sync asks for the song on the artist's
+    /// own album instead.
+    pub listed_on: Option<String>,
 }
 
 /// One song taken from a playlist's source and the entry it becomes.
@@ -715,6 +729,40 @@ fn library_links(candidates: &[sql::LibraryCopyCandidate]) -> Vec<(String, Strin
         .collect()
 }
 
+/// A sync's source songs as `statement` reads them with `params`.
+fn source_songs(
+    conn: &Connection,
+    statement: droppedneedle_kernel::db::statement::Statement,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<OpenSourceSong>> {
+    conn.prepare_cached(statement.text())?
+        .query_map(params, |row| {
+            let row = sql::OpenSourceSongColumns::read(row)?;
+            Ok(OpenSourceSong {
+                song_id: row.song_id,
+                entry_id: row.entry_id,
+                track_name: row.track_name,
+                artist_name: row.artist_name,
+                album_name: row.album_name,
+                album_id: row.album_id,
+                recording_mbid: row.recording_mbid,
+                isrc: row.isrc,
+                duration_ms: row.duration_ms,
+                playable: row.playable,
+                album: SourceAlbum {
+                    source_id: row.album_source_id,
+                    title: row.album_title,
+                    artist: row.album_artist,
+                    kind: row.album_kind,
+                    tracks: row.album_tracks,
+                },
+                pick: row.album_pick,
+                looks: row.looks,
+            })
+        })?
+        .collect()
+}
+
 /// The caller's playlist's unlinked entries and their candidate library
 /// tracks.
 fn library_copy_candidates(
@@ -1226,37 +1274,33 @@ impl PlaylistStore {
         let playlist_id = playlist_id.to_owned();
         self.db
             .read("playlists.open_source_songs", move |conn| {
-                let rows = conn
-                    .prepare_cached(sql::OPEN_SOURCE_SONGS.text())?
-                    .query_map(
-                        params![playlist_id, now, albumless_only],
-                        sql::OpenSourceSongColumns::read,
-                    )?
-                    .map(|row| {
-                        row.map(|row| OpenSourceSong {
-                            song_id: row.song_id,
-                            entry_id: row.entry_id,
-                            track_name: row.track_name,
-                            artist_name: row.artist_name,
-                            album_name: row.album_name,
-                            album_id: row.album_id,
-                            recording_mbid: row.recording_mbid,
-                            isrc: row.isrc,
-                            duration_ms: row.duration_ms,
-                            playable: row.playable,
-                            album: SourceAlbum {
-                                source_id: row.album_source_id,
-                                title: row.album_title,
-                                artist: row.album_artist,
-                                kind: row.album_kind,
-                                tracks: row.album_tracks,
-                            },
-                            pick: row.album_pick,
-                            looks: row.looks,
-                        })
-                    })
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
+                Ok(source_songs(
+                    conn,
+                    sql::OPEN_SOURCE_SONGS,
+                    params![playlist_id, now, albumless_only],
+                )?)
+            })
+            .await
+    }
+
+    /// The songs of `playlist_id` a sync followed up under their album
+    /// without asking for them by themselves, whose entry has an album but
+    /// still does not play, and whose next look is due by `now`: songs an
+    /// album request or an album the library held covered, in playlist
+    /// order.
+    pub async fn album_covered_source_songs(
+        &self,
+        playlist_id: &str,
+        now: i64,
+    ) -> Result<Vec<OpenSourceSong>, StoreError> {
+        let playlist_id = playlist_id.to_owned();
+        self.db
+            .read("playlists.album_covered_source_songs", move |conn| {
+                Ok(source_songs(
+                    conn,
+                    sql::ALBUM_COVERED_SOURCE_SONGS,
+                    params![playlist_id, now],
+                )?)
             })
             .await
     }
@@ -1509,19 +1553,27 @@ impl PlaylistStore {
             .await
     }
 
-    /// The album the source lists each of `playlist_id`'s entries on that
-    /// a sync moved to the artist's own album, by entry.
-    pub async fn listed_on(
+    /// The album the source lists each of `playlist_id`'s entries on, by
+    /// entry.
+    pub async fn source_albums(
         &self,
         playlist_id: &str,
-    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+    ) -> Result<std::collections::HashMap<String, EntrySourceAlbum>, StoreError> {
         let playlist_id = playlist_id.to_owned();
         self.db
-            .read("playlists.listed_on", move |conn| {
+            .read("playlists.source_albums", move |conn| {
                 let rows = conn
-                    .prepare_cached(sql::LISTED_ON.text())?
-                    .query_map(params![playlist_id], sql::ListedOn::read)?
-                    .map(|row| row.map(|row| (row.entry_id, row.album_title)))
+                    .prepare_cached(sql::SOURCE_ALBUMS.text())?
+                    .query_map(params![playlist_id], sql::SourceAlbumOf::read)?
+                    .map(|row| {
+                        row.map(|row| {
+                            let album = EntrySourceAlbum {
+                                source_id: row.album_source_id,
+                                listed_on: row.listed_on,
+                            };
+                            (row.entry_id, album)
+                        })
+                    })
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(rows)
             })
@@ -2188,6 +2240,49 @@ impl OwnedPlaylists<'_> {
             .await
     }
 
+    /// Create or refresh a playlist imported from `source_ref` with `entries`
+    /// in one transaction. When a playlist for `(user_id, source_ref)` already
+    /// exists, its entries are replaced in place while keeping its id, custom
+    /// name, folder placement, sharing, and cover; otherwise a new playlist is
+    /// inserted with `entries` atomically so a failed write leaves nothing
+    /// behind. Returns the playlist's id.
+    pub async fn upsert_from_source(
+        &self,
+        name: &str,
+        source_ref: &str,
+        entries: Vec<NewEntry>,
+    ) -> Result<String, StoreError> {
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let (owner_id, name, source_ref) = (
+            self.user_id.to_owned(),
+            name.to_owned(),
+            source_ref.to_owned(),
+        );
+        let now = self.store.db.now_ms();
+        self.store
+            .db
+            .write("playlists.upsert_from_source", move |tx| {
+                let existing: Option<String> = tx
+                    .query_row(
+                        sql::FIND_BY_SOURCE.text(),
+                        params![owner_id, source_ref],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = existing {
+                    touch(tx, &id, &owner_id, now)?;
+                    tx.execute(sql::CLEAR_ENTRIES.text(), params![id])?;
+                    insert_entries(tx, &id, None, &entries, now)?;
+                    Ok(id)
+                } else {
+                    insert_playlist(tx, &new_id, &name, now, Some(&source_ref), &owner_id)?;
+                    insert_entries(tx, &new_id, None, &entries, now)?;
+                    Ok(new_id)
+                }
+            })
+            .await
+    }
+
     /// [`Self::create_with`] for an import that kept songs naming an album:
     /// the same write queues the job on `queue` that finds those albums.
     pub async fn create_identifying(
@@ -2490,7 +2585,9 @@ impl OwnedPlaylists<'_> {
     /// the copy a lookup by its group opens comes first. An entry the album
     /// pass did not link whose exact recording the library holds on another
     /// album links to that holder, picked first by album age then by track
-    /// id (see [`library_copy_by_recording`]). Group links win. Answers how
+    /// id (see [`library_copy_by_recording`]). Group links win. A song of
+    /// the user's Spotify Liked Songs becomes their favorite as it links,
+    /// once: one they unfavorite later stays so. Answers how
     /// many entries that linked; none when the playlist is not the user's.
     /// Opening a playlist runs this, and so does an import once its rows
     /// are written (an importer that stores rows with no source should
@@ -2530,17 +2627,39 @@ impl OwnedPlaylists<'_> {
             .db
             .write("playlists.link_library_copies", move |tx| {
                 let mut linked = Vec::new();
+                let mut linked_tracks = Vec::new();
                 {
                     let mut link = tx.prepare_cached(sql::LINK_LIBRARY_COPY.text())?;
                     for (entry_id, track_id) in links {
                         if link.execute(params![user_id, playlist_id, entry_id, track_id])? > 0 {
                             linked.push(entry_id);
+                            linked_tracks.push(track_id);
                         }
                     }
                 }
                 if !linked.is_empty() {
                     touch(tx, &playlist_id, &user_id, now)?;
                     hold_listed_albums(tx, &playlist_id, &linked, now)?;
+                    let source_ref = tx
+                        .query_row(
+                            sql::PLAYLIST_SOURCE.text(),
+                            params![playlist_id],
+                            sql::PlaylistSource::read,
+                        )
+                        .optional()?
+                        .and_then(|row| row.source_ref);
+                    if source_ref.as_deref() == Some(SPOTIFY_LIKED_SOURCE_REF)
+                        && !linked_tracks.is_empty()
+                    {
+                        let tracks_json =
+                            serde_json::to_string(&linked_tracks).map_err(|error| {
+                                rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                            })?;
+                        tx.execute(
+                            sql::FAVORITE_TRACKS.text(),
+                            params![user_id, now, tracks_json],
+                        )?;
+                    }
                 }
                 Ok(linked.len())
             })

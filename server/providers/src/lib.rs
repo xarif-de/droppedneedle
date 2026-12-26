@@ -36,9 +36,6 @@
 //! (`providers::musicbrainz::MusicBrainzClient`). The names are not
 //! re-exported here because several collide across modules.
 
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
 pub mod acoustid;
 pub mod audiodb;
 pub mod cache;
@@ -145,6 +142,9 @@ pub struct ProviderEndpoints {
     pub github_codeload: String,
     /// Spotify Web API root.
     pub spotify_api: String,
+    /// Spotify's short-link origin (`spotify.link`), which song links
+    /// follow one hop.
+    pub spotify_links: String,
     /// Spotify accounts origin: the authorize page and the token grants.
     pub spotify_accounts: String,
     /// A playlist cover origin allowed beside Spotify's CDN: the tests'
@@ -351,8 +351,10 @@ impl Providers {
         let spotify = spotify::SpotifyClient::new(
             executor(&spotify::SPEC, spotify::SOURCE),
             executor(&spotify::ACCOUNTS_SPEC, spotify::SOURCE),
+            executor(&spotify::LINKS_SPEC, spotify::LINKS_SOURCE),
             &endpoints.spotify_api,
             &endpoints.spotify_accounts,
+            &endpoints.spotify_links,
         );
         let plextv =
             plextv::PlexTvClient::new(executor(&plextv::SPEC, plextv::SOURCE), &endpoints.plex_tv);

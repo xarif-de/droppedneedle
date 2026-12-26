@@ -721,6 +721,7 @@ export function createAlbumPageState(
 				: undefined,
 			onShare,
 			onFindCopies,
+			integrations.sound_analysis,
 			placeItems
 		);
 	}

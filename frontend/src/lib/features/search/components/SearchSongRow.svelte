@@ -18,6 +18,8 @@
 	} from '$lib/features/search/queries/SearchV3Adapters';
 	import { playerStore } from '$lib/features/player/state/player.svelte';
 	import { queueMenuItems, songNamed } from '$lib/features/player/state/queueMenu';
+	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
+	import { soundTrackMenuItems } from '$lib/features/sound/state/soundMenu';
 	import { localAlbumHref } from '$lib/utils/entityRoutes';
 	import { formatDurationSec } from '$lib/utils/formatting';
 	import './searchSong.css';
@@ -43,12 +45,25 @@
 		playerStore.playQueue([searchSongQueueItem(song)], 0, false);
 	}
 
+	const integrations = useIntegrationStatus();
+
 	const menuItems = $derived([
 		...(playable
-			? queueMenuItems(() => [searchSongQueueItem(song)], {
-					library: true,
-					say: songNamed(song.title)
-				})
+			? [
+					...queueMenuItems(() => [searchSongQueueItem(song)], {
+						library: true,
+						say: songNamed(song.title)
+					}),
+					...soundTrackMenuItems(song.id, integrations.current.sound_analysis, {
+						title: song.title,
+						artist_name: song.artist ?? '',
+						album_id: song.track.album_id,
+						album_title: song.track.album_title,
+						art_missing:
+							song.art_missing || (!song.track.release_group_mbid && !song.track.cover_available),
+						duration_seconds: song.track.duration_seconds ?? null
+					})
+				]
 			: []),
 		...placeItems()
 	]);

@@ -23,22 +23,36 @@
 //! A playlist file's album ([`FileAlbum`]) is proven the same way by an
 //! ISRC the file gives, else by its listing, read from one recording
 //! search a song ([`AlbumResolver::resolve_file_album`]).
+//!
+//! Compilation override (`pick_own_group` / `pick_own_group_unproven`): when
+//! Spotify files a song on a compilation (type, Various Artists, or all MB
+//! groups under that title are Compilation/Soundtrack), or on an unproven
+//! single whose ISRC hits match none of its title forms, request it on the
+//! artist's own album if MB shows an ISRC-matching recording credited first to
+//! the recording's first non-special artist on an official Album/EP/Single
+//! with no secondary type (Album > EP > Single, then earliest; ties or
+//! disagreements keep Spotify's album). Written onto the playlist entry while
+//! the source row keeps Spotify's album; the owner's "Use Spotify's album"
+//! action locks it back and withdraws any waiting solo ask.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use droppedneedle_kernel::db::fold_text;
+use droppedneedle_kernel::jobs::CancellationToken;
 use droppedneedle_kernel::runtime_config::{Live, sections::MusicBrainzSettings};
 use droppedneedle_library::identify::artist_links::placeholder;
 use droppedneedle_providers::cache::{CacheKey, Fetched, Policy, ProviderCacheStore, Source};
 use droppedneedle_providers::musicbrainz::models::{
-    ArtistCreditName, MbRelease, RecordingSearchHit, ReleaseGroupRef, ReleaseSearchHit, Track,
+    ArtistCreditName, MbRelease, RecordingSearchHit, Relation, ReleaseGroupRef, ReleaseSearchHit,
+    Track,
 };
 use droppedneedle_providers::musicbrainz::{
-    Criticality, MusicBrainzClient, MusicBrainzView, SOURCE, escape_lucene_phrase, is_valid_mbid,
-    normalize_mb_id,
+    Criticality, MAX_URL_BATCH, MusicBrainzClient, MusicBrainzView, SOURCE, escape_lucene_phrase,
+    is_valid_mbid, normalize_mb_id,
 };
 use droppedneedle_providers::{ProviderError, Providers, RequestPriority};
 
@@ -52,7 +66,7 @@ const RECORDING_SEARCH_LIMIT: u32 = 25;
 
 /// An album's ISRCs asked by recording search, in order, until one
 /// proves a group: one is enough when MusicBrainz knows the album.
-const ISRC_SEARCHES: usize = 2;
+pub(crate) const ISRC_SEARCHES: usize = 2;
 
 /// The includes a candidate is proven with.
 const PROOF_INCLUDES: [&str; 3] = ["isrcs", "recordings", "release-groups"];
@@ -79,6 +93,58 @@ const RESOLVE_POLICY: Policy = Policy {
     fresh: Duration::from_secs(7 * 24 * 3600),
     miss: Duration::from_secs(24 * 3600),
 };
+
+/// One MusicBrainz artist proven for a Spotify artist page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenArtist {
+    /// Canonical lowercased artist MBID.
+    pub mbid: String,
+    /// Canonical artist name from MusicBrainz, trimmed (may be empty if omitted).
+    pub name: String,
+}
+
+/// Extract the Spotify artist id from a MusicBrainz `resource` URL.
+fn spotify_artist_id_from_url(resource: &str) -> Option<String> {
+    let trimmed = resource.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://open.spotify.com/artist/")
+        .or_else(|| trimmed.strip_prefix("http://open.spotify.com/artist/"))?;
+    let id = rest.split(['?', '#']).next().unwrap_or("");
+    if (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        Some(id.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Extract the single non-special MusicBrainz artist from URL relations;
+/// returns `None` when zero or multiple distinct artists are linked.
+fn proven_artist_from_relations(relations: &[Relation]) -> Option<ProvenArtist> {
+    let mut by_id: BTreeMap<String, String> = BTreeMap::new();
+    for relation in relations {
+        let Some(artist) = relation.artist.as_ref() else {
+            continue;
+        };
+        let mbid = normalize_mb_id(&artist.id);
+        if !is_valid_mbid(&mbid) || placeholder(&mbid) {
+            continue;
+        }
+        let name = artist.name.trim().to_owned();
+        by_id
+            .entry(mbid)
+            .and_modify(|existing| {
+                if existing.is_empty() && !name.is_empty() {
+                    *existing = name.clone();
+                }
+            })
+            .or_insert(name);
+    }
+    if by_id.len() != 1 {
+        return None;
+    }
+    let (mbid, name) = by_id.into_iter().next()?;
+    Some(ProvenArtist { mbid, name })
+}
 
 /// One song a playlist file filed under an album.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,16 +382,10 @@ impl AlbumResolver {
         let reads = self.isrc_reads(priority)?;
         let namespace = reads.namespace.clone();
         let clean_spotify_id = spotify_id.map(str::trim).filter(|id| !id.is_empty());
-        if let Some(id) = clean_spotify_id {
-            let id_key = CacheKey::new(Source::MusicBrainz, &[&namespace, "spotify_album_id", id]);
-            if let Some(group) = self
-                .cache
-                .get_bytes(&id_key)
-                .await
-                .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
-            {
-                return Ok(Some(group));
-            }
+        if let Some(id) = clean_spotify_id
+            && let Some(group) = self.proven_by_id(&namespace, id).await
+        {
+            return Ok(Some(group));
         }
         let isrcs: Vec<&str> = album.isrcs.iter().map(String::as_str).collect();
         let joined = isrcs.join(",");
@@ -367,6 +427,188 @@ impl AlbumResolver {
             }
         }
         Ok(resolved)
+    }
+
+    /// The release group Spotify album `spotify_id` was proven as before,
+    /// from the cache alone, so an import that already knows it reads none
+    /// of the album's ISRCs. Never dials out.
+    pub async fn known_group(&self, spotify_id: &str) -> Option<String> {
+        let settings = self.settings.read()?;
+        let namespace = format!("{}:g{}", settings.source_id, settings.generation);
+        self.proven_by_id(&namespace, spotify_id.trim()).await
+    }
+
+    /// Try to prove a Spotify album solely from the ISRCs already on `album`,
+    /// without running the fallback release search. Used by saved-albums
+    /// imports after reading track 1 so track 2 is only fetched from Spotify
+    /// when track 1 did not prove the album.
+    pub async fn resolve_by_isrc_only(
+        &self,
+        spotify_id: Option<&str>,
+        album: &SpotifyAlbum,
+        priority: RequestPriority,
+    ) -> Result<Option<String>, ProviderError> {
+        if album.title.trim().is_empty() || album.isrcs.is_empty() {
+            return Ok(None);
+        }
+        let reads = self.isrc_reads(priority)?;
+        let namespace = reads.namespace.clone();
+        let clean_spotify_id = spotify_id.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(id) = clean_spotify_id
+            && let Some(group) = self.proven_by_id(&namespace, id).await
+        {
+            return Ok(Some(group));
+        }
+        let proven = by_isrc(&reads, album).await?;
+        let picked = pick_with_studio(album, proven);
+        if let Some((ref group, is_studio)) = picked {
+            let studio_key = CacheKey::new(Source::MusicBrainz, &[&namespace, "rg_studio", group]);
+            if let Ok(bytes) = serde_json::to_vec(&is_studio) {
+                self.cache
+                    .set_bytes(&studio_key, bytes, RESOLVE_POLICY.fresh);
+            }
+            if let Some(id) = clean_spotify_id {
+                let id_key =
+                    CacheKey::new(Source::MusicBrainz, &[&namespace, "spotify_album_id", id]);
+                if let Ok(bytes) = serde_json::to_vec(group) {
+                    self.cache.set_bytes(&id_key, bytes, RESOLVE_POLICY.fresh);
+                }
+            }
+        }
+        Ok(picked.map(|(group, _)| group))
+    }
+
+    /// Cached ISRC (or cached absence) for Spotify track `track_id`, read
+    /// from `metadata-cache.db` without dialing out. `None` means uncached;
+    /// `Some(None)` means Spotify had no ISRC for it within the last day.
+    pub async fn cached_track_isrc(&self, track_id: &str) -> Option<Option<String>> {
+        let key = CacheKey::new(Source::MusicBrainz, &["spotify_track_isrc", track_id]);
+        self.cache
+            .get_bytes(&key)
+            .await
+            .and_then(|bytes| serde_json::from_slice::<Option<String>>(&bytes).ok())
+    }
+
+    /// Cache a Spotify track's ISRC (30 days when present, 24 hours when
+    /// absent). Only called after a successful Spotify answer, never on error.
+    pub fn cache_track_isrc(&self, track_id: &str, isrc: Option<&str>) {
+        let key = CacheKey::new(Source::MusicBrainz, &["spotify_track_isrc", track_id]);
+        let ttl = if isrc.is_some() {
+            ISRC_POLICY.fresh
+        } else {
+            ISRC_POLICY.miss
+        };
+        if let Ok(bytes) = serde_json::to_vec(&isrc) {
+            self.cache.set_bytes(&key, bytes, ttl);
+        }
+    }
+
+    async fn proven_by_id(&self, namespace: &str, spotify_id: &str) -> Option<String> {
+        let key = CacheKey::new(
+            Source::MusicBrainz,
+            &[namespace, "spotify_album_id", spotify_id],
+        );
+        self.cache
+            .get_bytes(&key)
+            .await
+            .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+    }
+
+    /// The MusicBrainz artists proven for a batch of Spotify artist ids by the
+    /// link MusicBrainz keeps from each artist's Spotify page: exactly one
+    /// non-special linked artist (`!placeholder`), else none. Never a name
+    /// match.
+    ///
+    /// Serves each id from `metadata-cache.db` (30 days fresh / 24 hours miss
+    /// under [`ISRC_POLICY`]) before dialing out, queries cache-missed ids in
+    /// batches of [`MAX_URL_BATCH`] (25) via `/ws/2/url?resource=...`, and
+    /// checks `cancel` before each batch (returning `Ok(None)` when cancelled).
+    ///
+    /// # Errors
+    ///
+    /// A MusicBrainz failure, or settings that cannot be read. Failed batches
+    /// store nothing in the cache.
+    pub async fn spotify_artists(
+        &self,
+        spotify_ids: &[String],
+        priority: RequestPriority,
+        cancel: &CancellationToken,
+    ) -> Result<Option<HashMap<String, ProvenArtist>>, ProviderError> {
+        let reads = self.isrc_reads(priority)?;
+        let mut proven = HashMap::new();
+        let mut seen = BTreeSet::new();
+        let mut uncached = Vec::new();
+
+        for raw in spotify_ids {
+            let id = raw.trim();
+            if !(1..=64).contains(&id.len())
+                || !id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                || !seen.insert(id.to_owned())
+            {
+                continue;
+            }
+            let key = CacheKey::new(
+                Source::MusicBrainz,
+                &[&reads.namespace, "spotify_artist_proof", id],
+            );
+            if let Some(cached) = self
+                .cache
+                .get_bytes(&key)
+                .await
+                .and_then(|bytes| serde_json::from_slice::<Option<ProvenArtist>>(&bytes).ok())
+            {
+                if let Some(artist) = cached {
+                    proven.insert(id.to_owned(), artist);
+                }
+            } else {
+                uncached.push(id.to_owned());
+            }
+        }
+
+        for chunk in uncached.chunks(MAX_URL_BATCH) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let urls: Vec<String> = chunk
+                .iter()
+                .map(|id| format!("https://open.spotify.com/artist/{id}"))
+                .collect();
+            let resolved = reads
+                .view
+                .resolve_urls(&urls, &["artist-rels"], Criticality::IdentityCritical)
+                .await?;
+            let mut by_id: HashMap<String, Vec<Relation>> = HashMap::new();
+            for entry in resolved {
+                if let Some(id) = entry
+                    .resource
+                    .as_deref()
+                    .and_then(spotify_artist_id_from_url)
+                {
+                    by_id.entry(id).or_default().extend(entry.relations);
+                }
+            }
+            for id in chunk {
+                let artist = by_id
+                    .get(id)
+                    .and_then(|relations| proven_artist_from_relations(relations));
+                let key = CacheKey::new(
+                    Source::MusicBrainz,
+                    &[&reads.namespace, "spotify_artist_proof", id],
+                );
+                let ttl = if artist.is_some() {
+                    ISRC_POLICY.fresh
+                } else {
+                    ISRC_POLICY.miss
+                };
+                if let Ok(bytes) = serde_json::to_vec(&artist) {
+                    self.cache.set_bytes(&key, bytes, ttl);
+                }
+                if let Some(artist) = artist {
+                    proven.insert(id.clone(), artist);
+                }
+            }
+        }
+        Ok(Some(proven))
     }
 
     /// Whether a previously resolved release group is cached as a plain studio
@@ -420,6 +662,31 @@ impl AlbumResolver {
         album: &SpotifyAlbum,
         isrc: &str,
     ) -> Result<Option<OwnGroup>, ProviderError> {
+        self.own_group_inner(album, isrc, false).await
+    }
+
+    /// The artist's own album or single for a song whose Spotify album
+    /// nothing proves, by its ISRC ([`pick_own_group_unproven`]); covers
+    /// compilations and unlisted Spotify singles, none when the rule does not
+    /// move it.
+    ///
+    /// # Errors
+    ///
+    /// A MusicBrainz failure, or settings that cannot be read.
+    pub async fn own_group_unproven(
+        &self,
+        album: &SpotifyAlbum,
+        isrc: &str,
+    ) -> Result<Option<OwnGroup>, ProviderError> {
+        self.own_group_inner(album, isrc, true).await
+    }
+
+    async fn own_group_inner(
+        &self,
+        album: &SpotifyAlbum,
+        isrc: &str,
+        allow_unlisted_single: bool,
+    ) -> Result<Option<OwnGroup>, ProviderError> {
         let Some(isrc) = clean_isrc(isrc) else {
             return Ok(None);
         };
@@ -427,7 +694,7 @@ impl AlbumResolver {
             .isrc_reads(RequestPriority::BackgroundSync)?
             .hits(&isrc)
             .await?;
-        Ok(pick_own_group(album, &hits))
+        Ok(pick_own_group_inner(album, &hits, allow_unlisted_single))
     }
 
     /// The one recording an ISRC names on release group `group`, when
@@ -822,12 +1089,14 @@ async fn isrc_search(
     reads: &IsrcReads,
     album: &SpotifyAlbum,
 ) -> Result<(BTreeMap<String, Proven>, Vec<(String, RecordingSearchHit)>), ProviderError> {
-    let forms = non_empty_forms(&album.title);
+    let matcher = AlbumTitleMatcher::new(album);
     let mut hits = Vec::new();
-    if forms.is_empty() {
+    if matcher.is_empty() {
         return Ok((BTreeMap::new(), hits));
     }
-    let mut proven: BTreeMap<String, Proven> = BTreeMap::new();
+    let is_compilation = filed_as_compilation(album);
+    let mut exact_proven: BTreeMap<String, Proven> = BTreeMap::new();
+    let mut loose_proven: BTreeMap<String, Proven> = BTreeMap::new();
     for isrc in album
         .isrcs
         .iter()
@@ -840,19 +1109,35 @@ async fn isrc_search(
                 continue;
             };
             let id = normalize_mb_id(&group.id);
-            if is_valid_mbid(&id) && !non_empty_forms(title).is_disjoint(&forms) {
-                proven
-                    .entry(id)
-                    .or_insert_with(|| Proven::new(group))
-                    .track_counts
-                    .extend(release.track_count);
+            if !is_valid_mbid(&id) {
+                continue;
             }
+            let target = match matcher.match_release(title) {
+                Some(TitleMatch::Exact) => &mut exact_proven,
+                Some(TitleMatch::Loose) => {
+                    if is_compilation && Proven::new(group).is_studio_own_album() {
+                        continue;
+                    }
+                    &mut loose_proven
+                }
+                None => continue,
+            };
+            target
+                .entry(id)
+                .or_insert_with(|| Proven::new(group))
+                .track_counts
+                .extend(release.track_count);
         }
         hits.extend(items.into_iter().map(|hit| (isrc.clone(), hit)));
-        if !proven.is_empty() {
+        if !exact_proven.is_empty() || !loose_proven.is_empty() {
             break;
         }
     }
+    let proven = if !exact_proven.is_empty() {
+        exact_proven
+    } else {
+        loose_proven
+    };
     Ok((proven, hits))
 }
 
@@ -1075,6 +1360,15 @@ fn first_real_artist(credit: &[ArtistCreditName]) -> Option<String> {
     (!placeholder(&id)).then_some(id)
 }
 
+/// Whether Spotify files `album` as a single.
+#[must_use]
+pub fn filed_as_single(album: &SpotifyAlbum) -> bool {
+    album
+        .kind
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("single"))
+}
+
 /// Whether Spotify itself files `album` as a compilation: its type, or a
 /// "Various Artists" album artist.
 #[must_use]
@@ -1097,21 +1391,52 @@ pub fn filed_as_compilation(album: &SpotifyAlbum) -> bool {
 /// on the earliest date, a group of the best kind with no dated release,
 /// artists that disagree or no artist leave the song as Spotify files it.
 /// Names never decide it: the ISRC is the proof of the same recording.
+///
+/// Only compilations qualify here, so an already-proven single or EP is
+/// never moved when its `rg_studio` cache entry is absent. For unproven
+/// albums, see [`pick_own_group_unproven`].
 pub fn pick_own_group(album: &SpotifyAlbum, hits: &[RecordingSearchHit]) -> Option<OwnGroup> {
-    let forms = non_empty_forms(&album.title);
-    let filing: BTreeMap<String, &ReleaseGroupRef> = hits
-        .iter()
-        .flat_map(|hit| &hit.releases)
-        .filter(|release| {
-            release
-                .title
-                .as_deref()
-                .is_some_and(|title| !non_empty_forms(title).is_disjoint(&forms))
-        })
-        .filter_map(|release| release.release_group.as_ref())
-        .map(|group| (normalize_mb_id(&group.id), group))
-        .collect();
+    pick_own_group_inner(album, hits, false)
+}
+
+/// Like [`pick_own_group`], for a song whose Spotify album nothing proves:
+/// in addition to compilations, a Spotify single whose title appears under
+/// none of its forms in the ISRC hits (one MusicBrainz does not list) moves
+/// to the artist's own album carrying the same recording.
+pub fn pick_own_group_unproven(
+    album: &SpotifyAlbum,
+    hits: &[RecordingSearchHit],
+) -> Option<OwnGroup> {
+    pick_own_group_inner(album, hits, true)
+}
+
+fn pick_own_group_inner(
+    album: &SpotifyAlbum,
+    hits: &[RecordingSearchHit],
+    allow_unlisted_single: bool,
+) -> Option<OwnGroup> {
+    let matcher = AlbumTitleMatcher::new(album);
+    let mut exact_filing: BTreeMap<String, &ReleaseGroupRef> = BTreeMap::new();
+    let mut loose_filing: BTreeMap<String, &ReleaseGroupRef> = BTreeMap::new();
+    for release in hits.iter().flat_map(|hit| &hit.releases) {
+        let (Some(title), Some(group)) = (release.title.as_deref(), release.release_group.as_ref())
+        else {
+            continue;
+        };
+        let target = match matcher.match_release(title) {
+            Some(TitleMatch::Exact) => &mut exact_filing,
+            Some(TitleMatch::Loose) => &mut loose_filing,
+            None => continue,
+        };
+        target.insert(normalize_mb_id(&group.id), group);
+    }
+    let filing = if !exact_filing.is_empty() {
+        &exact_filing
+    } else {
+        &loose_filing
+    };
     let compilation = filed_as_compilation(album)
+        || (allow_unlisted_single && filing.is_empty() && filed_as_single(album))
         || (!filing.is_empty()
             && filing.values().all(|group| {
                 has_secondary(group, "Compilation") || has_secondary(group, "Soundtrack")
@@ -1150,7 +1475,7 @@ pub fn pick_own_group(album: &SpotifyAlbum, hits: &[RecordingSearchHit]) -> Opti
                 .is_some_and(|status| status.eq_ignore_ascii_case("Official"));
             if !official
                 || !is_valid_mbid(&id)
-                || filing.contains_key(&id)
+                || exact_filing.contains_key(&id)
                 || first_real_artist(&release.artist_credit).as_deref() != Some(artist.as_str())
             {
                 continue;
@@ -1219,13 +1544,34 @@ pub fn pick_own_group(album: &SpotifyAlbum, hits: &[RecordingSearchHit]) -> Opti
     })
 }
 
+/// Map masculine ordinal `'º'` to degree `'°'` only when immediately preceded
+/// by an ASCII digit (`42º` -> `42°`), keeping `Nº` distinct so it folds to
+/// `no` alongside `No.` and `№`.
+fn normalize_degree_ordinal(title: &str) -> Cow<'_, str> {
+    if !title.contains('º') {
+        return Cow::Borrowed(title);
+    }
+    let mut out = String::with_capacity(title.len());
+    let mut prev: Option<char> = None;
+    for ch in title.chars() {
+        if ch == 'º' && prev.is_some_and(|p| p.is_ascii_digit()) {
+            out.push('°');
+        } else {
+            out.push(ch);
+        }
+        prev = Some(ch);
+    }
+    Cow::Owned(out)
+}
+
 /// A title as the proof compares it, and the key a found album's
 /// recordings are kept under: folded, with punctuation as spaces,
 /// so "Awesome Mix, Vol. 1" reads as "Awesome Mix Vol. 1". Titles made only
 /// of symbols (`+`, `÷`, `( )`) keep their folded symbols instead of
 /// collapsing to the empty string.
 pub(crate) fn title_key(title: &str) -> String {
-    let folded = fold_text(title);
+    let normalized = normalize_degree_ordinal(title);
+    let folded = fold_text(&normalized);
     let words = folded
         .chars()
         .map(|character| {
@@ -1244,6 +1590,78 @@ pub(crate) fn title_key(title: &str) -> String {
     } else {
         words
     }
+}
+
+/// How closely a MusicBrainz release title matches a Spotify album title
+/// during ISRC-proven matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleMatch {
+    /// Shares an exact base or edition-stripped title form.
+    Exact,
+    /// Matches only by stripping a trailing copy of the album artist's name
+    /// or a one-sided `: ` subtitle.
+    Loose,
+}
+
+/// ISRC-only album title matcher: prefers exact title forms over loose forms
+/// (a trailing copy of the album artist's name or a one-sided `: ` subtitle).
+struct AlbumTitleMatcher {
+    album_base: BTreeSet<String>,
+    album_artist_stripped: BTreeSet<String>,
+    album_sub: Option<String>,
+}
+
+impl AlbumTitleMatcher {
+    fn new(album: &SpotifyAlbum) -> Self {
+        let album_base = non_empty_forms(&album.title);
+        let artist = title_key(&album.artist);
+        let album_artist_stripped = if artist.is_empty() {
+            BTreeSet::new()
+        } else {
+            let suffix = format!(" {artist}");
+            album_base
+                .iter()
+                .filter_map(|form| form.strip_suffix(&suffix))
+                .filter(|bare| !bare.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let album_sub = before_subtitle_key(&album.title);
+        Self {
+            album_base,
+            album_artist_stripped,
+            album_sub,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.album_base.is_empty()
+    }
+
+    fn match_release(&self, release_title: &str) -> Option<TitleMatch> {
+        let release_base = non_empty_forms(release_title);
+        if !release_base.is_disjoint(&self.album_base) {
+            return Some(TitleMatch::Exact);
+        }
+        let loose = !release_base.is_disjoint(&self.album_artist_stripped)
+            || self
+                .album_sub
+                .as_ref()
+                .is_some_and(|sub| release_base.contains(sub))
+            || before_subtitle_key(release_title).is_some_and(|sub| {
+                self.album_base.contains(&sub) || self.album_artist_stripped.contains(&sub)
+            });
+        loose.then_some(TitleMatch::Loose)
+    }
+}
+
+/// Title key before a `: ` subtitle (`Album 2: Chill Beats` -> `album 2`),
+/// requiring at least two characters to block single-character collisions
+/// such as `"1"` or `"a"`.
+fn before_subtitle_key(title: &str) -> Option<String> {
+    let (main, _) = title.split_once(": ")?;
+    let key = title_key(main);
+    (key.chars().count() >= 2).then_some(key)
 }
 
 /// Whether two titles share a title form, as the proofs compare them.
@@ -1440,6 +1858,107 @@ mod tests {
         );
     }
 
+    #[test]
+    fn album_titles_agree_across_subtitles_artist_names_and_ordinals() {
+        assert!(same_title("Latitude 42º", "Latitude 42°"));
+        assert!(
+            !same_title("Album 2: Chill Beats", "Album 2"),
+            "non-ISRC title comparison stays strict on colon subtitles"
+        );
+        assert!(
+            !same_title("Part 1: Overture", "Part 1: Finale"),
+            "track/listing title comparison must not strip colon subtitles"
+        );
+        assert_eq!(
+            title_key("Symphony Nº 5"),
+            title_key("Symphony No. 5"),
+            "ordinal sign after a letter stays an ordinal, not a degree"
+        );
+        assert_eq!(
+            title_key("Symphony Nº 5"),
+            title_key("Symphony № 5"),
+            "ordinal sign after N matches numero sign"
+        );
+
+        let album = SpotifyAlbum {
+            title: "8 Great Hits Aurora Current".to_owned(),
+            artist: "Aurora Current".to_owned(),
+            kind: Some("compilation".to_owned()),
+            total_tracks: Some(8),
+            songs: BTreeSet::new(),
+            isrcs: BTreeSet::new(),
+        };
+        let matcher = AlbumTitleMatcher::new(&album);
+        assert_eq!(
+            matcher.match_release("8 Great Hits Aurora Current"),
+            Some(TitleMatch::Exact)
+        );
+        assert_eq!(
+            matcher.match_release("8 Great Hits"),
+            Some(TitleMatch::Loose)
+        );
+        assert_eq!(
+            matcher.match_release("8 Great Hits: Greatest Collection"),
+            Some(TitleMatch::Loose)
+        );
+
+        let named = SpotifyAlbum {
+            title: "Aurora Current".to_owned(),
+            ..album.clone()
+        };
+        let named_matcher = AlbumTitleMatcher::new(&named);
+        assert_eq!(
+            named_matcher.match_release("Aurora Current"),
+            Some(TitleMatch::Exact)
+        );
+        assert_eq!(
+            named_matcher.match_release(""),
+            None,
+            "a title that is only the artist's name keeps its name"
+        );
+
+        let subtitled = SpotifyAlbum {
+            title: "Album 2: Chill Beats".to_owned(),
+            ..album.clone()
+        };
+        let sub_matcher = AlbumTitleMatcher::new(&subtitled);
+        assert_eq!(
+            sub_matcher.match_release("Album 2"),
+            Some(TitleMatch::Loose)
+        );
+        assert_eq!(sub_matcher.match_release("Chill Beats"), None);
+
+        let bare = SpotifyAlbum {
+            title: "Album 2".to_owned(),
+            ..album.clone()
+        };
+        let bare_matcher = AlbumTitleMatcher::new(&bare);
+        assert_eq!(
+            bare_matcher.match_release("Album 2: Chill Beats"),
+            Some(TitleMatch::Loose)
+        );
+
+        let vol1 = SpotifyAlbum {
+            title: "Greatest Hits: Vol. 1".to_owned(),
+            ..album.clone()
+        };
+        assert_eq!(
+            AlbumTitleMatcher::new(&vol1).match_release("Greatest Hits: Vol. 2"),
+            None,
+            "subtitle stripping is strictly one-sided"
+        );
+
+        let short_prefix = SpotifyAlbum {
+            title: "1: Prologue".to_owned(),
+            ..album
+        };
+        assert_eq!(
+            AlbumTitleMatcher::new(&short_prefix).match_release("1"),
+            None,
+            "single-character prefix before colon is too short to strip"
+        );
+    }
+
     #[tokio::test]
     async fn by_isrc_strips_musicbrainz_edition_suffix_and_validates_isrcs() {
         let wire = Arc::new(ScriptedWire::new());
@@ -1477,6 +1996,102 @@ mod tests {
         assert_eq!(sent.len(), 1, "invalid ISRC skipped, valid ISRC hits once");
         assert_eq!(sent[0].query("query").as_deref(), Some("isrc:QZAAA2600001"));
         assert_eq!(sent[0].query("limit").as_deref(), Some("25"));
+
+        album.title = "Night Signals: Music From the Series".to_owned();
+        let proven = by_isrc(&reads(&view), &album).await.expect("mb answers");
+        assert!(
+            proven.contains_key(GROUP_A),
+            "a subtitle after a colon is a loose ISRC title form"
+        );
+
+        let mut trailing_artist = album.clone();
+        trailing_artist.title = "Night Signals Aurora Current".to_owned();
+        trailing_artist.artist = "Aurora Current".to_owned();
+        let proven = by_isrc(&reads(&view), &trailing_artist)
+            .await
+            .expect("mb answers");
+        assert!(
+            proven.contains_key(GROUP_A),
+            "a trailing copy of the artist's name is a loose ISRC title form"
+        );
+
+        let tie_wire = Arc::new(ScriptedWire::new());
+        tie_wire.answer(
+            &format!("{MB_ROOT}/recording"),
+            200,
+            JSON_HEADER,
+            format!(
+                r#"{{"recordings":[{{"id":"5907a1b0-0000-4000-8000-000000000201","title":"Signal","releases":[
+                    {{"id":"{REL_1}","title":"Night Signals","track-count":12,"release-group":{{"id":"{GROUP_A}","title":"Night Signals","primary-type":"Album","secondary-types":[]}}}},
+                    {{"id":"{REL_2}","title":"Night Signals: Music From the Series","track-count":12,"release-group":{{"id":"{GROUP_B}","title":"Night Signals: Music From the Series","primary-type":"Album","secondary-types":["Soundtrack"]}}}},
+                    {{"id":"{REL_3}","title":"Greatest Hits: Vol. 2","track-count":12,"release-group":{{"id":"{GROUP_B}","title":"Greatest Hits: Vol. 2","primary-type":"Album","secondary-types":["Compilation"]}}}}
+                ]}}]}}"#
+            ),
+        );
+        let tie_view = scripted_view(tie_wire);
+
+        let mut exact_vs_loose = album.clone();
+        exact_vs_loose.title = "Night Signals".to_owned();
+        let proven = by_isrc(&reads(&tie_view), &exact_vs_loose)
+            .await
+            .expect("mb answers");
+        assert_eq!(
+            proven.keys().cloned().collect::<Vec<_>>(),
+            vec![GROUP_A.to_owned()],
+            "exact title match must beat loose subtitle match"
+        );
+
+        let mut vol_conflict = album.clone();
+        vol_conflict.title = "Greatest Hits: Vol. 1".to_owned();
+        let proven = by_isrc(&reads(&tie_view), &vol_conflict)
+            .await
+            .expect("mb answers");
+        assert!(
+            proven.is_empty(),
+            "two different colon subtitles must never match each other"
+        );
+
+        let comp_wire = Arc::new(ScriptedWire::new());
+        comp_wire.answer(
+            &format!("{MB_ROOT}/recording"),
+            200,
+            JSON_HEADER,
+            format!(
+                r#"{{"recordings":[{{"id":"5907a1b0-0000-4000-8000-000000000201","title":"Signal","artist-credit":[{{"name":"Foo","artist":{{"id":"5907a1b0-0000-4000-8000-000000000401","name":"Foo"}}}}],"releases":[
+                    {{"id":"{REL_1}","title":"Foo","status":"Official","date":"1997-02-10","track-count":12,"artist-credit":[{{"name":"Foo","artist":{{"id":"5907a1b0-0000-4000-8000-000000000401","name":"Foo"}}}}],"release-group":{{"id":"{GROUP_A}","title":"Foo","primary-type":"Album","secondary-types":[]}}}}
+                ]}}]}}"#
+            ),
+        );
+        let comp_view = scripted_view(comp_wire);
+
+        let mut comp_album = album.clone();
+        comp_album.title = "Foo: The Best Of".to_owned();
+        comp_album.artist = "Foo".to_owned();
+        comp_album.kind = Some("compilation".to_owned());
+        let (comp_proven, comp_hits) = isrc_search(&reads(&comp_view), &comp_album)
+            .await
+            .expect("mb answers");
+        let recording_hits: Vec<RecordingSearchHit> =
+            comp_hits.into_iter().map(|(_, hit)| hit).collect();
+        let own = pick_own_group(&comp_album, &recording_hits);
+        assert_eq!(
+            (
+                comp_proven.is_empty(),
+                own.as_ref().map(|group| group.group.as_str())
+            ),
+            (true, Some(GROUP_A)),
+            "loose subtitle match must not prove a compilation as a plain studio album or veto pick_own_group"
+        );
+
+        let mut studio_album = comp_album;
+        studio_album.kind = Some("album".to_owned());
+        let studio_proven = by_isrc(&reads(&comp_view), &studio_album)
+            .await
+            .expect("mb answers");
+        assert!(
+            studio_proven.contains_key(GROUP_A),
+            "non-compilation albums still prove studio albums via loose subtitle match"
+        );
     }
 
     #[test]

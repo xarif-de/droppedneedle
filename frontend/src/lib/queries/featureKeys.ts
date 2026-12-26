@@ -17,6 +17,8 @@ export const AppearanceQueryKeyFactory = {
 	mine: (userId: UserId) => key(userScope(userId), 'appearance', 'mine'),
 	cssSaves: (userId: UserId) => key(userScope(userId), 'appearance', 'mine', 'css-saves'),
 	cssThemes: (userId: UserId) => key(userScope(userId), 'appearance', 'css-themes'),
+	cssTheme: (userId: UserId, themeId: string) =>
+		[...AppearanceQueryKeyFactory.cssThemes(userId), themeId] as const,
 	// Shared themes are other people's, so the list differs per caller and
 	// is the caller's; an admin's moderation list and reviews are the admins'.
 	sharedCssThemes: (userId: UserId) => key(userScope(userId), 'appearance', 'shared-css-themes'),
@@ -160,6 +162,15 @@ export const ProfileQueryKeyFactory = {
 	profile: (userId: string) => key(userScope(userId), 'profile')
 };
 
+// Outbound notification settings, admin targets, and each person's own
+// ntfy/Discord targets and event switches.
+export const NotificationQueryKeyFactory = {
+	feature: 'notifications',
+	settings: (userId: UserId) => key(userScope(userId), 'notifications', 'settings'),
+	adminTargets: () => key(ADMIN, 'notifications', 'admin-targets'),
+	mine: (userId: UserId) => key(userScope(userId), 'notifications', 'mine')
+};
+
 export const ScrobblePreferencesQueryKeyFactory = {
 	get: (userId: string | null | undefined) => key(userScope(userId), 'me', 'scrobble-preferences'),
 	status: (userId: string | null | undefined) => key(userScope(userId), 'me', 'scrobble-status'),
@@ -246,6 +257,11 @@ export const SpotifyQueryKeyFactory = {
 		key(userScope(userId), 'spotify', 'redirect-uri', origin)
 };
 
+export const ListenBrainzQueryKeyFactory = {
+	// The caller's own ListenBrainz playlists, made and edited.
+	playlists: (userId: UserId) => key(userScope(userId), 'listenbrainz', 'playlists')
+};
+
 // Service health is the server's, the same for everyone.
 export const SystemQueryKeyFactory = {
 	health: () => key(SHARED, 'system', 'health'),
@@ -266,4 +282,21 @@ export const YearReviewQueryKeyFactory = {
 	years: (userId: UserId, zone: string) => key(userScope(userId), 'year', 'list', zone),
 	year: (userId: UserId, year: number, zone: string) =>
 		key(userScope(userId), 'year', 'review', year, zone)
+};
+
+// Sound Hub, 2D Sound Map, Listening Clock, Sound Tags and Similar Albums by Ear.
+// Caller-scoped because library visibility, skip learning and listening clocks are per-user.
+export const SoundQueryKeyFactory = {
+	feature: 'sound',
+	root: (userId: UserId) => key(userScope(userId), 'sound'),
+	status: (userId: UserId) => key(userScope(userId), 'sound', 'status'),
+	map: (userId: UserId, view: string) => key(userScope(userId), 'sound', 'map', view),
+	tags: (userId: UserId, view: string, selected: readonly string[]) =>
+		key(userScope(userId), 'sound', 'tags', view, [...selected].sort().join(',')),
+	tagTracks: (userId: UserId, tags: readonly string[], view: string, limit?: number) =>
+		key(userScope(userId), 'sound', 'tag-tracks', [...tags].sort().join(','), view, limit ?? 50),
+	clockPrefix: (userId: UserId) => key(userScope(userId), 'sound', 'clock'),
+	clock: (userId: UserId, tz?: string | null) => key(userScope(userId), 'sound', 'clock', tz ?? ''),
+	similarAlbums: (userId: UserId, albumId: string, view: string) =>
+		key(userScope(userId), 'sound', 'similar-albums', albumId, view)
 };

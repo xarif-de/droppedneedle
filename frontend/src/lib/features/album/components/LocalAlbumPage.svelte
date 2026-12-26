@@ -20,6 +20,8 @@
 	import ManagementHoldSection from '$lib/features/library-management/components/ManagementHoldSection.svelte';
 	import RecycledRemovals from '$lib/features/library-management/components/RecycledRemovals.svelte';
 	import AlbumHistory from '$lib/features/library/components/AlbumHistory.svelte';
+	import SimilarAlbumsByEar from './SimilarAlbumsByEar.svelte';
+	import { useIntegrationStatus } from '$lib/features/home/queries/home.svelte';
 	import AlbumRetagPairs from '$lib/features/library-management/components/AlbumRetagPairs.svelte';
 	import EditionPlate from '$lib/features/library/components/edition/EditionPlate.svelte';
 	import { editionSheet } from '$lib/features/library/components/edition/editionSheetState.svelte';
@@ -85,6 +87,7 @@
 		getLibraryAlbumDetailQuery,
 		getLibraryAlbumTracksQuery
 	} from '$lib/features/library/queries/LibraryQueries.svelte';
+	import { libraryCoverPath } from '$lib/features/library/queries/LocalV3Adapters';
 	import type { AlbumBasicInfo, LocalTrackInfo } from '$lib/features/album/queries/types';
 	import type { TrackView } from '$lib/features/library/queries/types';
 	import { createLibraryContributionMutation } from '$lib/features/library/queries/LibraryContributionMutations.svelte';
@@ -101,6 +104,7 @@
 	}
 
 	let { albumId }: Props = $props();
+	const integrations = useIntegrationStatus();
 	const albumQuery = getLibraryAlbumDetailQuery(() => albumId);
 	const tracksQuery = getLibraryAlbumTracksQuery(() => albumId);
 	const album = $derived(albumQuery.data);
@@ -193,6 +197,9 @@
 		};
 		const resolvedLocal: LocalTrackInfo = {
 			track_file_id: track.id,
+			album_id: track.album_id,
+			cover_url: libraryCoverPath(track.album_id, track.art_missing),
+			art_missing: track.art_missing,
 			title: track.title,
 			track_number: track.track_number,
 			disc_number: track.disc_number,
@@ -215,6 +222,7 @@
 			undefined,
 			shareLink.can ? () => void shareLink.share('track', track.id) : undefined,
 			verifiedTrackIds.has(track.id) ? () => (copiesTrackId = track.id) : undefined,
+			integrations.current.sound_analysis,
 			songPlace?.items(track)
 		);
 		if (authStore.isAdmin) {
@@ -604,6 +612,12 @@
 			{#if authStore.isAdmin}
 				<LazySection>
 					<AlbumRetagPairs {albumId} />
+				</LazySection>
+			{/if}
+
+			{#if integrations.current.sound_analysis}
+				<LazySection key={album.id}>
+					<SimilarAlbumsByEar albumId={album.id} />
 				</LazySection>
 			{/if}
 

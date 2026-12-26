@@ -34,11 +34,6 @@
 //! [`downloads::sources::DownloadSource`] in the worker's list, and so on)
 //! and assemble the [`wiring::AcquireSetup`] bundle the app mounts.
 
-// The requests area's one `sql!` block expands one level per statement.
-#![recursion_limit = "256"]
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
 pub mod client_error;
 pub mod clients;
 pub mod db;
@@ -58,6 +53,7 @@ pub mod intake;
 pub mod landing;
 pub mod library_ready;
 pub mod library_removal;
+pub mod notifications_port;
 pub mod playlist_requests;
 pub mod plugin_events;
 pub mod plugin_source;

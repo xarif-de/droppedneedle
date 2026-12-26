@@ -130,6 +130,74 @@ impl Due {
         Ok(())
     }
 
+    /// Ask `discover.mixes` to rebuild for `user_id` immediately (for example
+    /// after their stored timezone changed or when a read-only clock view sees
+    /// stale rows). Clears today's in-memory dedupe stamp and enqueues the job
+    /// on the background lane. Failures are logged and retried on the next pass.
+    pub async fn nudge_mixes(&self, user_id: &str) {
+        lock(&self.mixes).remove(user_id);
+        let queue = self.queue.clone();
+        let user = user_id.to_owned();
+        let queued = self
+            .db
+            .write(Lane::Background, "discover.due.nudge_mixes", move |tx| {
+                queue.enqueue(tx, mixes::KIND, &user, &())?;
+                Ok::<_, JobError>(())
+            })
+            .await;
+        if let Err(error) = queued {
+            tracing::warn!(%error, "mixes rebuild nudge not queued; trying next pass");
+        }
+    }
+
+    /// Ask `discover.app_lists` to refresh for every user holding Time-of-Day
+    /// mixes or published time-mix app playlists (e.g. when an admin toggles
+    /// sound analysis off or back on so Subsonic/Jellyfin lists sync at once).
+    pub async fn nudge_app_lists_for_sound_change(&self) {
+        let users: Result<Vec<String>, DbError> = self
+            .db
+            .read("discover.due.time_mix_users", |conn| {
+                conn.prepare_cached(sql::TIME_MIX_APP_LIST_USERS.text())?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(DbError::from)
+            })
+            .await;
+        let users = match users {
+            Ok(users) => users,
+            Err(error) => {
+                tracing::warn!(%error, "time-mix app-list users unreadable; trying next pass");
+                return;
+            }
+        };
+        if users.is_empty() {
+            return;
+        }
+        {
+            let mut lists = lock(&self.lists_queued);
+            for user in &users {
+                lists.remove(user);
+            }
+        }
+        let queue = self.queue.clone();
+        let queued = self
+            .db
+            .write(
+                Lane::Background,
+                "discover.due.sound_app_lists",
+                move |tx| {
+                    for user in &users {
+                        queue.enqueue(tx, app_lists::KIND, user, &())?;
+                    }
+                    Ok::<_, JobError>(())
+                },
+            )
+            .await;
+        if let Err(error) = queued {
+            tracing::warn!(%error, "sound app-lists refresh nudge not queued; trying next pass");
+        }
+    }
+
     /// The kept facts' refresh, when it has a fact to read and room in the
     /// day. A failed write is logged and the next tick tries again.
     async fn facts_pass(&self) {

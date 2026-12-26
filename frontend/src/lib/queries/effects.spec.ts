@@ -31,8 +31,8 @@ const LIBRARY_CARD_READS = [...LIBRARY_COUNT_CARD_READS, 'library.artist_gap'];
 
 // Everything that says where an album stands in the caller's library.
 const PLACES: Sweep[] = [
-	...['library', 'local', 'albums', 'artist', 'discover', 'home', 'playlists'].map((feature) =>
-		key(U, feature)
+	...['library', 'local', 'albums', 'artist', 'discover', 'home', 'playlists', 'sound'].map(
+		(feature) => key(U, feature)
 	),
 	key(U, 'search'),
 	...cardRead(...LIBRARY_CARD_READS)
@@ -57,6 +57,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		every('playlists', 'smart-list'),
 		every('playlists', 'smart-detail'),
 		every('playlists', 'smart-matches'),
+		every('sound'),
 		...everyCardRead(...LIBRARY_CARD_READS, 'smart_playlists.tracks'),
 		every('library-management'),
 		every('downloads'),
@@ -114,7 +115,8 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key(U, 'discover', 'playlist-suggestions'),
 		key(U, 'home', 'page'),
 		key(U, 'albums', 'similar'),
-		key(U, 'artist')
+		key(U, 'artist'),
+		key(U, 'sound', 'clock')
 	],
 	tuningsChanged: [
 		key(U, 'discover', 'tunings'),
@@ -189,6 +191,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	connectionsChanged: [
 		key(U, 'me', 'connections'),
 		key(U, 'spotify', 'link'),
+		key(U, 'listenbrainz', 'playlists'),
 		key(U, 'me', 'scrobble-status'),
 		key(U, 'layouts', 'home')
 	],
@@ -204,10 +207,12 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		{ key: [U, 'discover'], dropSaved: true },
 		{ key: [U, 'home', 'page'], dropSaved: true },
 		key(U, 'me', 'listening-history'),
-		key(U, 'year')
+		key(U, 'year'),
+		{ key: [U, 'sound', 'clock'], dropSaved: true }
 	],
 	listeningHistoryChanged: [key(U, 'me', 'listening-history'), key(U, 'year')],
 	yearReviewListensChanged: [key(U, 'year'), key(U, 'me', 'scrobble-preferences')],
+	soundClockChanged: [key(U, 'sound', 'clock')],
 	recommendationSourcesChanged: [
 		key(U, 'albums', 'similar'),
 		key(U, 'artist'),
@@ -248,7 +253,13 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		key(U, 'settings', 'import-folder-status'),
 		key('admin', 'health', 'problems')
 	],
-	soundAnalysisChanged: [key(U, 'settings', 'sound-analysis-status')],
+	soundAnalysisChanged: [
+		key(U, 'settings', 'sound-analysis-status'),
+		key(U, 'home', 'integration-status'),
+		key(U, 'section-prefs'),
+		key(U, 'discover'),
+		key(U, 'sound')
+	],
 	anyDownloadChanged: [every('downloads'), ...everyCardRead('admin.downloads')],
 	anyRequestChanged: [every('requests')],
 	albumStatusChanged: [key(U, 'library', 'album', 'job')],
@@ -260,6 +271,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		every('playlists', 'smart-list'),
 		every('playlists', 'smart-detail'),
 		every('playlists', 'smart-matches'),
+		every('sound'),
 		...everyCardRead(...LIBRARY_CARD_READS, 'smart_playlists.tracks')
 	],
 	libraryPlacesChanged: PLACES,
@@ -331,6 +343,13 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 	pluginsChanged: [every('plugins'), every('cards', 'plugin-routes')],
 	pluginFilesChanged: [key('admin', 'plugins', 'files', 'u')],
 	profileChanged: [key(U, 'profile')],
+	notificationSettingsSaved: [
+		every('notifications', 'settings'),
+		every('notifications', 'mine'),
+		key('admin', 'health', 'problems')
+	],
+	adminNotificationsChanged: [key('admin', 'notifications', 'admin-targets')],
+	myNotificationsChanged: [key(U, 'notifications', 'mine')],
 	ratingsChanged: [
 		key(U, 'ratings'),
 		key(U, 'playlists', 'smart-list'),
@@ -356,6 +375,7 @@ const EXPECTED: Record<keyof typeof EFFECTS, Sweep[]> = {
 		{ key: [U, 'playlists', 'smart-list'], mark: true },
 		{ key: [U, 'playlists', 'smart-detail'], mark: true },
 		{ key: [U, 'playlists', 'smart-matches'], mark: true },
+		{ key: [U, 'sound', 'clock'], mark: true },
 		{ key: [U, 'cards', 'read', 'library.tracks'], mark: true },
 		{ key: [U, 'cards', 'read', 'smart_playlists.tracks'], mark: true }
 	],
@@ -772,6 +792,10 @@ describe('effects', () => {
 		});
 		expect(filters).toContainEqual({
 			queryKey: [U, 'playlists', 'smart-matches'],
+			refetchType: 'none'
+		});
+		expect(filters).toContainEqual({
+			queryKey: [U, 'sound', 'clock'],
 			refetchType: 'none'
 		});
 

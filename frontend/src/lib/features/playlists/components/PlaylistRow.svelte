@@ -12,18 +12,22 @@
 	import { withBasePath } from '$lib/utils/basePath';
 	import { TriangleAlert } from 'lucide-svelte';
 	import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
+	import ListenBrainzIcon from '$lib/media/icons/ListenBrainzIcon.svelte';
 	import NavidromeIcon from '$lib/media/icons/NavidromeIcon.svelte';
 	import PlexIcon from '$lib/media/icons/PlexIcon.svelte';
 	import SpotifyIcon from '$lib/media/icons/SpotifyIcon.svelte';
 	import PlaylistMosaic from '$lib/media/PlaylistMosaic.svelte';
 	import PlaylistPlayButtons from './PlaylistPlayButtons.svelte';
 	import { syncLine } from './syncStates';
+	import type { Attachment } from 'svelte/attachments';
 
 	interface Props {
 		playlist: PlaylistSummary;
+		/** Makes the row a drag source for filing it in a folder. */
+		source?: Attachment<HTMLElement>;
 	}
 
-	let { playlist }: Props = $props();
+	let { playlist, source }: Props = $props();
 
 	let sourceType = $derived(playlistSourceType(playlist));
 	let sourceLabel = $derived(sourceType ? getSourceLabel(sourceType) : null);
@@ -51,7 +55,7 @@
 	);
 </script>
 
-<article class="pl-row">
+<article class="pl-row" {@attach source}>
 	<div class="pl-row__art">
 		<PlaylistMosaic
 			playlistId={playlist.id}
@@ -61,7 +65,11 @@
 			rounded="rounded-none"
 		/>
 	</div>
-	<a href={withBasePath(`/playlists/${playlist.id}`)} class="pl-row__link">
+	<a
+		href={withBasePath(`/playlists/${playlist.id}`)}
+		class="pl-row__link"
+		draggable={source ? false : undefined}
+	>
 		<h3 class="pl-row__name">{playlist.name}</h3>
 		<p class="pl-row__meta">
 			<span>{songs}</span>
@@ -69,6 +77,8 @@
 				<span class="pl-row__source" style:--pl-source={sourceColor}>
 					{#if sourceType === 'spotify'}
 						<SpotifyIcon class="size-3" />
+					{:else if sourceType === 'listenbrainz'}
+						<ListenBrainzIcon class="size-3" />
 					{:else if sourceType === 'jellyfin'}
 						<JellyfinIcon class="size-3" />
 					{:else if sourceType === 'navidrome'}

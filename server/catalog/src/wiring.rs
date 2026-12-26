@@ -14,7 +14,7 @@ use std::sync::Arc;
 use droppedneedle_auth::users::UsersDeps;
 
 use crate::{
-    artwork as art, collections, discover, enrichment, jam, local, lyrics, metadata, search,
+    artwork as art, collections, discover, enrichment, jam, local, lyrics, metadata, search, sound,
     version, wrapped, year, youtube,
 };
 
@@ -46,6 +46,8 @@ pub struct CatalogSetup {
     pub year: year::YearReviews,
     /// Queues people share.
     pub jams: jam::JamService,
+    /// Sound Hub (`/api/v3/sound/*`), Similar Albums by Ear, and Queue DJs.
+    pub sound: sound::SoundDeps,
 }
 
 /// What the catalog takes from the other areas, built before it.
@@ -145,6 +147,7 @@ impl CatalogSetup {
             history,
             sound,
         } = ports;
+        let zone = server_zone(platform.config.timezone.as_deref());
         let discover = discover::wiring::production_deps(
             discover::wiring::DiscoverInputs {
                 db: db.clone(),
@@ -162,8 +165,9 @@ impl CatalogSetup {
                 remotes,
                 playback,
                 history,
-                sound,
+                sound: sound.clone(),
                 collections: collections.clone(),
+                timezone: zone.clone(),
             },
             settings,
         );
@@ -185,7 +189,18 @@ impl CatalogSetup {
             enrichment.lyrics,
             library_files,
             artwork.clone(),
+            sound.clone(),
         );
+        let sound_deps = sound::SoundDeps {
+            db: db.clone(),
+            catalog: catalog.local().clone(),
+            covers: artwork.clone(),
+            sound_search: sound,
+            sound_analysis: settings.live(),
+            youtube: settings.live(),
+            clock: Arc::clone(&platform.clock),
+            timezone: zone.clone(),
+        };
         // Saved links search through discover's YouTube client, so both
         // spend from one daily budget.
         let youtube = youtube::YouTubeLinks::new(
@@ -195,11 +210,7 @@ impl CatalogSetup {
             ids,
             clock,
         );
-        let year = year::YearReviews::new(
-            Arc::clone(&platform.clock),
-            server_zone(platform.config.timezone.as_deref()),
-            local.clone(),
-        );
+        let year = year::YearReviews::new(Arc::clone(&platform.clock), zone, local.clone());
         let jams = jam::JamService::new(platform, catalog.local().clone());
         let search = search::SearchDeps::new(
             search::service::SearchService::new(db.clone(), catalog.clone()),
@@ -218,6 +229,7 @@ impl CatalogSetup {
             youtube,
             year,
             jams,
+            sound: sound_deps,
         }
     }
 
@@ -246,6 +258,7 @@ fn library_deps(
     online: Arc<dyn lyrics::OnlineLyricsSource>,
     files: droppedneedle_media::stream::local_files::LibraryFiles,
     covers: art::ArtworkService,
+    sound: droppedneedle_library::sound::SoundSearch,
 ) -> local::LibraryDeps {
     let clock = Arc::clone(&platform.clock);
     local::LibraryDeps {
@@ -262,6 +275,8 @@ fn library_deps(
         clock,
         events: platform.events.clone(),
         smart_summaries: Arc::new(collections::smart_playlists::SmartSummaryCache::new()),
+        sound_analysis: platform.settings.live(),
+        sound,
     }
 }
 

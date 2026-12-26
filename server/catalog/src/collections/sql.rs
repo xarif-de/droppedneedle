@@ -1,10 +1,6 @@
 //! The collections stores' statements. In each playlist read that names a
 //! caller, `?1` is that user's id.
 
-// `sql!` joins one token per part, so a part built by a definition macro
-// is written in parentheses.
-#![allow(unused_parens, clippy::double_parens)]
-
 use droppedneedle_kernel::db::statement::ListLen;
 use droppedneedle_kernel::db::time::Millis;
 
@@ -237,7 +233,7 @@ droppedneedle_kernel::sql! {
     /// file's recording, never the recording it was saved with, and an
     /// unlinked one by the recording it names. Driven from the asked
     /// tracks, so no playlist's entries are walked.
-    pub(crate) HELD_COPIES = "WITH asked(idx, id, rec) AS (SELECT CAST(key AS INTEGER), \
+    pub HELD_COPIES = "WITH asked(idx, id, rec) AS (SELECT CAST(key AS INTEGER), \
          json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2)), \
          files(idx, file_id, rec) AS MATERIALIZED (SELECT a.idx, (" + (current_track!("a.id")) + "), a.rec \
          FROM asked a), \
@@ -453,6 +449,13 @@ droppedneedle_kernel::sql! {
         entry_id: String,
         track_id: Option<String>,
     }
+    /// Mark each track id in the JSON list `?3` as a favorite of user `?1`
+    /// at `?2`, leaving any existing favorite untouched. `WHERE true` keeps
+    /// `ON CONFLICT` from reading as a join.
+    pub(super) FAVORITE_TRACKS = "INSERT INTO catalog_user_favorites \
+         (user_id, item_kind, item_id, created_at) \
+         SELECT ?1, 'track', value, ?2 FROM json_each(?3) WHERE true \
+         ON CONFLICT (user_id, item_kind, item_id) DO NOTHING";
     /// Point entry `?3` of the caller's playlist `?2`, still without a
     /// library file or a source it lists, at library track `?4` while that
     /// track is indexed. The library becomes its source, unless it keeps
@@ -610,8 +613,27 @@ droppedneedle_kernel::sql! {
          WHERE s.playlist_id = ?1 AND s.followed_up_at IS NULL \
          AND (s.look_again_at IS NULL OR s.look_again_at <= ?2) \
          AND (?3 = 0 OR e.album_id IS NULL) ORDER BY e.position";
+    /// [`OPEN_SOURCE_SONGS`]' columns for the songs of playlist `?1` a sync
+    /// followed up under their album, not asked for by themselves, whose
+    /// entry has an album but still does not play, due by `?2`. `CROSS JOIN`
+    /// drives from `idx_catalog_playlist_tracks_missing_album` in `position`
+    /// order so caught-up playlists read zero rows without sorting.
+    pub(super) ALBUM_COVERED_SOURCE_SONGS = "SELECT s.source_song_id AS song_id, \
+         e.id AS entry_id, e.track_name AS track_name, e.artist_name AS artist_name, \
+         e.album_name AS album_name, e.album_id AS album_id, \
+         e.recording_mbid AS recording_mbid, e.isrc AS isrc, e.duration_ms AS duration_ms, \
+         0 AS playable, s.album_source_id AS album_source_id, s.album_title AS album_title, \
+         s.album_artist AS album_artist, s.album_kind AS album_kind, \
+         s.album_tracks AS album_tracks, s.album_pick AS album_pick, s.looks AS looks \
+         FROM catalog_playlist_tracks e \
+         CROSS JOIN catalog_playlist_source_songs s ON s.entry_id = e.id \
+         WHERE e.playlist_id = ?1 AND s.playlist_id = ?1 AND s.followed_up_at IS NOT NULL \
+         AND s.filed_kind IS NOT 'track' AND e.album_id IS NOT NULL \
+         AND e.library_file_id IS NULL AND e.source_type = '' \
+         AND COALESCE(e.available_sources, '[]') IN ('[]', '') \
+         AND (s.look_again_at IS NULL OR s.look_again_at <= ?2) ORDER BY e.position";
     /// One song a sync still has to follow up.
-    pub(super) row OpenSourceSongColumns for [OPEN_SOURCE_SONGS] {
+    pub(super) row OpenSourceSongColumns for [OPEN_SOURCE_SONGS, ALBUM_COVERED_SOURCE_SONGS] {
         song_id: String,
         entry_id: String,
         track_name: String,
@@ -709,29 +731,34 @@ droppedneedle_kernel::sql! {
          SET album_pick = 'kept_spotify', followed_up_at = NULL, filed_kind = NULL, \
          filed_key = NULL, looks = 0, look_again_at = NULL \
          WHERE playlist_id = ?1 AND source_song_id = ?2";
-    /// The source's album of each of playlist `?1`'s entries a sync moved
-    /// to the artist's own album.
-    pub(super) LISTED_ON = "SELECT entry_id, album_title FROM catalog_playlist_source_songs \
-         WHERE playlist_id = ?1 AND album_pick = 'own_album' AND entry_id IS NOT NULL";
+    /// The album the source lists each of playlist `?1`'s entries on: its
+    /// id, and its title when a sync moved the entry to the artist's own
+    /// album.
+    pub(super) SOURCE_ALBUMS = "SELECT entry_id, album_source_id, \
+         CASE WHEN album_pick = 'own_album' THEN album_title END AS listed_on \
+         FROM catalog_playlist_source_songs WHERE playlist_id = ?1 AND entry_id IS NOT NULL";
     /// An entry and the album its source lists it on.
-    pub(super) row ListedOn for [LISTED_ON] {
+    pub(super) row SourceAlbumOf for [SOURCE_ALBUMS] {
         entry_id: String,
-        album_title: String,
+        album_source_id: Option<String>,
+        listed_on: Option<String>,
     }
     /// A sync followed up playlist `?1`'s source song `?2` at `?3`.
     pub(super) FOLLOW_UP_SOURCE_SONG = "UPDATE catalog_playlist_source_songs \
          SET followed_up_at = ?3 WHERE playlist_id = ?1 AND source_song_id = ?2 \
          AND followed_up_at IS NULL";
     /// A sync filed a request of kind `?4` for MusicBrainz id `?5` that
-    /// covers playlist `?1`'s source song `?2`, at `?3`.
+    /// covers playlist `?1`'s source song `?2`, at `?3`. A song filed by
+    /// itself is never filed again; one its album covered can be.
     pub(super) FILE_SOURCE_SONG = "UPDATE catalog_playlist_source_songs \
-         SET followed_up_at = ?3, filed_kind = ?4, filed_key = ?5 \
-         WHERE playlist_id = ?1 AND source_song_id = ?2 AND followed_up_at IS NULL";
-    /// Nothing proved playlist `?1`'s source song `?2`'s album: look again
-    /// at `?3`.
+         SET followed_up_at = ?3, filed_kind = ?4, filed_key = ?5, look_again_at = NULL \
+         WHERE playlist_id = ?1 AND source_song_id = ?2 \
+         AND (followed_up_at IS NULL OR (?4 = 'track' AND filed_kind IS NOT 'track'))";
+    /// Nothing proved playlist `?1`'s source song `?2`'s album or recording:
+    /// look again at `?3`.
     pub(super) LOOK_AGAIN_SOURCE_SONG = "UPDATE catalog_playlist_source_songs \
          SET looks = looks + 1, look_again_at = ?3 WHERE playlist_id = ?1 \
-         AND source_song_id = ?2 AND followed_up_at IS NULL";
+         AND source_song_id = ?2 AND (followed_up_at IS NULL OR filed_kind IS NOT 'track')";
     /// What a link pass follows: the library's catalog revision, which
     /// every change to its albums and tracks moves, and the latest change
     /// to any playlist, which adding entries moves.
@@ -893,6 +920,13 @@ droppedneedle_kernel::sql! {
     pub(super) ADD_FAVORITE = "INSERT INTO catalog_user_favorites \
          (user_id, item_kind, item_id, created_at) VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT (user_id, item_kind, item_id) DO NOTHING";
+    /// Mark each album id in the JSON list `?3` as a favorite of user `?1`
+    /// at `?2`, leaving any existing favorite untouched. `WHERE true` keeps
+    /// `ON CONFLICT` from reading as a join.
+    pub(super) FAVORITE_ALBUMS = "INSERT INTO catalog_user_favorites \
+         (user_id, item_kind, item_id, created_at) \
+         SELECT ?1, 'album', value, ?2 FROM json_each(?3) WHERE true \
+         ON CONFLICT (user_id, item_kind, item_id) DO NOTHING";
     /// Save or replace the name shown for one favorite.
     pub(super) NAME_FAVORITE = "INSERT INTO catalog_user_favorite_names \
          (user_id, item_kind, item_id, display_name) VALUES (?1, ?2, ?3, ?4) \
@@ -916,7 +950,7 @@ droppedneedle_kernel::sql! {
     /// The playable copies of recording `?1`. `+t.availability` keeps the
     /// planner on the track's key: on the column it walks every playable
     /// track in album-title order.
-    pub(crate) COPY_IDS = "SELECT m.local_track_id FROM library_track_recordings m \
+    pub COPY_IDS = "SELECT m.local_track_id FROM library_track_recordings m \
          CROSS JOIN local_tracks t ON t.id = m.local_track_id \
          WHERE m.recording_mbid = ?1 AND +t.availability = 'indexed' ORDER BY 1";
     /// Set user `?1`'s rating `?2` at `?3` of each track in the JSON list
@@ -1150,6 +1184,7 @@ mod plan_tests {
             tracks_readable_plan,
             membership_plan,
             mark_artist_plan,
+            album_covered_plan,
         ) = runtime
             .db()
             .read("test.plan.collections", |conn| {
@@ -1166,12 +1201,18 @@ mod plan_tests {
                     &mark_play(MarkTracks::AlbumArtist, true),
                     &[&"u1", &1000_i64, &"a1"],
                 );
+                let album_covered = explain(
+                    conn,
+                    ALBUM_COVERED_SOURCE_SONGS.text(),
+                    &[&"pl1", &1000_i64],
+                );
                 Ok::<_, droppedneedle_kernel::db::DbError>((
                     covers,
                     playlist_covers,
                     tracks_readable,
                     membership,
                     mark_artist,
+                    album_covered,
                 ))
             })
             .await
@@ -1216,6 +1257,12 @@ mod plan_tests {
                 && !mark_artist_plan.contains("SCAN la")
                 && !mark_artist_plan.contains("SCAN laa"),
             "mark_play(AlbumArtist) must stay index-driven without scanning albums or tracks:\n{mark_artist_plan}"
+        );
+        assert!(
+            album_covered_plan.contains("idx_catalog_playlist_tracks_missing_album")
+                && album_covered_plan.contains("idx_catalog_playlist_source_songs_entry")
+                && !album_covered_plan.contains("TEMP B-TREE"),
+            "ALBUM_COVERED_SOURCE_SONGS must drive from idx_catalog_playlist_tracks_missing_album into idx_catalog_playlist_source_songs_entry without a temp B-tree:\n{album_covered_plan}"
         );
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

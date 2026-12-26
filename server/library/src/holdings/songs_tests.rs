@@ -192,15 +192,7 @@ fn random_lives_match_the_rules() {
         Ok::<_, DbError>(())
     })
     .unwrap();
-    let lives: u64 = std::env::var("SONG_LIVES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(150);
-    let first: u64 = std::env::var("SONG_LIFE")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(1);
-    for seed in first..first + lives {
+    for seed in 1..=150 {
         db.write_blocking(Lane::Foreground, "test.life", move |tx| {
             life(tx, seed).map_err(DbError::from)
         })

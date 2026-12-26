@@ -464,8 +464,8 @@ Example: `examples/plugins/stream-toy`.
 ### indexer and download_client
 
 A plugin with `download_client` is a download source with the key
-`plugin:<name>`. It shows up in the source list and in Order under Settings > Download
-Client; sources not listed there are tried after the listed ones.
+`plugin:<name>`. It shows up in the source list and in Order under Settings >
+Sources; sources not listed there are tried after the listed ones.
 
 An `indexer` searches for releases. Its results go to the source named in
 `target_source`: its own client (the default when it also has
@@ -475,6 +475,11 @@ next to your Newznab or Prowlarr results. The first 200 results of a search
 are kept. If an indexer search fails or times out and no other indexer returns
 results, DroppedNeedle reports that a source did not answer instead of nothing
 found.
+
+In Python plugins, `search_album` receives `release_group_mbid` as a keyword
+argument (`str | None`, `None` when DroppedNeedle does not know the album's
+MusicBrainz release group) whenever the method signature accepts it by name or
+`**kwargs`. Older signatures without the parameter keep working unchanged.
 
 Search methods return a list of `IndexerResult(source, plugin=PluginSearchResult(...))`
 (or bare `PluginSearchResult`s):
@@ -679,7 +684,7 @@ of this; you need it only for a plugin in another language.
 | `metadata.enrich_artist` | `{artist_name, mbid}` | enrichment or `null` |
 | `metadata.enrich_album` | `{artist_name, album_title, mbid}` | enrichment or `null` |
 | `stream.resolve` | `{recording_mbid, user_id}` | `{path, url, content_type, duration_seconds}` or `null` |
-| `indexer.search_album` | `{artist_name, album_title, year, track_count, timeout}` | `[search result]` |
+| `indexer.search_album` | `{artist_name, album_title, year, track_count, release_group_mbid, timeout}` | `[search result]` |
 | `indexer.search_track` | `{artist_name, track_title, album_title, duration_seconds, timeout}` | `[search result]` |
 | `download_client.enqueue` | `{task_id, source, files, payload, job_name, download_type}` | task handle |
 | `download_client.status` | `{handle}` | task status |

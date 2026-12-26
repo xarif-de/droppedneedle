@@ -1626,9 +1626,15 @@ pub fn plan_holding(
         let track = &found.release.tracks[pair.track];
         // A file too far from its track is held even when the library
         // owns that track: it may be another song, and an upgrade must
-        // never replace the owned copy with it.
+        // never replace the owned copy with it. An album upgrade adds no
+        // track the library lacks, so a mismatched unowned track stays out
+        // instead of landing in Held files.
         if pair.distance > ACCEPT_TRACK || hold.contains(&pair.local) {
-            out.held.push((pair.local, pair.track));
+            if !target.is_track && target.origin == "upgrade" && !summary.owns(track) {
+                out.extra.push(pair.local);
+            } else {
+                out.held.push((pair.local, pair.track));
+            }
         } else if summary.owns(track) {
             out.owned.push(pair.local);
         } else {
@@ -1652,12 +1658,9 @@ pub fn plan_holding(
             out.import.iter().any(|(file, _)| *file == local) || out.owned.contains(&local)
         })
     } else {
-        found
-            .release
-            .tracks
-            .iter()
-            .enumerate()
-            .all(|(index, track)| covered.contains(&index) || summary.owns(track))
+        let mut audio = found.release.audio_tracks().peekable();
+        audio.peek().is_some()
+            && audio.all(|(index, track)| covered.contains(&index) || summary.owns(track))
     };
     out
 }

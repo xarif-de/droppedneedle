@@ -7,10 +7,6 @@
 //! it is for everyone, split where the rule goes into fragments kept as
 //! they were written.
 
-// `sql!` joins one token per part, so a part built by a definition macro
-// is written in parentheses.
-#![allow(unused_parens, clippy::double_parens)]
-
 use droppedneedle_kernel::db::time::Millis;
 use droppedneedle_library::owns_group;
 
@@ -210,8 +206,7 @@ droppedneedle_kernel::sql! {
          FROM catalog_weekly_set_picks k WHERE k.user_id = ?1 AND k.week_start_at = \
            (SELECT MAX(week_start_at) FROM catalog_weekly_sets WHERE user_id = ?1)) s \
          JOIN local_tracks t ON t.local_album_id = s.album_id \
-         WHERE t.availability = 'indexed' \
-         ORDER BY s.pick_no, t.disc_number, t.track_number, t.id";
+         WHERE t.availability = 'indexed'";
     /// The library's tracks of person `?1`'s newest set: for each pick in
     /// order, the tracks of the first album that owns its group, by disc
     /// and track.
@@ -469,8 +464,10 @@ pub(in crate::discover) fn shelf_never_played(rule: MineRule) -> String {
 /// `APP_LIST_SET_TRACKS`: binds the person.
 pub(in crate::discover) fn app_list_set_tracks(rule: MineRule) -> String {
     rule.text(format!(
-        "{APP_LIST_SET_TRACKS_HEAD}{}{APP_LIST_SET_TRACKS_TAIL}",
-        rule.filter("o", "album_id")
+        "{APP_LIST_SET_TRACKS_HEAD}{}{APP_LIST_SET_TRACKS_TAIL}{} \
+         ORDER BY s.pick_no, t.disc_number, t.track_number, t.id",
+        rule.filter("o", "album_id"),
+        rule.on_track("t")
     ))
 }
 

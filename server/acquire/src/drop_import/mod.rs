@@ -1126,7 +1126,9 @@ impl DropImports {
         let landing = self.probe(library.as_ref(), all, Some(folder)).await;
         let release = match identify::identify(library.as_ref(), &landing, name).await {
             Outcome::Matched(summary) => summary.best().map(|found| {
-                let fulfills = found.release.tracks.iter().all(|track| summary.owns(track));
+                let mut audio = found.release.audio_tracks().peekable();
+                let fulfills =
+                    audio.peek().is_some() && audio.all(|(_, track)| summary.owns(track));
                 (found.release.clone(), fulfills)
             }),
             Outcome::Unavailable(_) | Outcome::AcoustidUnavailable | Outcome::Busy => {
@@ -1349,7 +1351,7 @@ impl DropImports {
         };
 
         let mut done = Counts {
-            expected: release.tracks.len(),
+            expected: release.audio_tracks().count(),
             tags_kept: placed.tags_kept,
             ..Counts::default()
         };
@@ -1445,9 +1447,7 @@ impl DropImports {
             .map(|pair| pair.track)
             .collect();
         done.covered = release
-            .tracks
-            .iter()
-            .enumerate()
+            .audio_tracks()
             .filter(|(index, track)| {
                 imported_tracks.contains(index)
                     || owned_tracks.contains(index)
@@ -1839,6 +1839,7 @@ impl DropImports {
             (item.folder_name.clone(), item.status, item.reason_code);
         let item = item.clone();
         let clock = self.store.db().clock().clone();
+        let notifications = self.store.db().notifications().clone();
         let written = self
             .store
             .db()
@@ -1850,7 +1851,15 @@ impl DropImports {
                 }
                 let rows = HeldRows::new(tx);
                 if !waiting.is_empty() {
-                    rows.hold(&new_entry, &waiting, now)?;
+                    let (entry_id, recorded) = rows.hold(&new_entry, &waiting, now)?;
+                    crate::held::store::record_import_held(
+                        tx,
+                        notifications.as_ref(),
+                        entry_id,
+                        &new_entry,
+                        &waiting,
+                        &recorded,
+                    )?;
                 }
                 if let Some((entry_id, by_path)) = claimed {
                     for (rel, outcome, pairing) in &decided {
@@ -2260,7 +2269,10 @@ fn put_off(deferred: intake::Deferred) -> (Reason, Option<String>, Reason) {
         Reason::LibraryFolderMissing => (Reason::LibraryFolderMissing, Some(deferred.detail)),
         Reason::LibraryOff => (Reason::LibraryOff, None),
         Reason::AcoustidUnavailable => (Reason::AcoustidUnavailable, None),
-        Reason::Corrupt => (Reason::Corrupt, None),
+        Reason::TagsUnsupported => (
+            Reason::TagsUnsupported,
+            (!deferred.detail.is_empty()).then_some(deferred.detail),
+        ),
         _ => (Reason::LibraryUnavailable, None),
     };
     let told = match deferred.reason {
@@ -2451,14 +2463,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn put_off_preserves_corrupt_without_leaking_temp_path() {
+    fn put_off_says_why_the_tags_were_refused_without_leaking_temp_path() {
         let (reason, specifics, told) = put_off(intake::Deferred {
-            reason: Reason::Corrupt,
-            detail: "tag write refused for '.droppedneedle-management-1.tmp.flac': no byte inventory possible: comment 'COMMENT' is not UTF-8".to_owned(),
+            reason: Reason::TagsUnsupported,
+            detail: "no byte inventory possible: comment 'COMMENT' is not UTF-8".to_owned(),
             outage: false,
         });
-        assert_eq!(reason, Reason::Corrupt);
-        assert_eq!(specifics, None);
-        assert_eq!(told, Reason::Corrupt);
+        assert_eq!(reason, Reason::TagsUnsupported);
+        assert_eq!(
+            specifics.as_deref(),
+            Some("no byte inventory possible: comment 'COMMENT' is not UTF-8")
+        );
+        assert_eq!(told, Reason::TagsUnsupported);
+
+        let (empty_reason, empty_specifics, empty_told) = put_off(intake::Deferred {
+            reason: Reason::TagsUnsupported,
+            detail: String::new(),
+            outage: false,
+        });
+        assert_eq!(empty_reason, Reason::TagsUnsupported);
+        assert_eq!(empty_specifics, None);
+        assert_eq!(empty_told, Reason::TagsUnsupported);
     }
 }

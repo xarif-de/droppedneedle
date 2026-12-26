@@ -1,10 +1,9 @@
 import { page, userEvent } from 'vitest/browser';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiError, fakeApi, type FakeApi, type RouteData } from '$lib/test/api';
+import { signInAs } from '$lib/test/fixtures';
 import { renderWithQuery } from '$lib/test/render';
 
-import { toAuthUser } from '$lib/features/auth/queries/types';
-import { authStore } from '$lib/stores/authStore.svelte';
 import DeleteAlbumModal from './DeleteAlbumModal.svelte';
 
 const removeRoute = 'DELETE /api/v3/library/albums/{id}' as const;
@@ -49,17 +48,7 @@ async function renderModal(ondeleted = vi.fn(), onclose = vi.fn()) {
 }
 
 function signInAdmin() {
-	authStore.setUser(
-		toAuthUser({
-			id: 'admin-1',
-			display_name: 'Admin',
-			role: 'admin',
-			email: null,
-			avatar_url: null,
-			username: 'admin',
-			username_display: 'Admin'
-		})
-	);
+	signInAs('admin');
 	api.use({
 		'GET /api/v3/settings/library-management': apiError(503, 'SERVER_BUSY', 'Busy')
 	});
@@ -71,7 +60,6 @@ function remove() {
 
 describe('DeleteAlbumModal', () => {
 	beforeEach(() => {
-		authStore.clear();
 		api = fakeApi({
 			'GET /api/v3/library/albums/{id}/status': {
 				in_library: true,

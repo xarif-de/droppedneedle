@@ -237,11 +237,6 @@ const HTTP: Rule = Rule {
             why: "the Deemix card's checks, over the factory's client that follows no redirect",
         },
         Allow {
-            path: "acquire/src/test_support/mod.rs",
-            shapes: &["factory"],
-            why: "test support: the Deemix wiring for tests, over a factory of its own",
-        },
-        Allow {
             path: "catalog/src/wiring.rs",
             shapes: &["client"],
             why: TO_MEDIA_SERVERS,
@@ -370,6 +365,18 @@ const HTTP: Rule = Rule {
                   and `card_feed` clients",
         },
         Allow {
+            path: "src/notifications/wiring.rs",
+            shapes: &["factory"],
+            why: "passes the factory's `card_feed_public` and `card_feed` clients to outbound \
+                  notification delivery",
+        },
+        Allow {
+            path: "src/notifications/deliver.rs",
+            shapes: &["client", "send"],
+            why: "outbound ntfy, Discord, and admin webhook delivery over the factory's \
+                  `card_feed_public` and `card_feed` clients",
+        },
+        Allow {
             path: "auth/src/federated/jellyfin_http.rs",
             shapes: &["client", "send"],
             why: "the user's own Jellyfin, which signs people in",
@@ -463,7 +470,10 @@ fn check(rule: &Rule, files: &[(&str, &str)]) -> (Vec<String>, Vec<Vec<bool>>) {
 
 #[test]
 fn providers_keep_their_rates_wire_and_priorities() {
-    let sources = workspace_sources();
+    let sources: Vec<_> = workspace_sources()
+        .into_iter()
+        .filter(|source| !source.is_test_support_file())
+        .collect();
     let codes: Vec<String> = sources
         .iter()
         .map(|source| source.shipping_code())

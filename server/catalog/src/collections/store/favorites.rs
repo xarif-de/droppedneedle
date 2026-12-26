@@ -153,4 +153,30 @@ impl FavoriteStore {
             })
             .await
     }
+
+    /// Favorite for `user_id` each local album id in `album_ids`, in one
+    /// background write; an existing favorite keeps its date. Answers how many
+    /// favorites are new.
+    pub async fn favorite_albums(
+        &self,
+        user_id: &str,
+        album_ids: &[String],
+    ) -> Result<usize, StoreError> {
+        if album_ids.is_empty() {
+            return Ok(0);
+        }
+        let user_id = user_id.to_owned();
+        let albums_json = serde_json::to_string(album_ids)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        let now = self.db.now_ms();
+        // An import's write: it waits behind what people are doing.
+        self.db
+            .write_background("favorites.albums", move |tx| {
+                Ok(tx.execute(
+                    sql::FAVORITE_ALBUMS.text(),
+                    params![user_id, now, albums_json],
+                )?)
+            })
+            .await
+    }
 }

@@ -25,6 +25,7 @@ use droppedneedle_acquire::downloads::journal::Journal;
 use droppedneedle_acquire::downloads::worker::WorkerSettings;
 use droppedneedle_acquire::follows::Follows;
 use droppedneedle_acquire::imports::jobs::{ImportFailureReason, ImportState};
+use droppedneedle_acquire::imports::saved_albums::SavedAlbumsFiling;
 use droppedneedle_acquire::probes::{LiveProbes, ProbeCache, refresh_probes};
 use droppedneedle_acquire::readiness::SourceReadiness;
 use droppedneedle_acquire::settings::{ConfigLidarrSettings, ConfigSpotifySettings};
@@ -167,7 +168,12 @@ fn rig_with(
         resolver.clone(),
         syncs.clone(),
     ));
-    let import_jobs = SpotifyImportJobs::new(service, platform.events.clone());
+    let import_jobs = SpotifyImportJobs::new(
+        service,
+        saved_albums_filing(auth),
+        follows.clone(),
+        platform.events.clone(),
+    );
     let spotify_imports = SpotifyImports::new(platform.db.clone(), queue.clone());
     let journal = Arc::new(Journal::new(db, quiet_ticks()));
     let plugins = plugins.unwrap_or_else(|| {
@@ -232,6 +238,25 @@ fn rig_with(
         plugins,
         db: platform.db.clone(),
     }
+}
+
+/// Saved albums filed through a production acquisition bundle of `auth`'s
+/// platform.
+fn saved_albums_filing(auth: &AuthRig) -> Arc<SavedAlbumsFiling> {
+    let platform = &auth.platform;
+    let (library, _) = crate::common::library::library_at(platform);
+    let collections = crate::common::bundles::collections_at(platform);
+    let requests = crate::common::bundles::acquire_at(
+        platform,
+        auth.deps.clone(),
+        &library,
+        &collections.stores,
+    )
+    .requests;
+    Arc::new(SavedAlbumsFiling::new(
+        requests,
+        collections.stores.favorites.clone(),
+    ))
 }
 
 /// The rows on one of the user's playlists, in order.
@@ -1729,6 +1754,7 @@ async fn spotify_liked_songs_import_needs_the_scope_and_reads_every_page() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["linked"], true);
     assert_eq!(body["liked_songs"], "ready", "{body}");
+    assert_eq!(body["followed_artists"], "ready", "{body}");
     let (status, body) = get_json(app(), "/api/v3/acquire/spotify/playlists").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["liked_songs"]["access"], "ready");
@@ -1770,17 +1796,19 @@ async fn spotify_liked_songs_import_needs_the_scope_and_reads_every_page() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["liked_songs"]["imported_playlist_id"], playlist_id);
 
-    let (status, _) = post_json(
-        app(),
-        "/api/v3/acquire/spotify/playlists/liked/import",
-        json!({"name": "Sneaky"}),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "the reserved ref is not a playlist"
-    );
+    for reserved in ["liked", "albums", "artists"] {
+        let (status, _) = post_json(
+            app(),
+            &format!("/api/v3/acquire/spotify/playlists/{reserved}/import"),
+            json!({"name": "Sneaky"}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the reserved ref {reserved} is not a playlist"
+        );
+    }
 
     let mut old = linked(&bundle.spotify_links, &user_id).await;
     old.scopes = String::new();
@@ -1792,6 +1820,7 @@ async fn spotify_liked_songs_import_needs_the_scope_and_reads_every_page() {
     let (status, body) = get_json(app(), "/api/v3/acquire/spotify/link").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["liked_songs"], "needs_reconnect", "{body}");
+    assert_eq!(body["followed_artists"], "needs_reconnect", "{body}");
     let (status, body) = post_json(
         app(),
         "/api/v3/acquire/spotify/liked-songs/import",
@@ -2455,6 +2484,11 @@ async fn queue_fresh_import(
         };
         handlers.push(Arc::new(SpotifyImportJobs::new(
             service,
+            saved_albums_filing(auth),
+            Follows::new(AcquireDb::new(
+                auth.platform.db.clone(),
+                auth.platform.clock.clone(),
+            )),
             auth.platform.events.clone(),
         )));
     }

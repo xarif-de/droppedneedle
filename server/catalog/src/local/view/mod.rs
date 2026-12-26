@@ -4,12 +4,12 @@
 //! - [`LibraryView`] is what a request asks for, made from its
 //!   [`Principal`]: their library, the whole server, what their library
 //!   lacks, or (admins) what is in nobody's.
-//! - [`ViewScope`] says whether that narrows anything. A person who sees
-//!   the whole library and removed nothing is not narrowed: every list
-//!   then runs the statements it would with no view at all.
 //! - [`Seen`] is the view read inside the list's own snapshot, with the
-//!   head of the person's library. It picks the lead ([`sql::ViewLead`])
-//!   that reads the fewest rows, and binds the rule's values by name.
+//!   head of the person's library. A person who sees the whole library and
+//!   removed nothing is not narrowed: every list then runs the statements
+//!   it would with no view at all. Otherwise [`Seen`] picks the lead
+//!   ([`sql::ViewLead`]) that reads the fewest rows, and binds the rule's
+//!   values by name.
 //!
 //! The rule itself lives in `droppedneedle_library::holdings`; nothing
 //! here restates it.
@@ -27,6 +27,7 @@ pub(crate) mod kept;
 pub(crate) mod marks;
 pub(crate) mod playable;
 mod reads;
+mod songs;
 pub use apps::song_places_on_conn;
 pub(crate) mod sql;
 pub(crate) mod tallies;
@@ -50,10 +51,10 @@ use super::stores::StoreError;
 /// Which part of the library one request reads, for whom.
 #[derive(Debug, Clone)]
 pub struct LibraryView {
-    kind: LibraryViewKind,
+    pub(crate) kind: LibraryViewKind,
     user_id: String,
     /// They see the whole library.
-    whole: bool,
+    pub(crate) whole: bool,
     /// Their asks read as theirs: always, when they see the whole library.
     open: bool,
     /// True when the signed-in caller holds the admin role.
@@ -92,12 +93,7 @@ impl LibraryView {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn nobody_for_test(caller: &Principal) -> Self {
-        Self::asked(caller, LibraryViewKind::Nobody)
-    }
-
-    fn asked(caller: &Principal, kind: LibraryViewKind) -> Self {
+    pub(crate) fn asked(caller: &Principal, kind: LibraryViewKind) -> Self {
         Self {
             kind,
             user_id: caller.user_id().to_owned(),
@@ -144,38 +140,44 @@ pub(crate) struct Size {
     pub(super) artists: f64,
 }
 
-/// Whether a request's view narrows its lists.
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub(crate) enum ViewScope {
-    /// It does not: every list is the one with no view.
-    Everything,
-    /// It does.
-    Narrowed,
-}
+pub(crate) mod internals {
+    use super::{LibraryView, Size, ViewRule};
 
-#[cfg(test)]
-impl ViewScope {
-    /// Whether the view narrows the lists.
-    pub(crate) fn narrows(&self) -> bool {
-        matches!(self, Self::Narrowed)
+    /// What a list costs to read in its own order.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Walked {
+        /// Rows up to the page's last, from the top or the cursor.
+        pub reach: u64,
+        /// Whether an index holds the order, so a walk stops at a full page.
+        pub indexed: bool,
+        /// The share of rows the request's filters keep, 1 with none.
+        pub kept: f64,
+    }
+
+    /// A view in one snapshot.
+    #[derive(Debug, Clone)]
+    pub struct Seen {
+        pub(super) view: LibraryView,
+        pub(super) rule: ViewRule,
+        pub(super) size: Option<Size>,
+        /// The person's rows a list can start from: an own library's albums,
+        /// or the albums a whole library had removed.
+        pub(super) rows: f64,
+        pub(super) stamp: i64,
+        pub(super) empty: bool,
+        /// The person does not see every song of the albums their library
+        /// shows, so lists and totals of songs test each one.
+        pub(super) by_song: bool,
+        /// Catalog revision read in the same snapshot, reused by follow-up memos.
+        pub(super) revision: Option<i64>,
     }
 }
 
-/// What a list costs to read in its own order.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Walked {
-    /// Rows up to the page's last, from the top or the cursor.
-    pub(crate) reach: u64,
-    /// Whether an index holds the order, so a walk stops at a full page.
-    pub(crate) indexed: bool,
-    /// The share of rows the request's filters keep, 1 with none.
-    pub(crate) kept: f64,
-}
+pub(crate) use internals::{Seen, Walked};
 
 impl Walked {
     /// A read of every row, as a total makes.
-    pub(crate) const WHOLE: Self = Self {
+    pub const WHOLE: Self = Self {
         reach: u64::MAX,
         indexed: false,
         kept: 1.0,
@@ -198,27 +200,9 @@ const OWN_IN_MAX: f64 = 600.0;
 /// on totals-only reads and materialize directly in `favorite_counts`.
 const SMALL_SET_MAX: f64 = 50.0;
 
-/// A view in one snapshot.
-#[derive(Debug, Clone)]
-pub(crate) struct Seen {
-    view: LibraryView,
-    rule: ViewRule,
-    size: Option<Size>,
-    /// The person's rows a list can start from: an own library's albums,
-    /// or the albums a whole library had removed.
-    rows: f64,
-    stamp: i64,
-    empty: bool,
-    /// The person does not see every song of the albums their library
-    /// shows, so lists and totals of songs test each one.
-    by_song: bool,
-    /// Catalog revision read in the same snapshot, reused by follow-up memos.
-    revision: Option<i64>,
-}
-
 impl Seen {
     /// The view that narrows nothing.
-    pub(crate) fn everything() -> Self {
+    pub fn everything() -> Self {
         Self::everything_at(None)
     }
 
@@ -245,7 +229,7 @@ impl Seen {
 
     /// Read `view` in `conn`'s snapshot, recalling the person's head and the
     /// catalog size from `memo` at the snapshot's `catalog_revision`.
-    pub(crate) fn read_in(
+    pub fn read_in(
         conn: &Connection,
         view: &LibraryView,
         memo: &CatalogMemo,
@@ -341,23 +325,6 @@ impl Seen {
         self.revision
     }
 
-    /// The person of `view`, whatever part of the library it asks for, when
-    /// they do not see every song of the albums their library shows.
-    pub(crate) fn with_marks(
-        conn: &Connection,
-        view: &LibraryView,
-    ) -> rusqlite::Result<Option<Self>> {
-        if view.user_id.is_empty() {
-            return Ok(None);
-        }
-        let seen = Self {
-            view: view.clone(),
-            by_song: true,
-            ..Self::everything()
-        };
-        Ok(seen.head(conn)?.marks.then_some(seen))
-    }
-
     /// The person's head in `conn`'s snapshot (zeros when they have no row).
     fn head(&self, conn: &Connection) -> rusqlite::Result<holdings::sql::Head> {
         Ok(self
@@ -379,11 +346,6 @@ impl Seen {
     /// The albums the view keeps, as a rule.
     pub(crate) fn rule(&self) -> ViewRule {
         self.rule
-    }
-
-    /// Whether lists and totals of songs test each one.
-    pub(crate) fn by_song(&self) -> bool {
-        self.by_song
     }
 
     /// Whether the view narrows nothing.
@@ -587,7 +549,7 @@ impl Seen {
     /// [`Seen::album_page`] for a page of tracks. `covered` says the
     /// order's index holds the album id: one without it reads each track's
     /// row to test the view.
-    pub(crate) fn track_page(&self, walked: Walked, covered: bool) -> (ViewLead, f64) {
+    pub fn track_page(&self, walked: Walked, covered: bool) -> (ViewLead, f64) {
         let weight = if covered { 1.0 } else { 2.0 };
         let (lead, cost) = self.page(
             walked,
@@ -596,11 +558,6 @@ impl Seen {
             weight,
         );
         (self.over_songs(lead), cost)
-    }
-
-    /// `lead` as a list of songs reads it.
-    pub(crate) fn over_songs(&self, lead: ViewLead) -> ViewLead {
-        if self.by_song { lead.songs() } else { lead }
     }
 
     /// The cost pick. Walking the order reads rows until the page is full:
@@ -642,7 +599,7 @@ impl Seen {
 
     /// How a total is counted: over some albums, or with `true` as
     /// everyone's less theirs, whichever reads fewer albums.
-    pub(crate) fn totals(&self) -> (ViewTally, bool) {
+    pub fn totals(&self) -> (ViewTally, bool) {
         let few = self
             .size
             .map_or(self.rows <= SMALL_SET_MAX, |s| self.rows * 2.0 <= s.albums);
@@ -659,21 +616,6 @@ impl Seen {
             ViewRule::Mine => (ViewTally::RestAlbums, true),
             ViewRule::NotMine => (ViewTally::RestAlbums, false),
         }
-    }
-
-    /// [`Seen::totals`] for a total of songs, which tests each where the
-    /// person does not see every song of their albums: an album's own count
-    /// does not hold for them.
-    pub(crate) fn song_totals(&self) -> (ViewTally, bool) {
-        if !self.by_song {
-            return self.totals();
-        }
-        let tally = match (self.rule, self.view.whole) {
-            (ViewRule::NotMine, _) => ViewTally::RestSongs,
-            (_, true) => ViewTally::WalkSongs,
-            (_, false) => ViewTally::MembersSongs,
-        };
-        (tally, false)
     }
 
     /// The artists of the view, counted as [`Seen::song_totals`].
@@ -699,15 +641,6 @@ impl Seen {
         let artist_share = 1.0 - (1.0 - self.share()).powf(per_artist);
         let walk = (reach as f64 / artist_share.max(f64::EPSILON)).min(size.artists);
         !self.is_everything() && walk < counted
-    }
-
-    /// Run `count` for the view's total of songs over `conn`: once, or for
-    /// everyone and for the albums the view leaves out.
-    pub(crate) fn song_total<F>(&self, conn: &Connection, count: F) -> rusqlite::Result<u64>
-    where
-        F: Fn(&Connection, &Self, ViewLead) -> rusqlite::Result<u64>,
-    {
-        self.total_of(conn, self.song_totals(), count)
     }
 
     /// [`Self::song_total`] for a total of albums.
@@ -750,21 +683,6 @@ impl Seen {
         F: Fn(&Connection, &Self, ViewLead) -> rusqlite::Result<Vec<u64>>,
     {
         self.totals_of(conn, memo, key, personal, self.totals(), count)
-    }
-
-    /// [`Self::totals_on_conn`] for totals of songs.
-    pub(crate) fn song_totals_on_conn<F>(
-        &self,
-        conn: &Connection,
-        memo: &CatalogMemo,
-        key: &str,
-        personal: bool,
-        count: F,
-    ) -> rusqlite::Result<Vec<u64>>
-    where
-        F: Fn(&Connection, &Self, ViewLead) -> rusqlite::Result<Vec<u64>>,
-    {
-        self.totals_of(conn, memo, key, personal, self.song_totals(), count)
     }
 
     fn totals_of<F>(
@@ -949,7 +867,7 @@ impl Seen {
     }
 
     /// Every row of `text` over `values`, mapped.
-    pub(crate) fn rows<T>(
+    pub fn rows<T>(
         &self,
         conn: &Connection,
         text: &str,
@@ -967,7 +885,7 @@ impl Seen {
     }
 
     /// The first column of the one row `text` answers over `values`.
-    pub(crate) fn scalar<T: rusqlite::types::FromSql>(
+    pub fn scalar<T: rusqlite::types::FromSql>(
         &self,
         conn: &Connection,
         text: &str,
@@ -1008,37 +926,6 @@ pub(super) fn read_size_on_conn(
 }
 
 impl LocalCatalog {
-    /// Whether `view` narrows what a list shows.
-    #[cfg(test)]
-    pub(crate) async fn view_scope(&self, view: &LibraryView) -> Result<ViewScope, StoreError> {
-        if view.kind == LibraryViewKind::Server {
-            return Ok(ViewScope::Everything);
-        }
-        if !view.whole || view.kind != LibraryViewKind::Mine {
-            return Ok(ViewScope::Narrowed);
-        }
-        let seen = self.seen(view).await?;
-        Ok(if seen.is_everything() {
-            ViewScope::Everything
-        } else {
-            ViewScope::Narrowed
-        })
-    }
-
-    /// `view` in a read of its own, for tests inspecting lead choices.
-    #[cfg(test)]
-    pub(crate) async fn seen(&self, view: &LibraryView) -> Result<Seen, StoreError> {
-        if view.kind == LibraryViewKind::Server {
-            return Ok(Seen::everything());
-        }
-        let view = view.clone();
-        let memo = self.catalog_memo();
-        self.read("library.view.head", move |conn| {
-            Seen::read_in(conn, &view, &memo)
-        })
-        .await
-    }
-
     /// Where each of `albums`, all on the server, stands for the person.
     /// An album is left out only when its id is empty.
     pub(crate) async fn album_places(

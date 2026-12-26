@@ -184,6 +184,70 @@ describe('event dispatcher', () => {
 		);
 	});
 
+	it('says what a saved-albums import did, refreshes library places, and handles waiting approval and storage full', () => {
+		const { mux, emit } = fakeMux();
+		const events = createEventDispatcher(mux);
+		events.start({ userId: 'user-1', isAdmin: false });
+		emit('saved_albums_imported', {
+			event_id: 's1',
+			requested: 2,
+			favorited: 1,
+			in_library: 3,
+			waiting_approval: 0,
+			skipped: 0,
+			over_quota: 0,
+			storage_full: 0,
+			not_found: ['A - One', 'B - Two', 'C - Three'],
+			not_found_count: 4
+		});
+		expect(swept(LibraryQueryKeyFactory.catalog.root('user-1'))).toBe(true);
+		expect(h.toast).toHaveBeenCalledWith({
+			message:
+				'Saved albums: 2 requested, 3 already in your library. ' +
+				'Not found on MusicBrainz: A - One; B - Two; C - Three and 1 more.',
+			type: 'info'
+		});
+
+		emit('saved_albums_imported', {
+			event_id: 's2',
+			requested: 0,
+			favorited: 0,
+			in_library: 0,
+			waiting_approval: 2,
+			skipped: 0,
+			over_quota: 0,
+			storage_full: 1,
+			not_found: [],
+			not_found_count: 0
+		});
+		expect(h.toast).toHaveBeenLastCalledWith({
+			message:
+				'Saved albums: 0 requested, 2 waiting for approval, 1 skipped because storage is full.',
+			type: 'info'
+		});
+		events.stop();
+	});
+
+	it('says what a followed-artists import did', () => {
+		const { mux, emit } = fakeMux();
+		const events = createEventDispatcher(mux);
+		events.start({ userId: 'user-1', isAdmin: false });
+		emit('followed_artists_imported', {
+			event_id: 'f1',
+			followed: 2,
+			already_following: 1,
+			not_found: ['Artist 901', 'Artist 902', 'Artist 903'],
+			not_found_count: 5
+		});
+		expect(h.toast).toHaveBeenCalledWith({
+			message:
+				'Followed artists: 2 followed, 1 already followed. ' +
+				'Not linked on MusicBrainz: Artist 901; Artist 902; Artist 903 and 2 more.',
+			type: 'info'
+		});
+		events.stop();
+	});
+
 	it('refreshes library activity, and the admin views, when a revision moves', () => {
 		const { mux, emit } = fakeMux();
 		const events = createEventDispatcher(mux);
