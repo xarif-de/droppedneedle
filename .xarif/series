@@ -6,13 +6,9 @@
 metabrainz-rates base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
 no-404-for-missing-art-and-unserved-subsonic base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
 ci-package-mirror base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
-security-updates base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
+security-updates base=8a5fd88826ed3ae5947319cdd6fece2082eeba80 pr=local
 renewable-device-sessions base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=local
-upgrades-never-add-tracks base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=upgrades-never-add-tracks
-reread-moved-times base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=reread-moved-times
-video-discs-never-lacking base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=video-discs-never-lacking
-unsynchronised-id3-tags base=e54e8b82affcd64415ebf6ed439b5a9a1ccabb21 pr=unsynchronised-id3-tags
-tag-refusals-are-not-corrupt base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=tag-refusals-are-not-corrupt
-main-passes-its-gates base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=local
-per-track-libraries base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=per-track-libraries guard=library_user_track_marks.by_album,acquire_unheld_songs.unheld_since
-fork-schema base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=local
+main-passes-its-gates base=8a5fd88826ed3ae5947319cdd6fece2082eeba80 pr=local
+empty-library-text base=521e261ac6b6b0c8bdb7e406285dd9defe71f4f3 pr=empty-library-text pr-after=2026-12-31
+per-track-libraries base=8a5fd88826ed3ae5947319cdd6fece2082eeba80 pr=per-track-libraries guard=library_user_track_marks.by_album,acquire_unheld_songs.unheld_since
+fork-schema base=8a5fd88826ed3ae5947319cdd6fece2082eeba80 pr=local

@@ -82,8 +82,8 @@ upstream's count: `user_version` stays at upstream's last file, ours run after t
 are recorded by name in `xarif_schema` (`server/kernel/src/schema/fork.rs`, `COUNT` = how many
 of the last files are ours). At a move to a newer upstream:
 
-- renumber our files past upstream's (the record is the name without the number; the files are
-  pinned by hash in `persist_schema.rs`);
+- renumber our files past upstream's: the file name, its `PRAGMA user_version` line and its hash in
+  `persist_schema/upgrades.rs` (the record is the name without the number);
 - an upstream file that rebuilds a table one of our triggers sits on or names (`local_tracks`,
   `library_user_track_marks`, `library_user_stats`) must drop and recreate those triggers;
 - once upstream ships our tables itself, its file fails on the existing ones: decide by hand
