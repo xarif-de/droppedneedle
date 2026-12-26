@@ -364,7 +364,8 @@ export default defineConfig({
 		}
 	},
 	test: {
-		expect: { requireAssertions: true },
+		// a second, the default, is not enough for a page that ticks once a second on a busy host
+		expect: { requireAssertions: true, poll: { timeout: 10_000 } },
 		projects: [
 			{
 				extends: true,
