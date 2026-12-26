@@ -1,7 +1,7 @@
 <!--
 	Expanded body of Profile > Linked accounts > Notifications. Mounted inside
-	<SettingsRow block="my-notifications"> so guardUnsaved associates typed
-	drafts with the row (showing the Unsaved chip when folded and protecting
+	the row's <SettingsRow> so guardUnsaved associates typed drafts with the
+	row (showing the Unsaved chip when folded and protecting
 	against accidental navigation).
 -->
 <script lang="ts">
