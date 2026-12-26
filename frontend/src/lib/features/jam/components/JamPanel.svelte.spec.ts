@@ -600,7 +600,7 @@ describe('the Jam on screen', () => {
 				'jam_changed',
 				change(++rev, {
 					members_steer: true,
-					playing: { ...whole.playing, song_id: 3, position_ms: 12_000 }
+					playing: { ...whole.playing, song_id: 3, position_ms: 12_000, at_ms: Date.now() }
 				})
 			);
 			await expect.element(seek).toBeEnabled();
