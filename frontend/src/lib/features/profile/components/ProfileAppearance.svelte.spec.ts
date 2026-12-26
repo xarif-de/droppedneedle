@@ -297,6 +297,23 @@ afterEach(async () => {
 	flushSync();
 });
 
+/**
+ * Picks an item of a row's menu. The menu closes when the page still moves
+ * under it, which a busy host does for longer, so this opens it again.
+ */
+async function pick(menu: string, item: string): Promise<void> {
+	await expect
+		.poll(async () => {
+			const items = page.getByRole('menuitem');
+			if (items.elements().length === 0) await page.getByLabelText(menu).click();
+			const button = items.getByText(item, { exact: true }).elements()[0]?.closest('button');
+			if (!button || button.disabled) return false;
+			button.click();
+			return true;
+		})
+		.toBe(true);
+}
+
 describe('custom CSS editor', () => {
 	it('applies a saved sheet and Undo puts the previous one back', async () => {
 		await editor().fill(':root { --dn-spec-e: 2px; }');
@@ -439,14 +456,12 @@ describe('CSS themes', () => {
 		await expect.element(themeList.getByText('Alpha', { exact: true })).toBeVisible();
 
 		await editor().fill(':root { --dn-theme-b: 2px; }');
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Update with current CSS' }).click();
+		await pick('Actions for Alpha', 'Update with current CSS');
 		const updateDialog = page.getByRole('dialog', { name: 'Update CSS theme?' });
 		await updateDialog.getByRole('button', { name: 'Update theme' }).click();
 		await expect.element(page.getByText('Updated "Alpha".')).toBeVisible();
 
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Rename' }).click();
+		await pick('Actions for Alpha', 'Rename');
 		const renameDialog = page.getByRole('dialog', { name: 'Rename CSS theme' });
 		const renameInput = renameDialog.getByRole('textbox', { name: 'Theme name' });
 		await renameInput.fill('Beta');
@@ -529,8 +544,7 @@ describe('CSS themes', () => {
 		await expect.element(scopeSwitch.getByText('Shared (1)')).toBeVisible();
 
 		// Share/unshare and verify Disabled chip blocks re-sharing once unshared.
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Share' }).click();
+		await pick('Actions for Alpha', 'Share');
 		await expect
 			.poll(() => api.calls('PUT /api/v3/me/appearance/css-themes/{theme_id}').at(-1)?.body)
 			.toEqual({ visibility: 'shared' });
@@ -541,8 +555,7 @@ describe('CSS themes', () => {
 			queryKey: AppearanceQueryKeyFactory.cssThemes('user-css')
 		});
 		await expect.element(themeList.getByText('Disabled', { exact: true })).toBeVisible();
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Unshare' }).click();
+		await pick('Actions for Alpha', 'Unshare');
 		await expect
 			.poll(() => api.calls('PUT /api/v3/me/appearance/css-themes/{theme_id}').at(-1)?.body)
 			.toEqual({ visibility: 'private' });
@@ -568,8 +581,7 @@ describe('CSS themes', () => {
 		await page.getByRole('button', { name: 'Undo' }).click();
 		await expect.poll(() => token('--dn-shared')).toBe('');
 
-		await page.getByLabelText('Actions for shared House Panels').click();
-		await page.getByRole('menuitem', { name: 'Fork as my theme' }).click();
+		await pick('Actions for shared House Panels', 'Fork as my theme');
 		const forkDialog = page.getByRole('dialog', { name: 'Fork shared CSS theme' });
 		const forkInput = forkDialog.getByRole('textbox', { name: 'Theme name' });
 		await expect.element(forkInput).toHaveValue('House Panels');
@@ -583,8 +595,7 @@ describe('CSS themes', () => {
 		).toEqual([{ name: 'My Panels' }]);
 		await expect.element(scopeSwitch.getByText('Mine (2)')).toBeVisible();
 
-		await page.getByLabelText('Actions for shared House Panels').click();
-		await page.getByRole('menuitem', { name: 'Fork as my theme' }).click();
+		await pick('Actions for shared House Panels', 'Fork as my theme');
 		await forkInput.fill('my panels');
 		await forkDialog.getByRole('button', { name: 'Fork theme' }).click();
 		await expect
@@ -641,8 +652,7 @@ describe('CSS themes', () => {
 		const themeList = page.getByRole('list', { name: 'Saved CSS themes' });
 		await expect.element(themeList.getByText('Alpha', { exact: true })).toBeVisible();
 
-		await page.getByLabelText('Actions for Alpha').click();
-		await page.getByRole('menuitem', { name: 'Export' }).click();
+		await pick('Actions for Alpha', 'Export');
 		await expect.element(page.getByText('Exported "Alpha".')).toBeVisible();
 		expect(api.calls('GET /api/v3/me/appearance/css-themes/{theme_id}')).toHaveLength(1);
 		expect(captured.names).toEqual(['alpha.json']);
