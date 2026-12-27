@@ -1,6 +1,6 @@
 import { page } from 'vitest/browser';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fakeApi, type RouteData } from '$lib/test/api';
+import { apiError, fakeApi, type RouteData } from '$lib/test/api';
 import { renderWithQuery } from '$lib/test/render';
 
 // A Jellyfin track whose library copy is track-1: the heart and stars are the copy's.
@@ -125,5 +125,26 @@ describe('the player heart and stars', () => {
 		const rated = api.calls('PUT /api/v3/ratings/{kind}/{item_id}');
 		expect(rated[0].params.item_id).toBe('track-1');
 		expect(rated[0].body).toEqual({ rating: 4 });
+	});
+
+	it('stops asking for a favourites list the server refuses', async () => {
+		let refused = false;
+		const api = fakeApi({
+			'GET /api/v3/library/tracks': () =>
+				refused ? apiError(403, 'FORBIDDEN', 'Not now') : favorites(false),
+			'POST /api/v3/ratings/lookup': { albums: {}, artists: {}, tracks: {} },
+			'PUT /api/v3/favorites/{kind}/{item_id}': () => {
+				refused = true;
+				return { kind: 'track', item_id: 'track-1', favorited: true };
+			}
+		});
+		await renderWithQuery(PlayerTrackMarks, {}, { client: queryClient });
+		const reads = () => api.calls('GET /api/v3/library/tracks').length;
+
+		await page.getByRole('button', { name: 'Add to favourites' }).click();
+		await expect.poll(reads).toBeGreaterThan(1);
+		// The first read, the one the heart asks for, and one more try; an endless loop makes dozens.
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		expect(reads()).toBeLessThanOrEqual(3);
 	});
 });
