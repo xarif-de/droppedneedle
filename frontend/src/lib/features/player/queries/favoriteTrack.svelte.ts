@@ -33,14 +33,24 @@ export function getTrackFavoriteQuery(getTrackId: () => string | null) {
 	}));
 
 	$effect(() => {
-		if (query.hasNextPage && !query.isFetchingNextPage) void query.fetchNextPage();
+		if (query.hasNextPage && !query.isFetchingNextPage && !query.isError) {
+			void query.fetchNextPage();
+		}
 	});
 
 	// A heart patches the lists that hold its row and only marks the rest;
 	// a new favourite has no row here yet, so a marked list is read again.
+	// A read that fails leaves the list marked: the next track tries again,
+	// not this one, or a server that refuses would be asked without end.
+	let readFor: string | null = null;
 	$effect(() => {
-		if (!query.isStale || query.isFetching || !getTrackId()) return;
-		if (client.getQueryState(key())?.isInvalidated) void query.refetch();
+		const id = getTrackId();
+		if (!query.isStale || query.isFetching || !id) return;
+		if (query.isError && readFor === id) return;
+		if (client.getQueryState(key())?.isInvalidated) {
+			readFor = id;
+			void query.refetch();
+		}
 	});
 
 	return {
