@@ -150,8 +150,18 @@
 		}
 	});
 
-	// Spotify sends the person back here once they have approved it, or not.
+	// Sonos and Spotify send the person back here once they have approved it, or not.
 	onMount(() => {
+		const sonos = page.url.searchParams.get('sonos');
+		if (sonos === 'connected' || sonos === 'error') {
+			if (sonos === 'connected') {
+				toastStore.show({ message: 'Sonos connected', type: 'success' });
+			} else {
+				toastStore.show({ message: 'Sonos was not connected. Try again.', type: 'error' });
+			}
+			void goto(profileHref('my-sonos'), { replaceState: true, noScroll: true, keepFocus: true });
+			return;
+		}
 		const spotify = page.url.searchParams.get('spotify');
 		if (spotify !== 'connected' && spotify !== 'error') return;
 		if (spotify === 'connected') {

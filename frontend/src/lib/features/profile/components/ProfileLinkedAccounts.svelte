@@ -1,6 +1,6 @@
 <!--
 	Profile > Linked accounts as folded rows: the person's own login on each
-	media server, so plays count as them, then Spotify. A person who is not an
+	media server, so plays count as them, then Spotify and Sonos. A person who is not an
 	admin, on a server with no media server set up and no link left over,
 	gets one line in place of three rows they could do nothing with.
 -->
@@ -10,6 +10,7 @@
 	import { authStore } from '$lib/stores/authStore.svelte';
 	import NotificationsRow from '$lib/features/notifications/components/NotificationsRow.svelte';
 	import MediaServerRow from './MediaServerRow.svelte';
+	import SonosRow from './SonosRow.svelte';
 	import SpotifyRow from './SpotifyRow.svelte';
 
 	createProfileSection('accounts');
@@ -42,6 +43,7 @@
 
 <div class="dn-set-rows">
 	<SpotifyRow />
+	<SonosRow />
 </div>
 
 <div class="dn-set-rows">

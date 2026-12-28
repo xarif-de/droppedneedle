@@ -38,6 +38,9 @@ vi.mock('$lib/features/player/state/player.svelte', () => ({
 		get isPlaying() {
 			return player.playing;
 		},
+		get soundsHere() {
+			return player.playing;
+		},
 		get playId() {
 			return player.playId;
 		},

@@ -18,6 +18,7 @@
 		getLastFmSettingsQuery,
 		getNavidromeSettingsQuery,
 		getPlexSettingsQuery,
+		getSonosSettingsQuery,
 		getSpotifySettingsQuery,
 		getYouTubeSettingsQuery
 	} from '$lib/features/settings/queries/SectionSettingsQueries.svelte';
@@ -41,6 +42,7 @@
 	import SettingsPaneHeader from './SettingsPaneHeader.svelte';
 	import SettingsPlex from './SettingsPlex.svelte';
 	import SettingsRow from './SettingsRow.svelte';
+	import SettingsSonos from './SettingsSonos.svelte';
 	import SettingsSpotify from './SettingsSpotify.svelte';
 	import SettingsSwitch from './SettingsSwitch.svelte';
 	import SettingsValue from './SettingsValue.svelte';
@@ -54,6 +56,7 @@
 	const youtube = getYouTubeSettingsQuery();
 	const lastfm = getLastFmSettingsQuery();
 	const scrobbleServers = getAdminScrobbleServersQuery();
+	const sonos = getSonosSettingsQuery();
 	const spotify = getSpotifySettingsQuery();
 	const events = getEventsSettingsQuery();
 	const lidarr = getLidarrImportConfigQuery();
@@ -215,6 +218,12 @@
 				{@render line(spotify, 'Playlist import')}
 			{/snippet}
 			<SettingsSpotify />
+		</SettingsRow>
+		<SettingsRow block="sonos" chip={connection(sonos, sonos.data?.client_id, sonos.data?.enabled)}>
+			{#snippet value()}
+				{@render line(sonos, 'Play in Sonos rooms')}
+			{/snippet}
+			<SettingsSonos />
 		</SettingsRow>
 	</div>
 

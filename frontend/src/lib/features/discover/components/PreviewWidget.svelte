@@ -104,7 +104,7 @@
 	// immediately kill the just-started preview. (audioFocus handles the reverse.)
 	let wasPlaying = false;
 	$effect(() => {
-		const playing = playerStore.isPlaying;
+		const playing = playerStore.soundsHere;
 		if (playing && !wasPlaying && deckSampler.status !== 'idle') {
 			deckSampler.stop();
 		}

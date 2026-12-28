@@ -38,7 +38,8 @@ import {
 } from '$lib/features/player/queries/conversion';
 import { queryClient } from '$lib/queries/QueryClient';
 import { radioSession } from '$lib/features/player/state/radioSession.svelte';
-import { sayFailed, sayStopped, whyFailed, type Failure } from './failureNotes';
+import { createRecovery, LOAD_PHASE, type LoadKind, type RecoveryPhase } from './recovery';
+import { sayFailed, sayStopped, whyFailed } from './failureNotes';
 import { getStoredVolume, nextEntryId, storeVolume } from './playerUtils';
 import { performCleanup, type Step } from './playerQueueOps';
 import { buildNowPlayingMetadata } from './playerSourceResolver';
@@ -83,60 +84,6 @@ const PRELOAD_BEFORE_FADE_S = 15;
 // Sought back this far past the preload's time, the preload is dropped.
 const PRELOAD_RELEASE_S = 15;
 
-/**
- * How the current item is recovering. A failed item is reloaded once (as a transcode when the
- * browser could not read it, and not at all when that was one already), then moved to another
- * source once, without a word, where an original the browser could not read is reloaded once
- * more as a transcode. Then it is counted failed and skipped after a pause, with one message; three
- * failures in a row stop playback. A track that fails soon after starting spends the same steps,
- * and only real playback clears the count. Thirty seconds heard since the last load earns the
- * steps back, so a dropped connection on a long track retries each time. A decode error after
- * that point is the file's, and is not retried: it would fail there again, for ever. A load
- * the server refused (the source asks it why) is reloaded as it was, never as a transcode, and
- * its message says why; a conversion it refused fails as one it is not making.
- *
- * A track the browser cannot play while the server is not converting is never asked for: it
- * fails at once, may still move to another source, and is marked with why.
- *
- * A server that is out of reach or busy is not a failed track: the track and the queue are held
- * and it is tried again (`serverWait`), but never by itself while the listener has it paused; a
- * track that failed for good is not skipped then either. A browser that will not play without a
- * press leaves it paused too.
- */
-type RecoveryPhase = 'idle' | 'loading' | 'retrying' | 'fallingBack' | 'failed';
-// A rejoin loads the same track again, after the browser refused it at a join
-// or the server could not send it: the same play goes on, so it spends no
-// recovery step and keeps what recovery knows. A resume loads the track Play
-// is pressed on, restored and not loaded yet, or failed for good.
-type LoadKind = 'fresh' | 'retry' | 'fallback' | 'rejoin' | 'resume';
-
-interface Recovery {
-	phase: RecoveryPhase;
-	/** Bumped by every load: a callback from an older load is ignored. */
-	generation: number;
-	/** The tracks that failed in a row and why; its length is the error count. */
-	failed: Failure[];
-	/** The current load asked the server for a transcode. */
-	transcoded: boolean;
-	/** The browser could not read this track's original, so its reloads stay transcodes. */
-	directFailed: boolean;
-	/** The item moved to another source once already. */
-	fellBack: boolean;
-	/** The track was brought back and not heard yet: if it fails, none starts in its place. */
-	restored: boolean;
-	/** Seconds heard since the last load, counted from the player's own progress. */
-	heard: number;
-	lastPosition: number;
-	skipTimer: ReturnType<typeof setTimeout> | null;
-}
-
-const LOAD_PHASE: Record<Exclude<LoadKind, 'rejoin'>, RecoveryPhase> = {
-	fresh: 'loading',
-	retry: 'retrying',
-	fallback: 'fallingBack',
-	resume: 'loading'
-};
-
 // The load error for a track the server would not convert; its message is the Conversion.
 const NOT_CONVERTING = 'NOT_CONVERTING';
 
@@ -178,18 +125,7 @@ function createPlayerStore() {
 	// Where the load under way starts playing, until it is there; until then
 	// the source's own position is not the listener's.
 	let landAt: number | null = null;
-	const recovery: Recovery = {
-		phase: 'idle',
-		generation: 0,
-		failed: [],
-		transcoded: false,
-		directFailed: false,
-		fellBack: false,
-		restored: false,
-		heard: 0,
-		lastPosition: 0,
-		skipTimer: null
-	};
+	const recovery = createRecovery();
 	let lastPersistTime = 0;
 
 	function cancelSkip(): void {
@@ -236,7 +172,7 @@ function createPlayerStore() {
 		} else currentSource?.play();
 	}
 
-	function pausePlaying(): void {
+	function pauseHere(): void {
 		listenerPaused = true;
 		if (serverWait.waiting) serverWait.rest();
 		currentSource?.pause();
@@ -313,12 +249,20 @@ function createPlayerStore() {
 			hold(buildNowPlayingMetadata(items[index]), seconds);
 		},
 		spot: (seconds) => void (progress = seconds),
+		sound: (state) => void (playbackState = state),
 		jump,
 		playOn() {
 			playbackState = 'loading'; // Before sound starts, or a quick pause looks like the person's.
 			playOn();
 		}
 	});
+
+	const pausePlaying = sharing.either((remote) => remote.pause(), pauseHere);
+	const nextHere = () => order.pick('next', ({ step }) => void (step && advance(step)));
+	const previousHere = () =>
+		order.pick('previous', ({ step }) => void (step && loadQueueItem(step.index)));
+	const goTo = (index: number | null, here: (index: number) => void) =>
+		index !== null && sharing.either((remote, to: number) => remote.jump(to), here)(index);
 
 	const order = createPlayOrder({
 		get queue() {
@@ -482,7 +426,8 @@ function createPlayerStore() {
 	 */
 	async function loadQueueItem(index: number, kind: LoadKind = 'fresh', at = 0): Promise<void> {
 		const item = queue[index];
-		if (!item) return;
+		// A song that plays in another room is not loaded here as well.
+		if (!item || sharing.queue?.remote) return;
 		const gen = beginLoad(kind === 'rejoin' ? recovery.phase : LOAD_PHASE[kind]);
 		if (kind !== 'retry' && kind !== 'rejoin') {
 			recovery.directFailed = false;
@@ -885,13 +830,15 @@ function createPlayerStore() {
 		void resumeAudioEngine();
 		const s = buildPlayQueueState(items, startIndex, shuffle);
 		const taken = sharing.offer(
-			s.shuffleEnabled ? s.shuffleOrder.map((i) => s.queue[i]) : s.queue.slice(s.startIndex)
+			s.shuffleEnabled ? s.shuffleOrder.map((i) => s.queue[i]) : s.queue.slice(s.startIndex),
+			s.shuffleEnabled ? [] : s.queue.slice(0, s.startIndex)
 		);
 		// A station that does not play here would ask for more songs for ever.
 		if (taken || !items.some((item) => item.playlistTrackId?.startsWith('radio:'))) {
 			radioSession.end();
 		}
-		if (taken) return loader.abort();
+		// A room takes the rest of a long list too.
+		if (taken) return sharing.queue?.remote ? changeQueue(loader) : loader.abort();
 		edits.clearUndo();
 		changeQueue(loader);
 		setQueue(s);
@@ -968,6 +915,10 @@ function createPlayerStore() {
 		get isPlaying() {
 			return isPlaying;
 		},
+		/** It sounds in this browser, not in a room elsewhere. */
+		get soundsHere() {
+			return isPlaying && !sharing.queue?.elsewhere;
+		},
 		get isBuffering() {
 			return isBuffering;
 		},
@@ -975,7 +926,7 @@ function createPlayerStore() {
 			return isSeekable;
 		},
 		get volume() {
-			return volume;
+			return sharing.queue?.remote?.volume ?? volume;
 		},
 		get progress() {
 			return progress;
@@ -1103,27 +1054,17 @@ function createPlayerStore() {
 
 		playQueue,
 
-		nextTrack: sharing.choosing(() =>
-			order.pick('next', ({ step }) => {
-				if (step !== null) advance(step);
-			})
+		nextTrack: sharing.choosing(sharing.either((remote) => remote.next(), nextHere)),
+
+		previousTrack: sharing.choosing(sharing.either((remote) => remote.previous(), previousHere)),
+
+		nextAlbum: sharing.choosing(() =>
+			goTo(order.nextAlbum, (index) => advance({ index, lap: null }))
 		),
 
-		previousTrack: sharing.choosing(() =>
-			order.pick('previous', ({ step }) => {
-				if (step !== null) void loadQueueItem(step.index);
-			})
+		previousAlbum: sharing.choosing(() =>
+			goTo(order.previousAlbum, (index) => void loadQueueItem(index))
 		),
-
-		nextAlbum: sharing.choosing(() => {
-			const index = order.nextAlbum;
-			if (index !== null) advance({ index, lap: null });
-		}),
-
-		previousAlbum: sharing.choosing(() => {
-			const index = order.previousAlbum;
-			if (index !== null) void loadQueueItem(index);
-		}),
 
 		/** Off, then the whole queue, then this track. */
 		cycleRepeat: sharing.own(() => {
@@ -1135,11 +1076,17 @@ function createPlayerStore() {
 			persist();
 		}),
 
-		jumpToTrack: sharing.own((index: number) => {
-			if (index >= 0 && index < queue.length) void loadQueueItem(index);
-		}),
+		jumpToTrack: sharing.either(
+			(remote, index: number) => remote.jump(index),
+			sharing.own((index: number) => void loadQueueItem(index))
+		),
 
 		...edits,
+
+		/** Songs of a list that is still being read, for the queue it started. */
+		appendQueueSilent: sharing.either((remote, items: QueueItem[]) => {
+			if (items.length > 0 && !remote.append(items)) queueLoader.abort();
+		}, edits.appendQueueSilent),
 
 		canUndoQueueEdit(): boolean {
 			void undoRevision;
@@ -1163,10 +1110,12 @@ function createPlayerStore() {
 		pause: pausePlaying,
 		togglePlay: () => (isPlaying ? pausePlaying() : resumePlaying()),
 
-		seekTo: sharing.choosing(jump),
+		seekTo: sharing.choosing(sharing.either((remote, to: number) => remote.seek(to), jump)),
 
 		setVolume(level: number): void {
 			const clamped = Math.max(0, Math.min(100, level));
+			// The room's volume is not this browser's, which stays as it was.
+			if (sharing.queue?.remote) return sharing.queue.remote.setVolume(clamped);
 			volume = clamped;
 			currentSource?.setVolume(clamped);
 			transition.setVolume(clamped);
