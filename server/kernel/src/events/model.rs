@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::jam::{JamChanged, JamNotice};
+use super::sonos::SonosChanged;
 use crate::layouts::PageKey;
 use crate::runtime_config::sections::{CodeCardsPolicy, PersonalizationMode};
 
@@ -101,6 +102,8 @@ pub mod names {
     pub const JAM_CHANGED: &str = "jam_changed";
     /// The user is invited to a Jam, or is no longer in one.
     pub const JAM_NOTICE: &str = "jam_notice";
+    /// What the user's Sonos room plays changed.
+    pub const SONOS_CHANGED: &str = "sonos_changed";
     /// The download queue changed (a task was added, moved status,
     /// switched source or was removed, or a held file came or went).
     pub const DOWNLOADS_CHANGED: &str = "downloads.changed";
@@ -112,7 +115,7 @@ pub mod names {
     pub const LAYOUT_SHARED_CHANGED: &str = "layout.shared_changed";
 
     /// Every event name the stream sends.
-    pub const ALL: [&str; 26] = [
+    pub const ALL: [&str; 27] = [
         STREAM_HELLO,
         ACTIVITY_CHANGED,
         NOW_PLAYING,
@@ -135,6 +138,7 @@ pub mod names {
         PLAY_QUEUE_CHANGED,
         JAM_CHANGED,
         JAM_NOTICE,
+        SONOS_CHANGED,
         DOWNLOADS_CHANGED,
         CACHE_SYNC,
         LAYOUT_POLICY_CHANGED,
@@ -241,6 +245,9 @@ pub enum StreamEvent {
     /// To one user: they are invited to a Jam, or no longer in one.
     #[serde(rename = "jam_notice")]
     JamNotice(JamNotice),
+    /// To one user: what their Sonos room plays changed.
+    #[serde(rename = "sonos_changed")]
+    SonosChanged(SonosChanged),
 }
 
 /// A fresh id the web UI uses to drop an event it has already shown (a
@@ -662,6 +669,8 @@ pub enum UserNotice {
     JamChanged(Box<JamChanged>),
     /// `jam_notice`.
     JamNotice(JamNotice),
+    /// `sonos_changed`.
+    SonosChanged(Box<SonosChanged>),
 }
 
 impl UserNotice {
@@ -687,6 +696,7 @@ impl UserNotice {
             Self::PlayQueueChanged(_) => names::PLAY_QUEUE_CHANGED,
             Self::JamChanged(_) => names::JAM_CHANGED,
             Self::JamNotice(_) => names::JAM_NOTICE,
+            Self::SonosChanged(_) => names::SONOS_CHANGED,
         }
     }
 
@@ -711,6 +721,7 @@ impl UserNotice {
             Self::PlayQueueChanged(payload) => serde_json::to_string(payload),
             Self::JamChanged(payload) => serde_json::to_string(payload),
             Self::JamNotice(payload) => serde_json::to_string(payload),
+            Self::SonosChanged(payload) => serde_json::to_string(payload),
         }
     }
 }

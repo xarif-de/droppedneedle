@@ -65,6 +65,7 @@ pub mod preview;
 pub mod rates;
 pub mod singleflight;
 pub mod skiddle;
+pub mod sonos;
 pub mod spotify;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -140,6 +141,10 @@ pub struct ProviderEndpoints {
     pub github_api: String,
     /// GitHub archive download origin for plugin installs.
     pub github_codeload: String,
+    /// The Sonos Control API root.
+    pub sonos_control: String,
+    /// The Sonos login service: the authorize page and the token grants.
+    pub sonos_login: String,
     /// Spotify Web API root.
     pub spotify_api: String,
     /// Spotify's short-link origin (`spotify.link`), which song links
@@ -211,6 +216,8 @@ pub struct Providers {
     /// GitHub repository reads for plugin installs, on the version
     /// check's row.
     pub github_repos: github::GitHubRepos,
+    /// Sonos: the token grants and the Control API, on one bucket.
+    pub sonos: sonos::SonosClient,
     /// Spotify: the token grants and the playlist reads of an import.
     pub spotify: spotify::SpotifyClient,
     /// plex.tv: the Plex sign-in, the Plex user import and the media
@@ -348,6 +355,12 @@ impl Providers {
             &endpoints.github_api,
             &endpoints.github_codeload,
         );
+        let sonos = sonos::SonosClient::new(
+            executor(&sonos::SPEC, sonos::SOURCE),
+            executor(&sonos::LOGIN_SPEC, sonos::SOURCE),
+            &endpoints.sonos_control,
+            &endpoints.sonos_login,
+        );
         let spotify = spotify::SpotifyClient::new(
             executor(&spotify::SPEC, spotify::SOURCE),
             executor(&spotify::ACCOUNTS_SPEC, spotify::SOURCE),
@@ -395,6 +408,7 @@ impl Providers {
             youtube,
             github,
             github_repos,
+            sonos,
             spotify,
             plextv,
             newznab,

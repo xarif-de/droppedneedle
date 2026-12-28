@@ -274,6 +274,9 @@ fn mount(m: Mount<'_>) -> Mount<'_> {
         .area(droppedneedle_catalog::jam::routes(), |state| {
             state.catalog.jams.clone()
         })
+        .area(droppedneedle_compat::sonos::routes(), |state| {
+            state.compat.sonos()
+        })
         .area(droppedneedle_compat::jam_guests::routes(), |state| {
             state.compat.jam_guests()
         })
@@ -466,10 +469,11 @@ fn routes(state: &AppState, web: Option<WebUi>) -> Router {
         app
     };
     // The web UI answers a GET that no route took, outside the API and the
-    // compat shims.
+    // compat shims and what Sonos speakers fetch.
     let fallback_404 = move |request: Request| async move {
         let path = request.uri().path();
         if !is_compat_path(path)
+            && !path.starts_with(droppedneedle_compat::sonos::SPEAKER_PATHS)
             && let Some(web) = &web
             && let Some(page) = web.respond(request.method(), path, request.headers()).await
         {

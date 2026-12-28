@@ -88,6 +88,14 @@ change. (`route_gate.rs`, `http_gate.rs`, `caller_shapes.rs`, `auth_e2e.rs`,
   (native/Jellyfin 404, Subsonic 70) and never retry plugins; missing ids stay
   `NotFound`. Jams and other people's playlists reject unplayable or fileless
   entries (`catalog/src/local/view/playable.rs`).
+- **Sonos** (`compat/src/sonos/mod.rs` `//!`): `/sonos/` is for the speakers and
+  Sonos only, outside the compat rate limits and the web-page fallback. A
+  speaker proves itself with an HMAC of its queue id, Sonos with a signature
+  over its event, both checked before any DB read; every refusal is the same
+  404. 404 ends the session on a speaker, so what may pass answers 503 with
+  `Retry-After`. Sign-ins and queues are sealed rows in `user_connections`
+  (`sonos`, `sonos_queue`), never a table of their own. One lane per account
+  writes them, and never wait for a conversion in it.
 - **Signed shares & Jam guests**: `/share/` (`compat/src/shares.rs`, active
   whenever share links are enabled, independent of OpenSubsonic toggle) and
   `/share/jam/` (`compat/src/jam_guests.rs` `//!`) run constant-time HMAC checks

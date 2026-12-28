@@ -29,8 +29,11 @@
 //!   it for each protocol.
 //! - Jellyfin ids: [`CatalogIds`](jellyfin::library::CatalogIds)
 //!   over the stored table ([`ids`](jellyfin::ids)),
-//!   which compat's one loop ([`LOOPS`]) fills.
+//!   which a loop of compat's ([`LOOPS`]) fills.
 //! - Settings: [`LiveSettings`](settings::LiveSettings), read per request.
+//! - Sonos: [`Sonos`](sonos::Sonos), the queue a person's rooms play, what
+//!   the speakers fetch and report, and the routes of the web app and other
+//!   remotes.
 //! - Sound: [`CompatSound`](sound::CompatSound), the library's similar-tracks
 //!   search behind similar songs, instant mixes and `sonicSimilarity`.
 //!
@@ -75,6 +78,7 @@ pub mod setup;
 pub mod shared;
 pub mod shares;
 pub mod smart;
+pub mod sonos;
 pub mod sound;
 pub mod sql;
 pub mod subsonic;
@@ -85,4 +89,4 @@ pub mod user_settings;
 pub use setup::CompatSetup;
 
 /// Every always-on compat loop, by name.
-pub const LOOPS: &[&str] = &[jellyfin::ids::JOB_NAME];
+pub const LOOPS: &[&str] = &[jellyfin::ids::JOB_NAME, sonos::JOB_NAME];

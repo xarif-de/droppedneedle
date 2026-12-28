@@ -2,6 +2,7 @@
 //! events sources, Wrapped, OIDC, and the Last.fm app key pair.
 
 use super::*;
+use crate::runtime_config::origin::Origin;
 
 // --- youtube_settings (mask gap closed) -------------------------------------
 
@@ -130,6 +131,69 @@ impl SecretSection for SpotifySettings {
         vec![SecretField {
             value: &mut self.client_secret,
             strip: false,
+        }]
+    }
+}
+
+// --- sonos ------------------------------------------------------------------
+
+/// Playing to Sonos rooms: this server's own key at Sonos and the address
+/// the speakers reach it at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ToSchema)]
+#[serde(default)]
+pub struct SonosSettings {
+    /// Master switch.
+    pub enabled: bool,
+    /// The key of the control integration registered at Sonos.
+    pub client_id: String,
+    /// Its secret (encrypted at rest).
+    #[schema(value_type = String)]
+    pub client_secret: Secret,
+    /// The `https` address the speakers and Sonos reach this server at, when
+    /// it is not the stated public address: scheme, host and optional port.
+    /// Speakers speak TLS 1.2 at most.
+    pub speaker_address: String,
+}
+
+impl SonosSettings {
+    /// Whether everything an admin has to fill in is there.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.enabled && !self.client_id.is_empty() && !self.client_secret.expose().is_empty()
+    }
+}
+
+impl Section for SonosSettings {
+    const KEY: &'static str = "sonos_settings";
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let address = self.speaker_address.trim();
+        if address.is_empty() || Origin::from_stated(address).is_ok_and(|origin| origin.is_https())
+        {
+            return Ok(());
+        }
+        Err(ConfigError::Validation {
+            section: Self::KEY,
+            field: "speaker_address",
+            reason: "The speaker address must be an https address with no path, such as \
+                     https://music.example.com"
+                .to_owned(),
+        })
+    }
+
+    fn normalize(&mut self) {
+        self.client_id = self.client_id.trim().to_owned();
+        self.speaker_address = Origin::from_stated(self.speaker_address.trim())
+            .map(|origin| origin.serialized())
+            .unwrap_or_default();
+    }
+}
+
+impl SecretSection for SonosSettings {
+    fn secret_fields(&mut self) -> Vec<SecretField<'_>> {
+        vec![SecretField {
+            value: &mut self.client_secret,
+            strip: true,
         }]
     }
 }
