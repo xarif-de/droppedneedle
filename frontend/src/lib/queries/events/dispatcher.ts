@@ -16,6 +16,7 @@ import {
 	favoritesChanged,
 	followedArtistsChanged,
 	jamChanged,
+	sonosChanged,
 	layoutChanged,
 	libraryActivityChanged,
 	libraryModeChanged,
@@ -194,6 +195,8 @@ export const EVENT_TABLE: { [N in ServerEventName]: EventEntry<N> } = {
 	},
 	// The player follows it itself (`player/state/queueSync`).
 	play_queue_changed: {},
+	// What the person's Sonos room plays: `sonos/state/sonos` follows it.
+	sonos_changed: {},
 	// The Jam's copy follows both itself (`jam/state/jamFeed`).
 	jam_changed: {},
 	jam_notice: {},
@@ -346,7 +349,8 @@ function reconnectEffects({ userId, isAdmin }: EventSession): Effect[] {
 		requestsChanged(userId),
 		localChanged(),
 		layoutChanged(userId, 'home'),
-		jamChanged(userId)
+		jamChanged(userId),
+		sonosChanged(userId)
 	];
 	if (isAdmin) effects.push(libraryOperationsChanged(), personalizationChanged());
 	return effects;

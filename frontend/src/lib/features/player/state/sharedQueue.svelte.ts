@@ -6,11 +6,26 @@
  * whoever keeps the shared one.
  */
 import type { Component } from 'svelte';
-import type { QueueItem } from '$lib/features/player/playback/types';
+import type { PlaybackState, QueueItem } from '$lib/features/player/playback/types';
 import { hasStoredSession, restoreSessionData } from './playerSessionManager';
 import { storeSessionData } from './storedSession';
 import { settleQueueSave } from './queueSync.svelte';
 import { radioSession } from './radioSession.svelte';
+
+/** The buttons of a player that sounds in another room. What each does shows once its keeper hears of it. */
+export interface RemoteControls {
+	/** The room's volume, 0 to 100; null where it can't be changed. */
+	readonly volume: number | null;
+	setVolume(level: number): void;
+	pause(): void;
+	next(): void;
+	previous(): void;
+	seek(seconds: number): void;
+	/** Plays the song at `index` of the list. */
+	jump(index: number): void;
+	/** The next songs of a long list that is still being read. False once there is no more room. */
+	append(items: QueueItem[]): boolean;
+}
 
 /** A queue the player plays and does not own. Whoever keeps it answers these. */
 export interface SharedQueue {
@@ -33,11 +48,14 @@ export interface SharedQueue {
 	passes(): number;
 	/** The song shown here plays somewhere else. */
 	readonly elsewhere: boolean;
+	/** Where the player's buttons reach: a room that plays the queue. This browser then loads nothing. */
+	readonly remote?: RemoteControls;
 	/**
-	 * Songs to play now, in order; none for a video. True when they went to
-	 * the shared queue; false hands the player back, to play them as its own.
+	 * Songs to play now, in order; none for a video. `earlier` are those of the
+	 * list before the one picked. True when they went to the shared queue;
+	 * false hands the player back, to play them as its own.
 	 */
-	play(items: QueueItem[]): boolean;
+	play(items: QueueItem[], earlier: QueueItem[]): boolean;
 	add(items: QueueItem[], next: boolean): void;
 	/** Play was pressed, or the player is about to close. True when that is taken care of. */
 	resume(): boolean;
@@ -52,6 +70,8 @@ interface Handles {
 	/** Shows a song, silent, with nothing loaded; `spot` moves its time on. */
 	show(items: QueueItem[], index: number, seconds: number): void;
 	spot(seconds: number): void;
+	/** What the room of a `remote` queue does with the song shown. */
+	sound(state: PlaybackState): void;
 	/** Goes to another spot of the song in it, which `locked` keeps the person from. */
 	jump(seconds: number): void;
 	/** The paused song plays on: the same play, though it may have to load again. */
@@ -110,6 +130,7 @@ export function createSharing(player: Player) {
 				play: held(player.play),
 				show: held(player.show),
 				spot: held(player.spot),
+				sound: held(player.sound),
 				jump: held(player.jump),
 				playOn: held(player.playOn),
 				letGo: held((how) => {
@@ -129,10 +150,10 @@ export function createSharing(player: Player) {
 		 * Songs are about to play here: true when a shared queue took them. One
 		 * that does not has let the player go.
 		 */
-		offer(items: QueueItem[]): boolean {
+		offer(items: QueueItem[], earlier: QueueItem[] = []): boolean {
 			const queue = shared;
 			if (!queue) return false;
-			if (queue.play(items)) return true;
+			if (queue.play(items, earlier)) return true;
 			if (shared === queue) shared = null;
 			return false;
 		},
@@ -145,6 +166,18 @@ export function createSharing(player: Player) {
 			<Args extends unknown[], Result>(act: (...args: Args) => Result) =>
 			(...args: Args): Result | undefined =>
 				shared ? undefined : act(...args),
+
+		/** What a button does: `there` while the queue plays in another room, else `here`. */
+		either:
+			<Args extends unknown[]>(
+				there: (remote: RemoteControls, ...args: Args) => void,
+				here: (...args: Args) => void
+			) =>
+			(...args: Args): void => {
+				const remote = shared?.remote;
+				if (remote) there(remote, ...args);
+				else here(...args);
+			},
 
 		/** Choosing another song or spot: nothing while that is not the person's to do here. */
 		choosing:

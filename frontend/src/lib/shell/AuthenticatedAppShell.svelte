@@ -43,6 +43,7 @@
 	import {
 		loadDiscographyModal,
 		loadJamDrawer,
+		loadSonosFeed,
 		loadMoreNavSheet,
 		loadPlayer,
 		loadPlaylistModal,
@@ -88,6 +89,7 @@
 	let MoreNavSheet = $state<MoreNavSheetComponent | null>(null);
 	let PlaylistModal = $state<PlaylistModalComponent | null>(null);
 	let JamDrawer = $state<Component | null>(null);
+	let SonosFeed = $state<Component | null>(null);
 	let DiscographyModal = $state<Component | null>(null);
 	let CacheSyncIndicator = $state<Component | null>(null);
 	let BatchDownloadIndicator = $state<Component | null>(null);
@@ -333,7 +335,7 @@
 	// One-sound rule enforced even before PreviewWidget's chunk finishes loading.
 	let wasPlaying = false;
 	$effect(() => {
-		const playing = playerStore.isPlaying;
+		const playing = playerStore.soundsHere;
 		if (playing && !wasPlaying && deckSampler.status !== 'idle') {
 			deckSampler.stop();
 		}
@@ -442,6 +444,9 @@
 						}
 					});
 					syncStatus.connect();
+					void loadSonosFeed().then((component) => {
+						if (mounted) SonosFeed = component;
+					});
 				});
 				return () => {
 					cancelled = true;
@@ -625,6 +630,9 @@
 {/if}
 {#if JamDrawer}
 	<JamDrawer />
+{/if}
+{#if SonosFeed}
+	<SonosFeed />
 {/if}
 
 <style>

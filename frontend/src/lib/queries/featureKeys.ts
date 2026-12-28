@@ -248,6 +248,14 @@ export const SourcePlaylistQueryKeyFactory = {
 		[...SourcePlaylistQueryKeyFactory.source(userId, source), 'detail', playlistId] as const
 };
 
+export const SonosQueryKeyFactory = {
+	// Whether the caller can play on Sonos, and what plays there.
+	status: (userId: UserId) => key(userScope(userId), 'sonos', 'status'),
+	rooms: (userId: UserId) => key(userScope(userId), 'sonos', 'rooms'),
+	// What an admin registers at Sonos.
+	addresses: () => key('admin', 'sonos', 'addresses')
+};
+
 export const SpotifyQueryKeyFactory = {
 	playlists: (userId: UserId) => key(userScope(userId), 'spotify', 'playlists'),
 	// The caller's own link and what it may read.
