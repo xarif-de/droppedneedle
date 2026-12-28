@@ -20,8 +20,9 @@ export type SonosRoom = Schemas['SonosRoom'];
 export type SonosQueue = Schemas['SonosQueue'];
 export type SonosCommand = Schemas['SonosCommand'];
 
-/** The most songs a room takes. */
-export const MOST_SONGS = 1000;
+/** The most songs a room is sent. The server takes 1000, but a web application firewall in front of
+ *  it counts each one as an argument, and the common limit is 1000 for the whole request. */
+export const MOST_SONGS = 900;
 
 export const sonosQueryOptions = (userId: string | undefined) =>
 	queryOptions({

@@ -11,9 +11,11 @@
 //!
 //! **Answers matter here.** A 404 makes a speaker drop its queue and a 500
 //! is final, but a 503 with `Retry-After` is tried again. So a wrong token
-//! and an unknown queue are 404, and everything that may pass is 503. A
-//! report is always taken: the last one of a queue comes after the queue is
-//! gone.
+//! and an unknown queue are 404, and everything that may pass is 503. For a
+//! song, though, a speaker takes any refusal as final: it goes on to the next
+//! at once and stops after ten. It waits about nine seconds for the first
+//! bytes, so a song being converted is waited for here. A report is always
+//! taken: the last one of a queue comes after the queue is gone.
 
 use axum::Json;
 use axum::body::{Body, to_bytes};
