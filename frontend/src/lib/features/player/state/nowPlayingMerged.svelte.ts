@@ -13,6 +13,8 @@ const LOCAL_SOURCES = new Set(['jellyfin', 'navidrome', 'plex', 'local', 'youtub
 function buildLocalSessionBase(): NowPlayingSession | null {
 	const state = playerStore.playbackState;
 	if (state === 'idle' || state === 'error') return null;
+	// What a room elsewhere plays comes from the server feed, as for everyone.
+	if (playerStore.shared?.remote) return null;
 	const np = playerStore.nowPlaying;
 	if (!np || !np.trackName) return null;
 

@@ -257,7 +257,8 @@ function createScrobbleManager() {
 	$effect.root(() => {
 		$effect(() => {
 			const np = playerStore.nowPlaying;
-			const isPlaying = playerStore.isPlaying;
+			// The server counts what a room elsewhere plays.
+			const isPlaying = playerStore.soundsHere;
 			// Read on every run, so a new play ends the one before at once.
 			const playId = playerStore.playId;
 
@@ -354,7 +355,7 @@ function createScrobbleManager() {
 					!currentNp.trackName ||
 					currentNp.isPreview ||
 					currentNp.sourceType === 'preview' ||
-					!playerStore.isPlaying
+					!playerStore.soundsHere
 				) {
 					return;
 				}

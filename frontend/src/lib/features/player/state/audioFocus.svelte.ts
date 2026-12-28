@@ -5,7 +5,7 @@
  * before making sound; claiming pauses the global player (no auto-resume - staying
  * paused is less surprising than a song bursting back in) and stops whichever other
  * lightweight surface held focus. The global player never claims focus here;
- * surfaces watch `playerStore.isPlaying` themselves and release when it starts.
+ * surfaces watch `playerStore.soundsHere` themselves and release when it starts.
  */
 import { playerStore } from '$lib/features/player/state/player.svelte';
 
@@ -21,10 +21,10 @@ export const audioFocus = {
 	claim(id: string, stop: () => void): void {
 		// A song still loading, waiting for the server, or next after one that failed
 		// or ended would burst in.
-		const { isPlaying, isBuffering, playbackState } = playerStore;
-		if (isPlaying || isBuffering || playbackState === 'error' || playbackState === 'ended') {
-			playerStore.pause();
-		}
+		const { isPlaying, isBuffering, playbackState, shared } = playerStore;
+		// A song in another room goes on.
+		const due = isPlaying || isBuffering || playbackState === 'error' || playbackState === 'ended';
+		if (due && !shared?.remote) playerStore.pause();
 		if (current && current.id !== id) {
 			try {
 				current.stop();

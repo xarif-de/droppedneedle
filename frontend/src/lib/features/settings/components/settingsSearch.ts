@@ -47,6 +47,7 @@ import {
 	ShoppingBag,
 	SlidersHorizontal,
 	Smartphone,
+	Speaker,
 	Tags,
 	TextCursorInput,
 	Ticket,
@@ -401,6 +402,17 @@ const SEARCH: Record<SettingsBlockId, SearchBlock> = {
 			['Client secret'],
 			['Redirect address (optional)', 'redirect origin uri'],
 			['Use Spotify', 'enable integration']
+		]
+	},
+	sonos: {
+		label: 'Sonos',
+		icon: Speaker,
+		words: 'speakers rooms cast play on',
+		settings: [
+			['Key', 'client id integration'],
+			['Secret', 'client secret'],
+			['Speaker address (optional)', 'url https tls'],
+			['Use Sonos', 'enable']
 		]
 	},
 	'live-events': {
