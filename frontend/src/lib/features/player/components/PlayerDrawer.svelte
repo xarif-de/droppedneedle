@@ -20,6 +20,7 @@
 	import Tabs, { type TabItem } from '$lib/ui/Tabs.svelte';
 	import QueueList from '$lib/features/player/components/QueueList.svelte';
 	import LyricsView from '$lib/features/player/components/LyricsView.svelte';
+	import SonosButton from '$lib/features/sonos/components/SonosButton.svelte';
 	import EqView from '$lib/features/player/components/EqView.svelte';
 
 	interface Props {
@@ -66,7 +67,10 @@
 		panelClass="flex min-h-0 flex-1 flex-col"
 	>
 		{#snippet aside()}
-			<IconButton size="sm" icon={X} label={closeLabel} class="ml-auto" onclick={close} />
+			<div class="ml-auto flex items-center gap-1">
+				<SonosButton />
+				<IconButton size="sm" icon={X} label={closeLabel} onclick={close} />
+			</div>
 		{/snippet}
 		{#if shown === 'queue'}
 			{#if shared}<shared.Panel />{:else}<QueueList oncleared={close} />{/if}

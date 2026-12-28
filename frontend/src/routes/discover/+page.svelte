@@ -263,7 +263,7 @@
 
 	// one-sound rule: the player starting stops the sampler
 	$effect(() => {
-		if (playerStore.isPlaying) audioFocus.interrupt();
+		if (playerStore.soundsHere) audioFocus.interrupt();
 	});
 
 	/** The entry `key` as the week now reads it. */

@@ -16,6 +16,7 @@ import {
 	createAppMutation,
 	importFolderChanged,
 	myAppearanceChanged,
+	sonosChanged,
 	soundAnalysisChanged,
 	type Effect
 } from '$lib/queries/effects';
@@ -38,6 +39,7 @@ export type ReleasePreferences = Schemas['UserPreferences'];
 export type SecuritySettings = Schemas['SecuritySettings'];
 export type SoundAnalysisSettings = Schemas['SoundAnalysisSettings'];
 export type SoundAnalysisStatus = Schemas['SoundAnalysisStatus'];
+export type SonosSettings = Schemas['SonosSettings'];
 export type SpotifySettings = Schemas['SpotifySettings'];
 export type WrappedSettings = Schemas['WrappedSettings'];
 export type YouTubeSettings = Schemas['YouTubeConnection'];
@@ -233,6 +235,15 @@ const security = section<SecuritySettings>(
 );
 export const getSecuritySettingsQuery = security.query;
 export const createSaveSecuritySettingsMutation = security.save;
+
+const sonos = section<SonosSettings>(
+	'sonos',
+	(signal) => api.v3.GET(v3('/api/v3/settings/sonos'), { signal }),
+	(body) => api.v3.PUT(v3('/api/v3/settings/sonos'), body),
+	() => [sonosChanged(authStore.user?.id)]
+);
+export const getSonosSettingsQuery = sonos.query;
+export const createSaveSonosSettingsMutation = sonos.save;
 
 const spotify = section<SpotifySettings>(
 	'spotify',

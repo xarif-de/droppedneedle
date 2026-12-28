@@ -44,6 +44,7 @@ import {
 	RatingQueryKeyFactory,
 	SectionPrefsQueryKeyFactory,
 	SessionsQueryKeyFactory,
+	SonosQueryKeyFactory,
 	SoundQueryKeyFactory,
 	SourcePlaylistQueryKeyFactory,
 	SpotifyQueryKeyFactory,
@@ -399,6 +400,12 @@ export const EFFECTS = {
 	/** The caller's playlists on one media server. */
 	sourcePlaylistsChanged: (userId: UserId, source: SourcePlaylistSource): Sweep[] => [
 		{ key: SourcePlaylistQueryKeyFactory.source(userId, source) }
+	],
+	/** The caller's Sonos login, or whether this server has Sonos. */
+	sonosChanged: (userId: UserId): Sweep[] => [
+		{ key: SonosQueryKeyFactory.status(userId) },
+		{ key: SonosQueryKeyFactory.rooms(userId) },
+		{ key: SonosQueryKeyFactory.addresses() }
 	],
 	/** The caller's Spotify playlists. */
 	spotifyPlaylistsChanged: (userId: UserId): Sweep[] => [
@@ -907,6 +914,7 @@ export const connectionsChanged = fact('connectionsChanged');
 export const myScrobbleServersChanged = fact('myScrobbleServersChanged');
 export const scrobbleServersChanged = fact('scrobbleServersChanged');
 export const sourcePlaylistsChanged = fact('sourcePlaylistsChanged');
+export const sonosChanged = fact('sonosChanged');
 export const spotifyPlaylistsChanged = fact('spotifyPlaylistsChanged');
 export const playlistSyncChanged = fact('playlistSyncChanged');
 export const playlistSyncApprovalsChanged = fact('playlistSyncApprovalsChanged');

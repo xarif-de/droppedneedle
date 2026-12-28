@@ -107,7 +107,7 @@ export function createNowPlayingReporter() {
 					return;
 				}
 				const hasSong = reportable();
-				played ||= hasSong && playerStore.isPlaying;
+				played ||= hasSong && playerStore.soundsHere;
 				if (hasSong && played) {
 					untrack(() => {
 						void report();
