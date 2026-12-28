@@ -203,6 +203,16 @@ impl Request {
         ))
     }
 
+    /// A POST with no body to `segments` under `base`. Not idempotent
+    /// unless marked so.
+    ///
+    /// # Errors
+    ///
+    /// [`NotABase`] when `base` cannot carry a path.
+    pub fn post_empty(base: &Url, segments: &[&str]) -> Result<Self, NotABase> {
+        Ok(Self::new(Method::Post, under(base, segments)?, Body::Empty))
+    }
+
     fn new(method: Method, url: Url, body: Body) -> Self {
         Self {
             method,

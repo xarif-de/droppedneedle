@@ -27,6 +27,7 @@
 		playerDrawer,
 		type PlayerDrawerTab
 	} from '$lib/features/player/state/playerDrawer.svelte';
+	import SonosButton from '$lib/features/sonos/components/SonosButton.svelte';
 	import YouTubePlayer from '$lib/features/player/components/YouTubePlayer.svelte';
 	import JellyfinIcon from '$lib/media/icons/JellyfinIcon.svelte';
 	import LocalFilesIcon from '$lib/media/icons/LocalFilesIcon.svelte';
@@ -497,7 +498,7 @@
 										compact
 									/>
 								{/if}
-								{#if scrobbleManager.enabled && scrobbleManager.status !== 'idle'}
+								{#if scrobbleManager.enabled && scrobbleManager.status !== 'idle' && !shared?.elsewhere}
 									<span class="tooltip tooltip-top" data-tip={scrobbleManager.tooltip}>
 										{#if scrobbleManager.status === 'scrobbled'}
 											<StatusChip size="xs" tone="success" icon={Check}>
@@ -692,6 +693,7 @@
 							<span class="dn-player__dot" aria-hidden="true"></span>
 						{/if}
 					</span>
+					<SonosButton side="above" />
 				</div>
 
 				<span class="dn-player__rule"></span>

@@ -21,6 +21,10 @@ export async function loadJamDrawer(): Promise<Component> {
 	return (await import('$lib/features/jam/components/JamDrawer.svelte')).default;
 }
 
+export async function loadSonosFeed(): Promise<Component> {
+	return (await import('$lib/features/sonos/components/SonosFeed.svelte')).default;
+}
+
 export async function loadSearchDialog(): Promise<typeof SearchDialog> {
 	return (await import('$lib/features/search/components/SearchDialog.svelte')).default;
 }

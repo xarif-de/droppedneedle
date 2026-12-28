@@ -405,6 +405,8 @@ pub fn outbound_at(origin: &str) -> droppedneedle::bootstrap::Outbound {
         acoustid: at("acoustid"),
         pwned_passwords: at("pwned/range/"),
         plex_tv: at("plex"),
+        sonos_control: at("sonos-control"),
+        sonos_login: at("sonos-login"),
         spotify_api: at("spotify"),
         spotify_links: at("spotify-links"),
         spotify_accounts: at("spotify-accounts"),

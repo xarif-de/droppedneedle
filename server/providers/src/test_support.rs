@@ -258,6 +258,8 @@ impl ProviderEndpoints {
             github_releases: "http://127.0.0.1:9/releases".to_owned(),
             github_api: "http://127.0.0.1:9/github".to_owned(),
             github_codeload: "http://127.0.0.1:9/codeload".to_owned(),
+            sonos_control: "http://127.0.0.1:9/sonos-control".to_owned(),
+            sonos_login: "http://127.0.0.1:9/sonos-login".to_owned(),
             spotify_api: "http://127.0.0.1:9/spotify".to_owned(),
             spotify_links: "http://127.0.0.1:9/spotify-links".to_owned(),
             spotify_accounts: "http://127.0.0.1:9/spotify-accounts".to_owned(),

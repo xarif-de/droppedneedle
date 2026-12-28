@@ -20,8 +20,8 @@ use droppedneedle_kernel::extract::ValidJson;
 use droppedneedle_kernel::mount::{Routes, routes};
 use droppedneedle_kernel::runtime_config::secret_sections::{
     AdvancedSettings, EventsSettings, JellyfinConnection, LastFmSettings, NavidromeConnection,
-    OidcConnection, PlexConnection, ProwlarrConnection, SlskdConnection, WrappedSettings,
-    YouTubeConnection,
+    OidcConnection, PlexConnection, ProwlarrConnection, SlskdConnection, SonosSettings,
+    WrappedSettings, YouTubeConnection,
 };
 use droppedneedle_kernel::runtime_config::sections::{
     AppConnect, Backups, ConnectApps, CustomCards, DeemixConnection, EditionPreferences,
@@ -359,6 +359,13 @@ section_routes! {
             => "Prowlarr connection";
         put put_prowlarr: "Save the Prowlarr connection (a masked key keeps the stored one)."
             => "Saved connection";
+    }
+    secret SonosSettings at "/api/v3/settings/sonos", read admin, write admin {
+        get get_sonos_settings: "Read the Sonos switch, key and speaker address (secret masked unless\nunset)."
+            => "Sonos settings";
+        put put_sonos_settings: "Save the Sonos switch, key and speaker address (a masked secret keeps the\nstored one)."
+            => "Saved settings",
+            (status = 400, description = "The speaker address is not an https address");
     }
     secret WrappedSettings at "/api/v3/settings/wrapped", read admin, write admin {
         get get_wrapped: "Read the wrapped settings (key masked unless unset)."

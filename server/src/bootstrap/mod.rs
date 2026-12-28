@@ -593,11 +593,11 @@ pub(crate) async fn build_on(
     let compat = CompatSetup::build(CompatDeps::over_reads(
         p,
         auth.users.clone(),
-        media.playback.clone(),
-        media.stream.engine.clone(),
+        &media,
         library.scans.clone(),
         &catalog_setup,
         library.sound.clone(),
+        providers.sonos.clone(),
     ));
     let concerts = droppedneedle_catalog::concerts::ConcertsSetup::from_platform(p, &providers);
     let precache_sources = jobs::catalog_precache(&catalog_setup, config_store);
