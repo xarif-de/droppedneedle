@@ -69,7 +69,7 @@ it('takes the library songs of a queue, from a few before the one playing', () =
 	expect(libraryPart([song('a'), video], 1, 30)).toBeNull();
 	const many = Array.from({ length: 1500 }, (_, index) => song(`${index}`));
 	const part = libraryPart(many, 100, 0)!;
-	expect([part.ids[0], part.start, part.ids.length]).toEqual(['80', 20, 1000]);
+	expect([part.ids[0], part.start, part.ids.length]).toEqual(['80', 20, 900]);
 });
 
 describe('a page as the remote for a Sonos room', () => {
