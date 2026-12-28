@@ -58,6 +58,7 @@ use crate::stream::leases::TranscodeGate;
 use crate::stream::local_files::LibraryFiles;
 use crate::stream::routes::StreamState;
 use crate::stream::transcode::{FfmpegTranscoder, OutFormat, ProcessSpawner, TranscodeSettings};
+use crate::stream::whole::WholeFiles;
 use droppedneedle_auth::users::UsersDeps;
 use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::jobs::CancellationToken;
@@ -79,6 +80,9 @@ pub struct MediaSetup {
     pub remotes: RemotesDeps,
     /// Stream-gateway state over the production engine.
     pub stream: StreamState<MediaEngine>,
+    /// Tracks as whole converted files, for players that stream nothing
+    /// else.
+    pub whole: WholeFiles,
     /// Local file downloads (track files and album archives).
     pub download: DownloadState,
     /// Playback-reporting deps over the one playback store.
@@ -259,6 +263,14 @@ impl MediaSetup {
             ProcessSpawner::with_path(ffmpeg.clone().unwrap_or_else(|| PathBuf::from("ffmpeg")));
         let transcodes = Arc::new(TranscodeGate::new());
         let transcoder = FfmpegTranscoder::new(spawner, transcodes.clone());
+        let whole = WholeFiles::new(
+            library.clone(),
+            ffmpeg.clone(),
+            transcodes.clone(),
+            app_config.temp_dir.clone(),
+            &app_config.library_db_path,
+            platform.clock.clone(),
+        );
         let gateway = Gateway::new(
             library,
             PluginStreams {
@@ -337,6 +349,7 @@ impl MediaSetup {
             Self {
                 remotes,
                 stream,
+                whole,
                 download,
                 playback,
                 listening,

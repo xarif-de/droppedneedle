@@ -28,7 +28,7 @@ use droppedneedle_acquire::imports::mount::MountRow;
 use droppedneedle_library::{contrib::ContribProviders, identify::providers::IdentifyProviders};
 use droppedneedle_providers::{
     acoustid, audiodb, coverart, discogs, geocoding, github, hibp, itunes, jambase, lastfm,
-    listenbrainz, lrclib, musicbrainz, plextv::PLEX_TV_BASE, skiddle, spotify, ticketmaster,
+    listenbrainz, lrclib, musicbrainz, plextv::PLEX_TV_BASE, skiddle, sonos, spotify, ticketmaster,
     wikidata, youtube,
 };
 
@@ -104,6 +104,10 @@ pub struct Outbound {
     pub pwned_passwords: String,
     /// plex.tv account API root.
     pub plex_tv: String,
+    /// The Sonos Control API root.
+    pub sonos_control: String,
+    /// The Sonos login service.
+    pub sonos_login: String,
     /// Spotify Web API root.
     pub spotify_api: String,
     /// Spotify accounts origin: the authorize page and the token grants.
@@ -162,6 +166,8 @@ impl Outbound {
             acoustid: acoustid::DEFAULT_BASE_URL.to_owned(),
             pwned_passwords: hibp::RANGE_BASE.to_owned(),
             plex_tv: PLEX_TV_BASE.to_owned(),
+            sonos_control: sonos::CONTROL_BASE.to_owned(),
+            sonos_login: sonos::LOGIN_BASE.to_owned(),
             spotify_api: spotify::API_BASE.to_owned(),
             spotify_accounts: spotify::ACCOUNTS_BASE.to_owned(),
             spotify_links: spotify::LINKS_BASE.to_owned(),
@@ -206,6 +212,8 @@ impl Outbound {
             github_releases: self.github_releases.clone(),
             github_api: self.github_api.clone(),
             github_codeload: self.github_codeload.clone(),
+            sonos_control: self.sonos_control.clone(),
+            sonos_login: self.sonos_login.clone(),
             spotify_api: self.spotify_api.clone(),
             spotify_accounts: self.spotify_accounts.clone(),
             spotify_links: self.spotify_links.clone(),

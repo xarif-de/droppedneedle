@@ -31,20 +31,27 @@ use crate::playback::CompatPlayback;
 use crate::queues::CompatQueues;
 use crate::settings::LiveSettings;
 use crate::shared::address::ListenerConfig;
+use crate::sonos::{Sonos, SonosDeps, speaker_routes};
 use crate::subsonic::principal::SubsonicVerifier;
 use crate::subsonic::store::SubsonicStore;
 use crate::user_settings::UserSettings;
 use droppedneedle_auth::compat_auth::prod::CompatPasswords;
 use droppedneedle_auth::users::UsersDeps;
 use droppedneedle_catalog::wiring::CatalogSetup;
+use droppedneedle_kernel::clock::Clock;
 use droppedneedle_kernel::db::Db;
+use droppedneedle_kernel::events::EventHub;
+use droppedneedle_kernel::ids::IdGenerator;
 use droppedneedle_kernel::jobs::{AlreadyRunning, Supervisor};
 use droppedneedle_kernel::platform::Platform;
-use droppedneedle_kernel::runtime_config::Crypto;
+use droppedneedle_kernel::runtime_config::secret_sections::SonosSettings;
+use droppedneedle_kernel::runtime_config::{Crypto, Live};
 use droppedneedle_library::scans::Scans;
 use droppedneedle_library::sound::SoundAnalysis;
-use droppedneedle_media::MediaEngine;
 use droppedneedle_media::playback::PlaybackDeps;
+use droppedneedle_media::stream::whole::WholeFiles;
+use droppedneedle_media::{MediaEngine, MediaSetup};
+use droppedneedle_providers::sonos::SonosClient;
 
 /// Subsonic audio over the stream engine.
 pub type CompatAudio = GatewayAudio<MediaEngine>;
@@ -71,6 +78,24 @@ pub struct CompatDeps {
     pub settings: LiveSettings,
     /// Port and trusted proxies of this server.
     pub listener: ListenerConfig,
+    /// What only Sonos needs.
+    pub sonos: SonosParts,
+}
+
+/// What only Sonos needs.
+pub struct SonosParts {
+    /// The Sonos cloud.
+    pub client: SonosClient,
+    /// The Sonos settings.
+    pub section: Live<SonosSettings>,
+    /// Converted files.
+    pub whole: WholeFiles,
+    /// Live events.
+    pub events: EventHub,
+    /// The platform's clock.
+    pub clock: Arc<dyn Clock>,
+    /// Fresh ids.
+    pub ids: Arc<dyn IdGenerator>,
 }
 
 impl CompatDeps {
@@ -81,19 +106,20 @@ impl CompatDeps {
     pub fn over_reads(
         platform: &Platform,
         users: UsersDeps,
-        playback: PlaybackDeps,
-        engine: Arc<MediaEngine>,
+        media: &MediaSetup,
         scan: Scans,
         catalog_setup: &CatalogSetup,
         sound: SoundAnalysis,
+        sonos: SonosClient,
     ) -> Self {
         let config = &platform.config;
+        let engine = Arc::clone(&media.stream.engine);
         let settings = LiveSettings::from_config(&platform.settings, engine.can_transcode());
         Self {
             db: platform.db.clone(),
             users,
             crypto: platform.crypto.clone(),
-            playback,
+            playback: media.playback.clone(),
             engine,
             scan,
             library: CompatLibrary::from_catalog(catalog_setup, platform, sound),
@@ -106,6 +132,14 @@ impl CompatDeps {
                 port: config.port,
                 trusted_proxies: config.trusted_proxies.clone(),
                 base_path: config.base_path.clone(),
+            },
+            sonos: SonosParts {
+                client: sonos,
+                section: platform.settings.live::<SonosSettings>(),
+                whole: media.whole.clone(),
+                events: platform.events.clone(),
+                clock: platform.clock.clone(),
+                ids: platform.ids.clone(),
             },
         }
     }
@@ -120,6 +154,7 @@ pub struct CompatSetup {
     share_links: ShareLinks,
     play_queue: PlayQueueRoutes,
     jam_guests: JamGuests,
+    sonos: Sonos,
     router: Router,
     templates: Arc<[&'static str]>,
 }
@@ -130,6 +165,18 @@ impl CompatSetup {
         let user_settings = deps.library.user_settings.clone();
         let passwords = CompatPasswords::new(deps.users.clone(), Arc::clone(&deps.crypto));
         let playback = CompatPlayback::new(deps.playback);
+        let sonos = Sonos::new(SonosDeps {
+            db: deps.db.clone(),
+            users: deps.users.clone(),
+            crypto: Arc::clone(&deps.crypto),
+            playback: playback.clone().on_device(crate::sonos::DEVICE),
+            audio: GatewayAudio::new(Arc::clone(&deps.engine)),
+            engine: Arc::clone(&deps.engine),
+            library: deps.library.clone(),
+            settings: deps.settings.clone(),
+            listener: deps.listener.clone(),
+            parts: deps.sonos,
+        });
         let store = SubsonicStore::new(
             deps.library.clone(),
             deps.queues,
@@ -169,6 +216,7 @@ impl CompatSetup {
             &jam_guests,
             &limits,
             &deps.listener,
+            &sonos,
         );
         let share_links =
             ShareLinks::new(store.clone(), deps.settings.clone(), deps.listener.clone());
@@ -180,15 +228,17 @@ impl CompatSetup {
             share_links,
             play_queue,
             jam_guests,
+            sonos,
             router,
             templates,
         }
     }
 
     /// Start compat's loops ([`crate::LOOPS`]) on `supervisor`: the fill of
-    /// the stored Jellyfin ids.
+    /// the stored Jellyfin ids, and the work behind the Sonos remote.
     pub fn start_loops(&self, supervisor: &Supervisor) -> Result<(), AlreadyRunning> {
-        self.ids.start(supervisor, self.settings.clone())
+        self.ids.start(supervisor, self.settings.clone())?;
+        self.sonos.start(supervisor)
     }
 
     /// Each person's choices for their apps, for the route that saves them.
@@ -209,6 +259,11 @@ impl CompatSetup {
     /// A Jam's guest link routes for the host.
     pub fn jam_guests(&self) -> JamGuests {
         self.jam_guests.clone()
+    }
+
+    /// The Sonos remote, for its routes.
+    pub fn sonos(&self) -> Sonos {
+        self.sonos.clone()
     }
 
     /// The stored Jellyfin ids, for a caller that waits for the fill.
@@ -260,6 +315,7 @@ impl CompatSetup {
         jam_guests: &JamGuests,
         limits: &CompatLimits,
         listener: &ListenerConfig,
+        sonos: &Sonos,
     ) -> (Router, Arc<[&'static str]>) {
         let (subsonic, mut templates) = subsonic_routes(SubsonicState::new(
             verifier.clone(),
@@ -273,13 +329,19 @@ impl CompatSetup {
         .into_parts();
         let (jellyfin, jellyfin_templates) = jellyfin_routes(jellyfin.clone()).into_parts();
         let (guests, guest_templates) = jam_guest_routes(jam_guests.clone()).into_parts();
+        // Speakers keep to the case they are given.
+        let (speakers, _) = speaker_routes(sonos.clone()).into_parts();
         templates.extend(jellyfin_templates);
         templates.extend(guest_templates);
         let router = Router::new()
             .merge(subsonic)
             .merge(jellyfin)
             .merge(guests.layer(from_fn(guest_headers_layer)))
-            .layer(from_fn_with_state(limits.clone(), limits_layer));
+            .layer(from_fn_with_state(limits.clone(), limits_layer))
+            // Beside the limits: a wrong password of a phone's app must not
+            // lock out the speakers behind the same address, and what they
+            // ask costs one hash before it is let in.
+            .merge(speakers);
         (router, templates.into())
     }
 }

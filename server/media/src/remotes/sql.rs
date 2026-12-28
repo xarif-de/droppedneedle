@@ -5,8 +5,10 @@ droppedneedle_kernel::sql! {
     fragment CONNECTION_COLUMNS = "SELECT service, enabled, connection_data FROM user_connections";
     /// One user's link to one service.
     pub(super) CONNECTION = CONNECTION_COLUMNS + " WHERE user_id = ?1 AND service = ?2";
-    /// Every link of one user, by service.
-    pub(super) CONNECTIONS = CONNECTION_COLUMNS + " WHERE user_id = ?1 ORDER BY service";
+    /// Every link of one user, by service. `sonos_queue` is no link: it
+    /// holds what the user's Sonos room plays.
+    pub(super) CONNECTIONS = CONNECTION_COLUMNS + " WHERE user_id = ?1 \
+         AND service <> 'sonos_queue' ORDER BY service";
     /// One user's Navidrome folder preference.
     pub(super) FOLDER_PREFERENCE = "SELECT mode, selected_ids_json, server_identity \
          FROM media_navidrome_folder_preferences WHERE user_id = ?1";

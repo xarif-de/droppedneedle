@@ -19,6 +19,8 @@ pub const GLOBAL_DENY_PREFIXES: &[&str] = &[
     "/api/v3/me/app-passwords",
     "/api/v3/me/connections",
     "/api/v3/me/shares",
+    "/api/v3/sonos",
+    "/api/v3/settings/sonos",
     "/api/v3/jam/guests",
     "/api/v3/admin/users",
     "/api/v3/admin/app-passwords",
