@@ -91,6 +91,8 @@ struct Forwarded {
 #[derive(Clone)]
 pub struct CompatPlayback {
     deps: PlaybackDeps,
+    /// The device its presence entries name: a listener has one per device.
+    device: &'static str,
     started: Arc<Mutex<HashSet<(String, String)>>>,
     /// Per user, the last track a Subsonic report forwarded as now playing.
     forwarded: Arc<Mutex<HashMap<String, Forwarded>>>,
@@ -101,8 +103,18 @@ impl CompatPlayback {
     pub fn new(deps: PlaybackDeps) -> Self {
         Self {
             deps,
+            device: "compat",
             started: Arc::new(Mutex::new(HashSet::new())),
             forwarded: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The same adapter for another kind of player, whose presence stands
+    /// beside the compat apps' own.
+    pub fn on_device(self, device: &'static str) -> Self {
+        Self {
+            device,
+            ..Self::new(self.deps)
         }
     }
 
@@ -214,7 +226,7 @@ impl CompatPlayback {
     }
 
     /// Write the presence entry and hand back the resolved track. The
-    /// device is always `compat`, so one listener has one entry whichever
+    /// device is the adapter's own, so one listener has one entry whichever
     /// report came last; the client rides `source`.
     fn presence_for(
         &self,
@@ -235,7 +247,7 @@ impl CompatPlayback {
                 album_name: Some(track.album_title.clone()).filter(|name| !name.is_empty()),
                 cover_url: presence_cover_url(&track),
                 source: Self::source(client),
-                device: "compat".to_owned(),
+                device: self.device.to_owned(),
                 is_paused: paused,
                 progress_ms: position_ms,
                 duration_ms: Some(track.duration_ms).filter(|duration| *duration > 0),
@@ -305,7 +317,7 @@ impl CompatPlayback {
         ignore_scrobble: bool,
     ) -> bool {
         if state == "stopped" {
-            clear_presence(&self.deps, user_id, "compat");
+            clear_presence(&self.deps, user_id, self.device);
             if let Ok(mut forwarded) = self.forwarded.lock() {
                 forwarded.remove(user_id);
             }
@@ -411,7 +423,7 @@ impl CompatPlayback {
 
     /// Drop the caller's presence (a Jellyfin stop report).
     pub fn clear_presence(&self, user_id: &str) {
-        clear_presence(&self.deps, user_id, "compat");
+        clear_presence(&self.deps, user_id, self.device);
     }
 
     /// Note that the caller started the play keyed `key` (a Jellyfin

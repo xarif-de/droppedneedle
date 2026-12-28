@@ -1836,6 +1836,8 @@ mod tests {
             github_codeload: unused.clone(),
             spotify_api: unused.clone(),
             spotify_links: unused.clone(),
+            sonos_control: unused.clone(),
+            sonos_login: unused.clone(),
             spotify_accounts: unused.clone(),
             spotify_cover_cdn: None,
             plex_tv: unused.clone(),

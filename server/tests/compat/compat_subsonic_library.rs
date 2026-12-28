@@ -10,6 +10,12 @@ use serde_json::{Value, json};
 
 use crate::common::compat::{CompatApp, PLAYER, named};
 
+/// A Sonos client that reaches nothing.
+fn sonos_client() -> droppedneedle_providers::sonos::SonosClient {
+    let wire = droppedneedle_providers::test_support::ScriptedWire::new();
+    droppedneedle_providers::Providers::unpaced(std::sync::Arc::new(wire)).sonos
+}
+
 /// One answer as it came.
 struct Answer {
     status: StatusCode,
@@ -3270,11 +3276,11 @@ async fn a_busy_read_answers_503_with_retry_after_in_both_protocols() {
     let deps = CompatDeps::over_reads(
         &platform,
         auth.deps.clone(),
-        media.playback.clone(),
-        media.stream.engine.clone(),
+        &media,
         library.scans.clone(),
         &catalog_setup,
         library.sound.clone(),
+        sonos_client(),
     );
     let compat = CompatSetup::build(deps);
     compat
@@ -3466,11 +3472,11 @@ async fn a_busy_playlist_create_writes_nothing_and_asking_again_makes_one() {
     let deps = CompatDeps::over_reads(
         &platform,
         auth.deps.clone(),
-        media.playback.clone(),
-        media.stream.engine.clone(),
+        &media,
         library.scans.clone(),
         &catalog_setup,
         library.sound.clone(),
+        sonos_client(),
     );
     let router = scope.request_scope(CompatSetup::build(deps).router());
     let create = uri(

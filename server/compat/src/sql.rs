@@ -43,6 +43,12 @@ droppedneedle_kernel::sql! {
         changed_at = excluded.changed_at";
     /// Delete one bookmark.
     pub(super) DELETE_BOOKMARK = "DELETE FROM compat_bookmarks WHERE user_id = ?1 AND file_id = ?2";
+    /// Every account's kept Sonos queues, sealed.
+    pub(super) SONOS_QUEUES = "SELECT user_id, connection_data FROM user_connections \
+        WHERE service = 'sonos_queue'";
+    /// One account's Sonos login, sealed.
+    pub(super) SONOS_LINK = "SELECT connection_data FROM user_connections \
+        WHERE user_id = ?1 AND service = 'sonos'";
     /// Make a share.
     pub(super) PUT_SHARE = "INSERT INTO compat_shares (user_id, description, created_at, expires_at, \
         kind) VALUES (?1, ?2, ?3, ?4, ?5)";

@@ -237,6 +237,17 @@ pub const RATES: &[RateRow] = &[
         url: "https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api",
     },
     RateRow {
+        source: "sonos",
+        per_second: Rate::Fixed(10.0),
+        burst: 20,
+        max_in_flight: None,
+        verified_on: "2026-12-28",
+        basis: "Per app 1,000 requests per minute and 100 at once, per user 600 per minute \
+                and 20,000 per day; subscriptions count. Held at 10 per second with a burst \
+                of 20, the per-user minute.",
+        url: "https://docs.sonos.com/docs/quotas-and-spike-arrests",
+    },
+    RateRow {
         source: "spotify",
         per_second: Rate::Fixed(2.0),
         burst: 5,
