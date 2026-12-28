@@ -299,11 +299,11 @@ impl E2e {
             droppedneedle_compat::setup::CompatDeps::over_reads(
                 p,
                 auth.users.clone(),
-                media.playback.clone(),
-                media.stream.engine.clone(),
+                &media,
                 library.scans.clone(),
                 &catalog_setup,
                 library.sound.clone(),
+                providers.sonos.clone(),
             ),
         );
         let backup_dir = p.config.root_app_dir.join("backups");
@@ -1295,9 +1295,10 @@ const PUBLIC_OPERATIONS: &[(&str, &str)] = &[
     // are the credential.
     ("POST", "/api/v3/auth/app-connect/token"),
     ("POST", "/api/v3/auth/app-connect/device"),
-    // Token-identified callbacks from MusicBrainz and Spotify.
+    // Token-identified callbacks from MusicBrainz, Spotify and Sonos.
     ("GET", "/api/v3/library/contributions/musicbrainz/callback"),
     ("GET", "/api/v3/acquire/spotify/auth/callback"),
+    ("GET", "/api/v3/sonos/callback"),
     // Upgrade mode's state read and sign-in, served only there.
     ("GET", "/api/v3/upgrade/state"),
     ("POST", "/api/v3/upgrade/sign-in"),

@@ -8008,6 +8008,23 @@ export interface paths {
         patch: operations["toggle_my_scrobble_server"];
         trace?: never;
     };
+    "/api/v3/me/connections/sonos": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Disconnect your Sonos account. What plays there is paused. */
+        delete: operations["unlink_sonos"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/me/connections/spotify": {
         parameters: {
             query?: never;
@@ -12582,6 +12599,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/settings/sonos": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the Sonos switch, key and speaker address (secret masked unless
+         *     unset).
+         */
+        get: operations["get_sonos_settings"];
+        /**
+         * Save the Sonos switch, key and speaker address (a masked secret keeps the
+         *     stored one).
+         */
+        put: operations["put_sonos_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/settings/sonos/addresses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The addresses to register with this server's key at Sonos. */
+        get: operations["get_sonos_addresses"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/settings/wrapped": {
         parameters: {
             query?: never;
@@ -12718,6 +12776,172 @@ export interface paths {
         };
         /** Page through the current matching library tracks in the playlist's saved order. */
         get: operations["smart_playlist_tracks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Whether you can play on Sonos, and what plays there. */
+        get: operations["get_sonos"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/auth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Start connecting your Sonos account. */
+        get: operations["get_sonos_auth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where Sonos sends a person back to. The sign-in it names says whose it
+         *     is, so it needs no session.
+         */
+        get: operations["sonos_callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/command": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tell the room to pause, go on, skip, seek or change its volume. A room
+         *     that plays something else by now is left alone.
+         */
+        post: operations["command_sonos"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/play": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Play songs in a room, in place of what plays there and of what you
+         *     played before. Answers at once; `sonos_changed` tells when it sounds.
+         */
+        post: operations["play_on_sonos"];
+        /**
+         * Stop playing in the room: it is paused and the queue is over. The answer
+         *     says where it stood.
+         */
+        delete: operations["stop_sonos"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your newest Sonos queue with its songs. */
+        get: operations["get_sonos_queue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/queue/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add songs, next or at the end. */
+        post: operations["add_to_sonos_queue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/queue/upcoming": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put other songs in place of those to come. */
+        put: operations["replace_sonos_upcoming"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v3/sonos/rooms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your Sonos rooms. */
+        get: operations["get_sonos_rooms"];
         put?: never;
         post?: never;
         delete?: never;
@@ -34011,6 +34235,278 @@ export interface components {
          * @enum {string}
          */
         SmartPlaylistSort: "title" | "date_added" | "artist" | "album" | "random" | "play_count" | "rating" | "last_played";
+        /** @description Songs to add. */
+        SonosAdd: {
+            /** @description Right after the song playing instead of at the end. */
+            next?: boolean;
+            /** @description The queue this is for. */
+            queue_id: string;
+            /** @description Library track ids in play order, 1 to 1000. */
+            track_ids: string[];
+        };
+        /** @description The addresses to register with the key at Sonos. */
+        SonosAddresses: {
+            /**
+             * @description The event callback address; null until this server has a stated
+             *     `https` address.
+             */
+            events?: string | null;
+            /** @description The redirect address, for signing in. */
+            redirect: string;
+        };
+        /** @description `sonos_changed`: what the person's Sonos room plays changed. */
+        SonosChanged: {
+            /** @description What it plays now, or how it ended. */
+            playback: components["schemas"]["SonosPlayback"];
+        };
+        /** @description One command to the room. */
+        SonosCommand: {
+            /** @enum {string} */
+            action: "play";
+        } | {
+            /** @enum {string} */
+            action: "pause";
+        } | {
+            /** @enum {string} */
+            action: "next";
+        } | {
+            /** @enum {string} */
+            action: "previous";
+        } | {
+            /** @enum {string} */
+            action: "seek";
+            /**
+             * Format: int64
+             * @description Milliseconds from its start.
+             */
+            position_ms: number;
+        } | {
+            /** @enum {string} */
+            action: "jump";
+            /**
+             * Format: int64
+             * @description Its item.
+             */
+            item_id: number;
+        } | {
+            /** @enum {string} */
+            action: "volume";
+            /**
+             * Format: int32
+             * @description 0 to 100.
+             */
+            volume: number;
+        } | {
+            /** @enum {string} */
+            action: "volume_by";
+            /**
+             * Format: int32
+             * @description -100 to 100.
+             */
+            delta: number;
+        };
+        /**
+         * @description Why a queue is over.
+         * @enum {string}
+         */
+        SonosEnd: "stopped" | "replaced" | "taken_over" | "room_gone" | "login_expired" | "unreachable";
+        /**
+         * @description Whether a person has a login.
+         * @enum {string}
+         */
+        SonosLogin: "none" | "linked" | "expired";
+        /** @description What to play in which room. */
+        SonosPlay: {
+            /** @description The room. */
+            group_id: string;
+            /** @description The room's household. */
+            household_id: string;
+            /**
+             * Format: int64
+             * @description How far into it, milliseconds.
+             */
+            position_ms?: number;
+            /** @description The first song's index in `track_ids`. */
+            start?: number;
+            /** @description Library track ids in play order, 1 to 1000. */
+            track_ids: string[];
+        };
+        /** @description What a person's Sonos room plays. */
+        SonosPlayback: {
+            /** @description How many songs the queue holds. */
+            count: number;
+            /**
+             * @description It has been silent so long that no page or app should still act as
+             *     its remote by itself. It goes on where it was when it is told to.
+             */
+            dormant: boolean;
+            /** @description Why it ended, once it has. */
+            ended_by?: null | components["schemas"]["SonosEnd"];
+            /** @description The room could not play the song it is on. */
+            failed: boolean;
+            /** @description The room, as the rooms list names it now. */
+            group_id: string;
+            /** @description The household the room is in. */
+            household_id: string;
+            /** @description Its place in the queue, from 0. */
+            index: number;
+            /**
+             * Format: int64
+             * @description The queue item playing.
+             */
+            item_id: number;
+            /**
+             * Format: int64
+             * @description This server's clock when the answer was made, unix milliseconds.
+             */
+            now_ms: number;
+            /**
+             * Format: int64
+             * @description How far into the song, at `now_ms`. It goes on from there while the
+             *     room plays.
+             */
+            position_ms: number;
+            /** @description The queue; a new one starts with every play. */
+            queue_id: string;
+            /**
+             * Format: int64
+             * @description Rises with every edit of the queue.
+             */
+            queue_version: number;
+            /**
+             * Format: int64
+             * @description Rises with every change: of two answers the one with the higher
+             *     number is newer.
+             */
+            rev: number;
+            /** @description The room's name. */
+            room: string;
+            /** @description What the room does. */
+            state: components["schemas"]["SonosState"];
+            /** @description Its track; null once it left the library. */
+            track?: null | components["schemas"]["PlayQueueTrack"];
+            /**
+             * Format: int32
+             * @description The room's volume, 0 to 100; null until known, and where it is fixed.
+             */
+            volume?: number | null;
+        };
+        /** @description What plays after a play or an edit. */
+        SonosPlayed: {
+            /**
+             * @description The songs left out: not in the library, not the caller's to play, or
+             *     in a format the speakers do not take and this server cannot convert.
+             */
+            left_out: string[];
+            /** @description What plays now. */
+            playback: components["schemas"]["SonosPlayback"];
+        };
+        /** @description The caller's newest queue. */
+        SonosQueue: {
+            /** @description The index in `items` of the song playing. */
+            index: number;
+            /** @description The songs, in play order. */
+            items: components["schemas"]["SonosQueueItem"][];
+            /** @description The queue, as `SonosPlayback` names it. */
+            queue_id: string;
+            /**
+             * Format: int64
+             * @description The edit this is from.
+             */
+            queue_version: number;
+            /**
+             * @description What the songs are, each once. A song that left the library is
+             *     missing here.
+             */
+            tracks: components["schemas"]["PlayQueueTrack"][];
+        };
+        /** @description One place in the queue. The same song may be in it twice. */
+        SonosQueueItem: {
+            /**
+             * Format: int64
+             * @description Names the place, for a jump.
+             */
+            item_id: number;
+            /** @description The library track. */
+            track_id: string;
+        };
+        /** @description A room, or several playing together. */
+        SonosRoom: {
+            /** @description Names it for a play. It changes when rooms are grouped anew. */
+            group_id: string;
+            /** @description The household it is in. */
+            household_id: string;
+            /** @description The name Sonos shows, such as `Kitchen + 1`. */
+            name: string;
+            /** @description It plays something now. */
+            playing: boolean;
+        };
+        /**
+         * @description Playing to Sonos rooms: this server's own key at Sonos and the address
+         *     the speakers reach it at.
+         */
+        SonosSettings: {
+            /**
+             * @description The key of the control integration registered at Sonos.
+             * @default
+             */
+            client_id: string;
+            /**
+             * @description Its secret (encrypted at rest).
+             * @default
+             */
+            client_secret: string;
+            /**
+             * @description Master switch.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * @description The `https` address the speakers and Sonos reach this server at, when
+             *     it is not the stated public address: scheme, host and optional port.
+             *     Speakers speak TLS 1.2 at most.
+             * @default
+             */
+            speaker_address: string;
+        };
+        /** @description Where to sign in at Sonos. */
+        SonosSignIn: {
+            /** @description The page to open. It comes back to the profile page. */
+            auth_url: string;
+        };
+        /**
+         * @description What the room does.
+         * @enum {string}
+         */
+        SonosState: "starting" | "playing" | "buffering" | "paused" | "ended";
+        /** @description Whether the caller can play on Sonos, and what plays there. */
+        SonosStatus: {
+            /** @description An admin has set Sonos up on this server. */
+            available: boolean;
+            /** @description The caller's Sonos account. */
+            login: components["schemas"]["SonosLogin"];
+            /**
+             * @description The caller's newest queue, also for a day after it ended; null when
+             *     there is none.
+             */
+            playback?: null | components["schemas"]["SonosPlayback"];
+        };
+        /** @description The songs to come, in place of those there are. */
+        SonosUpcoming: {
+            /**
+             * Format: int64
+             * @description The item playing, as the caller knows it. A room that has moved on
+             *     answers 409.
+             */
+            after_item_id: number;
+            /** @description The queue this is for. */
+            queue_id: string;
+            /**
+             * @description Library track ids in play order, at most 1000. Empty ends the queue
+             *     with the song playing.
+             */
+            track_ids: string[];
+        };
         /**
          * @description Sound analysis: the library's own files read once in the background to
          *     find songs that sound alike. Off by default.
@@ -34912,6 +35408,11 @@ export interface components {
             data: components["schemas"]["JamNotice"];
             /** @enum {string} */
             event: "jam_notice";
+        } | {
+            /** @description To one user: what their Sonos room plays changed. */
+            data: components["schemas"]["SonosChanged"];
+            /** @enum {string} */
+            event: "sonos_changed";
         };
         /**
          * @description Where the event stream has got to. Sent as `stream.hello` when a stream
@@ -60646,6 +61147,33 @@ export interface operations {
             };
         };
     };
+    unlink_sonos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Disconnected, or never connected */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     disconnect_spotify: {
         parameters: {
             query?: never;
@@ -71022,6 +71550,97 @@ export interface operations {
             };
         };
     };
+    get_sonos_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sonos settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosSettings"];
+                };
+            };
+        };
+    };
+    put_sonos_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SonosSettings"];
+            };
+        };
+        responses: {
+            /** @description Saved settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosSettings"];
+                };
+            };
+            /** @description The speaker address is not an https address */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sonos_addresses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The addresses */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosAddresses"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not an admin */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_wrapped: {
         parameters: {
             query?: never;
@@ -71500,6 +72119,414 @@ export interface operations {
             };
             /** @description No such owned playlist */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sonos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's side of Sonos */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosStatus"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sonos_auth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The page to open */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosSignIn"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Sonos is not set up on this server */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    sonos_callback: {
+        parameters: {
+            query?: {
+                /** @description Exchanged for the login. */
+                code?: string;
+                /** @description The sign-in this ends. */
+                state?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redirect to the profile page */
+            307: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    command_sonos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SonosCommand"];
+            };
+        };
+        responses: {
+            /** @description What it does now */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosPlayback"];
+                };
+            };
+            /** @description Not a command (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Nothing of yours plays there, or it cannot do that now */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    play_on_sonos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SonosPlay"];
+            };
+        };
+        responses: {
+            /** @description It starts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosPlayed"];
+                };
+            };
+            /** @description No songs, more than 1000, or a start outside them (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No account connected, the room is gone, or none of the songs can be played there */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    stop_sonos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Where it stood */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosPlayback"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Nothing of yours plays on Sonos */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sonos_queue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The queue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosQueue"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description There is none */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    add_to_sonos_queue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SonosAdd"];
+            };
+        };
+        responses: {
+            /** @description What plays now */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosPlayed"];
+                };
+            };
+            /** @description No songs, or more than 1000 to come (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The room plays another queue */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    replace_sonos_upcoming: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SonosUpcoming"];
+            };
+        };
+        responses: {
+            /** @description What plays now */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosPlayed"];
+                };
+            };
+            /** @description More than 1000 songs (INVALID_INPUT) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The room has moved on, or plays another queue */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sonos_rooms: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The rooms */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SonosRoom"][];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description No Sonos account is connected, or it has to be connected again */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
