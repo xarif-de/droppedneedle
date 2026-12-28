@@ -121,6 +121,7 @@ section_list! {
     secret: [
         YouTubeConnection,
         SpotifySettings,
+        SonosSettings,
         EventsSettings,
         WrappedSettings,
         OidcConnection,

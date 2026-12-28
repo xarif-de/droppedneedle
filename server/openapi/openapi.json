@@ -32671,6 +32671,37 @@
         ]
       }
     },
+    "/api/v3/me/connections/sonos": {
+      "delete": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Disconnect your Sonos account. What plays there is paused.",
+        "operationId": "unlink_sonos",
+        "responses": {
+          "204": {
+            "description": "Disconnected, or never connected"
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v3/me/connections/spotify": {
       "delete": {
         "tags": [
@@ -48129,6 +48160,128 @@
         ]
       }
     },
+    "/api/v3/settings/sonos": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Read the Sonos switch, key and speaker address (secret masked unless\nunset).",
+        "operationId": "get_sonos_settings",
+        "responses": {
+          "200": {
+            "description": "Sonos settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosSettings"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Save the Sonos switch, key and speaker address (a masked secret keeps the\nstored one).",
+        "operationId": "put_sonos_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SonosSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The speaker address is not an https address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/settings/sonos/addresses": {
+      "get": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "The addresses to register with this server's key at Sonos.",
+        "operationId": "get_sonos_addresses",
+        "responses": {
+          "200": {
+            "description": "The addresses",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosAddresses"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v3/settings/wrapped": {
       "get": {
         "tags": [
@@ -48818,6 +48971,546 @@
           },
           "404": {
             "description": "No such owned playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos": {
+      "get": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Whether you can play on Sonos, and what plays there.",
+        "operationId": "get_sonos",
+        "responses": {
+          "200": {
+            "description": "The caller's side of Sonos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos/auth": {
+      "get": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Start connecting your Sonos account.",
+        "operationId": "get_sonos_auth",
+        "responses": {
+          "200": {
+            "description": "The page to open",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosSignIn"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Sonos is not set up on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos/callback": {
+      "get": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Where Sonos sends a person back to. The sign-in it names says whose it\nis, so it needs no session.",
+        "operationId": "sonos_callback",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "description": "Exchanged for the login.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "The sign-in this ends.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "307": {
+            "description": "Redirect to the profile page"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v3/sonos/command": {
+      "post": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Tell the room to pause, go on, skip, seek or change its volume. A room\nthat plays something else by now is left alone.",
+        "operationId": "command_sonos",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SonosCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What it does now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosPlayback"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a command (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing of yours plays there, or it cannot do that now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos/play": {
+      "post": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Play songs in a room, in place of what plays there and of what you\nplayed before. Answers at once; `sonos_changed` tells when it sounds.",
+        "operationId": "play_on_sonos",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SonosPlay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "It starts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosPlayed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No songs, more than 1000, or a start outside them (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No account connected, the room is gone, or none of the songs can be played there",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Stop playing in the room: it is paused and the queue is over. The answer\nsays where it stood.",
+        "operationId": "stop_sonos",
+        "responses": {
+          "200": {
+            "description": "Where it stood",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosPlayback"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing of yours plays on Sonos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos/queue": {
+      "get": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Your newest Sonos queue with its songs.",
+        "operationId": "get_sonos_queue",
+        "responses": {
+          "200": {
+            "description": "The queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosQueue"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "There is none",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos/queue/tracks": {
+      "post": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Add songs, next or at the end.",
+        "operationId": "add_to_sonos_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SonosAdd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What plays now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosPlayed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No songs, or more than 1000 to come (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The room plays another queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos/queue/upcoming": {
+      "put": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Put other songs in place of those to come.",
+        "operationId": "replace_sonos_upcoming",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SonosUpcoming"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What plays now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SonosPlayed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "More than 1000 songs (INVALID_INPUT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The room has moved on, or plays another queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "user"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v3/sonos/rooms": {
+      "get": {
+        "tags": [
+          "sonos"
+        ],
+        "summary": "Your Sonos rooms.",
+        "operationId": "get_sonos_rooms",
+        "responses": {
+          "200": {
+            "description": "The rooms",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SonosRoom"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No Sonos account is connected, or it has to be connected again",
             "content": {
               "application/json": {
                 "schema": {
@@ -97376,6 +98069,608 @@
           "last_played"
         ]
       },
+      "SonosAdd": {
+        "type": "object",
+        "description": "Songs to add.",
+        "required": [
+          "queue_id",
+          "track_ids"
+        ],
+        "properties": {
+          "next": {
+            "type": "boolean",
+            "description": "Right after the song playing instead of at the end."
+          },
+          "queue_id": {
+            "type": "string",
+            "description": "The queue this is for."
+          },
+          "track_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Library track ids in play order, 1 to 1000."
+          }
+        }
+      },
+      "SonosAddresses": {
+        "type": "object",
+        "description": "The addresses to register with the key at Sonos.",
+        "required": [
+          "redirect"
+        ],
+        "properties": {
+          "events": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The event callback address; null until this server has a stated\n`https` address."
+          },
+          "redirect": {
+            "type": "string",
+            "description": "The redirect address, for signing in."
+          }
+        }
+      },
+      "SonosChanged": {
+        "type": "object",
+        "description": "`sonos_changed`: what the person's Sonos room plays changed.",
+        "required": [
+          "playback"
+        ],
+        "properties": {
+          "playback": {
+            "$ref": "#/components/schemas/SonosPlayback",
+            "description": "What it plays now, or how it ended."
+          }
+        }
+      },
+      "SonosCommand": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Go on.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "play"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Pause.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "pause"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The next song.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "next"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The start of the song, or the one before when it has just begun.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "previous"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Another place in the song.",
+            "required": [
+              "position_ms",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "seek"
+                ]
+              },
+              "position_ms": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Milliseconds from its start."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Another song of the queue.",
+            "required": [
+              "item_id",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "jump"
+                ]
+              },
+              "item_id": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Its item.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The room's volume.",
+            "required": [
+              "volume",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "volume"
+                ]
+              },
+              "volume": {
+                "type": "integer",
+                "format": "int32",
+                "description": "0 to 100.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Louder or softer than it is, whatever that is.",
+            "required": [
+              "delta",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "volume_by"
+                ]
+              },
+              "delta": {
+                "type": "integer",
+                "format": "int32",
+                "description": "-100 to 100."
+              }
+            }
+          }
+        ],
+        "description": "One command to the room."
+      },
+      "SonosEnd": {
+        "type": "string",
+        "description": "Why a queue is over.",
+        "enum": [
+          "stopped",
+          "replaced",
+          "taken_over",
+          "room_gone",
+          "login_expired",
+          "unreachable"
+        ]
+      },
+      "SonosLogin": {
+        "type": "string",
+        "description": "Whether a person has a login.",
+        "enum": [
+          "none",
+          "linked",
+          "expired"
+        ]
+      },
+      "SonosPlay": {
+        "type": "object",
+        "description": "What to play in which room.",
+        "required": [
+          "household_id",
+          "group_id",
+          "track_ids"
+        ],
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "The room."
+          },
+          "household_id": {
+            "type": "string",
+            "description": "The room's household."
+          },
+          "position_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How far into it, milliseconds."
+          },
+          "start": {
+            "type": "integer",
+            "description": "The first song's index in `track_ids`.",
+            "minimum": 0
+          },
+          "track_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Library track ids in play order, 1 to 1000."
+          }
+        }
+      },
+      "SonosPlayback": {
+        "type": "object",
+        "description": "What a person's Sonos room plays.",
+        "required": [
+          "queue_id",
+          "room",
+          "household_id",
+          "group_id",
+          "state",
+          "dormant",
+          "failed",
+          "item_id",
+          "index",
+          "count",
+          "position_ms",
+          "now_ms",
+          "queue_version",
+          "rev"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "description": "How many songs the queue holds.",
+            "minimum": 0
+          },
+          "dormant": {
+            "type": "boolean",
+            "description": "It has been silent so long that no page or app should still act as\nits remote by itself. It goes on where it was when it is told to."
+          },
+          "ended_by": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SonosEnd"
+              }
+            ],
+            "description": "Why it ended, once it has."
+          },
+          "failed": {
+            "type": "boolean",
+            "description": "The room could not play the song it is on."
+          },
+          "group_id": {
+            "type": "string",
+            "description": "The room, as the rooms list names it now."
+          },
+          "household_id": {
+            "type": "string",
+            "description": "The household the room is in."
+          },
+          "index": {
+            "type": "integer",
+            "description": "Its place in the queue, from 0.",
+            "minimum": 0
+          },
+          "item_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The queue item playing.",
+            "minimum": 0
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "This server's clock when the answer was made, unix milliseconds."
+          },
+          "position_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How far into the song, at `now_ms`. It goes on from there while the\nroom plays."
+          },
+          "queue_id": {
+            "type": "string",
+            "description": "The queue; a new one starts with every play."
+          },
+          "queue_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rises with every edit of the queue.",
+            "minimum": 0
+          },
+          "rev": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rises with every change: of two answers the one with the higher\nnumber is newer."
+          },
+          "room": {
+            "type": "string",
+            "description": "The room's name."
+          },
+          "state": {
+            "$ref": "#/components/schemas/SonosState",
+            "description": "What the room does."
+          },
+          "track": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PlayQueueTrack"
+              }
+            ],
+            "description": "Its track; null once it left the library."
+          },
+          "volume": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The room's volume, 0 to 100; null until known, and where it is fixed.",
+            "minimum": 0
+          }
+        }
+      },
+      "SonosPlayed": {
+        "type": "object",
+        "description": "What plays after a play or an edit.",
+        "required": [
+          "playback",
+          "left_out"
+        ],
+        "properties": {
+          "left_out": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The songs left out: not in the library, not the caller's to play, or\nin a format the speakers do not take and this server cannot convert."
+          },
+          "playback": {
+            "$ref": "#/components/schemas/SonosPlayback",
+            "description": "What plays now."
+          }
+        }
+      },
+      "SonosQueue": {
+        "type": "object",
+        "description": "The caller's newest queue.",
+        "required": [
+          "queue_id",
+          "queue_version",
+          "index",
+          "items",
+          "tracks"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "description": "The index in `items` of the song playing.",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SonosQueueItem"
+            },
+            "description": "The songs, in play order."
+          },
+          "queue_id": {
+            "type": "string",
+            "description": "The queue, as `SonosPlayback` names it."
+          },
+          "queue_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The edit this is from.",
+            "minimum": 0
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlayQueueTrack"
+            },
+            "description": "What the songs are, each once. A song that left the library is\nmissing here."
+          }
+        }
+      },
+      "SonosQueueItem": {
+        "type": "object",
+        "description": "One place in the queue. The same song may be in it twice.",
+        "required": [
+          "item_id",
+          "track_id"
+        ],
+        "properties": {
+          "item_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names the place, for a jump.",
+            "minimum": 0
+          },
+          "track_id": {
+            "type": "string",
+            "description": "The library track."
+          }
+        }
+      },
+      "SonosRoom": {
+        "type": "object",
+        "description": "A room, or several playing together.",
+        "required": [
+          "household_id",
+          "group_id",
+          "name",
+          "playing"
+        ],
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "Names it for a play. It changes when rooms are grouped anew."
+          },
+          "household_id": {
+            "type": "string",
+            "description": "The household it is in."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name Sonos shows, such as `Kitchen + 1`."
+          },
+          "playing": {
+            "type": "boolean",
+            "description": "It plays something now."
+          }
+        }
+      },
+      "SonosSettings": {
+        "type": "object",
+        "description": "Playing to Sonos rooms: this server's own key at Sonos and the address\nthe speakers reach it at.",
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "description": "The key of the control integration registered at Sonos.",
+            "default": ""
+          },
+          "client_secret": {
+            "type": "string",
+            "description": "Its secret (encrypted at rest).",
+            "default": ""
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Master switch.",
+            "default": false
+          },
+          "speaker_address": {
+            "type": "string",
+            "description": "The `https` address the speakers and Sonos reach this server at, when\nit is not the stated public address: scheme, host and optional port.\nSpeakers speak TLS 1.2 at most.",
+            "default": ""
+          }
+        }
+      },
+      "SonosSignIn": {
+        "type": "object",
+        "description": "Where to sign in at Sonos.",
+        "required": [
+          "auth_url"
+        ],
+        "properties": {
+          "auth_url": {
+            "type": "string",
+            "description": "The page to open. It comes back to the profile page."
+          }
+        }
+      },
+      "SonosState": {
+        "type": "string",
+        "description": "What the room does.",
+        "enum": [
+          "starting",
+          "playing",
+          "buffering",
+          "paused",
+          "ended"
+        ]
+      },
+      "SonosStatus": {
+        "type": "object",
+        "description": "Whether the caller can play on Sonos, and what plays there.",
+        "required": [
+          "available",
+          "login"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "An admin has set Sonos up on this server."
+          },
+          "login": {
+            "$ref": "#/components/schemas/SonosLogin",
+            "description": "The caller's Sonos account."
+          },
+          "playback": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SonosPlayback"
+              }
+            ],
+            "description": "The caller's newest queue, also for a day after it ended; null when\nthere is none."
+          }
+        }
+      },
+      "SonosUpcoming": {
+        "type": "object",
+        "description": "The songs to come, in place of those there are.",
+        "required": [
+          "queue_id",
+          "after_item_id",
+          "track_ids"
+        ],
+        "properties": {
+          "after_item_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The item playing, as the caller knows it. A room that has moved on\nanswers 409.",
+            "minimum": 0
+          },
+          "queue_id": {
+            "type": "string",
+            "description": "The queue this is for."
+          },
+          "track_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Library track ids in play order, at most 1000. Empty ends the queue\nwith the song playing."
+          }
+        }
+      },
       "SoundAnalysisSettings": {
         "type": "object",
         "description": "Sound analysis: the library's own files read once in the background to\nfind songs that sound alike. Off by default.",
@@ -99572,6 +100867,26 @@
                 "type": "string",
                 "enum": [
                   "jam_notice"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "To one user: what their Sonos room plays changed.",
+            "required": [
+              "data",
+              "event"
+            ],
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/SonosChanged",
+                "description": "To one user: what their Sonos room plays changed."
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "sonos_changed"
                 ]
               }
             }
