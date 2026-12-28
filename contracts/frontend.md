@@ -97,6 +97,9 @@ enforces Svelte 5 runes, no `any`, `features/public.json` boundaries, typed
   Crossfades adjust engine gain, never `element.volume` (only
   `PreviewAudioSource` ramps its unrouted element for its 2s end fade-out).
   Claim `navigator.audioSession = "playback"` where supported.
+- What sounds in this browser is `playerStore.soundsHere`, not `isPlaying`: a
+  shared queue with `remote` (a Sonos room) plays elsewhere, and the player's
+  buttons go to it.
 - Unowned queues go through `player/state/sharedQueue.svelte.ts` (never touches
   or saves the user's own queue); paged queue loaders abort cleanly. Own
   playback session persists only via `player/state/storedSession.ts`.

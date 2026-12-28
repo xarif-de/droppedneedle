@@ -82,6 +82,7 @@ vi.mock('$lib/features/player/state/player.svelte', () => ({
 	playerStore: {
 		isPlayerVisible: false,
 		isPlaying: false,
+		soundsHere: false,
 		nowPlaying: null,
 		progress: 0,
 		duration: 0,
@@ -168,7 +169,9 @@ vi.mock('$lib/shell/lazyComponentLoaders', () => ({
 		(await import('$lib/features/discover/components/PreviewWidget.svelte')).default,
 	loadSearchDialog: async () =>
 		(await import('$lib/features/search/components/SearchDialog.svelte')).default,
-	loadMoreNavSheet: async () => (await import('$lib/shell/MoreNavSheet.svelte')).default
+	loadMoreNavSheet: async () => (await import('$lib/shell/MoreNavSheet.svelte')).default,
+	loadSonosFeed: async () =>
+		(await import('$lib/features/sonos/components/SonosFeed.svelte')).default
 }));
 
 import Layout from './+layout.svelte';
@@ -277,6 +280,7 @@ function serveShell(overrides: FakeRoutes = {}) {
 		'GET /api/v3/me/section-prefs': { pages: {} },
 		'GET /api/v3/me/play-queue': NO_SAVED_QUEUE,
 		'GET /api/v3/jam': { jam: null, invites: [] },
+		'GET /api/v3/sonos': { available: false, login: 'none', playback: null },
 		'GET /api/v3/artists/{artist_mbid}/follow-status': ({ params }) => ({
 			artist_mbid: params.artist_mbid,
 			followed: false,

@@ -275,6 +275,11 @@
 		"queries/section-prefs.svelte.ts",
 		"state/settingsPages.ts"
 	],
+	"sonos": [
+		"components/SonosButton.svelte",
+		"components/SonosFeed.svelte",
+		"queries/sonos.svelte.ts"
+	],
 	"sound": ["components/SoundHub.svelte", "queries/soundQueries.svelte.ts", "state/soundMenu.ts"],
 	"upgrade": [],
 	"year": ["components/YearHomeTicket.svelte", "components/YearReviewCard.svelte"],
