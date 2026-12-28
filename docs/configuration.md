@@ -125,6 +125,7 @@ Settings holds what applies to everyone on the server and is for admins. What ap
 | ListenBrainz recommendations, on by default | Settings > Services > ListenBrainz |
 | Custom ListenBrainz-compatible scrobble servers (up to 10, for example Koito or Maloja) | Settings > Services > Scrobble servers |
 | Spotify client ID and secret | Settings > Services > Spotify |
+| Sonos key and secret, the address speakers use ([Sonos](sonos.md)) | Settings > Services > Sonos |
 | JamBase, Ticketmaster and Skiddle keys, sweep scope and source tie-break order (defaults to JamBase, Ticketmaster, Skiddle). A JamBase Developer key is personal and non-commercial with a soft limit of 1,000 calls a month where JamBase bills overage; DroppedNeedle reads the free `/quota` endpoint (sitting JamBase out if unreadable), holds back a 20-call reserve, paces calls across the days left in the period, serializes sweeps so overlapping triggers cannot double-spend, and never auto-retries billed lookups. Turning a source off hides its gigs immediately (re-enabling restores them without extra calls). Saving starts a sweep of artists not checked in the last 20 hours | Settings > Services > Live events |
 | Lidarr import ([below](#lidarr-import)) | Settings > Services > Lidarr import |
 | Outbound notifications (ntfy server, Discord and generic webhooks) and admin alert targets ([Notifications and webhooks](notifications.md)) | Settings > Services > Notifications, Admin notifications |
@@ -150,7 +151,7 @@ Settings holds what applies to everyone on the server and is for admins. What ap
 | Sidebar | Profile > Appearance > Sidebar |
 | Discover page sections, the weekly set's day, Your Weekly Mix, playlists in your apps, lists on rotation | Profile > Home and Discover |
 | Scrobbling accounts, Now Playing and your listening history | Profile > Scrobbling |
-| Your own Navidrome, Jellyfin and Plex logins, Spotify | Profile > Linked accounts |
+| Your own Navidrome, Jellyfin and Plex logins, Spotify, Sonos | Profile > Linked accounts |
 | Personal notification targets (ntfy topic, Discord webhook) and alert switches ([Notifications and webhooks](notifications.md)) | Profile > Linked accounts > Notifications |
 | App-passwords, addresses for music apps, share links | Profile > Apps and sharing |
 | Showing other people's public playlists and your smart playlists in music apps | Profile > Apps and sharing > Other people's playlists, Smart playlists |

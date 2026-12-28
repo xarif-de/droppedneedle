@@ -20,6 +20,7 @@
 - [Your year in review](year-in-review.md): what the page shows, what counts, and who sees it.
 - [Lists on rotation](playlists-on-rotation.md): the five playlists made from your library, how they change, keeping and copying one.
 - [Jams](jams.md): a queue you share with people you invite, which of your devices plays it, listening along on theirs, and what happens to your own queue.
+- [Sonos](sonos.md): the key and address an admin sets up, connecting your account, playing in your rooms.
 - [Discovery](discovery.md): Home, Discover, the [Sound](discovery.md#sound) hub, radio, Weekly Mix, covers, Last.fm, ListenBrainz, Spotify import, music apps in depth.
 - [Install as an app](install-as-an-app.md): the web UI on a phone, tablet or computer, with its own icon and window.
 - [Connect your music app](connect-your-app.md): what to enter in Symfonium, Finamp, Feishin and other Subsonic or Jellyfin apps.
