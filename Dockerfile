@@ -230,7 +230,7 @@ RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
         && xarif-cargo --archive; \
     else with-sccache cargo build "$@"; fi \
     && mkdir /out \
-    && cp "$target/$CARGO_PROFILE/droppedneedle" "$target/$CARGO_PROFILE/droppedneedle-tool" /out/ \
+    && install -m 0755 "$target/$CARGO_PROFILE/droppedneedle" "$target/$CARGO_PROFILE/droppedneedle-tool" /out/ \
     && rm -rf server/target \
     && server/scripts/glibc-floor.sh 2.28 /out/droppedneedle /out/droppedneedle-tool
 
