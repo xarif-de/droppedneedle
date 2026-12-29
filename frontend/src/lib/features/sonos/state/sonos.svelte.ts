@@ -3,7 +3,8 @@
  *
  * The room plays by itself; the server knows what, and every page and app of
  * the person's may tell it to do something else. A page becomes a remote only
- * by a press: it picked the room, or "Playing on TV" was clicked. Its player
+ * by a press: it picked the room, or "Playing on TV" was clicked. Closed or
+ * reloaded as a remote, it opens as one while the room still has music. Its player
  * then shows the room's queue in place of the person's own, silent, and its
  * buttons reach the room (`SharedQueue.remote`). What a button does shows at
  * once and is put right by the server's answer.
@@ -25,6 +26,7 @@ import { serverEvents } from '$lib/queries/events/dispatcher';
 import { muxEventStream } from '$lib/queries/events/MuxEventStream';
 import { queryClient } from '$lib/queries/QueryClient';
 import { toastStore } from '$lib/stores/toast';
+import { createUserChoice } from '$lib/stores/userChoice.svelte';
 import { serverNow, serverTimeAt } from '$lib/utils/serverClock';
 import SonosTab from '../components/SonosTab.svelte';
 import {
@@ -59,6 +61,13 @@ const SOUNDS: Record<SonosPlayback['state'], PlaybackState> = {
 	paused: 'paused',
 	ended: 'paused'
 };
+
+/** This browser is a remote, also for the page opened next. */
+export const stayedRemote = createUserChoice<boolean>({
+	keyPrefix: 'droppedneedle_sonos_remote',
+	fallback: false,
+	parse: (raw) => raw === 'true'
+});
 
 const songs = (count: number) => `${count} song${count === 1 ? '' : 's'}`;
 
@@ -235,6 +244,7 @@ function createSonos() {
 		reading?.abort();
 		reading = player = list = shown = sliding = volumeDue = null;
 		remote = false;
+		stayedRemote.set(false);
 	}
 
 	/** This page stops being a remote. `kept`: the songs are its own queue now, paused. */
@@ -252,6 +262,7 @@ function createSonos() {
 	function join(): void {
 		if (player || !playback || playback.state === 'ended') return;
 		remote = true;
+		stayedRemote.set(true);
 		hidden = null;
 		player = playerStore.share(queue);
 		draw();
@@ -259,6 +270,15 @@ function createSonos() {
 			const now = playback;
 			if (now?.state === 'playing' && !document.hidden) player?.spot(seconds(now));
 		}, 1000);
+	}
+
+	/** The page opens on what it was a remote for, unless that is over or something plays here by now. */
+	function rejoin(): void {
+		const now = playback;
+		const { shared, isPlaying, isBuffering } = playerStore;
+		const over = !now || now.state === 'ended' || now.dormant;
+		if (over || shared || isPlaying || isBuffering) stayedRemote.set(false);
+		else join();
 	}
 
 	function sayFailed(error: unknown, fallback: string): void {
@@ -522,10 +542,15 @@ function createSonos() {
 		/** Follows it for the person signed in. Returns the stop, which leaves nothing for the next one. */
 		follow(userId: string): () => void {
 			const observer = new QueryObserver(queryClient, sonosQueryOptions(userId));
+			let opening = stayedRemote.valueFor(userId);
 			const take = ({ data, dataUpdatedAt }: { data?: SonosStatus; dataUpdatedAt: number }) => {
 				if (!data || data === status) return;
 				heardAt = dataUpdatedAt;
 				status = data;
+				if (opening) {
+					opening = false;
+					return rejoin();
+				}
 				draw();
 			};
 			const stops = [
