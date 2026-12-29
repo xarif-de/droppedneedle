@@ -49,14 +49,14 @@ The speaker button in the player opens **Play on**. Pick a room and your queue g
 
 - **This browser** brings the music back to where you sit.
 - **Let the room play on by itself** makes the player yours again, and the room keeps playing.
-- Every tab and device of yours shows the same room and can control it.
+- Every tab and device of yours can show the same room and control it. A page you close while it controls a room opens with that room again.
 - Rooms you grouped in the Sonos app play together. Grouping itself happens in the Sonos app.
 
 If someone starts other music in that room, DroppedNeedle lets go of it and never takes it back by itself.
 
 ## What to expect
 
-- Library songs only, up to 1000 at once. YouTube, preview, Jellyfin, Navidrome and Plex songs stay out, and DroppedNeedle says how many.
+- Library songs only, up to 900 at once. YouTube, preview, Jellyfin, Navidrome and Plex songs stay out, and DroppedNeedle says how many.
 - MP3, FLAC and M4A files go out as they are. Other formats, and anything above 48 kHz, 24 bit or two channels, are converted to FLAC first, so such a song may take a moment to start.
 - Songs follow each other without a gap. Crossfade, even volume and the equalizer belong to the browser and don't reach the speaker. Sonos has its own under the room's settings.
 - Shuffle takes the order you see along. The room can't shuffle or repeat by itself.
