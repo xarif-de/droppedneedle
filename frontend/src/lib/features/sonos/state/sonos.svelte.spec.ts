@@ -14,7 +14,7 @@ import { apiError, fakeApi, type FakeApi, type FakeRequest } from '$lib/test/api
 import { fakeDeck, type FakeDeck } from '$lib/test/audio';
 import { clearUserSessionState } from '$lib/utils/userSessionCleanup';
 import { tellSonos, type SonosPlayback, type SonosRoom } from '../queries/sonos.svelte';
-import { libraryPart, sonos } from './sonos.svelte';
+import { libraryPart, sonos, stayedRemote } from './sonos.svelte';
 
 const PLAY = 'POST /api/v3/sonos/play';
 const COMMAND = 'POST /api/v3/sonos/command';
@@ -376,6 +376,55 @@ describe('a page as the remote for a Sonos room', () => {
 		sonos.hide();
 		expect(sonos.offer).toBeNull();
 		expect(server.calls(COMMAND)).toHaveLength(0);
+	});
+
+	/** The page closes, `meanwhile` happens, and the page opens again. */
+	async function reopen(meanwhile: () => void = () => undefined): Promise<void> {
+		// Nothing is let go when a page closes: what the browser remembers stays.
+		const stayed = stayedRemote.value;
+		stop();
+		playerStore.stop();
+		queryClient.clear();
+		stayedRemote.set(stayed);
+		meanwhile();
+		stop = sonos.follow('user-1');
+		await expect.poll(() => sonos.available).toBe(true);
+	}
+
+	it('opens as the remote it was closed as', async () => {
+		await moveToTv();
+		await reopen(() => now({ index: 2, position_ms: 7000 }));
+		await shows('three');
+		await expect.poll(queued).toEqual(['one', 'two', 'three']);
+		expect(playerStore.shared?.line).toBe('On TV');
+		expect(decks.every((deck) => deck.element.paused)).toBe(true);
+		await reopen(() => now({ state: 'paused' }));
+		await shows('three', 'paused');
+		expect(sonos.remote).toBe(true);
+		expect(bodies(COMMAND)).toEqual([]);
+	});
+
+	it('opens as no remote once it let the room go, or the music there is over', async () => {
+		await moveToTv();
+		playerStore.stop();
+		await reopen();
+		expect(sonos.remote).toBe(false);
+		expect(sonos.offer?.room).toBe('TV');
+		sonos.join();
+		await reopen(() => now({ state: 'ended' }));
+		expect(sonos.remote).toBe(false);
+		// Later music there is not this page's.
+		await reopen(() => now({ state: 'playing' }));
+		expect(sonos.remote).toBe(false);
+		expect(sonos.offer?.room).toBe('TV');
+	});
+
+	it('leaves the player alone when something plays here by the time it knows', async () => {
+		await moveToTv();
+		await reopen(() => playerStore.playQueue(songs('mine')));
+		await shows('mine');
+		expect(sonos.remote).toBe(false);
+		expect(playerStore.soundsHere).toBe(true);
 	});
 
 	it('is quiet once a Jam takes the player', async () => {

@@ -1,6 +1,6 @@
 <!--
 	Settings > Services as folded rows with one save for the page: the media
-	servers, the listening services, live events and Lidarr import. Each row
+	servers and Sonos, the listening services, live events and Lidarr import. Each row
 	says whether it is set up and on, from the settings the page reads anyway
 	(no outside call is made to say so); its body is drawn when it first
 	opens, setup first.
@@ -151,6 +151,12 @@
 			{/snippet}
 			<SettingsPlex />
 		</SettingsRow>
+		<SettingsRow block="sonos" chip={connection(sonos, sonos.data?.client_id, sonos.data?.enabled)}>
+			{#snippet value()}
+				{@render line(sonos, 'Playback')}
+			{/snippet}
+			<SettingsSonos />
+		</SettingsRow>
 		<SettingsRow
 			block="youtube"
 			chip={youtube.data ? (youtube.data.enabled ? ON : OFF) : youtube.isError ? NOT_LOADED : null}
@@ -218,12 +224,6 @@
 				{@render line(spotify, 'Playlist import')}
 			{/snippet}
 			<SettingsSpotify />
-		</SettingsRow>
-		<SettingsRow block="sonos" chip={connection(sonos, sonos.data?.client_id, sonos.data?.enabled)}>
-			{#snippet value()}
-				{@render line(sonos, 'Play in Sonos rooms')}
-			{/snippet}
-			<SettingsSonos />
 		</SettingsRow>
 	</div>
 
