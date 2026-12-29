@@ -58,6 +58,7 @@ If someone starts other music in that room, DroppedNeedle lets go of it and neve
 
 - Library songs only, up to 900 at once. YouTube, preview, Jellyfin, Navidrome and Plex songs stay out, and DroppedNeedle says how many.
 - MP3, FLAC and M4A files go out as they are. Other formats, and anything above 48 kHz, 24 bit or two channels, are converted to FLAC first, so such a song may take a moment to start.
+- Music starts within a few seconds. A soundbar that is on the TV takes about ten seconds longer, because Sonos lets go of the TV first.
 - Songs follow each other without a gap. Crossfade, even volume and the equalizer belong to the browser and don't reach the speaker. Sonos has its own under the room's settings.
 - Shuffle takes the order you see along. The room can't shuffle or repeat by itself.
 - Songs count as played and are scrobbled as anywhere else.
