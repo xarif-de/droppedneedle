@@ -83,7 +83,30 @@ RUN if [ -n "${XARIF_CARGO_REGISTRY:-}" ]; then mkdir -p "$CARGO_HOME" && \
       printf '[source.crates-io]\nreplace-with = "xarif"\n[source.xarif]\nregistry = "%s"\n' \
         "$XARIF_CARGO_REGISTRY" >> "$CARGO_HOME/config.toml"; fi
 
-RUN cargo install cargo-chef --version 0.1.78 --locked
+# xarif CI passes its package gateway and xarif-cargo, a wrapper that keeps
+# compilations in a cache mount and an archive (base/dagger-modules,
+# docs/rust-functions.md); that archive needs zstd. Unset, plain cargo builds.
+ARG XARIF_GENERIC_MIRROR
+ARG XARIF_CARGO
+RUN if [ -n "${XARIF_CARGO:-}" ]; then \
+        printf '%s\n' "$XARIF_CARGO" > /usr/local/bin/xarif-cargo \
+        && chmod 0755 /usr/local/bin/xarif-cargo \
+        && dnf install -y --setopt=install_weak_deps=False zstd && dnf clean all; fi
+
+# The project's own static binary, pinned by checksum: from source it took 76 s.
+ARG CARGO_CHEF_VERSION=0.1.78
+RUN case "$(uname -m)" in \
+        x86_64) sha256=aca691abfbfbbe00d482e0ed2249eec3091b65e96a0ce92947fb5b254d48b16d ;; \
+        aarch64) sha256=cd59b90fce5fa84c4189648fec33404ec5491791eebdb812df5e7fca8336408d ;; \
+        *) echo "no pinned cargo-chef for $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && asset="LukeMathWalker/cargo-chef/releases/download/v${CARGO_CHEF_VERSION}/cargo-chef-$(uname -m)-unknown-linux-musl.tar.xz" \
+    && { { [ -n "${XARIF_GENERIC_MIRROR:-}" ] && curl -fsSL -o /tmp/chef.txz "$XARIF_GENERIC_MIRROR/github/$asset"; } \
+        || curl -fsSL --retry 3 -o /tmp/chef.txz "https://github.com/$asset"; } \
+    && echo "${sha256}  /tmp/chef.txz" | sha256sum -c - \
+    && mkdir /tmp/chef && tar -xJf /tmp/chef.txz -C /tmp/chef \
+    && install -m 0755 "$(find /tmp/chef -type f -name cargo-chef)" "$CARGO_HOME/bin/cargo-chef" \
+    && rm -rf /tmp/chef /tmp/chef.txz
 
 # The same SQLite the tests run: see .cargo/config.toml.
 ENV LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_STAT4"
@@ -98,7 +121,20 @@ RUN cd server && cargo chef prepare --recipe-path /app/recipe.json
 # (server/about.toml). It is built apart from the dependencies, so their
 # cached layer stays valid.
 FROM chef AS about
-RUN cargo install cargo-about --version 0.9.3 --locked --features cli
+# The project's own static binary, pinned by checksum: from source it took 3 min.
+ARG CARGO_ABOUT_VERSION=0.9.3
+RUN case "$(uname -m)" in \
+        x86_64) sha256=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;; \
+        aarch64) sha256=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e ;; \
+        *) echo "no pinned cargo-about for $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && asset="EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}/cargo-about-${CARGO_ABOUT_VERSION}-$(uname -m)-unknown-linux-musl.tar.gz" \
+    && { { [ -n "${XARIF_GENERIC_MIRROR:-}" ] && curl -fsSL -o /tmp/about.tgz "$XARIF_GENERIC_MIRROR/github/$asset"; } \
+        || curl -fsSL --retry 3 -o /tmp/about.tgz "https://github.com/$asset"; } \
+    && echo "${sha256}  /tmp/about.tgz" | sha256sum -c - \
+    && mkdir /tmp/about && tar -xzf /tmp/about.tgz -C /tmp/about \
+    && install -m 0755 "$(find /tmp/about -type f -name cargo-about)" "$CARGO_HOME/bin/cargo-about" \
+    && rm -rf /tmp/about /tmp/about.tgz
 
 # With SCCACHE=on, sccache keeps each compiled crate in a BuildKit cache that
 # outlives the build, keyed on a hash of everything that goes into it (not
@@ -121,7 +157,8 @@ COPY --from=planner /app/recipe.json ./recipe.json
 RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
     mkdir -p server \
     && cd server \
-    && with-sccache cargo chef cook --profile "$CARGO_PROFILE" --locked --recipe-path /app/recipe.json --bins -p droppedneedle -p droppedneedle-tool
+    && if [ -n "${XARIF_CARGO:-}" ]; then nobuild=--no-build; fi \
+    && with-sccache cargo chef cook ${nobuild:-} --profile "$CARGO_PROFILE" --locked --recipe-path /app/recipe.json --bins -p droppedneedle -p droppedneedle-tool
 
 # The licence notices are written beside the compile, from the crates and
 # manifests the dependencies stage cooked from recipe.json. Only the about
@@ -173,12 +210,27 @@ COPY frontend/src/lib/stores/customCssRules.json ./frontend/src/lib/stores/custo
 # The fonts the share pages serve under /share/.
 COPY frontend/static/fonts/anton-latin.woff2 frontend/static/fonts/inter-latin.woff2 frontend/static/fonts/ibmplexmono-400-latin.woff2 frontend/static/fonts/ibmplexmono-600-latin.woff2 ./frontend/static/fonts/
 
+# xarif CI: xarif-cargo builds the dependencies here too and restores what an
+# earlier build compiled; touch, because cargo judges the workspace's crates by
+# file time only and the target outlives the build.
+ARG XARIF_CI_CACHE
+
 # Only the binaries stay in this layer, which keeps the build cache small. A
 # profile's output folder is target/<profile name>.
 RUN --mount=type=cache,id=droppedneedle-sccache,target=/sccache,sharing=locked \
-    with-sccache cargo build --profile "$CARGO_PROFILE" --locked --manifest-path server/Cargo.toml --bins -p droppedneedle -p droppedneedle-tool \
+    --mount=type=cache,id=droppedneedle-image-mbx,target=/mbx,sharing=locked \
+    --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    set -- --profile "$CARGO_PROFILE" --locked --manifest-path server/Cargo.toml --bins -p droppedneedle -p droppedneedle-tool \
+    && target=server/target \
+    && if [ -n "${XARIF_CARGO:-}" ]; then \
+        target=/mbx/target \
+        && find server sdk frontend -type f -exec touch {} + \
+        && export XARIF_CACHE_KEY=droppedneedle-image CARGO_BUILD_JOBS=8 \
+        && xarif-cargo build "$@" \
+        && xarif-cargo --archive; \
+    else with-sccache cargo build "$@"; fi \
     && mkdir /out \
-    && cp "server/target/$CARGO_PROFILE/droppedneedle" "server/target/$CARGO_PROFILE/droppedneedle-tool" /out/ \
+    && cp "$target/$CARGO_PROFILE/droppedneedle" "$target/$CARGO_PROFILE/droppedneedle-tool" /out/ \
     && rm -rf server/target \
     && server/scripts/glibc-floor.sh 2.28 /out/droppedneedle /out/droppedneedle-tool
 
