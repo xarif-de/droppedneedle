@@ -164,8 +164,10 @@ fork:
       # Linker: rust >= 1.90 links x86_64-unknown-linux-gnu with its bundled rust-lld, so the former
       # lld block (system lld via RUSTFLAGS, GNU ld 501 s / 11.4 GB vs lld 360 s / 9.9 GB at -j 4 on
       # 1.89, 2026-11-27) is gone since upstream moved to 1.100.0.
-      # tests on 4 threads: the module's default test-threads, also NEXTEST_TEST_THREADS (16 threads
-      # under the runner's 8-CPU quota time out an upstream test, PoolTimedOut)
+      # tests on 6 threads (NEXTEST_TEST_THREADS too; default 4: 3159 tests ran 1177 s, mostly
+      # waiting, run 1336). 16 under the runner's 8-CPU quota timed out an upstream test (PoolTimedOut).
+      # Back to 4 if the suite's memory goes over ~8 GiB (dind has 12) or a time-out shows up.
+      test-threads: 6
       # Steps run as `runner` (uid 1001) like upstream's GitHub runners: as root, directory modes are
       # ignored, and 4 tests new in v3.3.0 that chmod a folder 0o555/0o000 and expect a permission
       # error fail twice (sync PR #162, run 995). System installs stay root (base/dagger-modules
