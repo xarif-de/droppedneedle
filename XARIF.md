@@ -36,8 +36,10 @@ develops v3 on `main` and releases from it since v3.0.0):
    target in series order and adds this infra layer. If the result differs from `xarif`,
    it pushes `sync/next` and opens or updates one pull request.
 2. `fork-check` runs on that pull request. It recomputes the candidate (it must be
-   identical) and runs the upstream test suites: server (fmt, clippy, tests, cargo-deny)
-   and frontend (lint, format, type check, vitest).
+   identical) and runs the upstream test suites: server (fmt, clippy, tests, cargo-deny),
+   gates (source rules) and frontend (lint, format, type check, vitest). Server and frontend
+   are skipped when no file they read changed since the last green sync (`paths:` in
+   `dagger-ci.yaml`).
 3. When the checks pass, Forgejo merges the pull request by fast-forward.
 4. `fork-tag` tags `xarif` with the next `v3.x.y-xarif.<m>`; `ci` builds and publishes
    the image.
